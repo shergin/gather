@@ -120,12 +120,38 @@ fn numbers() {
 #[test]
 fn escapes() {
     good([r#""\"""#, r#""\\""#, r#""\/""#, r#""\b\f\n\r\t""#, r#""\u0000""#, r#""\uabcd\uABCD\u09Ff""#, r#""a\\""#, r#""\\\"""#]);
-    // Halves of a surrogate pair: the grammar allows them alone.
-    good([r#""\ud83d\ude00""#, r#""\ud83d""#, r#""\ude00""#]);
     for byte in (0x20..0x7f).map(char::from).filter(|c| !r#""\/bfnrtu"#.contains(*c)) {
         bad([format!(r#""\{byte}""#)]);
     }
     bad(["\"\\\n\"", "\"\\é\"", "\"\\\0\"", r#""\U0041""#, r#""\x41""#]);
+}
+
+/// The two halves of a surrogate pair spell one character together, the leading one first. A half
+/// by itself spells none.
+#[test]
+fn halves_of_a_surrogate_pair_stand_together() {
+    // The first and the last of each half, in both cases of the digits.
+    good([r#""\ud800\udc00""#, r#""\udbff\udfff""#, r#""\uD83D\uDE00""#, r#""\uD83d\ude00""#]);
+    good([r#""a\ud83d\ude00b""#, r#""\ud83d\ude00\ud83d\ude01\uD83D\uDE02""#, r#"{"\ud83d\ude00":"\ud83d\ude00"}"#]);
+    // The code units next to the halves are characters.
+    good([r#""\ud7ff""#, r#""\ue000""#, r#""\uD7FF\uE000""#]);
+    for leading in [r"\ud800", r"\uD83D", r"\udbff", r"\uDBFF"] {
+        // At the end of the string, before a character, and before each kind of escape.
+        for after in ["", "a", "u", "é", "😀", "dc00", " \\udc00", r"\n", r"\\", r"\/", r"\\udc00", r"\u0041", r"\ud7ff", r"\ue000", r"\ud800", r"\uDBFF"] {
+            bad([format!("\"{leading}{after}\""), format!("[\"a{leading}{after}\"]"), format!("{{\"{leading}{after}\":1}}")]);
+        }
+        // The second escape, or the text, ends too early.
+        for rest in [r"\u", r"\udc0", r"\udc0g", r"\u{dc00}", r"\Udc00"] {
+            bad([format!("\"{leading}{rest}\""), format!("\"{leading}{rest}")]);
+        }
+        bad([format!("\"{leading}"), format!("\"{leading}\\")]);
+    }
+    for trailing in [r"\udc00", r"\uDE00", r"\udfff", r"\uDFFF"] {
+        bad([format!("\"{trailing}\""), format!("\"a{trailing}b\""), format!("\"{trailing}{trailing}\""), format!("\"{trailing}\\ud83d\"")]);
+        // A third half after a pair, and before one.
+        bad([format!("\"\\ud83d\\ude00{trailing}\""), format!("\"{trailing}\\ud83d\\ude00\"")]);
+    }
+    bad([r#""\ud83d\ude00\ud83d""#, r#""\ud83d\ud83d\ude00""#]);
 }
 
 #[test]
@@ -214,7 +240,13 @@ struct Writer {
     colons: Vec<usize>,
     /// Both quotes of every string.
     quotes: Vec<usize>,
+    /// The first byte of every escaped surrogate pair.
+    pairs: Vec<usize>,
 }
+
+/// A character as two escapes of [`HALF`] bytes each.
+const PAIR: &str = r"\uD83D\ude00";
+const HALF: usize = PAIR.len() / 2;
 
 impl Writer {
     /// A number below `n`.
@@ -234,11 +266,14 @@ impl Writer {
     }
 
     fn string(&mut self) {
-        const PIECES: [&str; 18] = ["a", "Z", "0", " ", "{", "]", ",", ":", "é", "日", "😀", r#"\""#, r"\\", r"\/", r"\n", r"\u00e9", r"\uD83D", "\u{7f}"];
+        const PIECES: [&str; 18] = ["a", "Z", "0", " ", "{", "]", ",", ":", "é", "日", "😀", r#"\""#, r"\\", r"\/", r"\n", r"\u00e9", PAIR, "\u{7f}"];
         self.quotes.push(self.out.len());
         self.out.push('"');
         for _ in 0..self.below(6) {
             let piece = PIECES[self.below(PIECES.len())];
+            if piece == PAIR {
+                self.pairs.push(self.out.len());
+            }
             self.out.push_str(piece);
         }
         self.quotes.push(self.out.len());
@@ -291,13 +326,14 @@ fn replaced(text: &str, at: usize, with: &str) -> String {
 #[test]
 fn generated_values_and_their_corruptions() {
     let count = if cfg!(miri) { 12 } else { 800 };
-    let mut writer = Writer { seed: 0x9e37_79b9_7f4a_7c15, out: String::new(), commas: vec![], colons: vec![], quotes: vec![] };
+    let mut writer = Writer { seed: 0x9e37_79b9_7f4a_7c15, out: String::new(), commas: vec![], colons: vec![], quotes: vec![], pairs: vec![] };
     let (mut longest, mut corrupted) = (0, 0);
     for _ in 0..count {
         writer.out.clear();
         writer.commas.clear();
         writer.colons.clear();
         writer.quotes.clear();
+        writer.pairs.clear();
         // The outermost value is a container, so that no text is still whole without its last
         // byte.
         writer.container(0);
@@ -315,6 +351,12 @@ fn generated_values_and_their_corruptions() {
         broken.extend(writer.colons.iter().flat_map(|&at| [" ", ",", "::", ""].map(|with| replaced(&text, at, with))));
         // Without one of its quotes a text has an odd number of them.
         broken.extend(writer.quotes.iter().map(|&at| replaced(&text, at, " ")));
+        // A pair without one of its halves, and with the halves in the other order.
+        broken.extend(writer.pairs.iter().flat_map(|&at| {
+            let (before, pair, after) = (&text[..at], &text[at..at + 2 * HALF], &text[at + 2 * HALF..]);
+            let (leading, trailing) = pair.split_at(HALF);
+            [format!("{before}{leading}{after}"), format!("{before}{trailing}{after}"), format!("{before}{trailing}{leading}{after}")]
+        }));
         // These two may stand nowhere, inside a string or outside.
         let ascii = text.bytes().enumerate().filter(|(_, byte)| byte.is_ascii()).map(|(at, _)| at);
         broken.extend(ascii.step_by(if cfg!(miri) { 7 } else { 1 }).flat_map(|at| ["\u{1}", "\u{c}"].map(|with| replaced(&text, at, with))));

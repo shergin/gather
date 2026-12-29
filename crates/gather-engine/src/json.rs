@@ -68,6 +68,10 @@ pub const MAX_DEPTH: usize = 128;
 
 /// Whether `text` is exactly one well-formed JSON value, with nothing around it but white
 /// space, and nested no deeper than [`MAX_DEPTH`].
+///
+/// One thing is refused that the grammar of JSON lets through: an escape that spells half
+/// of a surrogate pair without the other half, such as `"\ud800"`. It names no character,
+/// and parsers disagree about it.
 pub fn is_json(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut at = space(bytes, 0);
@@ -136,7 +140,8 @@ fn word(bytes: &[u8], at: &mut usize, word: &[u8]) -> bool {
 }
 
 /// A string, from its opening quote. The text is UTF-8 already; what is checked is that no
-/// control character stands in it unescaped and that every escape is one of JSON's.
+/// control character stands in it unescaped, that every escape is one of JSON's, and that no
+/// half of a surrogate pair is spelled without the other.
 fn string(bytes: &[u8], at: &mut usize) -> bool {
     *at += 1;
     loop {
@@ -149,13 +154,21 @@ fn string(bytes: &[u8], at: &mut usize) -> bool {
                 *at += 1;
                 match escape {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    b'u' => {
-                        let hex = bytes.get(*at..*at + 4);
-                        if !hex.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) {
-                            return false;
+                    b'u' => match hex4(bytes, at) {
+                        // The halves of a surrogate pair stand together, the leading one
+                        // first. A half by itself is no character, and many parsers refuse it.
+                        Some(0xD800..=0xDBFF) => {
+                            if bytes.get(*at..*at + 2) != Some(b"\\u") {
+                                return false;
+                            }
+                            *at += 2;
+                            if !hex4(bytes, at).is_some_and(|trailing| (0xDC00..=0xDFFF).contains(&trailing)) {
+                                return false;
+                            }
                         }
-                        *at += 4;
-                    }
+                        Some(0xDC00..=0xDFFF) | None => return false,
+                        Some(_) => {}
+                    },
                     _ => return false,
                 }
             }
@@ -163,6 +176,17 @@ fn string(bytes: &[u8], at: &mut usize) -> bool {
             _ => {}
         }
     }
+}
+
+/// Four hexadecimal digits, as the code unit they spell.
+fn hex4(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let digits = bytes.get(*at..*at + 4)?;
+    let mut unit = 0;
+    for &digit in digits {
+        unit = unit << 4 | char::from(digit).to_digit(16)?;
+    }
+    *at += 4;
+    Some(unit)
 }
 
 /// A number: an optional minus, an integer part without a leading zero, an optional

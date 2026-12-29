@@ -266,6 +266,36 @@ fn a_pure_kernel_that_yields_nothing() {
     }
 }
 
+/// The answer is the same when the results of `v` are gathered above an effect, for one row and for
+/// some of several.
+#[test]
+fn a_pure_kernel_that_yields_nothing_is_told_the_same_when_it_is_gathered() {
+    const MESSAGE: &str = "the resolver wrote no value";
+    for (ty, below) in [(Ty::OBJECT, false), (Ty::OBJECT, true), (Ty::OBJECT.list(), false), (Ty::OBJECT.list(), true)] {
+        for ty in [ty, ty.non_null()] {
+            let mut schema = Schema::new();
+            let (query, item, child) = (schema.position::<Root>(), schema.position::<Item>(), schema.position::<Item>());
+            schema.pure(query, "items", Ty::OBJECT.list(), list(|r: &Root| &r.0[..])).child(item);
+            let odd = pure_fn(move |item: &Item, _, out| match (item.id, ty.depth()) {
+                (2, _) => Ok(()),
+                (_, 0) => out.one(item),
+                _ => out.many(std::slice::from_ref(item)),
+            });
+            schema.pure(item, "v", ty, odd).child(child);
+            if below {
+                schema.effect(child, "id", Ty::ID, effect_leaf(|i: &Item, s| s.int(i.id)));
+            } else {
+                schema.pure(child, "id", Ty::ID, leaf(|i: &Item, s| s.int(i.id)));
+            }
+            let ready = schema.finish();
+            assert_eq!(ready.plan.to_string().contains("gathered"), below);
+            let first = if ty.depth() == 0 { r#"{"id":1}"# } else { r#"[{"id":1}]"# };
+            let second = if ty.nullable(0) { r#"{"v":null}"# } else { "null" };
+            check(&ready.run(query, &root()), &format!(r#"{{"items":[{{"v":{first}}},{second}]}}"#), &[&format!(r#"{MESSAGE} @ ["items",1,"v"]"#)]);
+        }
+    }
+}
+
 /// `{ outer { v { id strict } } w }` with a pure `v` that says all is well after its object, or
 /// its list of objects, bubbled. Nothing of it is left, and the violation goes on from `v`.
 #[test]

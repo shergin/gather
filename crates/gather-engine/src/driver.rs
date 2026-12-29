@@ -130,6 +130,12 @@ impl<'s> Driver<'s> {
                 continue;
             }
             if self.tasks.live == 0 {
+                // Nothing is left that could report what a waiting effect needs. It starts as
+                // it is, and reads a failure where the needed field was never reported.
+                if let Some(target) = self.take_stranded() {
+                    self.start(target);
+                    continue;
+                }
                 return Poll::Ready(());
             }
             match self.shared.signal_if_any() {
@@ -227,6 +233,11 @@ impl<'s> Driver<'s> {
                     let (row, _) = self.core.store.row(self.core.store.framed(target.first + index));
                     // Whatever goes wrong is stored with the row, and raised when it is written.
                     let _ = kernel.resolve(row, cx, Yield::file(Frame { core: &mut self.core, target }, index as usize));
+                    // A kernel that yielded nothing gets the answer it would get from the writer.
+                    let mut frame = Frame { core: &mut self.core, target };
+                    if frame.unset(index as usize) {
+                        frame.fail(index as usize, "the resolver wrote no value");
+                    }
                 }
             }
             FieldKind::Provided => unreachable!("a provided field has no work of its own"),
@@ -252,6 +263,21 @@ impl<'s> Driver<'s> {
             }
         }
         started
+    }
+
+    /// Takes a waiting effect that no other waiting effect could still help: none of the
+    /// fields it needs is reported by an effect that waits on the same frame. Such an effect
+    /// goes first, so that the ones behind it read what it reports and not a failure that
+    /// is not one. Needs form no circle, so if any effect waits, one of them is taken.
+    fn take_stranded(&mut self) -> Option<Target> {
+        let core = &self.core;
+        let behind_another = |target: &Target| {
+            let fields = &core.plan.pos(target.pos).fields;
+            let reports = |other: &Target, needed: &u16| other.first == target.first && (other.field == *needed || fields[usize::from(other.field)].provides.contains(needed));
+            fields[usize::from(target.field)].needs.iter().any(|needed| core.deferred.iter().any(|other| reports(other, needed)))
+        };
+        let at = core.deferred.iter().position(|target| !behind_another(target))?;
+        Some(self.core.deferred.remove(at))
     }
 
     /// Lets every batcher start what it holds. Returns whether any did.

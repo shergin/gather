@@ -258,6 +258,133 @@ fn a_need_tells_null_failure_value_and_object_apart() {
     check(&ready.run(query, &products(&[1]).0), r#"{"products":[{"told":"object"}]}"#, &[]);
 }
 
+/// A null at a non-null field is a failure whichever way it is reported, and at a nullable one it
+/// is a null.
+#[test]
+fn a_null_reads_the_same_however_it_was_reported() {
+    type Report = for<'d, 's> fn(&mut Frame<'d, 's>, usize);
+    let ways: [Report; 4] = [
+        |frame, row| frame.null(row),
+        |frame, row| frame.leaf(row, |s| s.null()),
+        |frame, row| _ = frame.yield_at(row).null(),
+        |frame, row| frame.raw(row, "null"),
+    ];
+    for (way, report) in ways.into_iter().enumerate() {
+        for ty in [Ty::INT, Ty::OBJECT, Ty::INT.list(), Ty::INT.non_null().list()] {
+            for (ty, told) in [(ty, "null"), (ty.non_null(), "failed")] {
+                let (ready, query) = product_plan(|schema, product| {
+                    let below = schema.position::<Product>();
+                    let null = effect(move |frame, _| (0..frame.len()).for_each(|row| report(frame, row)));
+                    let null = schema.effect(product, "null", ty, null);
+                    let null = if ty.is_object() { null.child(below) } else { null }.hidden().id();
+                    let reader = schema.effect(product, "told", Ty::STRING, tell_need()).id();
+                    schema.plan.needs(reader, null);
+                });
+                let response = ready.run(query, &products(&[1, 2]).0);
+                let expected = format!(r#"{{"products":[{{"told":"{told}"}},{{"told":"{told}"}}]}}"#);
+                assert_eq!(std::str::from_utf8(&response.data).unwrap(), expected, "way {way} at `{ty}`");
+                assert!(response.errors.is_empty());
+            }
+        }
+    }
+}
+
+/// Writes what the first field that the effect needs holds for each row.
+fn tell(frame: &mut Frame<'_, '_>) {
+    for row in 0..frame.len() {
+        let told = match frame.need(0, row) {
+            Needed::Null => "null".to_owned(),
+            Needed::Failed => "failed".to_owned(),
+            Needed::Value(json) => format!("value {}", std::str::from_utf8(json.as_bytes()).unwrap().replace('"', "'")),
+            Needed::Object => "object".to_owned(),
+        };
+        frame.leaf(row, |s| s.str(&told));
+    }
+}
+
+fn tell_need() -> impl EffectKernel {
+    effect(|frame, _| tell(frame))
+}
+
+/// Reports the rows with an odd id, now or after a while, and says nothing of the others.
+fn odd_ones(yields: usize) -> impl EffectKernel {
+    effect(move |frame, _| {
+        frame.each(
+            move |row| {
+                let id = row.get::<Product>().id;
+                async move {
+                    yield_times(yields).await;
+                    id
+                }
+            },
+            |frame, row, id| {
+                if id % 2 == 1 {
+                    frame.leaf(row, |s| s.int(id));
+                }
+            },
+        );
+    })
+}
+
+/// The effect starts once nothing is left that could report the missing rows. It reads a failure
+/// for those and the value for the others.
+#[test]
+fn a_dependent_of_a_field_that_is_not_reported_starts_anyway() {
+    for yields in [0, 2] {
+        let starts = Log::default();
+        let log = starts.clone();
+        let (ready, query) = product_plan(|schema, product| {
+            let some = schema.effect(product, "some", Ty::INT, odd_ones(yields)).id();
+            let told = effect(move |frame, _| {
+                log.push(frame.len() as i64);
+                tell(frame);
+            });
+            let told = schema.effect(product, "told", Ty::STRING, told).id();
+            schema.plan.needs(told, some);
+        });
+        let data = concat!(
+            r#"{"products":[{"some":1,"told":"value 1"},{"some":null,"told":"failed"},"#,
+            r#"{"some":3,"told":"value 3"},{"some":null,"told":"failed"}]}"#
+        );
+        let errors = [1, 3].map(|row| format!(r#"field `some` was not resolved @ ["products",{row},"some"]"#));
+        check(&ready.run(query, &products(&[1, 2, 3, 4]).0), data, &errors.each_ref().map(String::as_str));
+        assert_eq!(starts.get(), [4], "it starts once, on the whole frame");
+    }
+}
+
+/// `last` needs `middle`, which needs a field that is not reported for every row. `middle` reports
+/// all of its rows once it has started, so `last` waits for it and finds a value in each.
+fn check_chain_behind_a_field_that_is_not_reported(order: [&str; 3]) {
+    let (ready, query) = product_plan(|schema, product| {
+        let ids = order.map(|key| match key {
+            "some" => schema.effect(product, key, Ty::INT, odd_ones(0)).hidden().id(),
+            key => schema.effect(product, key, Ty::STRING, tell_need()).id(),
+        });
+        let find = |key: &str| ids[order.iter().position(|known| *known == key).unwrap()];
+        schema.plan.needs(find("last"), find("middle"));
+        schema.plan.needs(find("middle"), find("some"));
+    });
+    let row = |some: &str| {
+        let fields = order.iter().filter_map(|key| match *key {
+            "middle" => Some(format!(r#""middle":"{some}""#)),
+            "last" => Some(format!(r#""last":"value '{some}'""#)),
+            _ => None,
+        });
+        format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
+    };
+    check(&ready.run(query, &products(&[1, 2]).0), &format!(r#"{{"products":[{},{}]}}"#, row("value 1"), row("failed")), &[]);
+}
+
+#[test]
+fn a_chain_behind_a_field_that_is_not_reported_starts_in_order() {
+    check_chain_behind_a_field_that_is_not_reported(["last", "middle", "some"]);
+}
+
+#[test]
+fn a_chain_declared_in_the_order_of_its_needs_starts_in_order_too() {
+    check_chain_behind_a_field_that_is_not_reported(["some", "middle", "last"]);
+}
+
 #[test]
 fn a_dependent_waits_for_the_whole_needed_column() {
     let (ready, query) = product_plan(|schema, product| {

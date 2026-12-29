@@ -259,6 +259,11 @@ impl<'s> Frame<'_, 's> {
         self.put(index, Value::Null);
     }
 
+    /// Whether nothing has been reported for row `index` yet.
+    pub(crate) fn unset(&self, index: usize) -> bool {
+        self.core.store.slot(self.at(index), self.field().col).value == Value::Unset
+    }
+
     /// The field failed for row `index`.
     pub fn fail(&mut self, index: usize, error: impl Display) {
         let row = self.at(index);
@@ -415,10 +420,13 @@ impl<'s> Frame<'_, 's> {
 
     /// What the `index`th field this effect needs holds for row `row`.
     pub fn need(&self, index: usize, row: usize) -> Needed<'_> {
-        let slot = self.core.store.slot(self.at(row), self.effect().need_cols[index]);
+        let effect = self.effect();
+        let slot = self.core.store.slot(self.at(row), effect.need_cols[index]);
         match slot.value {
             Value::Bytes { start, len } => Needed::Value(Encoded(self.core.store.bytes(start, len))),
-            Value::Null if slot.errors == 0 => Needed::Null,
+            // A null where the needed field is declared non-null is a failure, whichever way
+            // its kernel reported it.
+            Value::Null if slot.errors == 0 && self.position().fields[usize::from(effect.needs[index])].ty.nullable(0) => Needed::Null,
             Value::Null | Value::Violation | Value::Unset => Needed::Failed,
             Value::One(_) | Value::Run { .. } | Value::Items { .. } => Needed::Object,
         }
@@ -436,11 +444,13 @@ impl<'s> Frame<'_, 's> {
 /// What an effect reads from a field it needs.
 pub enum Needed<'a> {
     Null,
-    /// The needed field failed for this row.
+    /// The needed field failed for this row: its kernel reported an error, a null where the
+    /// field is declared non-null, or nothing at all.
     Failed,
     /// A leaf value, encoded as JSON.
     Value(Encoded<'a>),
-    /// An object or a list of objects.
+    /// Objects were stored: one, or a list. This says nothing of what lies below them or of
+    /// whether they fit the declared type; both are found out when they are written.
     Object,
 }
 
