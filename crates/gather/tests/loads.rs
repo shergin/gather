@@ -39,7 +39,7 @@ fn author<L: Loader<Key = i64>>(post: &Post, loads: Loads<L>) -> Load<L> {
     }
 }
 
-async fn author_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, LoadError> {
+async fn author_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
     let user = users.get(post.author.unwrap()).await?;
     Ok(user.map(|user| user.name.clone()))
 }
@@ -164,6 +164,7 @@ fn a_loader_that_returns_the_wrong_number_of_results_fails_its_keys() {
         let error = |row| format!(r#"loader `loads::Miscounts` returned {count} results for 2 keys @ ["posts",{row},"author"]"#);
         let response = op.run_with(&posts(&[1, 2]), &data);
         check(&response, r#"{"posts":[{"author":null},{"author":null}]}"#, &[&error(0), &error(1)]);
+        assert!(response.errors.iter().all(|error| error.kind == ErrorKind::Mistake));
     }
 }
 
@@ -182,7 +183,7 @@ fn a_missing_loader_panics() {
 #[test]
 #[should_panic(expected = "no context value of type `loads::kit::UserById`")]
 fn a_missing_loader_read_from_the_context_panics_at_first_use() {
-    async fn undeclared(post: &Post, cx: FieldCx<'_>) -> Result<Option<String>, LoadError> {
+    async fn undeclared(post: &Post, cx: FieldCx<'_>) -> Result<Option<String>, Failure> {
         author_name(post, <Loads<'_, UserById> as Param>::fetch(cx)).await
     }
     let op = posts_plan(|b, post| {
@@ -300,7 +301,7 @@ fn the_await_form_and_the_data_form_share_one_call() {
             assert_eq!(ran.0.flat(), if framed { vec![1, 2] } else { vec![] });
         }
     }
-    async fn next_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, LoadError> {
+    async fn next_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
         author_name(&Post { author: post.author.map(|id| id + 1) }, users).await
     }
 }
@@ -483,7 +484,7 @@ fn a_chain_of_loads() {
 /// A resolver that awaits one load after another, next to rows that do the same.
 #[test]
 fn a_chain_of_awaited_loads() {
-    async fn top_boss(post: &Post, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+    async fn top_boss(post: &Post, users: Loads<'_, UserById>) -> Result<String, Failure> {
         let mut user = users.get(post.author.unwrap()).await?.unwrap();
         while user.id < 3 {
             user = users.get(user.id + 1).await?.unwrap();
@@ -570,7 +571,7 @@ fn a_get_of_a_key_loaded_as_data_does_not_wait() {
     let (data, calls, _) = users_and_calls();
     let expected = concat!(
         r#"{"posts":[{"author":null},{"author":null},"#,
-        r#"{"author":{"again":true,"known":["Ready(Ok(None))u3","Ready(Err(LoadError(\"lookup of -5 failed\")))u3"]}}]}"#
+        r#"{"author":{"again":true,"known":["Ready(Ok(None))u3","Ready(Err(Failure { message: \"lookup of -5 failed\", kind: Failed, source: false }))u3"]}}]}"#
     );
     let response = op.run_with(&posts(&[0, -5, 3]), &data);
     check(&response, expected, &[r#"lookup of -5 failed @ ["posts",1,"author"]"#]);
@@ -656,12 +657,12 @@ fn a_wrong_number_of_results_fails_waiting_rows_and_waiting_gets() {
             keys.iter().skip(usize::from(keys.contains(&1))).map(|&key| find_user(key)).collect()
         }
     }
-    async fn twice(post: &Post, users: Loads<'_, Loses>) -> Result<String, LoadError> {
+    async fn twice(post: &Post, users: Loads<'_, Loses>) -> Result<String, Failure> {
         let first = users.get(post.author.unwrap()).await;
         // Known to have failed: answered without a call.
         assert_eq!(first, users.get(post.author.unwrap()).await);
         let next = users.get(post.author.unwrap() + 10).await?.unwrap();
-        Ok(format!("{} then {}", first.unwrap_err(), next.name))
+        Ok(format!("{} then {}", first.unwrap_err().message(), next.name))
     }
     let op = posts_plan(|b, post| {
         let user = user_position(b, true);
@@ -675,6 +676,7 @@ fn a_wrong_number_of_results_fails_waiting_rows_and_waiting_gets() {
     let error = |row| format!(r#"{failed} @ ["posts",{row},"author"]"#);
     let response = op.run_with(&posts(&[1, 2, 1]), &data);
     check(&response, &format!(r#"{{"posts":[{},{},{}]}}"#, post(1), post(2), post(1)), &[&error(0), &error(1), &error(2)]);
+    assert!(response.errors.iter().all(|error| error.kind == ErrorKind::Mistake));
 }
 
 // ---- Loader calls that take their time --------------------------------------------------
@@ -719,7 +721,7 @@ fn a_loader_call_that_is_woken_from_another_thread() {
             keys.iter().map(|&key| find_user(key)).collect()
         }
     }
-    async fn next(post: &Post, users: Loads<'_, Remote>) -> Result<String, LoadError> {
+    async fn next(post: &Post, users: Loads<'_, Remote>) -> Result<String, Failure> {
         let user = users.get(post.author.unwrap()).await?.unwrap();
         Ok(users.get(user.id + 5).await?.unwrap().name.clone())
     }
@@ -789,7 +791,7 @@ fn awaited_duplicates_are_found_on_both_sides_of_the_switch_to_hashing() {
 /// An unshared loader has no use for either: every key is sent, in both forms.
 #[test]
 fn an_unshared_loader_never_looks_for_duplicates() {
-    async fn name(post: &Post, users: Loads<'_, Unshared>) -> Result<String, LoadError> {
+    async fn name(post: &Post, users: Loads<'_, Unshared>) -> Result<String, Failure> {
         let id = post.author.unwrap();
         let (first, again) = (users.get(id).await?.unwrap(), users.get(id).await?.unwrap());
         assert!(!std::ptr::eq(first, again));
@@ -866,7 +868,7 @@ fn polling_a_finished_get_again_panics() {
 /// The handle from a `FieldCx` is the one a parameter gives: both join one call.
 #[test]
 fn a_handle_made_from_the_field_context() {
-    async fn from_context(post: &Post, cx: FieldCx<'_>) -> Result<Option<String>, LoadError> {
+    async fn from_context(post: &Post, cx: FieldCx<'_>) -> Result<Option<String>, Failure> {
         author_name(post, Loads::of(cx)).await
     }
     fn author_from_context(post: &Post, cx: FieldCx<'_>) -> Load<UserById> {
@@ -892,7 +894,7 @@ fn requests_with_no_loader_with_one_and_with_a_late_one_complete() {
         WakeSelf(3).await;
         post.author
     }
-    async fn late(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, LoadError> {
+    async fn late(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
         WakeSelf(5).await;
         author_name(post, users).await
     }
@@ -928,7 +930,7 @@ fn random_waves() {
         *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*state >> 33) % n
     }
-    async fn next_name(post: &Post, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+    async fn next_name(post: &Post, users: Loads<'_, UserById>) -> Result<String, Failure> {
         let user = users.get(post.author.unwrap()).await?.unwrap();
         Ok(users.get(user.id + 1).await?.unwrap().name.clone())
     }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Failure, Response, RowId};
+use gather_engine::{ErrorKind, Failure, Response, RowId};
 
 use crate::cover::{Point, hit};
 use crate::model::{Failing, Model, Obj, Work};
@@ -94,8 +94,6 @@ pub enum Blunder {
     Context,
     /// A batcher asked for by a field that the writer computes.
     Batcher,
-    /// A batch resolver that returns fewer results than it has parents.
-    Batch,
     /// An object for a field that was planned without a position.
     Homeless,
     /// A request without the variables that a field takes one of.
@@ -111,8 +109,8 @@ pub enum Key {
     Object(usize),
     /// A key under which there is nothing.
     Missing(usize),
-    /// A key whose lookup fails with this message.
-    Failed(String),
+    /// A key whose lookup fails with this.
+    Failed(Failing),
 }
 
 /// A row that asked a loader: the key, the object, the field, and when.
@@ -138,7 +136,7 @@ struct Asks {
 }
 
 impl Blunder {
-    pub const ALL: [Blunder; 13] = [
+    pub const ALL: [Blunder; 12] = [
         Blunder::File,
         Blunder::PastTheEnd,
         Blunder::Read,
@@ -148,7 +146,6 @@ impl Blunder {
         Blunder::Artifact,
         Blunder::Context,
         Blunder::Batcher,
-        Blunder::Batch,
         Blunder::Homeless,
         Blunder::Variables,
         Blunder::Recipe,
@@ -166,7 +163,6 @@ impl Blunder {
             Blunder::Artifact => "has no artifact of type `gather_check::render::Stranger`",
             Blunder::Context => "no context value of type `gather_check::render::Stranger`",
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
-            Blunder::Batch => "a batch resolver must return one result per parent",
             Blunder::Homeless => "yields objects but has no child position",
             Blunder::Variables => "the request has no context value of type `gather_check::rig::Variables`, which field",
             Blunder::Recipe => "takes arguments of type `gather_check::render::Given` and was given `gather_check::render::Stranger`",
@@ -510,8 +506,10 @@ pub struct Run {
     /// The mistake that a kernel makes in this run, and whether it made it.
     pub blunder: Option<Blunder>,
     made: AtomicBool,
-    /// Whether the first call of a loader has a result too few.
+    /// Whether the first call of a loader or of a batch resolver has a wrong number of results.
     miscount: AtomicBool,
+    /// Whether what kernels make is thrown away unseen.
+    discards: AtomicBool,
     /// The positions where what arrives, and when, is not known here.
     opaque: Vec<bool>,
     starts: Vec<Vec<Starts>>,
@@ -525,7 +523,7 @@ pub struct Manner {
     /// Whether it is a serial operation.
     pub serial: bool,
     pub blunder: Option<Blunder>,
-    /// Whether a loader returns too few results once.
+    /// Whether a loader or a batch resolver returns a wrong number of results once.
     pub miscount: bool,
 }
 
@@ -553,6 +551,7 @@ impl Run {
             blunder: manner.blunder,
             made: AtomicBool::new(false),
             miscount: AtomicBool::new(manner.miscount),
+            discards: AtomicBool::new(false),
             opaque,
             starts,
         };
@@ -594,9 +593,13 @@ impl Run {
 
     /// What a kernel fails with. It keeps a value if the model says so, and `point` is hit then.
     pub fn failure(&self, failing: &Failing, point: Point) -> Failure {
-        let Some(number) = self.model.keeps(failing) else { return Failure::from(&failing.message) };
+        let kind = self.model.kind(failing);
+        if kind != ErrorKind::Failed {
+            hit(if point == Point::KeptRaw { Point::RawKind } else { Point::FailureKind });
+        }
+        let Some(number) = self.model.keeps(failing) else { return Failure::from(&failing.message).kind(kind) };
         hit(point);
-        let new = || Failure::of(Kept { number, message: failing.message.clone(), token: self.token_with(true) });
+        let new = || Failure::of(Kept { number, message: failing.message.clone(), token: self.token_with(true) }).kind(kind);
         if !self.model.repeats {
             return new();
         }
@@ -827,6 +830,9 @@ impl Run {
 
     /// `obj` is reported: it is part of the next frame at its position, if one is opened there.
     pub fn arrived(&self, obj: &Obj) {
+        if self.discards.load(Ordering::SeqCst) {
+            return;
+        }
         let mut calls = lock(&self.calls);
         calls.clock += 1;
         let now = calls.clock;
@@ -958,9 +964,23 @@ impl Run {
         open
     }
 
-    /// Whether a loader returns too few results now: once, in a run that is there for it.
+    /// Whether a call returns a wrong number of results now: once, in a run that is there for it.
     pub fn miscounts(&self) -> bool {
         self.miscount.swap(false, Ordering::SeqCst)
+    }
+
+    /// Runs `make`, whose objects never get to the engine.
+    pub fn discarding<T>(&self, make: impl FnOnce() -> T) -> T {
+        self.discards.store(true, Ordering::SeqCst);
+        let made = make();
+        self.discards.store(false, Ordering::SeqCst);
+        made
+    }
+
+    /// The call of a batch resolver for `field` of `objects` failed as a whole.
+    pub fn fail_batch(&self, field: usize, objects: &[&Obj], message: &str) {
+        let failed = objects.iter().map(|obj| ((obj.node.id, field), message.to_owned()));
+        lock(&self.calls).overrides.extend(failed);
     }
 
     /// The call that `asks` waited for failed as a whole.

@@ -61,7 +61,7 @@ fn rows_plan(fields: impl FnOnce(&mut Builder, At<Row>)) -> Op<Root> {
     Op::new(b, query)
 }
 
-async fn name_from_elsewhere(row: &Row, users: Loads<'_, UserById>) -> Result<Option<String>, LoadError> {
+async fn name_from_elsewhere(row: &Row, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
     Ok(Elsewhere(users.get(row.id)).await?.map(|user| user.name.clone()))
 }
 
@@ -82,7 +82,7 @@ fn a_get_polled_on_other_threads() {
 /// values are borrowed across calls.
 #[test]
 fn a_get_polled_on_other_threads_next_to_other_work() {
-    async fn chain(row: &Row, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+    async fn chain(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
         let first = Elsewhere(users.get(row.id)).await?.unwrap();
         row.gate.wait(row.id).await;
         let second = Elsewhere(users.get(first.id + 10)).await?.unwrap();
@@ -124,7 +124,7 @@ fn a_get_polled_on_other_threads_next_to_other_work() {
 /// also race to make its queue.
 #[test]
 fn gets_polled_on_several_threads_at_once() {
-    async fn sum(row: &Row, users: Loads<'_, UserById>) -> Result<i64, LoadError> {
+    async fn sum(row: &Row, users: Loads<'_, UserById>) -> Result<i64, Failure> {
         let ids = [0, 1, 2].map(|n| users.get(row.id * 10 + n));
         let mut sum = 0;
         for user in at_once(ids).await {
@@ -196,7 +196,7 @@ fn a_request_polled_on_other_threads() {
 /// One `get` per parent of a frame, all polled on other threads by the one future of a batch.
 #[test]
 fn a_batch_that_polls_its_gets_on_other_threads() {
-    async fn names(rows: Vec<&Row>, users: Loads<'_, UserById>) -> Vec<Result<String, LoadError>> {
+    async fn names(rows: Vec<&Row>, users: Loads<'_, UserById>) -> Vec<Result<String, Failure>> {
         let mut names = Vec::new();
         let first = at_once([0, 1].map(|n| users.get(rows[n].id))).await;
         for user in first {
@@ -235,7 +235,7 @@ fn gets_on_other_threads_and_calls_answered_by_other_threads() {
             keys.iter().map(|&key| find_user(key)).collect()
         }
     }
-    async fn chain(row: &Row, users: Loads<'_, Remote>) -> Result<i64, LoadError> {
+    async fn chain(row: &Row, users: Loads<'_, Remote>) -> Result<i64, Failure> {
         let mut sum = 0;
         for step in 0..3 {
             for user in at_once([0, 1].map(|n| users.get(row.id + step * 2 + n))).await {

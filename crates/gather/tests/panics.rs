@@ -648,9 +648,25 @@ fn a_panic_in_the_write_phase_drops_everything_once() {
     expect_panic(Fault::Write, "write");
 }
 
-/// A batch resolver that returns too few lists: the lists it did return are dropped.
+// ---- Batches of another length ----------------------------------------------------------
+
+/// The error of each of `parents` parents of a batch that returned `returned` results.
+#[track_caller]
+fn check_misaligned(response: &Response, field: &str, returned: usize, parents: usize) {
+    let expected: Vec<String> = (0..parents).map(|row| format!("a batch resolver returned {returned} results for {parents} parents @ {field},{row}")).collect();
+    let step = |step: &PathStep| match step {
+        PathStep::Key(key) => key.clone(),
+        PathStep::Index(index) => index.to_string(),
+    };
+    let found: Vec<String> = response.errors.iter().map(|error| format!("{} @ {},{}", error.message, step(&error.path[2]), step(&error.path[1]))).collect();
+    assert_eq!(found, expected);
+    assert!(response.errors.iter().all(|error| error.kind == ErrorKind::Mistake && error.source.is_none()));
+}
+
+/// A batch resolver that returns too few lists: the lists it did return are dropped, and the
+/// request goes on.
 #[test]
-fn a_misaligned_batch_panics_and_drops_its_results() {
+fn a_misaligned_batch_fails_every_parent_and_drops_its_results() {
     async fn short(items: Vec<&Item>) -> Vec<Vec<Item>> {
         let copy = |item: &&Item| vec![Item { id: 0, shared: item.shared.clone(), _bomb: Bomb(false), _token: item.shared.tally.token("copy") }];
         items.iter().skip(1).map(copy).collect()
@@ -664,64 +680,73 @@ fn a_misaligned_batch_panics_and_drops_its_results() {
     let tally = Tally::default();
     let shared = Arc::new(Shared { tally: tally.clone(), gate: Arc::default(), fault: Fault::None });
     let root = Query { _token: tally.token("root"), shared };
-    let panic = catch_unwind(AssertUnwindSafe(|| op.run(&root))).err().expect("a panic");
-    assert!(panic.downcast_ref::<String>().unwrap().contains("a batch resolver must return one result per parent"));
+    let response = op.run(&root);
+    assert_eq!(response.data, br#"{"items":[{"copies":null},{"copies":null},{"copies":null}]}"#);
+    check_misaligned(&response, "copies", 2, 3);
     assert_eq!(tally.made("copy"), 2);
     drop(root);
     tally.assert_each_dropped_once();
 }
 
-/// Runs `{ users { <field> } }` over two users.
-fn run_batch(field: impl FnOnce(&mut Builder, At<User>)) {
+/// Runs `{ users { <field> after } }` over two users. `after` is resolved whatever becomes of
+/// the field.
+fn run_batch(field: impl FnOnce(&mut Builder, At<User>)) -> Response {
     struct Query(Vec<User>);
 
     let mut b = Builder::new();
     let (query, user) = (b.position::<Query>(), b.position::<User>());
     b.field(query, "users", user.list(), by_ref(|q: &Query| &q.0));
     field(&mut b, user);
+    b.field(user, "after", Ty::INT, async |user: &User| user.id);
     let user = |id| User { id, name: format!("u{id}") };
-    Op::new(b, query).run(&Query(vec![user(1), user(2)]));
+    Op::new(b, query).run(&Query(vec![user(1), user(2)]))
 }
 
 #[test]
-#[should_panic(expected = "a batch resolver must return one result per parent")]
-fn a_misaligned_batch_of_lists_panics() {
+fn a_misaligned_batch_of_lists_fails_every_parent() {
     async fn short(users: Vec<&User>) -> Vec<Vec<User>> {
         WakeSelf(2).await;
         users.iter().skip(1).map(|&u| vec![u.clone()]).collect()
     }
-    run_batch(|b, user| {
+    let response = run_batch(|b, user| {
         let copy = b.position::<User>();
         b.field(copy, "id", Ty::INT, user_id);
         b.field(user, "copies", copy.list(), short);
     });
+    assert_eq!(response.data, br#"{"users":[{"copies":null,"after":1},{"copies":null,"after":2}]}"#);
+    check_misaligned(&response, "copies", 1, 2);
 }
 
+/// Also when the results are in a `Result`.
 #[test]
-#[should_panic(expected = "a batch resolver must return one result per parent")]
-fn a_misaligned_batch_of_leaves_panics() {
+fn a_misaligned_batch_of_leaves_fails_every_parent() {
     async fn short(users: Vec<&User>) -> Vec<i64> {
         WakeSelf(2).await;
         users.iter().skip(1).map(|u| u.id).collect()
     }
-    run_batch(|b, user| {
-        b.field(user, "id", Ty::INT, short);
-    });
+    async fn tried(users: Vec<&User>) -> Result<Vec<i64>, String> {
+        Ok(short(users).await)
+    }
+    for response in [run_batch(|b, user| _ = b.field(user, "id", Ty::INT, short)), run_batch(|b, user| _ = b.field(user, "id", Ty::INT, tried))] {
+        assert_eq!(response.data, br#"{"users":[{"id":null,"after":1},{"id":null,"after":2}]}"#);
+        check_misaligned(&response, "id", 1, 2);
+    }
 }
 
 /// One result too many is as wrong as one too few.
 #[test]
-#[should_panic(expected = "a batch resolver must return one result per parent")]
-fn a_misaligned_batch_of_objects_panics() {
+fn a_misaligned_batch_of_objects_fails_every_parent() {
     async fn long(users: Vec<&User>) -> Vec<User> {
         WakeSelf(2).await;
         users.iter().chain(users.first()).map(|&u| u.clone()).collect()
     }
-    run_batch(|b, user| {
+    let response = run_batch(|b, user| {
         let copy = b.position::<User>();
         b.field(copy, "id", Ty::INT, user_id);
         b.field(user, "copy", copy.object(), long);
     });
+    assert_eq!(response.data, br#"{"users":[{"copy":null,"after":1},{"copy":null,"after":2}]}"#);
+    check_misaligned(&response, "copy", 3, 2);
 }
 
 // ---- Loads ------------------------------------------------------------------------------

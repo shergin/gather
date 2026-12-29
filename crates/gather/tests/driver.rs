@@ -31,7 +31,7 @@ fn rows_plan(fields: impl FnOnce(&mut Builder, At<Row>)) -> Op<Rows4> {
     Op::new(b, query)
 }
 
-async fn get_name(key: i64, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+async fn get_name(key: i64, users: Loads<'_, UserById>) -> Result<String, Failure> {
     Ok(users.get(key).await?.map_or("nobody".into(), |user| user.name.clone()))
 }
 
@@ -43,7 +43,7 @@ fn users() -> (Context, Calls) {
 
 // ---- When loads are released ------------------------------------------------------------
 
-async fn io_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+async fn io_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
     row.gate.wait(row.id).await;
     get_name(row.id, users).await
 }
@@ -109,7 +109,7 @@ fn a_foreign_futures_unordered_completes() {
 /// woke itself is runnable, so the request is not quiescent until the last one has asked.
 #[test]
 fn self_waking_futures_make_one_batch_not_four() {
-    async fn yield_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+    async fn yield_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
         WakeSelf(row.id as usize).await;
         get_name(row.id + 1, users).await
     }

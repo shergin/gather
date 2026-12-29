@@ -669,7 +669,7 @@ impl Loader for UserById {
         let asked = ids.iter().map(|id| vec![("id", id.to_string())]).collect();
         match self.0.entities("accounts", "User", asked, vec!["name".to_owned()]).await {
             Ok(users) => users.into_iter().map(|user| user.map_or(Loaded::Missing, Loaded::Found)).collect(),
-            Err(message) => ids.iter().map(|_| Loaded::Failed(message.clone())).collect(),
+            Err(message) => ids.iter().map(|_| Loaded::Failed(message.clone().into())).collect(),
         }
     }
 }

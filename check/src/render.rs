@@ -5,7 +5,6 @@
 
 use std::fmt;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -18,8 +17,8 @@ use gather_engine::*;
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
-use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
-use crate::reference::{self, Expected, Need, Through};
+use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
+use crate::reference::{self, Need};
 use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
 
@@ -80,16 +79,6 @@ impl Way {
 
     pub fn wait(&self, id: usize) -> Wait {
         self.waits[id % 4]
-    }
-
-    /// The style in which the kernel delivers `field` of `node` whole, if it does.
-    fn style(&self, model: &Model, node: &Node, field: usize) -> Option<u8> {
-        let style = self.whole?;
-        // An effect that needs a field of objects does not learn of a violation below them. From
-        // the same value as text it does, so that the way would show.
-        let failed = |whole| reference::need(model, node, field, whole) == Need::Failed;
-        let needed = model.positions[node.position].fields[field].links.needed;
-        (!needed || failed(true) == failed(false)).then_some(style)
     }
 }
 
@@ -246,28 +235,14 @@ impl Rendering {
         self.ways.iter().zip(model.positions.iter()).any(|(ways, position)| ways.iter().zip(&position.fields).any(|(way, field)| way.typed && field.shared))
     }
 
-    /// Whether some field asks a loader.
-    pub fn asks_loaders(&self) -> bool {
-        self.ways.iter().flatten().any(|way| matches!(way.mode, Mode::TypedLoad | Mode::TypedGet))
+    /// Whether some field is resolved by calls that may return a wrong number of results.
+    pub fn may_miscount(&self) -> bool {
+        self.ways.iter().flatten().any(|way| matches!(way.mode, Mode::TypedLoad | Mode::TypedGet | Mode::TypedBatch))
     }
 
     /// Whether the text of the response is the engine's alone.
     pub fn is_exact(&self) -> bool {
         self.ways.iter().flatten().all(|way| way.whole.is_none())
-    }
-
-    /// What the response has to be if the fields of `overrides` fail because the call of their
-    /// loader did.
-    pub fn expected(&self, model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
-        let through = |node: &Node, field: usize| {
-            let way = &self.ways[node.position][field];
-            match way.mode {
-                Mode::TypedLoad | Mode::TypedGet => Through::Loader,
-                _ if way.style(model, node, field).is_some() => Through::Text,
-                _ => Through::Kernel,
-            }
-        };
-        reference::execute_with(model, &through, overrides)
     }
 
     /// The place in the plan of the position with number `position` in the model, or the
@@ -936,7 +911,13 @@ impl Spec {
 
     /// The style in which the kernel delivers the field of `obj` whole, if it does.
     fn style(&self, run: &Run, obj: &Obj) -> Option<u8> {
-        self.way.style(run.model(), &obj.node, self.field)
+        let style = self.way.whole?;
+        // An effect that needs a field of objects does not learn of a violation below them. From
+        // the same value as text it does, so that the way would show.
+        let model = run.model();
+        let failed = |whole| reference::need(model, &obj.node, self.field, whole) == Need::Failed;
+        let needed = model.positions[self.position].fields[self.field].links.needed;
+        (!needed || failed(true) == failed(false)).then_some(style)
     }
 
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
@@ -975,7 +956,7 @@ impl Spec {
         let out = frame.at(row);
         let flow = match (obj.node.id + usize::from(self.way.form)) % 7 {
             0 => out.null(),
-            1 => out.fail(run.failure(&Failing { message: "wasted".to_owned(), number: Some(obj.node.id) }, Point::KeptWasted)),
+            1 => out.fail(run.failure(&Failing { message: "wasted".to_owned(), ..Failing::numbered(obj.node.id) }, Point::KeptWasted)),
             2 => out.raw("}"),
             3 => out.one(obj),
             4 => out.leaf(|_| {
@@ -1158,7 +1139,7 @@ impl Given {
             run.delivered(self.field, obj);
             // Text that nests deeper than checked text may is handed over unchecked.
             let via = if style & 8 != 0 || too_deep(&value) { Via::Trusted } else { Via::Json };
-            let errors = errors.into_iter().map(|error| (Failing { message: error.message, number: error.kept }, error.path)).collect();
+            let errors = errors.into_iter().map(|error| (Failing { message: error.message, number: error.kept, kind: error.kind }, error.path)).collect();
             return give_text(run, out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
         }
         if given.is_none() {
@@ -1534,7 +1515,7 @@ impl PureKernel for PureField {
             return self.0.settle(obj, out);
         }
         let given = given(run, cx);
-        if given.style(run, obj).is_none() && given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
+        if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
             hit(Point::Unused);
             return Ok(());
         }

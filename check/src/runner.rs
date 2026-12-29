@@ -27,7 +27,8 @@ pub struct Case {
     pub cancel_after: Option<usize>,
     /// A mistake that a kernel makes in one more run of the first rendering.
     pub blunder: Option<Blunder>,
-    /// Whether the first rendering runs once more with a loader that returns too few results.
+    /// Whether the first rendering runs once more with a loader or a batch resolver that returns a
+    /// wrong number of results.
     pub miscounts: bool,
 }
 
@@ -72,26 +73,25 @@ pub fn check_in(bytes: &[u8], mode: Mode) -> Result<(), Fault> {
 }
 
 pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
-    // What the response is with kernels that hand over every value and every failure as it is.
     let expected = reference::execute(&case.model);
     count(case, &expected);
     let manner = Manner { threaded: mode == Mode::Threaded, ..Manner::default() };
     let serial = Manner { serial: true, ..manner };
     // The fields of the root of a serial operation stand alone.
     let alone = case.model.positions[case.model.root].fields.iter().all(|field| field.links.stand_alone());
-    let other = case.model.with_other_variables().map(Arc::new);
-    let none = HashMap::new();
+    let other = case.model.with_other_variables().map(|model| {
+        let expected = reference::execute(&model);
+        (Arc::new(model), expected)
+    });
     let mut first: Option<(usize, bool, Vec<u8>)> = None;
     for (index, rendering) in case.renderings.iter().enumerate() {
         let built = unwinding(|| Ok(rendering.build(&case.model)))?;
-        let own = (!rendering.is_exact() || rendering.asks_loaders()).then(|| rendering.expected(&case.model, &none));
-        let expected = own.as_ref().unwrap_or(&expected);
         for manner in [Some(manner), alone.then_some(serial)].into_iter().flatten() {
             if manner.serial {
                 hit(Point::Serial);
             }
             let answer = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
-            let data = judge(expected, answer)?;
+            let data = judge(&expected, answer)?;
             match &first {
                 Some((other, exact, first)) if *exact && rendering.is_exact() => {
                     hit(Point::SeveralRenderings);
@@ -110,19 +110,19 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
                 }
             }
         }
-        if let (0, Some(model)) = (index, &other) {
+        if let (0, Some((model, expected))) = (index, &other) {
             // Another request for the same plan, between two that have the first one's variables.
             hit(Point::OtherVariables);
             let answer = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
-            judge(&rendering.expected(model, &none), answer)?;
+            judge(expected, answer)?;
         }
         // A field delivered as text says nothing of loads that fail below it, and of two rows of
         // one object only one may be in the call that fails.
-        if rendering.asks_loaders() && rendering.is_exact() && !rendering.has_look_alikes(&case.model) && index == 0 && case.miscounts {
+        if rendering.may_miscount() && rendering.is_exact() && !rendering.has_look_alikes(&case.model) && index == 0 && case.miscounts {
             let mut overrides = HashMap::new();
             let manner = Manner { miscount: true, ..manner };
             let answer = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
-            judge(&rendering.expected(&case.model, &overrides), answer)?;
+            judge(&reference::execute_with(&case.model, &overrides), answer)?;
         }
         if let (0, Some(blunder)) = (index, case.blunder) {
             run_blunder(&case.model, rendering, &built, Manner { blunder: Some(blunder), ..manner })?;

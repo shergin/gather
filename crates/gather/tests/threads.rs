@@ -37,7 +37,7 @@ async fn copy(row: &Row) -> Row {
     Row { id: row.id * 100, gate: row.gate.clone(), token: row.token.tally.token("value") }
 }
 
-async fn user_after_a_wait(row: &Row, users: Loads<'_, UserById>) -> Result<String, LoadError> {
+async fn user_after_a_wait(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
     row.gate.wait(row.id).await;
     Ok(users.get(row.id).await?.unwrap().name.clone())
 }

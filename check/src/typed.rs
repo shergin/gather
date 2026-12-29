@@ -14,7 +14,7 @@ use gather::{List, Object, OneOf};
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
 use crate::render::{Given, Known, Mode, Spec, write};
-use crate::rig::{Blunder, Key, Run, Shared, Wait};
+use crate::rig::{Key, Run, Shared, Wait};
 
 impl Resource for Shared {}
 
@@ -34,6 +34,14 @@ pub fn can_resolve(field: &Field) -> bool {
     let shared = field.shared && field.ty.depth() > 0;
     let deep = field.ty.kind == Kind::Object && field.ty.depth() > 2;
     !linked && !shared && !deep && !field.special && !seen.irregular && !seen.text_errors && !(seen.unplanned && !field.is_abstract())
+}
+
+impl Given {
+    /// Whether a batch resolver may return a wrong number of results: not if an effect needs the
+    /// field, which would then fail as well.
+    fn may_miscount(&self, run: &Run) -> bool {
+        !run.model().positions[self.position].fields[self.field].links.needed
+    }
 }
 
 /// Whether `field` can be resolved by a load. Nobody but the engine knows when that reports, so
@@ -256,11 +264,15 @@ macro_rules! resolvers {
                 hit(Point::TypedBatch);
                 let run = spec.enter_typed(cx, run);
                 wait(&objects, spec, run).await;
-                let mut values: Vec<$ret> = objects.into_iter().map(|obj| read(spec, run, obj)).collect();
-                if run.makes(Blunder::Batch) {
-                    values.pop();
+                let values = |objects: &[&'a Obj]| objects.iter().map(|obj| read(spec, run, obj)).collect::<Vec<$ret>>();
+                if spec.may_miscount(run) && run.miscounts() {
+                    hit(Point::BatchMiscounts);
+                    let (count, first) = (objects.len(), objects[0]);
+                    let returned = if first.node.id % 2 == 0 { [&objects[..], &[first]].concat() } else { objects[1..].to_vec() };
+                    run.fail_batch(spec.field, &objects, &format!("a batch resolver returned {} results for {count} parents", returned.len()));
+                    return run.discarding(|| values(&returned));
                 }
-                values
+                values(&objects)
             }
 
             /// One error for the whole frame, if every object has the same one.
@@ -502,16 +514,16 @@ impl<const SHARED: bool> Loader for ById<SHARED> {
                     hit(Point::LoadedMissing);
                     Loaded::Missing
                 }
-                Key::Failed(message) => {
+                Key::Failed(failing) => {
                     hit(Point::LoadedFailed);
-                    Loaded::Failed(message.clone())
+                    Loaded::Failed(self.run.failure(failing, Point::KeptLoad))
                 }
             };
             let mut loaded: Vec<Loaded<Obj>> = keys.iter().map(answer).collect();
             if self.run.miscounts() {
-                // One result too few: the whole call fails.
+                // One result too many or too few: the whole call fails.
                 hit(Point::LoaderMiscounts);
-                loaded.pop();
+                if keys.len().is_multiple_of(2) { loaded.push(Loaded::Missing) } else { drop(loaded.pop()) }
                 self.run.fail_load(SHARED, asks, format!("loader `{}` returned {} results for {} keys", type_name::<Self>(), loaded.len(), keys.len()));
             }
             loaded
@@ -523,7 +535,7 @@ impl<const SHARED: bool> Loader for ById<SHARED> {
 fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
     match outcome {
         Outcome::Null => Key::Missing(obj.node.id % 3),
-        Outcome::Error(failing) => Key::Failed(failing.message.clone()),
+        Outcome::Error(failing) => Key::Failed(failing.clone()),
         Outcome::Object(index) => Key::Object(spec.objects(obj)[*index].node.id),
         _ => unreachable!("a field of objects yields objects"),
     }
@@ -543,7 +555,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Ar
         }
         Outcome::Error(failing) if !by_key => {
             hit(Point::LoadsFail);
-            loads.fail(&failing.message)
+            loads.fail(run.failure(failing, Point::KeptLoads))
         }
         outcome => {
             hit(Point::LoadsOne);
@@ -555,7 +567,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Ar
 }
 
 /// Awaits what the loader has for `outcome`.
-async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, gather::LoadError> {
+async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::LoadsGet);
     let key = key_for(spec, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
@@ -573,7 +585,7 @@ async fn get<'a, const SHARED: bool>(
     cx: FieldCx<'a>,
     loads: Loads<'a, ById<SHARED>>,
     run: &'a Shared,
-) -> Result<Option<&'a Obj>, gather::LoadError> {
+) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::TypedGet);
     let run = spec.enter_typed(cx, run);
     run.started_row(spec.position, spec.field, obj);
@@ -591,7 +603,7 @@ async fn get<'a, const SHARED: bool>(
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, gather::LoadError> {
+async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
     hit(Point::TypedGet);
     let run = &*run.0;
     run.started_row(spec.position, spec.field, obj);

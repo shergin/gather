@@ -90,7 +90,7 @@ impl Loader for UserById {
         self.0.lock().unwrap().push(keys.to_vec());
         pause().await;
         let find = |key: &i64| match USERS.iter().find(|user| user.id == *key) {
-            _ if *key < 0 => Loaded::Failed(format!("lookup of {key} failed")),
+            _ if *key < 0 => Loaded::Failed(format!("lookup of {key} failed").into()),
             Some(user) => Loaded::Found(user.clone()),
             None => Loaded::Missing,
         };
@@ -327,7 +327,7 @@ fn async_leaf_with_a_context_value_and_arguments() {
 #[test]
 fn awaited_load_shares_its_call_with_a_load_as_data() {
     async fn boss<'a>(u: &'a User, users: Loads<'a, UserById>) -> Result<Option<&'a User>, String> {
-        users.get(u.boss).await.map_err(|error| error.to_string())
+        users.get(u.boss).await.map_err(|failure| failure.message().to_owned())
     }
 
     fn mentor(u: &User, users: Loads<UserById>) -> Load<UserById> {

@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Batcher, EffectKernel, FieldCx, Frame, KeptId, Needs, Object, ObjectId, Pos, RowId, RowType, Scope, Target};
+use gather_engine::{Batcher, EffectKernel, ErrorKind, Failure, FieldCx, Frame, KeptId, Needs, Object, ObjectId, Pos, RowId, RowType, Scope, Target};
 
 use crate::param::{Call, ParamList};
 use crate::resolve::Sig;
@@ -34,8 +34,9 @@ pub enum Loaded<V> {
     Found(V),
     /// No such object: the field is null.
     Missing,
-    /// The lookup failed for this key: the field is null, with this error.
-    Failed(String),
+    /// The lookup failed for this key: the field is null, with this error. Every object that
+    /// asked for the key gets it, and what the failure kept, they share.
+    Failed(Failure),
 }
 
 /// A batched lookup by key. It lives in the request's context.
@@ -59,8 +60,8 @@ pub(crate) enum Asked<K> {
     Key(K),
     /// No object: the field is null.
     Nothing,
-    /// The key could not be made: the field fails with this message.
-    Failed(String),
+    /// The key could not be made: the field fails with this.
+    Failed(Failure),
 }
 
 /// The request's handle to loader `L`: what a resolver takes as `users: Loads<UserById>`. It
@@ -77,18 +78,6 @@ impl<L: Loader> Clone for Loads<'_, L> {
 }
 
 impl<L: Loader> Copy for Loads<'_, L> {}
-
-/// Why a `get` did not produce a value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadError(pub String);
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for LoadError {}
 
 impl<'a, L: Loader> Loads<'a, L> {
     /// The handle, from what a kernel is told about its field. A resolver takes it as a
@@ -109,12 +98,16 @@ impl<'a, L: Loader> Loads<'a, L> {
 
     /// No key could be made for this object: the field fails with `error`, and nothing is
     /// loaded.
-    pub fn fail(&self, error: impl std::fmt::Display) -> Load<L> {
-        Load(Asked::Failed(error.to_string()))
+    pub fn fail(&self, error: impl Into<Failure>) -> Load<L> {
+        Load(Asked::Failed(error.into()))
     }
 
     /// The object with this key, for use inside an `async` resolver. The key joins the same
     /// queue as keys from [`Loads::one`] and is sent in the same call.
+    ///
+    /// A failed load is the loader's [`Failure`]. A resolver that returns
+    /// `Result<_, Failure>` passes it on with `?`, with what it kept; `?` also turns it into
+    /// a `String` or a boxed error, which keep its message.
     pub fn get(&self, key: L::Key) -> Get<'a, L> {
         Get { cx: self.cx, key: Some(key), ticket: None }
     }
@@ -163,7 +156,7 @@ struct Ticket {
 
 /// An answer on its way to a `get` future. A value that was found is named by where it is
 /// kept: the values of one call, and the index among them.
-type Answer = Result<Option<(KeptId, u32)>, LoadError>;
+type Answer = Result<Option<(KeptId, u32)>, Failure>;
 
 /// Up to this many distinct keys are found by comparing; beyond it, by hashing.
 const SCAN: usize = 16;
@@ -181,7 +174,7 @@ struct State<L: Loader> {
     tickets: Vec<Ticket>,
     /// Tickets that have no answer yet.
     asked: Vec<u32>,
-    failures: Vec<String>,
+    failures: Vec<Failure>,
 }
 
 /// The scope's queue for loader `L`. It is shared between the driver and `get` futures,
@@ -253,7 +246,7 @@ impl<L: Loader> State<L> {
             Entry::Open | Entry::Sent => None,
             Entry::Found { values, at } => Some(Ok(Some((values.expect("a found value is kept before it is answered"), at)))),
             Entry::Missing => Some(Ok(None)),
-            Entry::Failed(failure) => Some(Err(LoadError(self.failures[failure as usize].clone()))),
+            Entry::Failed(failure) => Some(Err(self.failures[failure as usize].clone())),
         }
     }
 
@@ -288,7 +281,7 @@ impl<L: Loader> State<L> {
                     let _ = frame.at(row).one(filed.map_or(found, Object::from));
                 }
                 Entry::Missing => drop(frame.at(row).null()),
-                Entry::Failed(failure) => drop(frame.at(row).fail(&self.failures[failure as usize])),
+                Entry::Failed(failure) => drop(frame.at(row).fail(self.failures[failure as usize].clone())),
             }
             false
         });
@@ -342,8 +335,8 @@ impl<L: Loader> Queue<L> {
                         Entry::Found { values: None, at: values.len() as u32 - 1 }
                     }
                     Loaded::Missing => Entry::Missing,
-                    Loaded::Failed(message) => {
-                        state.failures.push(message);
+                    Loaded::Failed(failure) => {
+                        state.failures.push(failure);
                         Entry::Failed(state.failures.len() as u32 - 1)
                     }
                 };
@@ -356,7 +349,10 @@ impl<L: Loader> Queue<L> {
                 }
             }
         } else {
-            state.failures.push(format!("loader `{}` returned {} results for {sent} keys", type_name::<L>(), loaded.len()));
+            // The loader's mistake, and not a failure of any key: nobody can be told which
+            // result was theirs.
+            let mistake = format!("loader `{}` returned {} results for {sent} keys", type_name::<L>(), loaded.len());
+            state.failures.push(Failure::from(mistake).kind(ErrorKind::Mistake));
             let failure = Entry::Failed(state.failures.len() as u32 - 1);
             state.entries[first..first + sent].fill(failure);
         }
@@ -413,13 +409,13 @@ pub struct Get<'a, L: Loader> {
 impl<L: Loader> Unpin for Get<'_, L> {}
 
 impl<'a, L: Loader> Get<'a, L> {
-    fn value(&self, answer: Answer) -> Result<Option<&'a L::Value>, LoadError> {
+    fn value(&self, answer: Answer) -> Result<Option<&'a L::Value>, Failure> {
         Ok(answer?.map(|(kept, at)| &self.cx.kept::<Vec<L::Value>>(kept)[at as usize]))
     }
 }
 
 impl<'a, L: Loader> Future for Get<'a, L> {
-    type Output = Result<Option<&'a L::Value>, LoadError>;
+    type Output = Result<Option<&'a L::Value>, Failure>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;

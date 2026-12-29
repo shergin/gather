@@ -95,7 +95,7 @@ fn as_data() -> Op<Root> {
 
 /// The same two values, borrowed by a future at the same time.
 fn awaited() -> Op<Root> {
-    async fn sum(row: &Row, values: Loads<'_, Values>) -> Result<i64, LoadError> {
+    async fn sum(row: &Row, values: Loads<'_, Values>) -> Result<i64, Failure> {
         let first = values.get(row.id).await?.unwrap();
         let second = values.get(first.id + 10).await?.unwrap();
         Ok(first.id * 100 + second.id)
@@ -147,7 +147,7 @@ fn values_that_are_not_used_are_dropped_too() {
             (0..=keys.len() as i64).map(|id| Loaded::Found(self.0.value(id))).collect()
         }
     }
-    async fn id(row: &Row, values: Loads<'_, Extra>) -> Result<Option<i64>, LoadError> {
+    async fn id(row: &Row, values: Loads<'_, Extra>) -> Result<Option<i64>, Failure> {
         Ok(values.get(row.id).await?.map(|value| value.id))
     }
     let op = rows_plan(|b, row| {
@@ -169,7 +169,7 @@ fn values_that_are_not_used_are_dropped_too() {
 /// between, so the answer is not simply the latest value.
 #[test]
 fn a_key_that_was_found_before_is_answered_without_a_call() {
-    async fn twice(row: &Row, values: Loads<'_, Values>) -> Result<bool, LoadError> {
+    async fn twice(row: &Row, values: Loads<'_, Values>) -> Result<bool, Failure> {
         let first = values.get(1).await?.unwrap();
         row.gate.wait(100 + row.id).await;
         let own = values.get(row.id).await?.unwrap();
@@ -202,7 +202,7 @@ fn a_key_that_was_found_before_is_answered_without_a_call() {
 /// The first call asks for 1 and 2, the second for 3 and 4. A row waits for values of both.
 #[test]
 fn calls_that_return_out_of_order() {
-    async fn both(row: &Row, values: Loads<'_, Values>, cx: FieldCx<'_>) -> Result<i64, LoadError> {
+    async fn both(row: &Row, values: Loads<'_, Values>, cx: FieldCx<'_>) -> Result<i64, Failure> {
         let ran = cx.context::<Ran>();
         let first = values.get(row.id);
         let second = async {
@@ -247,7 +247,7 @@ fn calls_that_return_out_of_order() {
 /// Keys that were not found leave no value, so a value's index is not its key's.
 #[test]
 fn values_next_to_keys_without_one() {
-    async fn name(row: &Row, users: Loads<'_, UserById>) -> Result<Option<String>, LoadError> {
+    async fn name(row: &Row, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
         Ok(users.get(row.id).await?.map(|user| user.name.clone()))
     }
     let op = rows_plan(|b, row| {
@@ -271,7 +271,7 @@ fn two_loaders_used_through_get() {
             keys.iter().map(|&id| Loaded::Found(User { id, name: format!("U{id}!") })).collect()
         }
     }
-    async fn names(row: &Row, users: Loads<'_, UserById>, shouting: Loads<'_, Shouting>) -> Result<String, LoadError> {
+    async fn names(row: &Row, users: Loads<'_, UserById>, shouting: Loads<'_, Shouting>) -> Result<String, Failure> {
         let user = users.get(row.id).await?.unwrap();
         let (loud, next) = futures::join!(shouting.get(row.id), users.get(row.id + 1));
         Ok(format!("{} {} {}", user.name, loud?.unwrap().name, next?.unwrap().name))
@@ -353,7 +353,7 @@ impl Loader for Tallied {
 /// With few keys, which are compared, and with many, which are hashed.
 #[test]
 fn a_request_dropped_with_a_call_in_flight_drops_everything_once() {
-    async fn sum(row: &Row, found: Loads<'_, Tallied>, cx: FieldCx<'_>) -> Result<i64, LoadError> {
+    async fn sum(row: &Row, found: Loads<'_, Tallied>, cx: FieldCx<'_>) -> Result<i64, Failure> {
         let tally = &cx.context::<Tallied>().tally;
         let mut sum = 0;
         for id in [row.id, row.id + 100] {

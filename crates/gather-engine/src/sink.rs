@@ -59,16 +59,50 @@ pub type Source = Arc<dyn Any + Send + Sync>;
 /// [`Failure::of`] also keeps the value itself, for the layer that writes the response to
 /// make extensions of, or to log. The engine does not look at it. One failure given to many
 /// values, as when a whole batch fails, keeps one value that they all share.
+///
+/// A failure is of kind [`ErrorKind::Failed`] unless its kernel says otherwise
+/// ([`Failure::kind`]): a kernel that finds a mistake of its own, or that delivers a subtree
+/// itself and so applies the engine's rules inside it, says what kind of error it found.
+///
+/// A failure is not itself an error type: if it could be displayed, it could not also be
+/// made from everything that can. Code that is handed one and fails with something else
+/// reads its [`message`](Failure::message). `?` turns it into a `String` or a boxed error,
+/// which keep the message and nothing else:
+///
+/// ```
+/// use gather_engine::Failure;
+///
+/// fn looked_up() -> Result<u32, Failure> {
+///     Err("no such user".into())
+/// }
+///
+/// fn as_text() -> Result<u32, String> {
+///     Ok(looked_up()? + 1)
+/// }
+///
+/// fn as_error() -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+///     Ok(looked_up()? + 1)
+/// }
+///
+/// assert_eq!(as_text(), Err("no such user".to_owned()));
+/// assert_eq!(as_error().unwrap_err().to_string(), "no such user");
+/// ```
 #[derive(Clone)]
 pub struct Failure {
     pub(crate) message: String,
+    pub(crate) kind: ErrorKind,
     pub(crate) source: Option<Source>,
 }
 
 impl Failure {
     /// A failure with the message `error` displays, which keeps `error` itself.
     pub fn of<E: Display + Any + Send + Sync>(error: E) -> Self {
-        Failure { message: error.to_string(), source: Some(Arc::new(error)) }
+        Failure { message: error.to_string(), kind: ErrorKind::Failed, source: Some(Arc::new(error)) }
+    }
+
+    /// The same failure, of kind `kind`.
+    pub fn kind(self, kind: ErrorKind) -> Self {
+        Failure { kind, ..self }
     }
 
     pub fn message(&self) -> &str {
@@ -78,13 +112,40 @@ impl Failure {
 
 impl<T: Display> From<T> for Failure {
     fn from(message: T) -> Self {
-        Failure { message: message.to_string(), source: None }
+        Failure { message: message.to_string(), kind: ErrorKind::Failed, source: None }
     }
 }
 
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Failure").field("message", &self.message).field("source", &self.source.is_some()).finish()
+        f.debug_struct("Failure").field("message", &self.message).field("kind", &self.kind).field("source", &self.source.is_some()).finish()
+    }
+}
+
+/// Two failures are equal if they say the same thing, of the same kind, and keep the same
+/// value or none.
+impl PartialEq for Failure {
+    fn eq(&self, other: &Self) -> bool {
+        let same_source = match (&self.source, &other.source) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            _ => false,
+        };
+        self.message == other.message && self.kind == other.kind && same_source
+    }
+}
+
+impl Eq for Failure {}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        failure.message
+    }
+}
+
+impl From<Failure> for Box<dyn std::error::Error + Send + Sync> {
+    fn from(failure: Failure) -> Self {
+        failure.message.into()
     }
 }
 
@@ -104,7 +165,7 @@ impl Raised {
 
 impl From<Failure> for Raised {
     fn from(failure: Failure) -> Self {
-        Raised { message: failure.message, kind: ErrorKind::Failed, source: failure.source }
+        Raised { message: failure.message, kind: failure.kind, source: failure.source }
     }
 }
 

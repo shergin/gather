@@ -6,9 +6,10 @@
 //! request runs.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use gather_engine::{ObjectId, PathStep, Ty, When};
+use gather_engine::{ErrorKind, ObjectId, PathStep, Ty, When};
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
@@ -290,11 +291,27 @@ pub enum Outcome {
 }
 
 /// What a value fails with.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failing {
     pub message: String,
-    /// Which of the failures that kernels give it is. `None` for one that is the engine's.
+    /// Which of the failures that kernels give it is: it says whether a value is kept, and the
+    /// kind. `None` for one that is the engine's, or whose kind is known.
     pub number: Option<usize>,
+    /// The kind, if there is no number.
+    pub kind: ErrorKind,
+}
+
+impl Failing {
+    /// The failure with number `number`, without a message.
+    pub fn numbered(number: usize) -> Failing {
+        Failing { message: String::new(), number: Some(number), kind: ErrorKind::Failed }
+    }
+}
+
+impl Hash for Failing {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.message, self.number).hash(state);
+    }
 }
 
 /// A value as text.
@@ -388,6 +405,8 @@ pub struct Model {
     pub shares: bool,
     /// Of which failures the error keeps a value: a bit for each number, over and over.
     pub kept: u32,
+    /// Of which kinds kernels say that failures are: two bits for each number, over and over.
+    pub kinds: u32,
     /// Whether a kernel that gives a failure again gives a clone of it, and not another like it.
     pub repeats: bool,
     /// The objects by number.
@@ -429,7 +448,7 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, repeats: false, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
     }
 
     /// Gives fields their arguments, and the request its variables. This is read after everything
@@ -460,15 +479,22 @@ impl Model {
         }
     }
 
-    /// Says which failures keep a value. This is read after everything else in a case, too.
+    /// Says which failures keep a value, and of which kinds they are. This is read after everything else in a case, too.
     pub fn read_kept(&mut self, choices: &mut Choices<'_>) {
-        self.kept = (0..4).fold(0, |kept, _| kept << 8 | u32::from(choices.byte()));
+        self.kept = choices.bits();
         self.repeats = choices.byte() % 2 == 1;
+        self.kinds = choices.bits();
     }
 
     /// Whether the error of `failing` keeps the value it came from: the number of that value.
     pub fn keeps(&self, failing: &Failing) -> Option<usize> {
         failing.number.filter(|number| self.kept >> (number % 32) & 1 == 1)
+    }
+
+    /// The kind of the error of `failing`.
+    pub fn kind(&self, failing: &Failing) -> ErrorKind {
+        const KINDS: [ErrorKind; 4] = [ErrorKind::Failed, ErrorKind::Null, ErrorKind::Unrepresentable, ErrorKind::Mistake];
+        failing.number.map_or(failing.kind, |number| KINDS[(self.kinds >> (2 * (number % 16)) & 3) as usize])
     }
 
     /// The variables of another request for the same plan: every one is another number.
@@ -1082,7 +1108,7 @@ impl Reader<'_, '_> {
 
     fn failing(&mut self) -> Failing {
         self.failures += 1;
-        Failing { message: self.message(), number: Some(self.failures - 1) }
+        Failing { message: self.message(), ..Failing::numbered(self.failures - 1) }
     }
 
     fn message(&mut self) -> String {
@@ -1140,7 +1166,7 @@ impl fmt::Display for Model {
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
         writeln!(f, "variables {:?}", self.variables)?;
-        writeln!(f, "the failures that keep a value: {:#010x}{}", self.kept, if self.repeats { ", given again as clones" } else { "" })?;
+        writeln!(f, "the failures that keep a value: {:#010x}, their kinds: {:#010x}{}", self.kept, self.kinds, if self.repeats { ", given again as clones" } else { "" })?;
         writeln!(f, "data")?;
         self.print_node(f, &self.data.node, 1, &mut Vec::new())
     }

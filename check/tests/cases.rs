@@ -177,6 +177,12 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
         KeptTyped,
         KeptTypedItem,
         KeptTypedBatch,
+        KeptLoad,
+        KeptLoads,
+        FailureKind,
+        RawKind,
+        LoaderMiscounts,
+        BatchMiscounts,
         KeptWasted,
         KeptAgain,
     ];

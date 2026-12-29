@@ -235,7 +235,7 @@ fn author(event: &Event, authors: Loads<Authors>) -> Load<Authors> {
     authors.one(event.author)
 }
 
-async fn byline(event: &Event, authors: Loads<'_, Authors>) -> Result<String, LoadError> {
+async fn byline(event: &Event, authors: Loads<'_, Authors>) -> Result<String, Failure> {
     Ok(format!("by {}", authors.get(event.author).await?.unwrap().name))
 }
 

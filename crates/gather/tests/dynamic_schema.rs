@@ -237,7 +237,7 @@ impl Loader for Tables {
         self.calls.lock().unwrap().push(keys.iter().map(|(table, id)| format!("{table}:{id}")).collect());
         let find = |key: &Self::Key| match self.rows.get(key) {
             Some(row) => Loaded::Found(row.clone()),
-            None if key.1 < 0 => Loaded::Failed(format!("{} {} cannot be read", key.0, key.1)),
+            None if key.1 < 0 => Loaded::Failed(format!("{} {} cannot be read", key.0, key.1).into()),
             None => Loaded::Missing,
         };
         keys.iter().map(find).collect()
@@ -691,7 +691,7 @@ impl Planner<'_> {
                     let object = async move {
                         match row.get(&column) {
                             Value::Null => Ok(None),
-                            Value::Int(id) => tables.get((table, *id)).await.map_err(|error| error.to_string()),
+                            Value::Int(id) => tables.get((table, *id)).await.map_err(|failure| failure.message().to_owned()),
                             other => Err(format!("`{column}` holds {}, not a key", other.what())),
                         }
                     };

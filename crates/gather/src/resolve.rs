@@ -32,6 +32,7 @@
 //!   one Rust type, and each says which it is ([`Typed`]).
 //!
 //!   A resolver called once per frame returns a `Vec` of these, one per parent and in order.
+//!   A `Vec` of another length is the resolver's mistake, and fails the field for every parent.
 //!
 //! * **`Result` says it can fail.** For a leaf, `Output` covers it. For objects, the field
 //!   becomes `null` for that object, with an error at its path; for an item of a list, the
@@ -133,7 +134,7 @@
 
 use std::marker::PhantomData;
 
-use gather_engine::{self as engine, AnyRow, EffectKernel, Failure, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{self as engine, AnyRow, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
 
 use crate::load::{Load, LoadField, Loader};
 use crate::output::Output;
@@ -452,7 +453,16 @@ impl<K, How, R: Yielded<K, How>> Batched<K, how::Rows<How>> for Vec<R> {
     where
         Self: 's,
     {
-        assert_eq!(self.len(), frame.len(), "a batch resolver must return one result per parent");
+        if self.len() != frame.len() {
+            // The resolver's mistake, and not a failure of any parent: nobody can be told
+            // which result was theirs.
+            let mistake = format!("a batch resolver returned {} results for {} parents", self.len(), frame.len());
+            let failure = Failure::from(mistake).kind(ErrorKind::Mistake);
+            for row in 0..frame.len() {
+                let _ = frame.at(row).fail(failure.clone());
+            }
+            return;
+        }
         for (row, result) in self.into_iter().enumerate() {
             // Whatever goes wrong is stored with the row, and raised when it is written.
             let _ = result.yielded(frame.at(row));

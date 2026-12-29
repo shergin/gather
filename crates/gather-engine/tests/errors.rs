@@ -96,6 +96,42 @@ fn a_kernel_that_fails_a_value() {
     check_kinds(Ty::SCALAR, &[], |_, out| out.raw(Raw::new("[null]").error("x", vec![PathStep::Index(0)])), &[(Failed, "x")]);
 }
 
+const KINDS: [ErrorKind; 4] = [ErrorKind::Failed, ErrorKind::Null, ErrorKind::Unrepresentable, ErrorKind::Mistake];
+
+/// A kernel may say that its failure is of any kind, in every way there is to give one, and the
+/// failure keeps what it kept.
+#[test]
+fn a_kernel_says_of_what_kind_its_failure_is() {
+    /// The failures of the four kinds, which keep their numbers.
+    fn failures() -> [Failure; 4] {
+        std::array::from_fn(|index| Failure::of(index).kind(KINDS[index]))
+    }
+    let by_yield: Give = |_, out| out.list(|items| failures().into_iter().try_for_each(|failure| items.item().fail(failure)));
+    let by_sink: Give = |_, out| out.leaf(|s| s.list(failures(), |s, failure| s.error(failure)));
+    let by_text: Give = |_, out| {
+        let place = |index| vec![PathStep::Index(index)];
+        let raw = failures().into_iter().enumerate().fold(Raw::new("[null,null,null,null]"), |raw, (index, failure)| raw.error(failure, place(index)));
+        out.raw(raw)
+    };
+    for (ty, types, give) in [(Ty::OBJECT.list(), &[ONE][..], by_yield), (Ty::INT.list(), &[], by_yield), (Ty::INT.list(), &[], by_sink), (Ty::OBJECT.list(), &[ONE], by_text), (Ty::SCALAR, &[], by_text)] {
+        for way in WAYS {
+            let response = run(way, ty, types, give, &root());
+            let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<usize>().copied(), error.path_json())).collect();
+            let expected: Vec<_> = KINDS.into_iter().enumerate().map(|(index, kind)| (kind, Some(index), format!(r#"["v",{index}]"#))).collect();
+            assert_eq!(found, expected, "{ty} {way}");
+        }
+    }
+    // The whole field, and without a kept value.
+    let whole: [Give; 3] = [
+        |_, out| out.fail(Failure::from("x").kind(ErrorKind::Null)),
+        |_, out| out.leaf(|s| s.error(Failure::from("x").kind(ErrorKind::Null))),
+        |_, out| out.raw(Raw::new("null").error(Failure::from("x").kind(ErrorKind::Null), vec![])),
+    ];
+    for give in whole {
+        check_kinds(Ty::INT, &[], give, &[(ErrorKind::Null, "x")]);
+    }
+}
+
 #[test]
 fn a_null_where_none_may_be() {
     let (field, item) = ("a non-null field resolved to null", "a non-null list item resolved to null");
@@ -432,6 +468,19 @@ fn errors_are_compared_with_what_they_kept() {
     }
 }
 
+#[test]
+fn failures_are_compared_with_what_they_kept() {
+    let failure = Failure::of("x");
+    assert_eq!(failure, failure.clone());
+    assert_eq!(failure, failure.clone().kind(ErrorKind::Failed));
+    assert_eq!(Failure::from("x"), Failure::from("x"));
+    assert_ne!(failure, failure.clone().kind(ErrorKind::Null));
+    assert_ne!(failure, Failure::of("x"));
+    assert_ne!(failure, Failure::from("x"));
+    assert_ne!(Failure::from("x"), failure);
+    assert_ne!(Failure::from("x"), Failure::from("y"));
+}
+
 /// What was kept need not be printable: it is only said to be there.
 #[test]
 fn errors_and_failures_are_printed() {
@@ -439,6 +488,6 @@ fn errors_and_failures_are_printed() {
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: false }"#);
     error.source = Some(Arc::new(1));
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: true }"#);
-    assert_eq!(format!("{:?}", Failure::from("x")), r#"Failure { message: "x", source: false }"#);
-    assert_eq!(format!("{:?}", Failure::of("x")), r#"Failure { message: "x", source: true }"#);
+    assert_eq!(format!("{:?}", Failure::from("x")), r#"Failure { message: "x", kind: Failed, source: false }"#);
+    assert_eq!(format!("{:?}", Failure::of("x").kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
 }

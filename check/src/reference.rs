@@ -90,19 +90,24 @@
 //!
 //! | Kind | Errors |
 //! |---|---|
-//! | `Failed` | a failure that a kernel gave, by itself or with text, and a field that fails because one it needs did, or the call of its loader |
+//! | `Failed` | a failure that a kernel gave and said nothing else of, and a field that fails because one it needs did |
 //! | `Null` | a null where none may be |
 //! | `Unrepresentable` | an integer out of the range of an `Int`, a float that is not finite |
-//! | `Mistake` | everything else: another kind or shape than declared, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported |
+//! | `Mistake` | everything else: another kind or shape than declared, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
+//!
+//! A kernel may say of a failure that it is of any kind, wherever it gives it: for a field, an item,
+//! a leaf, a key, or with text. A kernel that delivers a field of objects as text says of each error
+//! inside what it would have been.
 //!
 //! Kept values. An error keeps the value it came from if the kernel that failed gave it one, and
 //! it is that very value: at every path at which the error is recorded, at every row that was given
-//! the failure, wherever it was given: for a field, an item, a leaf, or with text. No error that is
-//! the engine's keeps one.
+//! the failure or asked for the key that has it, and wherever it was given. No error that is the
+//! engine's keeps one.
 //!
-//! The way in which a field is delivered shows in these two, and in nothing else. A loader has no
-//! way to hand over a value, so what fails there keeps none. Where a kernel delivers a field of
-//! objects as text, it gives the errors inside as failures of its own, and their kind is `Failed`.
+//! Wrong numbers of results. A call of a loader that returns more or fewer results than it was given
+//! keys fails the field of every object that asked for one of them, and a call of a batch resolver
+//! that does it fails the field of every object it was given, with an error for the mistake. What
+//! was returned is not looked at.
 //!
 //! `execute_serial` gives the same response as `execute`.
 
@@ -124,18 +129,6 @@ pub struct Failed {
     pub kept: Option<usize>,
 }
 
-/// How what a field yields gets to the engine, as far as errors tell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Through {
-    Kernel,
-    Loader,
-    /// A kernel that delivers the whole value as text.
-    Text,
-}
-
-/// Says of a field of an object how it is delivered.
-pub type Ways<'w> = dyn Fn(&Node, usize) -> Through + 'w;
-
 /// What a response has to be.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expected {
@@ -156,14 +149,13 @@ pub enum Need {
 struct Violation;
 
 pub fn execute(model: &Model) -> Expected {
-    execute_with(model, &|_, _| Through::Kernel, &HashMap::new())
+    execute_with(model, &HashMap::new())
 }
 
-/// Like [`execute`], where `through` says how the field of an object is delivered, and some fields
-/// fail with a message of their own, by object and field: what becomes of a field whose load was
-/// part of a call that failed as a whole.
-pub fn execute_with(model: &Model, through: &Ways<'_>, overrides: &HashMap<(usize, usize), String>) -> Expected {
-    let mut walk = Walk { through: Some(through), overrides: Some(overrides), ..Walk::new(model) };
+/// Like [`execute`], where some fields fail for a mistake with a message of its own, by object and
+/// field: what becomes of a field that was part of a call with a wrong number of results.
+pub fn execute_with(model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
+    let mut walk = Walk { overrides: Some(overrides), ..Walk::new(model) };
     let data = walk.object(&model.data.node).unwrap_or(Value::Null);
     Expected { data, errors: walk.errors }
 }
@@ -212,14 +204,14 @@ fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcom
         None => under(model.argument(node.position, field), position.fields[field].ty.kind, &node.outcomes[field]),
         Some(failed) => {
             let (own, other) = (&position.fields[field].key, &position.fields[*failed].key);
-            Cow::Owned(engines(format!("`{own}` could not be resolved because `{other}` failed")))
+            Cow::Owned(engines(ErrorKind::Failed, format!("`{own}` could not be resolved because `{other}` failed")))
         }
     }
 }
 
 /// A failure that no kernel gave.
-fn engines(message: String) -> Outcome {
-    Outcome::Error(Failing { message, number: None })
+fn engines(kind: ErrorKind, message: String) -> Outcome {
+    Outcome::Error(Failing { message, number: None, kind })
 }
 
 /// Whether a field of objects fails under `argument`.
@@ -233,7 +225,7 @@ pub fn under(argument: Option<i64>, kind: Kind, held: &Outcome) -> Cow<'_, Outco
     if kind == Kind::Object && refuses(argument) {
         // Failures that the model holds are numbered from 0.
         let number = usize::MAX - argument.rem_euclid(64) as usize;
-        return Cow::Owned(Outcome::Error(Failing { message: format!("no objects under {argument}"), number: Some(number) }));
+        return Cow::Owned(Outcome::Error(Failing { message: format!("no objects under {argument}"), ..Failing::numbered(number) }));
     }
     Cow::Owned(changed(argument, held))
 }
@@ -244,7 +236,7 @@ fn changed(argument: i64, held: &Outcome) -> Outcome {
         Outcome::Float(value) => Outcome::Float(if value.is_finite() { value + argument as f64 } else { *value }),
         Outcome::Str(value) => Outcome::Str(format!("{value}#{argument}")),
         Outcome::Bool(value) => Outcome::Bool(*value != (argument.rem_euclid(2) == 1)),
-        Outcome::Error(Failing { message, number }) => Outcome::Error(Failing { message: format!("{message}#{argument}"), number: *number }),
+        Outcome::Error(failing) => Outcome::Error(Failing { message: format!("{}#{argument}", failing.message), ..failing.clone() }),
         Outcome::List(items) => Outcome::List(items.iter().map(|item| changed(argument, item)).collect()),
         held => held.clone(),
     }
@@ -275,8 +267,6 @@ fn type_name(ty: &Type, level: usize) -> String {
 
 struct Walk<'m> {
     model: &'m Model,
-    /// How fields are delivered. `None` below one that is delivered as text, and in [`part`].
-    through: Option<&'m Ways<'m>>,
     overrides: Option<&'m HashMap<(usize, usize), String>>,
     path: Vec<PathStep>,
     errors: Vec<Failed>,
@@ -289,12 +279,11 @@ struct At<'m> {
     ty: &'m Type,
     positions: &'m [usize],
     objects: &'m [Obj],
-    through: Through,
 }
 
 impl<'m> Walk<'m> {
     fn new(model: &'m Model) -> Self {
-        Walk { model, through: None, overrides: None, path: Vec::new(), errors: Vec::new() }
+        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new() }
     }
 
     fn object(&mut self, node: &'m Node) -> Result<Value, Violation> {
@@ -318,20 +307,12 @@ impl<'m> Walk<'m> {
 
     fn field(&mut self, node: &'m Node, field: usize) -> Result<Value, Violation> {
         let declared = &self.model.positions[node.position].fields[field];
-        let through = self.through.map_or(Through::Kernel, |through| through(node, field));
-        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field], through };
+        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
         let outcome = match self.overrides.and_then(|overrides| overrides.get(&(node.id, field))) {
-            Some(message) => Cow::Owned(engines(message.clone())),
+            Some(message) => Cow::Owned(engines(ErrorKind::Mistake, message.clone())),
             None => outcome(self.model, node, field),
         };
-        if through != Through::Text {
-            return self.value(&at, 0, &outcome, false);
-        }
-        let (before, outside) = (self.errors.len(), self.through.take());
-        let value = self.value(&at, 0, &outcome, false);
-        self.through = outside;
-        self.errors[before..].iter_mut().for_each(|error| error.kind = ErrorKind::Failed);
-        value
+        self.value(&at, 0, &outcome, false)
     }
 
     /// The value at one level of a declared type.
@@ -343,8 +324,7 @@ impl<'m> Walk<'m> {
             Outcome::Null if nullable => return Ok(Value::Null),
             Outcome::Null => self.value_is_null(is_item),
             Outcome::Error(failing) => {
-                let kept = if at.through == Through::Loader { None } else { self.model.keeps(failing) };
-                self.record(failing.message.clone(), ErrorKind::Failed, kept);
+                self.record(failing.message.clone(), self.model.kind(failing), self.model.keeps(failing));
                 Err(Violation)
             }
             Outcome::List(items) if level < at.ty.depth() => self.list(at, level + 1, items),
@@ -399,7 +379,7 @@ impl<'m> Walk<'m> {
         };
         for (failing, below) in &text.errors {
             let path = self.path.iter().chain(below).cloned().collect();
-            self.errors.push(Failed { message: failing.message.clone(), path, kind: ErrorKind::Failed, kept: self.model.keeps(failing) });
+            self.errors.push(Failed { message: failing.message.clone(), path, kind: self.model.kind(failing), kept: self.model.keeps(failing) });
         }
         value
     }

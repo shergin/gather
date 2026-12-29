@@ -77,7 +77,8 @@ The snippets below add fields to the same builder, before `finish`.
 ### A batch
 
 A resolver that takes `Vec<&P>` is called once per frame, with every parent. It returns one result
-per parent, in order. A `Vec` of another length is a panic.
+per parent, in order. If the `Vec` has another length, no result can be told to belong to a parent:
+the field fails for every one of them, with an error of kind `Mistake`, and the request goes on.
 
 ```rust
 async fn post_counts(users: Vec<&User>) -> Vec<i64> {
@@ -129,6 +130,11 @@ impl Loader for UserById {
     }
 }
 ```
+
+A lookup that fails for a key is `Loaded::Failed`, with a message or with a
+[`Failure`](#what-holds-today) that keeps a value. Every object that asked for the key gets the error,
+and they share that value. A loader that returns another number of results than it was given keys
+fails every object that asked, as a batch does.
 
 Inside an `async` resolver, `users.get(key).await` joins the same queue. There the parameter is
 written with its lifetime: `Loads<'_, UserById>`.
@@ -218,7 +224,8 @@ let context = Context::new().with(Variables { size: 64 });
   written by hand against `gather-engine` are checked when the plan is built instead.
 - **An error says what kind of thing it is, and may carry the value it came from.** `Error::kind`
   tells a failure of a resolver from a null where none may be, from a number that its type cannot
-  represent, and from a mistake of a resolver or a plan. Whatever a resolver fails with becomes the
+  represent, and from a mistake of a resolver or a plan. A resolver can say otherwise of its own
+  failure, with `Failure::kind`. Whatever a resolver fails with becomes the
   message if it implements `Display`. `Failure::of` also keeps the value itself, for the code that
   writes the response to make extensions of, or to log. The rows of a batch that failed as a whole
   share one value.
@@ -251,12 +258,14 @@ for error in &response.errors {
 The engine catches no panic. A panic in a resolver unwinds through the request's future, and
 everything the request kept is dropped on the way. To isolate it is the host's choice.
 
-What the engine raises itself is a panic if the program is wrong, and at the earliest point where that
-can be seen: a mistake in how a plan is put together, such as positions that form a cycle; a request
-that lacks a context value that the plan needs; and a kernel that breaks the engine's own rules, such
-as a row of the wrong Rust type or a row index out of range. A value that does not fit the declared
-type is an error of its field. Its kind is `Mistake` if it is of another shape or kind than declared,
-`Null` for a null where none may be, and `Unrepresentable` for a number out of range.
+The libraries panic for these mistakes of the program, at the earliest point where they can be seen:
+a mistake in how a plan is put together, such as positions that form a cycle; a request that lacks a
+context value that the plan needs; and a kernel that breaks the engine's own rules, such as a row of
+the wrong Rust type or a row index out of range. A value that does not fit the declared type is an
+error of its field. Its kind is `Mistake` if it is of another shape or kind than declared, `Null`
+for a null where none may be, and `Unrepresentable` for a number out of range. A batch or a loader
+that returns a wrong number of results is an error of kind `Mistake` as well, at every field that
+waited for it.
 
 ## Layout
 

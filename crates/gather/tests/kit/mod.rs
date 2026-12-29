@@ -319,7 +319,7 @@ pub struct UserById {
 pub fn find_user(key: i64) -> Loaded<User> {
     match key {
         0 => Loaded::Missing,
-        ..0 => Loaded::Failed(format!("lookup of {key} failed")),
+        ..0 => Loaded::Failed(format!("lookup of {key} failed").into()),
         _ => Loaded::Found(User { id: key, name: format!("u{key}") }),
     }
 }

@@ -89,6 +89,11 @@ impl<'b> Choices<'b> {
         (0..8).fold(0, |word, _| word << 8 | u64::from(self.byte()))
     }
 
+    /// 32 decisions, or 16 of two bits.
+    pub fn bits(&mut self) -> u32 {
+        (0..4).fold(0, |bits, _| bits << 8 | u32::from(self.byte()))
+    }
+
     /// How many bytes were asked for.
     pub fn taken(&self) -> usize {
         self.taken

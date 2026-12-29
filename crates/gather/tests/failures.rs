@@ -152,25 +152,103 @@ fn an_error_that_is_not_a_failure_gives_its_message_only() {
     assert_eq!(messages, ["no", "denied with 1", "denied with 4"]);
 }
 
-/// A lookup that fails says why with a message.
+// ---- Loads ------------------------------------------------------------------------------
+
+/// Fails for keys below 0, and has nobody for the rest.
+struct Lookup;
+
+impl Loader for Lookup {
+    type Key = i64;
+    type Value = User;
+
+    async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
+        keys.iter().map(|key| if *key < 0 { Loaded::Failed(denied(*key)) } else { Loaded::Missing }).collect()
+    }
+}
+
+struct Tree {
+    key: i64,
+    below: Vec<Tree>,
+}
+
+fn by_key(tree: &Tree, loads: Loads<Lookup>) -> Load<Lookup> {
+    loads.one(tree.key)
+}
+
+async fn get(tree: &Tree, loads: Loads<'_, Lookup>) -> Result<i64, Failure> {
+    let user = loads.get(tree.key).await?;
+    Ok(user.map_or(0, |user| user.id))
+}
+
+/// Runs `{ trees { load { id } get trees { load { id } get } } }`: two frames that ask for the same
+/// keys, the second when the first has its answers.
+fn trees(root: &Tree) -> Response {
+    let mut b = Builder::new();
+    let (query, one, two, found) = (b.position::<Tree>(), b.position::<Tree>(), b.position::<Tree>(), b.position::<User>());
+    b.field(found, "id", Ty::INT, |user: &User| user.id);
+    b.field(query, "trees", one.list(), by_ref(|tree: &Tree| &tree.below));
+    for at in [one, two] {
+        b.field(at, "load", found.object(), by_key);
+        b.field(at, "get", Ty::INT, get);
+    }
+    async fn below(tree: &Tree) -> Vec<Tree> {
+        tree.below.iter().map(|tree| Tree { key: tree.key, below: vec![] }).collect()
+    }
+    b.field(one, "trees", two.list(), below);
+    let context = Context::new().with(Lookup);
+    block_on(b.finish().execute(query, root, Request::new(&context)))
+}
+
+/// Everybody who asked for the key has the error with the one value: by a load as data and by an
+/// awaited one, in the frame that asked first and in a later one.
 #[test]
-fn a_failed_load_is_a_failure_without_a_value() {
+fn a_failed_load_shares_its_value_with_everybody_who_asked() {
+    let leaf = |key| Tree { key, below: vec![] };
+    let root = Tree { key: 0, below: vec![Tree { key: -1, below: vec![leaf(-1), leaf(1)] }, leaf(-1), leaf(-2)] };
+    let response = trees(&root);
+    let data = concat!(
+        r#"{"trees":[{"load":null,"get":null,"trees":[{"load":null,"get":null},{"load":null,"get":0}]},"#,
+        r#"{"load":null,"get":null,"trees":[]},{"load":null,"get":null,"trees":[]}]}"#
+    );
+    let places = [("0,\"load\"", -1), ("0,\"get\"", -1), ("0,\"trees\",0,\"load\"", -1), ("0,\"trees\",0,\"get\"", -1), ("1,\"load\"", -1), ("1,\"get\"", -1), ("2,\"load\"", -2), ("2,\"get\"", -2)];
+    let errors = places.map(|(place, code)| format!("denied with {code} @ [\"trees\",{place}]"));
+    check(&response, data, &errors.each_ref().map(|error| &**error));
+    assert_eq!(codes(&response), places.map(|(_, code)| Some(code)));
+    let sources: Vec<&engine::Source> = response.errors.iter().flat_map(|error| &error.source).collect();
+    assert!(sources[..6].iter().all(|source| Arc::ptr_eq(source, sources[0])));
+    assert!(Arc::ptr_eq(sources[6], sources[7]));
+    assert!(!Arc::ptr_eq(sources[0], sources[6]));
+}
+
+/// The loader says of what kind its failure is, as any kernel does. A plain message keeps nothing.
+#[test]
+fn a_failed_load_has_the_kind_that_its_loader_gave() {
     struct Broken;
     impl Loader for Broken {
         type Key = i64;
         type Value = User;
 
         async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
-            keys.iter().map(|_| Loaded::Failed("down".into())).collect()
+            keys.iter().map(|_| Loaded::Failed(Failure::from("down").kind(ErrorKind::Unrepresentable))).collect()
         }
+    }
+    async fn wait(user: &User, loads: Loads<'_, Broken>) -> Result<i64, Failure> {
+        loads.get(user.id).await.map(|_| 0)
     }
     let mut b = Builder::new();
     let (query, found) = (b.position::<User>(), b.position::<User>());
-    b.field(query, "by_key", found.object(), |user: &User, loads: Loads<Broken>| -> Load<Broken> { loads.one(user.id) });
+    b.field(query, "one", found.object(), |user: &User, loads: Loads<Broken>| -> Load<Broken> { loads.one(user.id) });
+    b.field(query, "get", Ty::INT, wait);
     b.field(query, "no_key", found.object(), |_: &User, loads: Loads<Broken>| -> Load<Broken> { loads.fail("no key") });
+    b.field(query, "denied", found.object(), |_: &User, loads: Loads<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });
     b.field(found, "id", Ty::INT, |user: &User| user.id);
     let context = Context::new().with(Broken);
     let response = block_on(b.finish().execute(query, &User { id: 1 }, Request::new(&context)));
-    check(&response, r#"{"by_key":null,"no_key":null}"#, &[r#"down @ ["by_key"]"#, r#"no key @ ["no_key"]"#]);
-    assert_eq!(codes(&response), [None, None]);
+    let errors = [r#"down @ ["one"]"#, r#"down @ ["get"]"#, r#"no key @ ["no_key"]"#, r#"denied with 3 @ ["denied"]"#];
+    check(&response, r#"{"one":null,"get":null,"no_key":null,"denied":null}"#, &errors);
+    let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<Denied>())).collect();
+    assert_eq!(
+        found,
+        [(ErrorKind::Unrepresentable, None), (ErrorKind::Unrepresentable, None), (ErrorKind::Failed, None), (ErrorKind::Mistake, Some(&Denied { code: 3 }))]
+    );
 }
