@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Once};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use gather_engine::{Context, Observer, PathStep, Pos, Request, Response};
+use gather_engine::{Context, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
 
 use crate::choices::{Choices, Rng, join, split, to_hex};
 use crate::cover::{Point, hit, next_case};
@@ -15,7 +15,7 @@ use crate::json::{self, Difference, Value};
 use crate::model::{Argument, Model};
 use crate::reference::{self, Expected};
 use crate::render::{Built, Handing, Pending, Rendering};
-use crate::rig::{Blunder, Class, Fault, Manner, Run, Shared, Variables};
+use crate::rig::{Blunder, Class, Fault, Kept, Manner, Run, Shared, Variables};
 use crate::shrink::shrink;
 use crate::typed::ById;
 
@@ -44,8 +44,9 @@ impl Case {
         for rendering in &mut renderings {
             rendering.items = Handing::read(&mut choices);
         }
-        // Read last, so that the bytes before mean the same with arguments and without.
+        // Read last, so that the bytes before mean the same with arguments and kept values, and without.
         model.read_arguments(&mut choices);
+        model.read_kept(&mut choices);
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts }
     }
 }
@@ -71,54 +72,57 @@ pub fn check_in(bytes: &[u8], mode: Mode) -> Result<(), Fault> {
 }
 
 pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
+    // What the response is with kernels that hand over every value and every failure as it is.
     let expected = reference::execute(&case.model);
     count(case, &expected);
     let manner = Manner { threaded: mode == Mode::Threaded, ..Manner::default() };
     let serial = Manner { serial: true, ..manner };
     // The fields of the root of a serial operation stand alone.
     let alone = case.model.positions[case.model.root].fields.iter().all(|field| field.links.stand_alone());
-    let other = case.model.with_other_variables().map(|model| {
-        let expected = reference::execute(&model);
-        (Arc::new(model), expected)
-    });
-    let mut first: Option<(usize, bool, Response)> = None;
+    let other = case.model.with_other_variables().map(Arc::new);
+    let none = HashMap::new();
+    let mut first: Option<(usize, bool, Vec<u8>)> = None;
     for (index, rendering) in case.renderings.iter().enumerate() {
         let built = unwinding(|| Ok(rendering.build(&case.model)))?;
+        let own = (!rendering.is_exact() || rendering.asks_loaders()).then(|| rendering.expected(&case.model, &none));
+        let expected = own.as_ref().unwrap_or(&expected);
         for manner in [Some(manner), alone.then_some(serial)].into_iter().flatten() {
             if manner.serial {
                 hit(Point::Serial);
             }
-            let response = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
-            judge(&expected, &response)?;
+            let answer = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            let data = judge(expected, answer)?;
             match &first {
                 Some((other, exact, first)) if *exact && rendering.is_exact() => {
                     hit(Point::SeveralRenderings);
-                    if first.data != response.data || first.errors != response.errors {
-                        let text = format!("rendering {index} gave {:?}, rendering {other} {:?}", String::from_utf8_lossy(&response.data), String::from_utf8_lossy(&first.data));
+                    if *first != data {
+                        let text = format!("rendering {index} gave {:?}, rendering {other} {:?}", String::from_utf8_lossy(&data), String::from_utf8_lossy(first));
                         return Err(Fault { class: Class::Renderings, text });
                     }
                 }
                 Some((_, true, _)) => {}
-                _ => first = Some((index, rendering.is_exact(), response)),
+                _ => first = Some((index, rendering.is_exact(), data)),
             }
             if let (0, Some(polls)) = (index, case.cancel_after) {
                 // The same plan again: it can be run any number of times.
-                run(&case.model, rendering, &built, manner, Some(polls))?;
+                if let Some(answer) = run(&case.model, rendering, &built, manner, Some(polls))? {
+                    answer.end()?;
+                }
             }
         }
-        if let (0, Some((model, expected))) = (index, &other) {
+        if let (0, Some(model)) = (index, &other) {
             // Another request for the same plan, between two that have the first one's variables.
             hit(Point::OtherVariables);
-            let response = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
-            judge(expected, &response)?;
+            let answer = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            judge(&rendering.expected(model, &none), answer)?;
         }
         // A field delivered as text says nothing of loads that fail below it, and of two rows of
         // one object only one may be in the call that fails.
         if rendering.asks_loaders() && rendering.is_exact() && !rendering.has_look_alikes(&case.model) && index == 0 && case.miscounts {
             let mut overrides = HashMap::new();
             let manner = Manner { miscount: true, ..manner };
-            let response = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
-            judge(&reference::execute_with(&case.model, &overrides), &response)?;
+            let answer = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
+            judge(&rendering.expected(&case.model, &overrides), answer)?;
         }
         if let (0, Some(blunder)) = (index, case.blunder) {
             run_blunder(&case.model, rendering, &built, Manner { blunder: Some(blunder), ..manner })?;
@@ -184,7 +188,23 @@ fn leads_to_null(data: &Value, path: &[PathStep]) -> bool {
 
 // ---- Judging a response -----------------------------------------------------------------
 
-fn judge(expected: &Expected, response: &Response) -> Result<(), Fault> {
+/// A response, and the run it came from.
+struct Answer {
+    response: Response,
+    run: Arc<Run>,
+}
+
+impl Answer {
+    /// Drops the response, and checks that what its errors kept went with it.
+    fn end(self) -> Result<(), Fault> {
+        drop(self.response);
+        self.run.check_drops(None)
+    }
+}
+
+/// Holds `answer` against what is expected, and drops it. Returns the text of the data.
+fn judge(expected: &Expected, mut answer: Answer) -> Result<Vec<u8>, Fault> {
+    let response = &answer.response;
     let text = String::from_utf8_lossy(&response.data);
     let fault = |class, text| Err(Fault { class, text });
     let found = match json::parse(&response.data) {
@@ -199,6 +219,27 @@ fn judge(expected: &Expected, response: &Response) -> Result<(), Fault> {
     for (index, (expected, found)) in expected.errors.iter().zip(&response.errors).enumerate() {
         if expected.message != found.message || expected.path != found.path {
             return fault(Class::Errors, format!("error {index}: expected {:?} at {:?}, found {:?} at {:?}", expected.message, expected.path, found.message, found.path));
+        }
+        let kept = found.source().map(|kept: &Kept| kept.number);
+        if expected.kind != found.kind || expected.kept != kept || found.source.is_some() != kept.is_some() {
+            let what = |kind, kept: Option<usize>| format!("{kind:?} and keeps {kept:?}");
+            let stranger = if found.source.is_some() && kept.is_none() { ", but something that no kernel gave" } else { "" };
+            return fault(Class::Errors, format!("error {index}, {:?} at {:?}: expected {}, found {}{stranger}", found.message, found.path, what(expected.kind, expected.kept), what(found.kind, kept)));
+        }
+        hit(match found.kind {
+            ErrorKind::Failed => Point::KindFailed,
+            ErrorKind::Null => Point::KindNull,
+            ErrorKind::Unrepresentable => Point::KindUnrepresentable,
+            ErrorKind::Mistake => Point::KindMistake,
+        });
+        if kept.is_some() {
+            hit(Point::ErrorKept);
+        }
+        // Another kind or another kept value makes another error.
+        let kind = if found.kind == ErrorKind::Failed { ErrorKind::Null } else { ErrorKind::Failed };
+        let others = [Error { kind, ..found.clone() }, Error { source: Some(Arc::new(())), ..found.clone() }];
+        if *found != found.clone() || others.contains(found) {
+            return fault(Class::Errors, format!("error {index}, {:?} at {:?}: it is not equal to itself, or equal to another one", found.message, found.path));
         }
         let path: Vec<Value> = found
             .path
@@ -215,7 +256,9 @@ fn judge(expected: &Expected, response: &Response) -> Result<(), Fault> {
     if expected.errors.len() != response.errors.len() {
         return fault(Class::Errors, format!("expected {} errors, found {}", expected.errors.len(), response.errors.len()));
     }
-    Ok(())
+    let data = std::mem::take(&mut answer.response.data);
+    answer.end()?;
+    Ok(data)
 }
 
 // ---- Running a request ------------------------------------------------------------------
@@ -247,7 +290,7 @@ const MOST_POLLS: usize = 50_000;
 
 /// Runs `rendering` to its end, or drops it after `cancel_after` polls. Checks everything but
 /// the response.
-fn run(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
+fn run(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner, cancel_after: Option<usize>) -> Result<Option<Answer>, Fault> {
     run_in(model, rendering, built, manner, cancel_after, &mut false, &mut HashMap::new())
 }
 
@@ -261,7 +304,7 @@ fn run_in(
     cancel_after: Option<usize>,
     made: &mut bool,
     overrides: &mut HashMap<(usize, usize), String>,
-) -> Result<Option<Response>, Fault> {
+) -> Result<Option<Answer>, Fault> {
     let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
@@ -290,7 +333,7 @@ fn run_in(
     *overrides = run.overrides();
     // Values are dropped once also when a kernel panics.
     let response = match response {
-        Err(fault) if *made => return Err(run.check_drops().err().unwrap_or(fault)),
+        Err(fault) if *made => return Err(run.check_drops(None).err().unwrap_or(fault)),
         response => response?,
     };
     if response.is_some() {
@@ -305,8 +348,8 @@ fn run_in(
     if !rendering.stores(model) && run.frames().iter().any(|frames| *frames > 0) {
         return Err(Fault { class: Class::PurePlan, text: "a frame was opened, and nothing is stored".to_owned() });
     }
-    run.check_drops()?;
-    Ok(response)
+    run.check_drops(response.as_ref())?;
+    Ok(response.map(|response| Answer { response, run }))
 }
 
 fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
@@ -538,7 +581,7 @@ pub fn describe(bytes: &[u8]) -> String {
     line(format!("\n{}", case.model));
     line(format!("the request has the conditions {:#x}", case.model.conditions));
     line(format!("\nexpected {}", expected.data));
-    expected.errors.iter().for_each(|error| line(format!("  {:?} at {:?}", error.message, error.path)));
+    expected.errors.iter().for_each(|error| line(format!("  {:?} at {:?}, {:?}, keeps {:?}", error.message, error.path, error.kind, error.kept)));
     for (index, rendering) in case.renderings.iter().enumerate() {
         line(format!("\nrendering {index}: {rendering}"));
         let built = match unwinding(|| Ok(rendering.build(&case.model))) {
@@ -552,9 +595,10 @@ pub fn describe(bytes: &[u8]) -> String {
         match run(&case.model, rendering, &built, Manner::default(), None) {
             Err(fault) => line(format!("{:?}: {}", fault.class, fault.text)),
             Ok(None) => unreachable!("the request is not dropped"),
-            Ok(Some(response)) => {
+            Ok(Some(Answer { response, .. })) => {
                 line(format!("found {}", String::from_utf8_lossy(&response.data)));
-                response.errors.iter().for_each(|error| line(format!("  {:?} at {:?}", error.message, error.path)));
+                let kept = |error: &gather_engine::Error| error.source().map(|kept: &Kept| kept.number);
+                response.errors.iter().for_each(|error| line(format!("  {:?} at {:?}, {:?}, keeps {:?}", error.message, error.path, error.kind, kept(error))));
             }
         }
     }

@@ -9,7 +9,7 @@
 
 use crate::plan::{Plan, Pos};
 use crate::row::Row;
-use crate::sink::{Rel, Sink};
+use crate::sink::{Raised, Rel, Sink};
 
 /// What a stored field holds for one row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +42,7 @@ const UNSET: Slot = Slot { value: Value::Unset, errors: 0 };
 /// An error raised while a field was resolved, kept until the writer reaches the field and
 /// knows the path that leads to it.
 pub(crate) struct StoredError {
-    pub(crate) message: String,
+    pub(crate) raised: Raised,
     /// The path below the field, outermost first.
     pub(crate) relative: Vec<Rel>,
     /// Whether the next stored error belongs to the same slot.
@@ -188,9 +188,9 @@ impl<'s> Store<'s> {
 
     /// Stores the errors that were raised while one value was resolved, in order. Returns
     /// what the value's slot says of them.
-    pub(crate) fn errors(&mut self, errors: impl Iterator<Item = (String, Vec<Rel>)>) -> u32 {
+    pub(crate) fn errors(&mut self, errors: impl Iterator<Item = (Raised, Vec<Rel>)>) -> u32 {
         let first = self.errors.len();
-        self.errors.extend(errors.map(|(message, relative)| StoredError { message, relative, more: true }));
+        self.errors.extend(errors.map(|(raised, relative)| StoredError { raised, relative, more: true }));
         if self.errors.len() == first {
             return 0;
         }
@@ -200,7 +200,7 @@ impl<'s> Store<'s> {
 
     /// Adds errors to a value that was just made. They follow the errors it has, which are
     /// the last ones stored.
-    pub(crate) fn more_errors(&mut self, slot: &mut Slot, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
+    pub(crate) fn more_errors(&mut self, slot: &mut Slot, errors: impl Iterator<Item = (Raised, Vec<Rel>)>) {
         let first = self.errors.len();
         let added = self.errors(errors);
         if added == 0 {

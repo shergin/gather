@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -17,8 +18,8 @@ use gather_engine::*;
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
-use crate::model::{Argument, Condition, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
-use crate::reference::{self, Need};
+use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
+use crate::reference::{self, Expected, Need, Through};
 use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
 
@@ -79,6 +80,16 @@ impl Way {
 
     pub fn wait(&self, id: usize) -> Wait {
         self.waits[id % 4]
+    }
+
+    /// The style in which the kernel delivers `field` of `node` whole, if it does.
+    fn style(&self, model: &Model, node: &Node, field: usize) -> Option<u8> {
+        let style = self.whole?;
+        // An effect that needs a field of objects does not learn of a violation below them. From
+        // the same value as text it does, so that the way would show.
+        let failed = |whole| reference::need(model, node, field, whole) == Need::Failed;
+        let needed = model.positions[node.position].fields[field].links.needed;
+        (!needed || failed(true) == failed(false)).then_some(style)
     }
 }
 
@@ -245,6 +256,20 @@ impl Rendering {
         self.ways.iter().flatten().all(|way| way.whole.is_none())
     }
 
+    /// What the response has to be if the fields of `overrides` fail because the call of their
+    /// loader did.
+    pub fn expected(&self, model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
+        let through = |node: &Node, field: usize| {
+            let way = &self.ways[node.position][field];
+            match way.mode {
+                Mode::TypedLoad | Mode::TypedGet => Through::Loader,
+                _ if way.style(model, node, field).is_some() => Through::Text,
+                _ => Through::Kernel,
+            }
+        };
+        reference::execute_with(model, &through, overrides)
+    }
+
     /// The place in the plan of the position with number `position` in the model, or the
     /// reverse.
     pub fn place(&self, position: usize) -> usize {
@@ -375,7 +400,6 @@ impl Rendering {
                     leaf: field.ty.kind != Kind::Object,
                     children: field.children.iter().map(|child| (at[*child], ObjectId(*child as u32))).collect(),
                     shared: field.shared,
-                    needed: field.links.needed,
                     needs: position.fields[position.leader(entry.field)].links.needs.clone(),
                     provides: position.fields.iter().filter(|other| other.links.provided_by == Some(entry.field)).count(),
                     occurrences: position.entries.iter().filter(|other| other.field == entry.field).filter_map(|entry| entry.when).collect(),
@@ -597,8 +621,6 @@ pub(crate) struct Spec {
     pub(crate) children: Vec<(Pos, ObjectId)>,
     /// Whether its objects are filed for others as well.
     pub(crate) shared: bool,
-    /// Whether an effect needs it.
-    pub(crate) needed: bool,
     /// The fields that its effect needs.
     pub(crate) needs: Vec<usize>,
     /// How many fields its effect provides besides.
@@ -748,9 +770,16 @@ impl Spec {
                 hit(if level == 0 { Point::YieldNull } else { Point::ItemNull });
                 out.null()
             }
-            Outcome::Error(message) if !self.leaf || form == 1 => {
+            Outcome::Error(failing) if !self.leaf || form == 1 => {
                 hit(if level == 0 { Point::YieldFail } else { Point::ItemFail });
-                out.fail(message)
+                out.fail(source.run.failure(
+                    failing,
+                    match level {
+                        0 if source.stored => Point::KeptStored,
+                        0 => Point::KeptYield,
+                        _ => Point::KeptItem,
+                    },
+                ))
             }
             Outcome::Object(index) => {
                 hit(if level == 0 { Point::YieldOne } else { Point::ItemObject });
@@ -760,7 +789,7 @@ impl Spec {
                 if level > 0 {
                     hit(if text.errors.is_empty() { Point::ItemText } else { Point::ItemTextErrors });
                 }
-                give_text(out, text, form & 1 == 0)
+                give_text(source.run, out, text, form & 1 == 0)
             }
             Outcome::List(items) if !self.leaf || self.items.itemizes(start) || is_itemized(outcome) => {
                 if self.leaf {
@@ -778,7 +807,7 @@ impl Spec {
             }
             _ => {
                 hit(if level == 0 { Point::YieldLeaf } else { Point::ItemLeaf });
-                out.leaf(|sink| write(sink, outcome, form))
+                out.leaf(|sink| write(source.run, sink, outcome, form))
             }
         }
     }
@@ -907,11 +936,7 @@ impl Spec {
 
     /// The style in which the kernel delivers the field of `obj` whole, if it does.
     fn style(&self, run: &Run, obj: &Obj) -> Option<u8> {
-        let style = self.way.whole?;
-        // An effect that needs a field of objects does not learn of a violation below them. From
-        // the same value as text it does, so that the way would show.
-        let failed = |whole| reference::need(run.model(), &obj.node, self.field, whole) == Need::Failed;
-        (!self.needed || failed(true) == failed(false)).then_some(style)
+        self.way.style(run.model(), &obj.node, self.field)
     }
 
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
@@ -950,7 +975,7 @@ impl Spec {
         let out = frame.at(row);
         let flow = match (obj.node.id + usize::from(self.way.form)) % 7 {
             0 => out.null(),
-            1 => out.fail("wasted"),
+            1 => out.fail(run.failure(&Failing { message: "wasted".to_owned(), number: Some(obj.node.id) }, Point::KeptWasted)),
             2 => out.raw("}"),
             3 => out.one(obj),
             4 => out.leaf(|_| {
@@ -1133,8 +1158,8 @@ impl Given {
             run.delivered(self.field, obj);
             // Text that nests deeper than checked text may is handed over unchecked.
             let via = if style & 8 != 0 || too_deep(&value) { Via::Trusted } else { Via::Json };
-            let errors = errors.into_iter().map(|error| (error.message, error.path)).collect();
-            return give_text(out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
+            let errors = errors.into_iter().map(|error| (Failing { message: error.message, number: error.kept }, error.path)).collect();
+            return give_text(run, out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
         }
         if given.is_none() {
             self.landing(outcome).into_iter().for_each(|index| self.arrives(run, &children[index]));
@@ -1252,7 +1277,7 @@ fn too_deep(value: &Value) -> bool {
 }
 
 /// Yields text: with [`Yield::raw`], or through the sink if it comes without errors.
-fn give_text(out: Yield<'_, '_>, text: &Text, direct: bool) -> Flow {
+fn give_text(run: &Run, out: Yield<'_, '_>, text: &Text, direct: bool) -> Flow {
     if !direct && text.errors.is_empty() {
         return out.leaf(|sink| write_text(sink, &text.json, text.via));
     }
@@ -1269,9 +1294,9 @@ fn give_text(out: Yield<'_, '_>, text: &Text, direct: bool) -> Flow {
     } else {
         raw
     };
-    out.raw(text.errors.iter().fold(raw, |raw, (message, path)| {
+    out.raw(text.errors.iter().fold(raw, |raw, (failing, path)| {
         hit(Point::RawError);
-        raw.error(message.as_str(), path.clone())
+        raw.error(run.failure(failing, Point::KeptRaw), path.clone())
     }))
 }
 
@@ -1376,25 +1401,25 @@ fn answer_all(run: &Run, frame: &mut Frame<'_, '_>) {
 }
 
 /// Writes a leaf, or a list of leaves.
-pub(crate) fn write(sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
+pub(crate) fn write(run: &Run, sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
     hit(Point::SinkTy);
     match outcome {
         // What was written before a null or a failure leaves nothing behind.
         Outcome::Null | Outcome::Error(_) if form == 3 && !sink.ty().is_object() => {
             write_something(sink)?;
-            write(sink, outcome, 0)
+            write(run, sink, outcome, 0)
         }
         Outcome::Null => {
             hit(Point::SinkNull);
             sink.null()
         }
-        Outcome::Error(message) => {
+        Outcome::Error(failing) => {
             hit(Point::SinkError);
-            sink.error(message)
+            sink.error(run.failure(failing, Point::KeptSink))
         }
         _ if form == 2 => {
             hit(Point::SinkLeaf);
-            sink.leaf(|sink| write(sink, outcome, 0))
+            sink.leaf(|sink| write(run, sink, outcome, 0))
         }
         Outcome::Int(value) => {
             hit(Point::SinkInt);
@@ -1414,7 +1439,7 @@ pub(crate) fn write(sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
         }
         Outcome::List(items) => {
             hit(Point::SinkList);
-            sink.list(items, |sink, item| write(sink, item, form))
+            sink.list(items, |sink, item| write(run, sink, item, form))
         }
         Outcome::Text(Text { json, via, .. }) => write_text(sink, json, *via),
         Outcome::Mistake(mistake) => match mistake {
@@ -1509,7 +1534,7 @@ impl PureKernel for PureField {
             return self.0.settle(obj, out);
         }
         let given = given(run, cx);
-        if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
+        if given.style(run, obj).is_none() && given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
             hit(Point::Unused);
             return Ok(());
         }

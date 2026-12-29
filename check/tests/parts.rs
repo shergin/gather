@@ -3,14 +3,16 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Argument, Condition, Entry, Kind, Mistake, Model, Outcome, Text, Via};
-use gather_check::reference::{Failed, execute};
+use gather_check::model::{Argument, Condition, Entry, Failing, Kind, Mistake, Model, Outcome, Text, Via};
+use gather_check::reference::{Failed, Through, execute, execute_with};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
-use gather_engine::PathStep;
+use gather_engine::{ErrorKind, PathStep};
 
 // ---- Bytes ------------------------------------------------------------------------------
 
@@ -174,8 +176,13 @@ fn key(name: &str) -> PathStep {
 
 use PathStep::Index;
 
+/// The failure with the number 0.
+fn failing(message: &str) -> Failing {
+    Failing { message: message.into(), number: Some(0) }
+}
+
 fn error(message: &str) -> Outcome {
-    Outcome::Error(message.into())
+    Outcome::Error(failing(message))
 }
 
 const NULL_FIELD: &str = "a non-null field resolved to null";
@@ -388,7 +395,7 @@ fn objects_go_to_the_position_of_their_type() {
 fn text_is_the_value_it_stands_for() {
     let deep = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     let run = |mark: &str, via, json: &str, errors: &[(&str, &[PathStep])]| {
-        let errors = errors.iter().map(|(message, path)| ((*message).to_owned(), path.to_vec())).collect();
+        let errors = errors.iter().map(|(message, path)| (failing(message), path.to_vec())).collect();
         execute(&model(vec![position(&[(ty(Kind::Any, mark), None)])], 0, object(0, vec![(Outcome::Text(Text { json: json.into(), via, errors }), vec![])])))
     };
     let value = |json: &str| parse(format!(r#"{{"f0":{json}}}"#).as_bytes()).unwrap();
@@ -438,7 +445,37 @@ fn mistakes_are_errors_that_name_what_was_declared() {
         let outcome = if at.is_some() { Outcome::List(vec![outcome]) } else { outcome };
         let child = (kind == Kind::Object).then_some(1);
         let found = execute(&model(vec![position(&[(ty(kind, marks), child)]), position(&[])], 0, object(0, vec![(outcome, vec![])])));
-        assert_eq!(found.errors, [Failed { message, path: [key("f0")].into_iter().chain(at.map(Index)).collect() }]);
+        assert_eq!(found.errors, [Failed { message, path: [key("f0")].into_iter().chain(at.map(Index)).collect(), kind: ErrorKind::Mistake, kept: None }]);
+    }
+}
+
+/// The kind of an error, and which value it keeps, follow from what failed and from who says so.
+#[test]
+fn errors_have_a_kind_and_keep_the_value_of_a_kernel() {
+    let failure = |number| Outcome::Error(Failing { message: "x".into(), number });
+    let text = |json: &str| Outcome::Text(Text { json: json.into(), via: Via::Json, errors: vec![(failing("inside"), vec![])] });
+    for (mark, kind, outcome, kinds) in [
+        ("?", Kind::Int, failure(Some(0)), &[(ErrorKind::Failed, Some(0))][..]),
+        ("?", Kind::Int, failure(Some(1)), &[(ErrorKind::Failed, None)]),
+        ("?", Kind::Int, failure(Some(32)), &[(ErrorKind::Failed, Some(32))]),
+        ("?", Kind::Int, failure(None), &[(ErrorKind::Failed, None)]),
+        ("!", Kind::Int, Outcome::Null, &[(ErrorKind::Null, None)]),
+        ("?", Kind::Int, Outcome::Int(1 << 31), &[(ErrorKind::Unrepresentable, None)]),
+        ("?", Kind::Float, Outcome::Float(f64::NAN), &[(ErrorKind::Unrepresentable, None)]),
+        ("?", Kind::Int, Outcome::Bool(true), &[(ErrorKind::Mistake, None)]),
+        ("!", Kind::Any, text("null"), &[(ErrorKind::Failed, Some(0))]),
+        ("?", Kind::Any, text("}"), &[(ErrorKind::Mistake, None), (ErrorKind::Failed, Some(0))]),
+    ] {
+        let model = Model { kept: 1, ..model(vec![position(&[(ty(kind, mark), None)])], 0, object(0, vec![(outcome.clone(), vec![])])) };
+        let found: Vec<_> = execute(&model).errors.iter().map(|error| (error.kind, error.kept)).collect();
+        assert_eq!(found, kinds, "{outcome:?}");
+        // A loader has no way to hand over a value, and text says of every error that it failed.
+        let through = |through| -> Vec<_> { execute_with(&model, &|_, _| through, &HashMap::new()).errors.iter().map(|error| (error.kind, error.kept)).collect() };
+        let kept_by = |kernel: &dyn Fn((ErrorKind, Option<usize>)) -> (ErrorKind, Option<usize>)| kinds.iter().copied().map(kernel).collect::<Vec<_>>();
+        assert_eq!(through(Through::Text), kept_by(&|(_, kept)| (ErrorKind::Failed, kept)), "{outcome:?}");
+        if matches!(outcome, Outcome::Error(_)) {
+            assert_eq!(through(Through::Loader), kept_by(&|(kind, _)| (kind, None)), "{outcome:?}");
+        }
     }
 }
 

@@ -163,6 +163,22 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
         ExtendOne,
         ExtendMany,
         ExtendUnnamed,
+        KindFailed,
+        KindNull,
+        KindUnrepresentable,
+        KindMistake,
+        ErrorKept,
+        ErrorsShare,
+        KeptYield,
+        KeptStored,
+        KeptItem,
+        KeptSink,
+        KeptRaw,
+        KeptTyped,
+        KeptTypedItem,
+        KeptTypedBatch,
+        KeptWasted,
+        KeptAgain,
     ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);

@@ -7,7 +7,7 @@ use crate::kernel::{FieldCx, Kernels};
 use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
 use crate::row::{AnyRow, Row};
 use crate::scope::Env;
-use crate::sink::{Bubble, Cur, Flow, Seg, Sink};
+use crate::sink::{Bubble, Cur, ErrorKind, Flow, Raised, Seg, Sink};
 use crate::store::{Slot, Store, Value};
 use crate::ty::Ty;
 
@@ -153,7 +153,7 @@ impl Walk<'_> {
             What::Lent(row) => match self.plan.child_for(field, object.object) {
                 Ok(pos) => self.fields(sink, pos, row, None),
                 Err(error) => {
-                    sink.record(error.at(field));
+                    sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
                     Err(Bubble::new())
                 }
             },
@@ -228,7 +228,7 @@ impl Walk<'_> {
     fn value(&self, sink: &mut Sink, store: &Store<'_>, field: &Field, slot: Slot) -> Flow {
         if slot.errors != 0 {
             for error in store.errors_of(slot) {
-                sink.record_at(&error.message, &error.relative);
+                sink.record_at(error.raised.clone(), &error.relative);
             }
         }
         let ty = sink.cur.ty;
@@ -255,7 +255,7 @@ impl Walk<'_> {
             Value::Null if slot.errors != 0 => sink.null_after_error(),
             Value::Null => sink.null(),
             Value::Unset => {
-                sink.record(format!("field `{}` was not resolved", field.name));
+                sink.record(Raised::new(ErrorKind::Mistake, format_args!("field `{}` was not resolved", field.name)));
                 sink.null_after_error()
             }
         }

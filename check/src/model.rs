@@ -129,7 +129,7 @@ pub struct Field {
     /// Whether its objects are rows that it shares with others.
     pub shared: bool,
     /// The message with which it fails for every object, if it does.
-    pub doomed: Option<String>,
+    pub doomed: Option<Failing>,
     pub links: Links,
     pub argument: Option<Argument>,
     pub seen: Seen,
@@ -275,7 +275,7 @@ impl Position {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Null,
-    Error(String),
+    Error(Failing),
     Int(i64),
     Float(f64),
     Str(String),
@@ -289,13 +289,21 @@ pub enum Outcome {
     Mistake(Mistake),
 }
 
+/// What a value fails with.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Failing {
+    pub message: String,
+    /// Which of the failures that kernels give it is. `None` for one that is the engine's.
+    pub number: Option<usize>,
+}
+
 /// A value as text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Text {
     pub json: String,
     pub via: Via,
     /// What failed inside it.
-    pub errors: Vec<(String, Vec<PathStep>)>,
+    pub errors: Vec<(Failing, Vec<PathStep>)>,
 }
 
 /// How text is handed over.
@@ -378,6 +386,10 @@ pub struct Model {
     pub nodes: usize,
     /// Whether an object is written at several places.
     pub shares: bool,
+    /// Of which failures the error keeps a value: a bit for each number, over and over.
+    pub kept: u32,
+    /// Whether a kernel that gives a failure again gives a clone of it, and not another like it.
+    pub repeats: bool,
     /// The objects by number.
     pub catalog: Vec<Arc<Node>>,
 }
@@ -409,6 +421,7 @@ impl Model {
             nodes: 0,
             values: 0,
             shared: 0,
+            failures: 0,
         };
         let root = reader.position(0);
         let node = reader.node(root);
@@ -416,7 +429,7 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, repeats: false, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
     }
 
     /// Gives fields their arguments, and the request its variables. This is read after everything
@@ -445,6 +458,17 @@ impl Model {
             field.argument = Some(argument);
             field.seen.fails |= field.ty.kind == Kind::Object && requests.iter().any(|variables| reference::refuses(argument.of(variables)));
         }
+    }
+
+    /// Says which failures keep a value. This is read after everything else in a case, too.
+    pub fn read_kept(&mut self, choices: &mut Choices<'_>) {
+        self.kept = (0..4).fold(0, |kept, _| kept << 8 | u32::from(choices.byte()));
+        self.repeats = choices.byte() % 2 == 1;
+    }
+
+    /// Whether the error of `failing` keeps the value it came from: the number of that value.
+    pub fn keeps(&self, failing: &Failing) -> Option<usize> {
+        failing.number.filter(|number| self.kept >> (number % 32) & 1 == 1)
     }
 
     /// The variables of another request for the same plan: every one is another number.
@@ -519,6 +543,8 @@ struct Reader<'c, 'b> {
     values: usize,
     /// The number of outcomes that are written because an object is shared.
     shared: usize,
+    /// The number of failures made so far.
+    failures: usize,
 }
 
 const DEEPEST_POSITION: usize = 4;
@@ -697,7 +723,7 @@ impl Reader<'_, '_> {
                 _ => hit(Point::DeepType),
             }
         }
-        let doomed = self.choices.odds(self.rates.error / 4).then(|| self.message());
+        let doomed = self.choices.odds(self.rates.error / 4).then(|| self.failing());
         Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, seen: Seen::default() }
     }
 
@@ -785,7 +811,7 @@ impl Reader<'_, '_> {
         }
         if self.choices.odds(self.rates.error) {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
-            return Outcome::Error(self.message());
+            return Outcome::Error(self.failing());
         }
         // A needed field with mistakes makes them often: a frame is complete if none does.
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
@@ -952,7 +978,7 @@ impl Reader<'_, '_> {
             for _ in 0..self.choices.below(4) {
                 let steps = self.choices.below(4);
                 let path = (0..steps).map(|_| if self.choices.byte() % 2 == 1 { PathStep::Index(self.choices.below(256)) } else { PathStep::Key(self.text()) }).collect();
-                errors.push((self.message(), path));
+                errors.push((self.failing(), path));
             }
         }
         // Two numbers side by side may be another number.
@@ -1054,6 +1080,11 @@ impl Reader<'_, '_> {
         }
     }
 
+    fn failing(&mut self) -> Failing {
+        self.failures += 1;
+        Failing { message: self.message(), number: Some(self.failures - 1) }
+    }
+
     fn message(&mut self) -> String {
         if self.choices.odds(40) { self.text() } else { format!("e{}", self.choices.byte() % 16) }
     }
@@ -1109,6 +1140,7 @@ impl fmt::Display for Model {
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
         writeln!(f, "variables {:?}", self.variables)?;
+        writeln!(f, "the failures that keep a value: {:#010x}{}", self.kept, if self.repeats { ", given again as clones" } else { "" })?;
         writeln!(f, "data")?;
         self.print_node(f, &self.data.node, 1, &mut Vec::new())
     }

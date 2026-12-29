@@ -131,10 +131,9 @@
 //! b.field(user, "id", Ty::INT, ids);
 //! ```
 
-use std::fmt::Display;
 use std::marker::PhantomData;
 
-use gather_engine::{self as engine, AnyRow, EffectKernel, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{self as engine, AnyRow, EffectKernel, Failure, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
 
 use crate::load::{Load, LoadField, Loader};
 use crate::output::Output;
@@ -376,7 +375,7 @@ impl<K: Objects, How, T: Yielded<K, How>> Yielded<List<K>, how::Each<how::Maybe<
     }
 }
 
-impl<K: Objects, How, T: Yielded<K, How>, E: Display> Yielded<List<K>, how::Each<how::Tried<How>>> for Vec<Result<T, E>> {
+impl<K: Objects, How, T: Yielded<K, How>, E: Into<Failure>> Yielded<List<K>, how::Each<how::Tried<How>>> for Vec<Result<T, E>> {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -427,7 +426,7 @@ impl<K: Objects, How, T: Yielded<K, How>> Yielded<K, how::Maybe<How>> for Option
     }
 }
 
-impl<K: Objects, How, T: Yielded<K, How>, E: Display> Yielded<K, how::Tried<How>> for Result<T, E> {
+impl<K: Objects, How, T: Yielded<K, How>, E: Into<Failure>> Yielded<K, how::Tried<How>> for Result<T, E> {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -461,7 +460,7 @@ impl<K, How, R: Yielded<K, How>> Batched<K, how::Rows<How>> for Vec<R> {
     }
 }
 
-impl<K, How, R: Yielded<K, How>, E: Display> Batched<K, how::Tried<how::Rows<How>>> for Result<Vec<R>, E> {
+impl<K, How, R: Yielded<K, How>, E: Into<Failure>> Batched<K, how::Tried<how::Rows<How>>> for Result<Vec<R>, E> {
     fn report_all<'s>(self, frame: &mut Frame<'_, 's>)
     where
         Self: 's,
@@ -469,9 +468,10 @@ impl<K, How, R: Yielded<K, How>, E: Display> Batched<K, how::Tried<how::Rows<How
         match self {
             Ok(results) => results.report_all(frame),
             Err(error) => {
-                let message = error.to_string();
+                // One failure for every row: what it kept, they share.
+                let failure: Failure = error.into();
                 for row in 0..frame.len() {
-                    let _ = frame.at(row).fail(&message);
+                    let _ = frame.at(row).fail(failure.clone());
                 }
             }
         }

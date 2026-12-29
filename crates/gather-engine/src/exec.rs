@@ -1,6 +1,9 @@
 //! Entry points: a request, its response, and `execute`.
 
+use std::any::Any;
+use std::fmt;
 use std::future::{Future, poll_fn};
+use std::sync::Arc;
 
 use crate::driver::Driver;
 use crate::json::write_json_str;
@@ -9,7 +12,7 @@ use crate::owners::Owners;
 use crate::plan::{FieldKind, Plan, Pos, When};
 use crate::row::Row;
 use crate::scope::{Context, Env, Made, Shared};
-use crate::sink::{RawError, Sink, Step};
+use crate::sink::{ErrorKind, RawError, Sink, Source, Step};
 use crate::writer::{Open, Walk};
 
 static NO_CONTEXT: Context = Context::new();
@@ -65,10 +68,42 @@ pub enum PathStep {
 }
 
 /// An execution error, located in the response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Error {
     pub message: String,
     pub path: Vec<PathStep>,
+    pub kind: ErrorKind,
+    /// The value the failure came from, if its kernel had it kept
+    /// ([`Failure::of`](crate::Failure::of)): for
+    /// the layer that writes the response to make extensions of, or to log. Errors that one
+    /// failure caused share one value.
+    pub source: Option<Source>,
+}
+
+impl Error {
+    /// The value the failure came from, if it was kept and is an `E`.
+    pub fn source<E: Any>(&self) -> Option<&E> {
+        self.source.as_deref().and_then(|source| source.downcast_ref())
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error").field("message", &self.message).field("path", &self.path).field("kind", &self.kind).field("source", &self.source.is_some()).finish()
+    }
+}
+
+/// Two errors are equal if they say the same thing of the same place, and kept the same
+/// value or none.
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        let same_source = match (&self.source, &other.source) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            _ => false,
+        };
+        self.message == other.message && self.path == other.path && self.kind == other.kind && same_source
+    }
 }
 
 impl Error {
@@ -100,7 +135,9 @@ pub struct Response {
 fn respond(plan: &Plan, sink: Sink) -> Response {
     let foreign = &sink.foreign;
     let locate = |error: RawError| Error {
-        message: error.message,
+        message: error.raised.message,
+        kind: error.raised.kind,
+        source: error.raised.source,
         path: error
             .path
             .into_iter()

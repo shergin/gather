@@ -4,9 +4,7 @@
 //! serializer. The sink knows the declared type of the field, so `null` and errors are
 //! decided there and not by the value: `Option` and `Result` only forward.
 
-use std::fmt::Display;
-
-use gather_engine::{Flow, Sink};
+use gather_engine::{Failure, Flow, Sink};
 
 /// A Rust value that can be the result of a leaf field, or of a list of leaves.
 #[diagnostic::on_unimplemented(
@@ -147,7 +145,7 @@ impl<T: Output> Output for Option<T> {
     }
 }
 
-impl<T: Output, E: Display> Output for Result<T, E> {
+impl<T: Output, E: Into<Failure>> Output for Result<T, E> {
     #[inline]
     fn emit(self, sink: &mut Sink) -> Flow {
         match self {

@@ -19,7 +19,7 @@ use crate::kernel::{Batcher, FieldCx};
 use crate::owners::KeptId;
 use crate::plan::{Field, NoChild, ObjectId, Pos, Position};
 use crate::row::{AnyRow, Row};
-use crate::sink::{Flow, RawError, Rel, Seg, Sink, Step};
+use crate::sink::{ErrorKind, Failure, Flow, Raised, RawError, Rel, Seg, Sink, Step};
 use crate::store::{Slot, Value};
 use crate::tasks::Task;
 use crate::writer::{Listing, Walk};
@@ -140,7 +140,7 @@ impl From<RowId> for Object<'_> {
 pub struct Raw<'t> {
     text: &'t str,
     trusted: bool,
-    errors: Vec<(String, Vec<PathStep>)>,
+    errors: Vec<(Failure, Vec<PathStep>)>,
 }
 
 impl<'t> Raw<'t> {
@@ -154,12 +154,12 @@ impl<'t> Raw<'t> {
         Raw { trusted: true, ..self }
     }
 
-    /// Something failed inside the value: `message`, at `path` below this field, keys and
+    /// Something failed inside the value: `error`, at `path` below this field, keys and
     /// list indices, outermost first. The text is what the kernel made of the failure: a
     /// `null` at the place that failed, or, if that place may not be null, a `null` further
     /// up, as far as the whole value.
-    pub fn error(mut self, message: impl Into<String>, path: Vec<PathStep>) -> Self {
-        self.errors.push((message.into(), path));
+    pub fn error(mut self, error: impl Into<Failure>, path: Vec<PathStep>) -> Self {
+        self.errors.push((error.into(), path));
         self
     }
 }
@@ -400,13 +400,13 @@ impl<'s> Frame<'_, 's> {
             Step::Foreign(key) => Some(Rel::Key(foreign[key as usize].clone())),
             Step::Key(_) => None,
         };
-        let relative = |error: RawError| (error.message, error.path.into_iter().rev().skip(1).filter_map(step).collect());
+        let relative = |error: RawError| (error.raised, error.path.into_iter().rev().skip(1).filter_map(step).collect());
         let raised: Vec<_> = raised.into_iter().map(relative).collect();
         self.core.store.errors(raised.into_iter())
     }
 
     fn raw(&mut self, level: u8, raw: Raw<'_>) -> Slot {
-        let mut errors = raw.errors.into_iter().map(|(message, path)| (message, relative(path))).peekable();
+        let mut errors = raw.errors.into_iter().map(|(error, path)| (Raised::from(error), relative(path))).peekable();
         // A null that comes with its own errors is stored as a failure is: where it may not
         // be null it travels on, and the errors it came with are the ones reported.
         if errors.peek().is_some() && trim(raw.text) == "null" {
@@ -417,8 +417,21 @@ impl<'s> Frame<'_, 's> {
         slot
     }
 
-    fn failed(&mut self, error: impl Display) -> Slot {
-        Slot { value: Value::Null, errors: self.core.store.errors(std::iter::once((error.to_string(), Vec::new()))) }
+    /// A value that failed, with the error that says why.
+    fn failed(&mut self, raised: Raised) -> Slot {
+        Slot { value: Value::Null, errors: self.core.store.errors(std::iter::once((raised, Vec::new()))) }
+    }
+
+    /// A value that its kernel got wrong: the error is a mistake, with `message`.
+    fn mistaken(&mut self, message: impl Display) -> Slot {
+        self.failed(Raised::new(ErrorKind::Mistake, message))
+    }
+
+    /// Row `index` was given no value by a kernel that had to give one: the answer it
+    /// would get from the writer.
+    pub(crate) fn no_value(&mut self, index: usize) {
+        let slot = self.mistaken("the resolver wrote no value");
+        self.store(Dest::Row(index), slot, None);
     }
 
     /// A value of another shape than the declared type at `level`: a mistake of the
@@ -427,7 +440,7 @@ impl<'s> Frame<'_, 's> {
     #[inline(never)]
     fn misplaced(&mut self, level: u8, what: &str) -> Slot {
         let ty = self.field().ty.at(level);
-        self.failed(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
+        self.mistaken(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
     /// The row that `object` is: the one it was filed as, or a new one at the position for
@@ -462,7 +475,7 @@ impl<'s> Frame<'_, 's> {
         match (object.what, self.arrive(object)) {
             (What::Lent(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, Some(row)),
             (What::Filed(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, None),
-            (_, Err(error)) => (self.failed(error.at(self.field())), None),
+            (_, Err(error)) => (self.mistaken(error.at(self.field())), None),
         }
     }
 
@@ -571,8 +584,8 @@ fn splice(sink: &mut Sink, raw: Raw<'_>) -> Flow {
     // Text that is refused says so before the errors that came with it, as it does when the
     // value is stored.
     let flow = if failed { Ok(()) } else { sink.splice(raw.text, raw.trusted) };
-    for (message, path) in raw.errors {
-        sink.record_at(&message, &relative(path));
+    for (error, path) in raw.errors {
+        sink.record_at(error.into(), &relative(path));
     }
     if failed { sink.null_after_error() } else { flow }
 }
@@ -610,12 +623,12 @@ impl<'y, 'a> To<'y, 'a> {
     }
 
     #[inline(never)]
-    fn fail(self, error: &dyn Display) -> Flow {
+    fn fail(self, failure: Failure) -> Flow {
         match self {
-            To::Write { sink, .. } => sink.error(error),
-            To::Item { sink, broken, .. } => told(sink.error(error), broken),
+            To::Write { sink, .. } => sink.error(failure),
+            To::Item { sink, broken, .. } => told(sink.error(failure), broken),
             To::File { mut frame, dest } => {
-                let slot = frame.failed(error);
+                let slot = frame.failed(failure.into());
                 frame.store(dest, slot, None);
                 Ok(())
             }
@@ -715,10 +728,11 @@ impl<'y, 'a> Yield<'y, 'a> {
         }
     }
 
-    /// The value failed: the error is reported at its place.
+    /// The value failed: the error is reported at its place. Anything that can be displayed
+    /// is an error; [`Failure::of`] also keeps the value it came from.
     #[inline]
-    pub fn fail(self, error: impl Display) -> Flow {
-        self.0.fail(&error)
+    pub fn fail(self, error: impl Into<Failure>) -> Flow {
+        self.0.fail(error.into())
     }
 
     /// One object.
@@ -866,7 +880,7 @@ impl<'i, 'a> Items<'i, 'a> {
                     }
                     Err(error) => {
                         for _ in objects {
-                            let slot = frame.failed(error.at(field));
+                            let slot = frame.mistaken(error.at(field));
                             filing.item(frame.core, slot);
                         }
                     }

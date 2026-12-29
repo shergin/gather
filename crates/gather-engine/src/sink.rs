@@ -5,7 +5,9 @@
 //! [`Sink::str`], [`Sink::int`] and so on; whatever it calls, the result respects the
 //! declared type or becomes an error with a path.
 
-use std::fmt::Display;
+use std::any::Any;
+use std::fmt::{self, Display};
+use std::sync::Arc;
 
 use crate::json::{is_json, trim, write_float, write_int, write_json_str};
 use crate::ty::{Kinds, Ty};
@@ -29,6 +31,82 @@ impl Bubble {
 
 /// `Ok` if the value was written, `Err` if a non-null violation is travelling up.
 pub type Flow = Result<(), Bubble>;
+
+/// What kind of thing an error of a response is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// A kernel failed the value: a resolver returned an error, a load failed, a field that
+    /// this one needs failed.
+    Failed,
+    /// A null where the declared type has none.
+    Null,
+    /// A leaf that its declared type cannot represent: an `Int` outside the 32-bit range,
+    /// a `Float` that is not finite.
+    Unrepresentable,
+    /// A mistake of a kernel or of a plan, not of the data: a value of another shape or
+    /// kind than the declared type, no value or more than one, text that is not JSON, an
+    /// object of a type the field was not planned for, a field that nothing resolved.
+    Mistake,
+}
+
+/// The value a failure came from, as its kernel handed it over ([`Failure::of`]).
+pub type Source = Arc<dyn Any + Send + Sync>;
+
+/// What a kernel fails a value with: a message, and if the kernel wants it kept, the value
+/// the failure came from.
+///
+/// Anything that can be displayed is a failure, with that text as its message.
+/// [`Failure::of`] also keeps the value itself, for the layer that writes the response to
+/// make extensions of, or to log. The engine does not look at it. One failure given to many
+/// values, as when a whole batch fails, keeps one value that they all share.
+#[derive(Clone)]
+pub struct Failure {
+    pub(crate) message: String,
+    pub(crate) source: Option<Source>,
+}
+
+impl Failure {
+    /// A failure with the message `error` displays, which keeps `error` itself.
+    pub fn of<E: Display + Any + Send + Sync>(error: E) -> Self {
+        Failure { message: error.to_string(), source: Some(Arc::new(error)) }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl<T: Display> From<T> for Failure {
+    fn from(message: T) -> Self {
+        Failure { message: message.to_string(), source: None }
+    }
+}
+
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Failure").field("message", &self.message).field("source", &self.source.is_some()).finish()
+    }
+}
+
+/// An error as it is raised: before it has a place.
+#[derive(Clone)]
+pub(crate) struct Raised {
+    pub(crate) message: String,
+    pub(crate) kind: ErrorKind,
+    pub(crate) source: Option<Source>,
+}
+
+impl Raised {
+    pub(crate) fn new(kind: ErrorKind, message: impl Display) -> Self {
+        Raised { message: message.to_string(), kind, source: None }
+    }
+}
+
+impl From<Failure> for Raised {
+    fn from(failure: Failure) -> Self {
+        Raised { message: failure.message, kind: ErrorKind::Failed, source: failure.source }
+    }
+}
 
 /// One step of a response path: a response key of the plan (an index into its key table),
 /// a key that is not the plan's (an index into the sink's own), or a list index.
@@ -99,7 +177,7 @@ pub(crate) struct Cur {
 /// list adds its own step as the writer leaves it, so a response without errors spends
 /// nothing on paths.
 pub(crate) struct RawError {
-    pub(crate) message: String,
+    pub(crate) raised: Raised,
     pub(crate) path: Vec<Seg>,
 }
 
@@ -148,7 +226,7 @@ impl Sink {
         let start = self.out.len();
         write(self)?;
         if self.out.len() == start {
-            return self.error("the resolver wrote no value");
+            return self.raise(ErrorKind::Mistake, "the resolver wrote no value");
         }
         Ok(())
     }
@@ -160,10 +238,10 @@ impl Sink {
     #[inline(never)]
     pub(crate) fn misplaced(&mut self, what: &str) -> Flow {
         if self.out.len() != self.mark {
-            return self.error("the resolver wrote more than one value");
+            return self.raise(ErrorKind::Mistake, "the resolver wrote more than one value");
         }
         let ty = self.cur.ty;
-        self.error(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
+        self.raise(ErrorKind::Mistake, format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
     /// Writes a string, for a `String`, an `ID` or a custom scalar.
@@ -208,7 +286,7 @@ impl Sink {
     #[cold]
     #[inline(never)]
     fn int_out_of_range(&mut self, v: i64) -> Flow {
-        self.error(format_args!("Int cannot represent the value {v}"))
+        self.raise(ErrorKind::Unrepresentable, format_args!("Int cannot represent the value {v}"))
     }
 
     /// Writes a float, for a `Float` or a custom scalar. A value that is not finite is an
@@ -219,7 +297,7 @@ impl Sink {
             return self.misplaced("a float");
         }
         if !v.is_finite() {
-            return self.error(format_args!("Float cannot represent the value {v}"));
+            return self.raise(ErrorKind::Unrepresentable, format_args!("Float cannot represent the value {v}"));
         }
         write_float(&mut self.out, v);
         Ok(())
@@ -258,13 +336,13 @@ impl Sink {
             return self.null();
         }
         if self.out.len() != self.mark {
-            return self.error("the resolver wrote more than one value");
+            return self.raise(ErrorKind::Mistake, "the resolver wrote more than one value");
         }
         if trusted && json.is_empty() {
-            return self.error("the resolver wrote no value");
+            return self.raise(ErrorKind::Mistake, "the resolver wrote no value");
         }
         if !trusted && !is_json(json) {
-            return self.error("the resolver delivered text that is not JSON");
+            return self.raise(ErrorKind::Mistake, "the resolver delivered text that is not JSON");
         }
         self.out.extend_from_slice(json.as_bytes());
         Ok(())
@@ -278,7 +356,7 @@ impl Sink {
             self.out.extend_from_slice(b"null");
             Ok(())
         } else {
-            self.record(if self.cur.seg.is_index() { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned());
+            self.record(Raised::new(ErrorKind::Null, if self.cur.seg.is_index() { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }));
             self.out.truncate(self.mark);
             Err(Bubble::new())
         }
@@ -287,8 +365,14 @@ impl Sink {
     /// The value failed. The error is recorded with its path; the value becomes `null` if
     /// its level is nullable, and bubbles otherwise.
     #[inline]
-    pub fn error(&mut self, error: impl Display) -> Flow {
-        self.record(error.to_string());
+    pub fn error(&mut self, error: impl Into<Failure>) -> Flow {
+        self.record(error.into().into());
+        self.null_after_error()
+    }
+
+    /// An error that the engine raises itself, of `kind`.
+    pub(crate) fn raise(&mut self, kind: ErrorKind, message: impl Display) -> Flow {
+        self.record(Raised::new(kind, message));
         self.null_after_error()
     }
 
@@ -311,19 +395,19 @@ impl Sink {
     pub(crate) fn no_value(&mut self, cur: Cur, start: usize) -> Flow {
         self.cur = cur;
         self.mark = start;
-        self.error("the resolver wrote no value")
+        self.raise(ErrorKind::Mistake, "the resolver wrote no value")
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn record(&mut self, message: String) {
-        self.errors.push(RawError { message, path: vec![self.cur.seg] });
+    pub(crate) fn record(&mut self, raised: Raised) {
+        self.errors.push(RawError { raised, path: vec![self.cur.seg] });
     }
 
     /// Records an error that was stored with a path relative to the current value.
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_at(&mut self, message: &str, relative: &[Rel]) {
+    pub(crate) fn record_at(&mut self, raised: Raised, relative: &[Rel]) {
         let mut path = Vec::with_capacity(relative.len() + 1);
         for step in relative.iter().rev() {
             path.push(match step {
@@ -335,7 +419,7 @@ impl Sink {
             });
         }
         path.push(self.cur.seg);
-        self.errors.push(RawError { message: message.to_owned(), path });
+        self.errors.push(RawError { raised, path });
     }
 
     /// Adds `seg` to the path of every error recorded since there were `before` of them. An
@@ -368,7 +452,7 @@ impl Sink {
             self.mark = self.out.len();
             let mut written = each(self, item);
             if written.is_ok() && self.out.len() == self.mark {
-                written = self.error("the resolver wrote no value");
+                written = self.raise(ErrorKind::Mistake, "the resolver wrote no value");
             }
             if written.is_err() {
                 flow = written;

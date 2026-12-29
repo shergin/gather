@@ -86,22 +86,55 @@
 //! that it wrote no value, wherever its result was to go. Only a field that an effect did not
 //! report is an error that names the field.
 //!
+//! Kinds. An error says what kind of thing it is:
+//!
+//! | Kind | Errors |
+//! |---|---|
+//! | `Failed` | a failure that a kernel gave, by itself or with text, and a field that fails because one it needs did, or the call of its loader |
+//! | `Null` | a null where none may be |
+//! | `Unrepresentable` | an integer out of the range of an `Int`, a float that is not finite |
+//! | `Mistake` | everything else: another kind or shape than declared, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported |
+//!
+//! Kept values. An error keeps the value it came from if the kernel that failed gave it one, and
+//! it is that very value: at every path at which the error is recorded, at every row that was given
+//! the failure, wherever it was given: for a field, an item, a leaf, or with text. No error that is
+//! the engine's keeps one.
+//!
+//! The way in which a field is delivered shows in these two, and in nothing else. A loader has no
+//! way to hand over a value, so what fails there keeps none. Where a kernel delivers a field of
+//! objects as text, it gives the errors inside as failures of its own, and their kind is `Failed`.
+//!
 //! `execute_serial` gives the same response as `execute`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use gather_engine::PathStep;
+use gather_engine::{ErrorKind, PathStep};
 
 use crate::json::{self, Value};
-use crate::model::{Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
+use crate::model::{Failing, Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
 
 /// An error of the response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failed {
     pub message: String,
     pub path: Vec<PathStep>,
+    pub kind: ErrorKind,
+    /// The number of the value it keeps, if it keeps one.
+    pub kept: Option<usize>,
 }
+
+/// How what a field yields gets to the engine, as far as errors tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Through {
+    Kernel,
+    Loader,
+    /// A kernel that delivers the whole value as text.
+    Text,
+}
+
+/// Says of a field of an object how it is delivered.
+pub type Ways<'w> = dyn Fn(&Node, usize) -> Through + 'w;
 
 /// What a response has to be.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,13 +156,14 @@ pub enum Need {
 struct Violation;
 
 pub fn execute(model: &Model) -> Expected {
-    execute_with(model, &HashMap::new())
+    execute_with(model, &|_, _| Through::Kernel, &HashMap::new())
 }
 
-/// Like [`execute`], where some fields fail with a message of their own, by object and field: what
-/// becomes of a field whose load was part of a call that failed as a whole.
-pub fn execute_with(model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
-    let mut walk = Walk { overrides: Some(overrides), ..Walk::new(model) };
+/// Like [`execute`], where `through` says how the field of an object is delivered, and some fields
+/// fail with a message of their own, by object and field: what becomes of a field whose load was
+/// part of a call that failed as a whole.
+pub fn execute_with(model: &Model, through: &Ways<'_>, overrides: &HashMap<(usize, usize), String>) -> Expected {
+    let mut walk = Walk { through: Some(through), overrides: Some(overrides), ..Walk::new(model) };
     let data = walk.object(&model.data.node).unwrap_or(Value::Null);
     Expected { data, errors: walk.errors }
 }
@@ -178,9 +212,14 @@ fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcom
         None => under(model.argument(node.position, field), position.fields[field].ty.kind, &node.outcomes[field]),
         Some(failed) => {
             let (own, other) = (&position.fields[field].key, &position.fields[*failed].key);
-            Cow::Owned(Outcome::Error(format!("`{own}` could not be resolved because `{other}` failed")))
+            Cow::Owned(engines(format!("`{own}` could not be resolved because `{other}` failed")))
         }
     }
+}
+
+/// A failure that no kernel gave.
+fn engines(message: String) -> Outcome {
+    Outcome::Error(Failing { message, number: None })
 }
 
 /// Whether a field of objects fails under `argument`.
@@ -192,7 +231,9 @@ pub fn refuses(argument: i64) -> bool {
 pub fn under(argument: Option<i64>, kind: Kind, held: &Outcome) -> Cow<'_, Outcome> {
     let Some(argument) = argument else { return Cow::Borrowed(held) };
     if kind == Kind::Object && refuses(argument) {
-        return Cow::Owned(Outcome::Error(format!("no objects under {argument}")));
+        // Failures that the model holds are numbered from 0.
+        let number = usize::MAX - argument.rem_euclid(64) as usize;
+        return Cow::Owned(Outcome::Error(Failing { message: format!("no objects under {argument}"), number: Some(number) }));
     }
     Cow::Owned(changed(argument, held))
 }
@@ -203,7 +244,7 @@ fn changed(argument: i64, held: &Outcome) -> Outcome {
         Outcome::Float(value) => Outcome::Float(if value.is_finite() { value + argument as f64 } else { *value }),
         Outcome::Str(value) => Outcome::Str(format!("{value}#{argument}")),
         Outcome::Bool(value) => Outcome::Bool(*value != (argument.rem_euclid(2) == 1)),
-        Outcome::Error(message) => Outcome::Error(format!("{message}#{argument}")),
+        Outcome::Error(Failing { message, number }) => Outcome::Error(Failing { message: format!("{message}#{argument}"), number: *number }),
         Outcome::List(items) => Outcome::List(items.iter().map(|item| changed(argument, item)).collect()),
         held => held.clone(),
     }
@@ -234,6 +275,8 @@ fn type_name(ty: &Type, level: usize) -> String {
 
 struct Walk<'m> {
     model: &'m Model,
+    /// How fields are delivered. `None` below one that is delivered as text, and in [`part`].
+    through: Option<&'m Ways<'m>>,
     overrides: Option<&'m HashMap<(usize, usize), String>>,
     path: Vec<PathStep>,
     errors: Vec<Failed>,
@@ -246,11 +289,12 @@ struct At<'m> {
     ty: &'m Type,
     positions: &'m [usize],
     objects: &'m [Obj],
+    through: Through,
 }
 
 impl<'m> Walk<'m> {
     fn new(model: &'m Model) -> Self {
-        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new() }
+        Walk { model, through: None, overrides: None, path: Vec::new(), errors: Vec::new() }
     }
 
     fn object(&mut self, node: &'m Node) -> Result<Value, Violation> {
@@ -274,12 +318,20 @@ impl<'m> Walk<'m> {
 
     fn field(&mut self, node: &'m Node, field: usize) -> Result<Value, Violation> {
         let declared = &self.model.positions[node.position].fields[field];
-        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+        let through = self.through.map_or(Through::Kernel, |through| through(node, field));
+        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field], through };
         let outcome = match self.overrides.and_then(|overrides| overrides.get(&(node.id, field))) {
-            Some(message) => Cow::Owned(Outcome::Error(message.clone())),
+            Some(message) => Cow::Owned(engines(message.clone())),
             None => outcome(self.model, node, field),
         };
-        self.value(&at, 0, &outcome, false)
+        if through != Through::Text {
+            return self.value(&at, 0, &outcome, false);
+        }
+        let (before, outside) = (self.errors.len(), self.through.take());
+        let value = self.value(&at, 0, &outcome, false);
+        self.through = outside;
+        self.errors[before..].iter_mut().for_each(|error| error.kind = ErrorKind::Failed);
+        value
     }
 
     /// The value at one level of a declared type.
@@ -290,33 +342,37 @@ impl<'m> Walk<'m> {
         let produced = match outcome {
             Outcome::Null if nullable => return Ok(Value::Null),
             Outcome::Null => self.value_is_null(is_item),
-            Outcome::Error(message) => self.fail(message.clone()),
+            Outcome::Error(failing) => {
+                let kept = if at.through == Through::Loader { None } else { self.model.keeps(failing) };
+                self.record(failing.message.clone(), ErrorKind::Failed, kept);
+                Err(Violation)
+            }
             Outcome::List(items) if level < at.ty.depth() => self.list(at, level + 1, items),
-            Outcome::List(_) => self.fail(instead("a list")),
-            Outcome::Object(_) if level < at.ty.depth() => self.fail(instead("an object")),
+            Outcome::List(_) => self.mistaken(instead("a list")),
+            Outcome::Object(_) if level < at.ty.depth() => self.mistaken(instead("an object")),
             Outcome::Object(index) => {
                 let node = &at.objects[*index].node;
                 if at.positions.contains(&node.position) {
                     self.object(node)
                 } else {
-                    self.fail(format!("an object of type {} is not a possible type of field `{}`", node.position, at.key))
+                    self.mistaken(format!("an object of type {} is not a possible type of field `{}`", node.position, at.key))
                 }
             }
-            Outcome::Str(_) if !takes => self.fail(instead("a string")),
-            Outcome::Int(_) if !takes => self.fail(instead("an integer")),
-            Outcome::Float(_) if !takes => self.fail(instead("a float")),
-            Outcome::Bool(_) if !takes => self.fail(instead("a boolean")),
+            Outcome::Str(_) if !takes => self.mistaken(instead("a string")),
+            Outcome::Int(_) if !takes => self.mistaken(instead("an integer")),
+            Outcome::Float(_) if !takes => self.mistaken(instead("a float")),
+            Outcome::Bool(_) if !takes => self.mistaken(instead("a boolean")),
             Outcome::Int(value) => match (at.ty.kind, i32::try_from(*value)) {
-                (Kind::Int, Err(_)) => self.fail(format!("Int cannot represent the value {value}")),
+                (Kind::Int, Err(_)) => self.unrepresentable(format!("Int cannot represent the value {value}")),
                 (Kind::Id, _) => Ok(Value::Str(value.to_string())),
                 _ => Ok(Value::Int(*value)),
             },
             Outcome::Float(value) if value.is_finite() => Ok(Value::Float(*value)),
-            Outcome::Float(value) => self.fail(format!("Float cannot represent the value {value}")),
+            Outcome::Float(value) => self.unrepresentable(format!("Float cannot represent the value {value}")),
             Outcome::Str(value) => Ok(Value::Str(value.clone())),
             Outcome::Bool(value) => Ok(Value::Bool(*value)),
             Outcome::Text(text) => return self.text(text, nullable, is_item),
-            Outcome::Mistake(mistake) => self.fail(match mistake {
+            Outcome::Mistake(mistake) => self.mistaken(match mistake {
                 Mistake::List | Mistake::Objects => instead("a list"),
                 Mistake::Object => instead("an object"),
                 Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
@@ -335,22 +391,23 @@ impl<'m> Walk<'m> {
         let json = text.json.trim_matches([' ', '\t', '\n', '\r']);
         let null = |null: Result<Value, Violation>| if nullable { Ok(Value::Null) } else { null };
         let value = match json::parse(json.as_bytes()) {
-            _ if text.via != Via::Json && json.is_empty() => null(self.fail("the resolver wrote no value".to_owned())),
+            _ if text.via != Via::Json && json.is_empty() => null(self.mistaken("the resolver wrote no value".to_owned())),
             Ok(Value::Null) if nullable || !text.errors.is_empty() => null(Err(Violation)),
             Ok(Value::Null) => self.value_is_null(is_item),
             Ok(value) if text.via != Via::Json || value.depth() <= gather_engine::json::MAX_DEPTH => Ok(value),
-            _ => null(self.fail("the resolver delivered text that is not JSON".to_owned())),
+            _ => null(self.mistaken("the resolver delivered text that is not JSON".to_owned())),
         };
-        for (message, below) in &text.errors {
+        for (failing, below) in &text.errors {
             let path = self.path.iter().chain(below).cloned().collect();
-            self.errors.push(Failed { message: message.clone(), path });
+            self.errors.push(Failed { message: failing.message.clone(), path, kind: ErrorKind::Failed, kept: self.model.keeps(failing) });
         }
         value
     }
 
     /// A null where none may be.
     fn value_is_null(&mut self, is_item: bool) -> Result<Value, Violation> {
-        self.fail(if is_item { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned())
+        self.record(if is_item { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned(), ErrorKind::Null, None);
+        Err(Violation)
     }
 
     fn list(&mut self, at: &At<'m>, level: usize, items: &[Outcome]) -> Result<Value, Violation> {
@@ -364,9 +421,18 @@ impl<'m> Walk<'m> {
         Ok(Value::List(values))
     }
 
-    /// Records an error at the current path.
-    fn fail(&mut self, message: String) -> Result<Value, Violation> {
-        self.errors.push(Failed { message, path: self.path.clone() });
+    fn mistaken(&mut self, message: String) -> Result<Value, Violation> {
+        self.record(message, ErrorKind::Mistake, None);
         Err(Violation)
+    }
+
+    fn unrepresentable(&mut self, message: String) -> Result<Value, Violation> {
+        self.record(message, ErrorKind::Unrepresentable, None);
+        Err(Violation)
+    }
+
+    /// Records an error at the current path.
+    fn record(&mut self, message: String, kind: ErrorKind, kept: Option<usize>) {
+        self.errors.push(Failed { message, path: self.path.clone(), kind, kept });
     }
 }

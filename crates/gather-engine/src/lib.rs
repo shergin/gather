@@ -58,6 +58,6 @@ pub use owners::{KeptId, Owners};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};
 pub use scope::Context;
-pub use sink::{Bubble, Flow, Sink};
+pub use sink::{Bubble, ErrorKind, Failure, Flow, Sink, Source};
 pub use tasks::Task;
 pub use ty::Ty;

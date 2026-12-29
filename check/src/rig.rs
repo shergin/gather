@@ -3,16 +3,17 @@
 //! find it as a context value.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::RowId;
+use gather_engine::{Failure, Response, RowId};
 
 use crate::cover::{Point, hit};
-use crate::model::{Model, Obj, Work};
+use crate::model::{Failing, Model, Obj, Work};
 use crate::reference;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -175,9 +176,16 @@ impl Blunder {
 
 // ---- Drops ------------------------------------------------------------------------------
 
-/// How often each token was dropped, by the order in which they were made.
+/// What became of a token.
+struct Fate {
+    drops: u8,
+    /// Whether it is part of a value for an error to keep, which may outlive its scope.
+    kept: bool,
+}
+
+/// What became of each token, by the order in which they were made.
 #[derive(Clone, Default)]
-struct Drops(Arc<Mutex<Vec<u8>>>);
+struct Drops(Arc<Mutex<Vec<Fate>>>);
 
 /// Part of a value that a kernel hands over, or of a future.
 pub struct Token {
@@ -187,8 +195,22 @@ pub struct Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
-        let mut drops = lock(&self.drops.0);
-        drops[self.index] = drops[self.index].saturating_add(1);
+        let drops = &mut lock(&self.drops.0)[self.index].drops;
+        *drops = drops.saturating_add(1);
+    }
+}
+
+/// A value that a kernel hands over with a failure, for the error to keep.
+pub struct Kept {
+    /// The number of the failure.
+    pub number: usize,
+    message: String,
+    token: Token,
+}
+
+impl fmt::Display for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
@@ -474,6 +496,8 @@ pub struct Run {
     /// What each position works on for this request.
     pub work: Vec<Work>,
     drops: Drops,
+    /// The failures that kept a value, if clones of them are given again.
+    failures: Mutex<HashMap<Failing, Failure>>,
     reactor: Mutex<Reactor>,
     calls: Mutex<Calls>,
     faults: Mutex<Vec<Fault>>,
@@ -519,6 +543,7 @@ impl Run {
             work: model.positions.iter().map(|position| position.work(|when| when.holds(model.conditions))).collect(),
             model: model.clone(),
             drops: Drops::default(),
+            failures: Mutex::default(),
             reactor: Mutex::default(),
             calls: Mutex::new(calls),
             faults: Mutex::default(),
@@ -553,9 +578,13 @@ impl Run {
     }
 
     pub fn token(&self) -> Token {
-        let mut drops = lock(&self.drops.0);
-        drops.push(0);
-        Token { index: drops.len() - 1, drops: self.drops.clone() }
+        self.token_with(false)
+    }
+
+    fn token_with(&self, kept: bool) -> Token {
+        let mut fates = lock(&self.drops.0);
+        fates.push(Fate { drops: 0, kept });
+        Token { index: fates.len() - 1, drops: self.drops.clone() }
     }
 
     /// `obj` by value: the same object, whose drop is counted.
@@ -563,12 +592,37 @@ impl Run {
         Obj { node: obj.node.clone(), token: Some(self.token()) }
     }
 
-    /// Checks that every token was dropped once.
-    pub fn check_drops(&self) -> Result<(), Fault> {
-        let drops = lock(&self.drops.0);
-        match drops.iter().position(|times| *times != 1) {
+    /// What a kernel fails with. It keeps a value if the model says so, and `point` is hit then.
+    pub fn failure(&self, failing: &Failing, point: Point) -> Failure {
+        let Some(number) = self.model.keeps(failing) else { return Failure::from(&failing.message) };
+        hit(point);
+        let new = || Failure::of(Kept { number, message: failing.message.clone(), token: self.token_with(true) });
+        if !self.model.repeats {
+            return new();
+        }
+        let mut failures = lock(&self.failures);
+        if failures.contains_key(failing) {
+            hit(Point::KeptAgain);
+        }
+        failures.entry(failing.clone()).or_insert_with(new).clone()
+    }
+
+    /// Checks, when a request is over, that every token was dropped once, but for those of the
+    /// values that the errors of `response` keep: they are there.
+    pub fn check_drops(&self, response: Option<&Response>) -> Result<(), Fault> {
+        lock(&self.failures).clear();
+        let kept: Vec<&Kept> = response.iter().flat_map(|response| &response.errors).filter_map(|error| error.source()).collect();
+        let held: HashSet<usize> = kept.iter().map(|kept| kept.token.index).collect();
+        if held.len() < kept.len() {
+            hit(Point::ErrorsShare);
+        }
+        let fates = lock(&self.drops.0);
+        match fates.iter().enumerate().position(|(token, fate)| fate.drops != u8::from(!held.contains(&token))) {
             None => Ok(()),
-            Some(token) => Err(Fault { class: Class::Drops, text: format!("value {token} of {} was dropped {} times", drops.len(), drops[token]) }),
+            Some(token) => {
+                let whose = if held.contains(&token) { ", and an error keeps it" } else { "" };
+                Err(Fault { class: Class::Drops, text: format!("value {token} of {} was dropped {} times{whose}", fates.len(), fates[token].drops) })
+            }
         }
     }
 
@@ -1028,10 +1082,11 @@ impl Run {
         }
     }
 
-    /// The next root field of a serial operation starts. Nothing of the one before is left.
+    /// The next root field of a serial operation starts. Nothing of the one before is left but what
+    /// its errors keep.
     fn next_scope(&self) {
         self.check_starts();
-        let kept = lock(&self.drops.0).iter().filter(|times| **times == 0).count();
+        let kept = lock(&self.drops.0).iter().filter(|fate| fate.drops == 0 && !fate.kept).count();
         if kept > 0 {
             self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));
         }

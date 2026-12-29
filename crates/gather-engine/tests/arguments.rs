@@ -510,6 +510,22 @@ fn a_plan_says_what_its_recipes_lack() {
     assert_eq!(ready.plan.lacking(&variables(&[])), None);
 }
 
+/// What counts is what the last arguments need: those that were replaced need nothing.
+#[test]
+fn a_recipe_that_was_replaced_lacks_nothing() {
+    let plan = |fields: fn(&mut Schema, Pos)| rows_plan(fields);
+    let (constant_last, at) = plan(|schema, row| {
+        schema.pure(row, "f", Ty::INT, pure_times()).args_from(FromVariable::default()).args(constant(7));
+    });
+    assert_eq!(constant_last.plan.lacking(&Context::new()), None);
+    check(&constant_last.run(at, &root([1])), r#"{"rows":[{"f":7}]}"#, &[]);
+
+    let (recipe_last, _) = plan(|schema, row| {
+        schema.pure(row, "f", Ty::INT, pure_times()).args(constant(7)).args_from(FromVariable::default());
+    });
+    assert!(recipe_last.plan.lacking(&Context::new()).is_some());
+}
+
 /// Reads arguments of type `Times`, and says so.
 struct Declares;
 

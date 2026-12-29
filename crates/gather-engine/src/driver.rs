@@ -258,9 +258,9 @@ impl<'s> Driver<'s> {
                     // Whatever goes wrong is stored with the row, and raised when it is written.
                     let _ = kernel.resolve(row, cx, Yield::file(Frame { core: &mut self.core, target }, index as usize));
                     // A kernel that yielded nothing gets the answer it would get from the writer.
-                    let frame = Frame { core: &mut self.core, target };
+                    let mut frame = Frame { core: &mut self.core, target };
                     if frame.unset(index as usize) {
-                        let _ = Yield::file(frame, index as usize).fail("the resolver wrote no value");
+                        frame.no_value(index as usize);
                     }
                 }
             }

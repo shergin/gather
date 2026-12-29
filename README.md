@@ -216,8 +216,47 @@ let context = Context::new().with(Variables { size: 64 });
   parent type, objects sent to a position of another type, a list where one object is declared, and
   objects where a leaf is declared. Which leaf type is declared is not part of this check. Kernels
   written by hand against `gather-engine` are checked when the plan is built instead.
+- **An error says what kind of thing it is, and may carry the value it came from.** `Error::kind`
+  tells a failure of a resolver from a null where none may be, from a number that its type cannot
+  represent, and from a mistake of a resolver or a plan. Whatever a resolver fails with becomes the
+  message if it implements `Display`. `Failure::of` also keeps the value itself, for the code that
+  writes the response to make extensions of, or to log. The rows of a batch that failed as a whole
+  share one value.
 
-A mistake in how a plan is put together, such as positions that form a cycle, is a panic.
+```rust
+use gather::Failure;
+
+#[derive(Debug)]
+struct Denied { role: &'static str }
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "only for the role {}", self.role)
+    }
+}
+
+fn email(_: &User) -> Result<String, Failure> {
+    Err(Failure::of(Denied { role: "admin" }))
+}
+
+for error in &response.errors {
+    if let Some(denied) = error.source::<Denied>() {
+        println!("{} needs the role {}", error.path_json(), denied.role);
+    }
+}
+```
+
+### Panics
+
+The engine catches no panic. A panic in a resolver unwinds through the request's future, and
+everything the request kept is dropped on the way. To isolate it is the host's choice.
+
+What the engine raises itself is a panic if the program is wrong, and at the earliest point where that
+can be seen: a mistake in how a plan is put together, such as positions that form a cycle; a request
+that lacks a context value that the plan needs; and a kernel that breaks the engine's own rules, such
+as a row of the wrong Rust type or a row index out of range. A value that does not fit the declared
+type is an error of its field. Its kind is `Mistake` if it is of another shape or kind than declared,
+`Null` for a null where none may be, and `Unrepresentable` for a number out of range.
 
 ## Layout
 
