@@ -1,4 +1,4 @@
-//! Long campaigns: `gather-check --cases N --seed S --threads T`, or `--bytes HEX` for one case.
+//! Long campaigns: `gather-check --cases N --seed S --threads T --mode M`, or `--bytes HEX` for one case.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -8,19 +8,20 @@ use std::time::{Duration, Instant};
 use gather_check::choices::{bytes_for, from_hex, to_hex};
 use gather_check::cover::{Cover, NAMES, counted};
 use gather_check::rig::Fault;
-use gather_check::runner::{check, describe, shrink_case};
+use gather_check::runner::{Mode, check, check_in, describe, shrink_case};
 
 struct Options {
     cases: u64,
     seed: u64,
     threads: usize,
+    mode: Mode,
     bytes: Option<Vec<u8>>,
 }
 
-const USAGE: &str = "gather-check [--cases N] [--seed S] [--threads T] | --bytes HEX";
+const USAGE: &str = "gather-check [--cases N] [--seed S] [--threads T] [--mode plain|threaded] | --bytes HEX";
 
 fn options() -> Option<Options> {
-    let mut options = Options { cases: 100_000, seed: 1, threads: std::thread::available_parallelism().map_or(1, usize::from), bytes: None };
+    let mut options = Options { cases: 100_000, seed: 1, threads: std::thread::available_parallelism().map_or(1, usize::from), mode: Mode::Plain, bytes: None };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next()?;
@@ -28,6 +29,13 @@ fn options() -> Option<Options> {
             "--cases" => options.cases = value.parse().ok()?,
             "--seed" => options.seed = value.parse().ok()?,
             "--threads" => options.threads = value.parse().ok().filter(|threads| *threads > 0)?,
+            "--mode" => {
+                options.mode = match value.as_str() {
+                    "plain" => Mode::Plain,
+                    "threaded" => Mode::Threaded,
+                    _ => return None,
+                }
+            }
             "--bytes" => options.bytes = Some(from_hex(&value)?),
             _ => return None,
         }
@@ -70,7 +78,7 @@ fn main() -> ExitCode {
                     }
                     for index in from..(from + BATCH).min(options.cases) {
                         working.store(index, Relaxed);
-                        if let Err(fault) = check(&bytes_for(options.seed, index)) {
+                        if let Err(fault) = check_in(&bytes_for(options.seed, index), options.mode) {
                             let mut failed = failed.lock().unwrap();
                             if failed.as_ref().is_none_or(|(known, _)| index < *known) {
                                 *failed = Some((index, fault));
@@ -90,7 +98,7 @@ fn main() -> ExitCode {
         println!("seed {} case {index} failed after {seconds:.1} s: {:?}", options.seed, fault.class);
         let bytes = bytes_for(options.seed, index);
         println!("shrinking {} bytes", bytes.len());
-        println!("{}", describe(&shrink_case(&bytes, fault.class)));
+        println!("{}", describe(&shrink_case(&bytes, options.mode, fault.class)));
         return ExitCode::FAILURE;
     }
     println!("{} cases of seed {} in {seconds:.1} s: {:.0} per second", options.cases, options.seed, options.cases as f64 / seconds);

@@ -157,6 +157,7 @@ dependencies = [
 name = "gather-check"
 version = "0.0.1"
 dependencies = [
+ "gather",
  "gather-engine",
 ]
 

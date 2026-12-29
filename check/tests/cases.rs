@@ -3,16 +3,19 @@
 
 use gather_check::choices::bytes_for;
 use gather_check::cover::{Cover, Point, counted};
-use gather_check::runner::{check, describe, shrink_case};
+use gather_check::runner::{Mode, check, describe, shrink_case};
 
 /// Runs the cases of `seed`, and fails with the smallest case found for the first failure.
 #[track_caller]
 fn run_cases(seed: u64) -> Cover {
-    let cases = std::env::var("GATHER_CHECK_CASES").map_or(2500, |cases| cases.parse().expect("GATHER_CHECK_CASES is a number"));
+    let usual = if cfg!(miri) { 12 } else { 2500 };
+    let cases = std::env::var("GATHER_CHECK_CASES").map_or(usual, |cases| cases.parse().expect("GATHER_CHECK_CASES is a number"));
     for index in 0..cases {
         let bytes = bytes_for(seed, index);
         if let Err(fault) = check(&bytes) {
-            panic!("seed {seed} case {index}: {:?}\n{}", fault.class, describe(&shrink_case(&bytes, fault.class)));
+            // Shrinking takes thousands of runs.
+            let bytes = if cfg!(miri) { bytes } else { shrink_case(&bytes, Mode::Plain, fault.class) };
+            panic!("seed {seed} case {index}: {:?}\n{}", fault.class, describe(&bytes));
         }
     }
     counted()
@@ -30,6 +33,7 @@ fn the_engine_agrees_with_the_reference_on_seed_2() {
 
 /// The generator still reaches what the checker is for.
 #[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
 fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
     use Point::*;
     let cover = run_cases(3);
@@ -45,6 +49,12 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
         NullOutcome,
         ErrorOutcome,
         ErrorItem,
+        Needs,
+        Provided,
+        Shared,
+        Unwritten,
+        Abstract,
+        Unplanned,
         IntRange,
         NotFinite,
         ManyNodes,
@@ -74,11 +84,23 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
         WayPerRow,
         WayTask,
         WayChain,
+        WayBatch,
+        WayLateBatch,
+        NeedNull,
+        NeedFailed,
+        NeedValue,
+        NeedObject,
+        ReleaseMany,
+        Meddle,
         YieldEach,
         YieldOwnMany,
         FrameItems,
         ItemsPushError,
         ItemsKeep,
+        ItemsRefer,
+        FrameRefer,
+        FrameFailForNeed,
+        YieldOwnManyOf,
     ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);

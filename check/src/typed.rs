@@ -1,0 +1,508 @@
+//! Fields resolved through the typed crate: functions that take a parent and typed parameters and
+//! return what the crate accepts, and loaders. They compute the same outcomes as the kernels of
+//! [`render`](crate::render), so the response must be the same too.
+
+use std::any::type_name;
+use std::future::Future;
+use std::sync::Arc;
+
+use gather::engine::{FieldCx, FieldRef, Flow, ObjectId, Sink};
+use gather::{Args, At, Builder, Declared, Json, Load, Loaded, Loader, Loads, Output, OutputRef, Raw, Resource, Typed, any_of};
+use gather::{ListOf, ListOfAny, Object, OneOf};
+
+use crate::cover::{Point, hit};
+use crate::model::{Field, Kind, Obj, Outcome, Via};
+use crate::render::{AVOID_NULL_AT_NEEDED_FIELDS, Known, Mode, Spec, write};
+use crate::rig::{Blunder, Key, Run, Shared, Wait};
+
+impl Resource for Shared {}
+
+impl Typed for Obj {
+    fn object(&self) -> ObjectId {
+        Obj::object(self)
+    }
+}
+
+/// Whether the typed crate has a resolver that yields what `field` yields, for every object.
+pub fn can_resolve(field: &Field) -> bool {
+    let seen = &field.seen;
+    // A resolver reports one field, reads no other, and says of an object only what its type
+    // lets it. There is no form for a list that may be null and have null items, and none for
+    // null items at a field of an abstract type.
+    let linked = field.links.provides || !field.links.needs.is_empty() || field.links.provided_by.is_some();
+    let list = !seen.null_items || !(seen.nulls || field.is_abstract());
+    // The objects of a shared field may be more than its value has.
+    let shared = field.shared && field.ty.depth() > 0;
+    let null = AVOID_NULL_AT_NEEDED_FIELDS && field.links.needed && field.ty.kind == Kind::Object && field.ty.non_null[0] && seen.nulls;
+    !linked && !shared && !null && !field.special && !seen.object_mistakes && list
+}
+
+/// Whether `field` can be resolved by a load. Nobody but the engine knows when that reports, so
+/// it is not for a field that an effect needs.
+pub fn can_load(field: &Field) -> bool {
+    field.ty.kind == Kind::Object && field.ty.depth() == 0 && !field.links.needed
+}
+
+/// Whether `field` can be resolved by a resolver that awaits loads.
+pub fn can_get(field: &Field) -> bool {
+    let list = field.ty.depth() == 1 && !field.is_abstract() && !field.seen.nulls;
+    field.ty.kind == Kind::Object && !field.links.needed && (field.ty.depth() == 0 || list)
+}
+
+// ---- Leaves -----------------------------------------------------------------------------
+
+/// The outcome of a leaf field, written with the crate's own implementations of [`Output`].
+struct Answer<'a> {
+    outcome: &'a Outcome,
+    form: u8,
+}
+
+impl Output for Answer<'_> {
+    fn emit(self, sink: &mut Sink) -> Flow {
+        let Answer { outcome, form } = self;
+        let by_ref = form & 1 == 1;
+        match outcome {
+            Outcome::Null if by_ref => (&None::<String>).emit(sink),
+            Outcome::Null => None::<i64>.emit(sink),
+            Outcome::Error(message) => Err::<Option<bool>, &str>(message).emit(sink),
+            Outcome::Int(value) => match (i32::try_from(*value), u32::try_from(*value), form) {
+                (Ok(value), _, 1) => (&value).emit(sink),
+                (Ok(value), _, 2) => Some(value).emit(sink),
+                (_, Ok(value), 3) => value.emit(sink),
+                (_, Ok(value), 1) => (&value).emit(sink),
+                _ if by_ref => (&Some(*value)).emit(sink),
+                _ => value.to_owned().emit(sink),
+            },
+            Outcome::Float(value) if by_ref => value.emit(sink),
+            Outcome::Float(value) => Ok::<f64, String>(*value).emit(sink),
+            Outcome::Str(value) => match form {
+                0 => value.as_str().emit(sink),
+                1 => value.emit(sink),
+                2 => value.clone().emit(sink),
+                _ => Some(value.as_str()).emit(sink),
+            },
+            Outcome::Bool(value) if by_ref => value.emit(sink),
+            Outcome::Bool(value) => Some(*value).emit(sink),
+            Outcome::List(items) => {
+                // A list whose items are all integers or nulls is lent as it is.
+                let plain: Option<Vec<Option<i64>>> = items
+                    .iter()
+                    .map(|item| match item {
+                        Outcome::Int(value) => Some(Some(*value)),
+                        Outcome::Null => Some(None),
+                        _ => None,
+                    })
+                    .collect();
+                match plain {
+                    Some(plain) if form == 1 => (&plain).emit(sink),
+                    Some(plain) if form == 3 => plain.as_slice().emit_ref(sink),
+                    _ => items.iter().map(|outcome| Answer { outcome, form }).collect::<Vec<_>>().emit(sink),
+                }
+            }
+            Outcome::Text(text) => match text.via {
+                Via::Json => Json(&text.json).emit(sink),
+                Via::Raw => Raw(&text.json).emit(sink),
+                Via::Trusted => write(sink, outcome, 0),
+            },
+            Outcome::Mistake(_) => write(sink, outcome, 0),
+            Outcome::Object(_) => unreachable!("a field of leaves yields leaves"),
+        }
+    }
+}
+
+// ---- Objects ----------------------------------------------------------------------------
+
+/// What a field of one object yields.
+fn one<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Obj>, String> {
+    match spec.outcome(obj) {
+        Outcome::Null => Ok(None),
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::Object(index) => {
+            let child = &spec.objects(obj)[*index];
+            spec.arrives(run, child);
+            Ok(Some(child))
+        }
+        _ => unreachable!("the field yields one object"),
+    }
+}
+
+/// What a field of a list of objects without null items yields.
+fn many<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Vec<Obj>>, String> {
+    match spec.outcome(obj) {
+        Outcome::Null => Ok(None),
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::List(items) => {
+            let children = spec.objects(obj);
+            assert_eq!(items.len(), children.len(), "every item is an object");
+            children.iter().for_each(|child| spec.arrives(run, child));
+            Ok(Some(children))
+        }
+        _ => unreachable!("the field yields a list of objects"),
+    }
+}
+
+/// What a field of a list of objects yields that is never null.
+fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Vec<Option<&'a Obj>>, String> {
+    match spec.outcome(obj) {
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::List(items) => {
+            let children = spec.objects(obj);
+            children.iter().for_each(|child| spec.arrives(run, child));
+            let item = |item: &Outcome| match item {
+                Outcome::Object(index) => Some(&children[*index]),
+                _ => None,
+            };
+            Ok(items.iter().map(item).collect())
+        }
+        _ => unreachable!("the field yields a list of objects"),
+    }
+}
+
+fn copies(run: &Run, objects: &[Obj]) -> Vec<Obj> {
+    objects.iter().map(|object| run.copy(object)).collect()
+}
+
+const PLAIN: &str = "the field has a value for every object";
+
+// ---- Resolvers --------------------------------------------------------------------------
+
+/// Defines a function that adds a field of one kind, resolved by functions that all return the
+/// same type: a pure one, an `async` one per object, and two batches.
+macro_rules! resolvers {
+    ($add:ident, $kind:ty, $ret:ty, |$spec:ident, $run:ident, $obj:ident| $value:expr) => {
+        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+            fn read<'a>($spec: &'a Spec, $run: &'a Run, $obj: &'a Obj) -> $ret {
+                $value
+            }
+
+            fn pure<'a>(obj: &'a Obj, Args(spec): Args<'a, Known>, run: &'a Shared) -> $ret {
+                hit(Point::TypedPure);
+                spec.runs_for(&run.0, obj);
+                read(spec, &run.0, obj)
+            }
+
+            async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Known>) -> $ret {
+                hit(Point::TypedEach);
+                let run = spec.enter_typed(cx, run);
+                run.started_row(spec.position, spec.field, obj);
+                spec.runs_for(run, obj);
+                drop(run.wait(spec.way.wait(obj.node.id)).await);
+                let value = read(spec, run, obj);
+                run.reported(spec.field, obj);
+                value
+            }
+
+            async fn wait<'a>(objects: &[&'a Obj], spec: &'a Spec, run: &'a Run) {
+                run.started(spec.position, spec.field, &objects.iter().map(|obj| obj.node.id).collect::<Vec<_>>());
+                objects.iter().for_each(|obj| spec.runs_for(run, obj));
+                drop(run.wait(spec.way.wait(objects[0].node.id)).await);
+                objects.iter().for_each(|obj| run.reported(spec.field, obj));
+            }
+
+            async fn batch<'a>(objects: Vec<&'a Obj>, cx: FieldCx<'a>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Vec<$ret> {
+                hit(Point::TypedBatch);
+                let run = spec.enter_typed(cx, run);
+                wait(&objects, spec, run).await;
+                let mut values: Vec<$ret> = objects.into_iter().map(|obj| read(spec, run, obj)).collect();
+                if run.makes(Blunder::Batch) {
+                    values.pop();
+                }
+                values
+            }
+
+            /// One error for the whole frame, if every object has the same one.
+            async fn tried<'a>(objects: Vec<&'a Obj>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Result<Vec<$ret>, String> {
+                hit(Point::TypedTried);
+                wait(&objects, spec, &run.0).await;
+                let first = spec.outcome(objects[0]);
+                match first {
+                    Outcome::Error(message) if objects.iter().all(|obj| spec.outcome(obj) == first) => {
+                        hit(Point::TypedBatchError);
+                        Err(message.clone())
+                    }
+                    _ => Ok(objects.into_iter().map(|obj| read(spec, &run.0, obj)).collect()),
+                }
+            }
+
+            match (spec.way.mode, spec.way.form >> 7) {
+                (Mode::Pure, _) => builder.field(at, &spec.key, ty, pure),
+                (Mode::TypedEach, _) => builder.field(at, &spec.key, ty, each),
+                (Mode::TypedBatch, 0) => builder.field(at, &spec.key, ty, batch),
+                (Mode::TypedBatch, _) => builder.field(at, &spec.key, ty, tried),
+                (mode, _) => unreachable!("{mode:?} is not a form of these resolvers"),
+            }
+        }
+    };
+}
+
+resolvers!(leaf, gather::Leaf, Answer<'a>, |spec, _run, obj| Answer { outcome: spec.outcome(obj), form: spec.way.form(obj) });
+
+resolvers!(lent, Object<Obj>, &'a Obj, |spec, run, obj| one(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(lent_or_null, Object<Obj>, Option<&'a Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN));
+resolvers!(lent_or_error, Object<Obj>, Result<Option<&'a Obj>, String>, |spec, run, obj| one(spec, run, obj));
+resolvers!(owned, Object<Obj>, Obj, |spec, run, obj| run.copy(one(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(owned_or_null, Object<Obj>, Option<Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN).map(|child| run.copy(child)));
+resolvers!(owned_or_error, Object<Obj>, Result<Option<Obj>, String>, |spec, run, obj| Ok(one(spec, run, obj)?.map(|child| run.copy(child))));
+
+resolvers!(any_lent, OneOf<Obj>, &'a Obj, |spec, run, obj| one(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_lent_or_null, OneOf<Obj>, Option<&'a Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN));
+resolvers!(any_lent_or_error, OneOf<Obj>, Result<Option<&'a Obj>, String>, |spec, run, obj| one(spec, run, obj));
+resolvers!(any_owned, OneOf<Obj>, Obj, |spec, run, obj| run.copy(one(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(any_owned_or_null, OneOf<Obj>, Option<Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN).map(|child| run.copy(child)));
+resolvers!(any_owned_or_error, OneOf<Obj>, Result<Option<Obj>, String>, |spec, run, obj| Ok(one(spec, run, obj)?.map(|child| run.copy(child))));
+
+resolvers!(slice, ListOf<Obj>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(slice_or_null, ListOf<Obj>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
+resolvers!(slice_or_error, ListOf<Obj>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
+resolvers!(vec, ListOf<Obj>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(vec_or_null, ListOf<Obj>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
+resolvers!(vec_or_error, ListOf<Obj>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
+resolvers!(list, ListOf<Obj>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(list_or_null, ListOf<Obj>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
+resolvers!(list_or_error, ListOf<Obj>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+resolvers!(refs, ListOf<Obj>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
+resolvers!(items, ListOf<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
+resolvers!(items_or_error, ListOf<Obj>, Result<Vec<Option<&'a Obj>>, String>, |spec, run, obj| spread(spec, run, obj));
+
+resolvers!(any_slice, ListOfAny<Obj>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_slice_or_null, ListOfAny<Obj>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
+resolvers!(any_slice_or_error, ListOfAny<Obj>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
+resolvers!(any_vec, ListOfAny<Obj>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_vec_or_null, ListOfAny<Obj>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
+resolvers!(any_vec_or_error, ListOfAny<Obj>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
+resolvers!(any_list, ListOfAny<Obj>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(any_list_or_null, ListOfAny<Obj>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
+resolvers!(any_list_or_error, ListOfAny<Obj>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+
+/// Adds `field` with a resolver of the kind that its way names. `children` are the positions of
+/// its objects.
+pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'b> {
+    let non_null = &field.ty.non_null;
+    let form = spec.way.form;
+    // Whether a null and a failure have to be told, and which of the two are.
+    let told = if field.seen.fails { 2 } else { usize::from(field.seen.nulls) };
+    if field.ty.kind != Kind::Object {
+        return leaf(builder, at, spec, spec.ty);
+    }
+    let marked = field.ty.depth();
+    if let [child] = *children {
+        let object = if non_null[marked] { child.object().non_null() } else { child.object() };
+        if marked == 0 {
+            return match spec.way.mode {
+                Mode::TypedLoad | Mode::TypedGet => add_load(builder, at, spec, object),
+                _ => match (told, form & 1) {
+                    (0, 0) => lent(builder, at, spec, object),
+                    (0, _) => owned(builder, at, spec, object),
+                    (1, 0) => lent_or_null(builder, at, spec, object),
+                    (1, _) => owned_or_null(builder, at, spec, object),
+                    (_, 0) => lent_or_error(builder, at, spec, object),
+                    (_, _) => owned_or_error(builder, at, spec, object),
+                },
+            };
+        }
+        let ty = if non_null[0] { object.list().non_null() } else { object.list() };
+        if spec.way.mode == Mode::TypedGet {
+            return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
+        }
+        return match (told, form & 3) {
+            (0, _) if field.seen.null_items => items(builder, at, spec, ty),
+            (_, _) if field.seen.null_items => items_or_error(builder, at, spec, ty),
+            (0, 0) => slice(builder, at, spec, ty),
+            (0, 1) => vec(builder, at, spec, ty),
+            (0, 2) => list(builder, at, spec, ty),
+            (0, _) => refs(builder, at, spec, ty),
+            (1, 0) => slice_or_null(builder, at, spec, ty),
+            (1, 1) => vec_or_null(builder, at, spec, ty),
+            (1, _) => list_or_null(builder, at, spec, ty),
+            (_, 0) => slice_or_error(builder, at, spec, ty),
+            (_, 1) => vec_or_error(builder, at, spec, ty),
+            (_, _) => list_or_error(builder, at, spec, ty),
+        };
+    }
+    let any = any_of(children.iter().copied());
+    let any = if non_null[marked] { any.non_null() } else { any };
+    if marked == 0 {
+        return match spec.way.mode {
+            Mode::TypedLoad | Mode::TypedGet => add_any_load(builder, at, spec, any),
+            _ => match (told, form & 1) {
+                (0, 0) => any_lent(builder, at, spec, any),
+                (0, _) => any_owned(builder, at, spec, any),
+                (1, 0) => any_lent_or_null(builder, at, spec, any),
+                (1, _) => any_owned_or_null(builder, at, spec, any),
+                (_, 0) => any_lent_or_error(builder, at, spec, any),
+                (_, _) => any_owned_or_error(builder, at, spec, any),
+            },
+        };
+    }
+    let ty = if non_null[0] { any.list().non_null() } else { any.list() };
+    match (told, form & 3) {
+        (0, 0 | 3) => any_slice(builder, at, spec, ty),
+        (0, 1) => any_vec(builder, at, spec, ty),
+        (0, _) => any_list(builder, at, spec, ty),
+        (1, 0 | 3) => any_slice_or_null(builder, at, spec, ty),
+        (1, 1) => any_vec_or_null(builder, at, spec, ty),
+        (1, _) => any_list_or_null(builder, at, spec, ty),
+        (_, 0 | 3) => any_slice_or_error(builder, at, spec, ty),
+        (_, 1) => any_vec_or_error(builder, at, spec, ty),
+        (_, _) => any_list_or_error(builder, at, spec, ty),
+    }
+}
+
+// ---- Loads ------------------------------------------------------------------------------
+
+/// Looks objects up by their number. `SHARED` is the loader's.
+pub struct ById<const SHARED: bool> {
+    pub run: Arc<Run>,
+    pub wait: Wait,
+}
+
+impl<const SHARED: bool> Loader for ById<SHARED> {
+    type Key = Key;
+    type Value = Obj;
+
+    const SHARED: bool = SHARED;
+
+    fn load<'a>(&'a self, keys: &'a [Key]) -> impl Future<Output = Vec<Loaded<Obj>>> + Send + 'a {
+        hit(if SHARED { Point::LoaderShared } else { Point::LoaderUnshared });
+        let asks = self.run.loads(SHARED, keys);
+        async move {
+            drop(self.run.wait(self.wait).await);
+            let answer = |key: &Key| match key {
+                Key::Object(id) => {
+                    hit(Point::LoadedFound);
+                    Loaded::Found(self.run.copy_of(*id))
+                }
+                Key::Missing(_) => {
+                    hit(Point::LoadedMissing);
+                    Loaded::Missing
+                }
+                Key::Failed(message) => {
+                    hit(Point::LoadedFailed);
+                    Loaded::Failed(message.clone())
+                }
+            };
+            let mut loaded: Vec<Loaded<Obj>> = keys.iter().map(answer).collect();
+            if self.run.miscounts() {
+                // One result too few: the whole call fails.
+                hit(Point::LoaderMiscounts);
+                loaded.pop();
+                self.run.fail_load(SHARED, asks, format!("loader `{}` returned {} results for {} keys", type_name::<Self>(), loaded.len(), keys.len()));
+            }
+            loaded
+        }
+    }
+}
+
+/// The key under which a loader finds what `outcome` says.
+fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
+    match outcome {
+        Outcome::Null => Key::Missing(obj.node.id % 3),
+        Outcome::Error(message) => Key::Failed(message.clone()),
+        Outcome::Object(index) => Key::Object(spec.objects(obj)[*index].node.id),
+        _ => unreachable!("a field of objects yields objects"),
+    }
+}
+
+/// A load as data.
+fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Load<ById<SHARED>> {
+    hit(Point::TypedLoad);
+    let run = &run.0;
+    run.started_row(spec.position, spec.field, obj);
+    spec.runs_for(run, obj);
+    let by_key = spec.way.form(obj) & 1 == 0;
+    match spec.outcome(obj) {
+        Outcome::Null if !by_key => {
+            hit(Point::LoadsNone);
+            loads.none()
+        }
+        Outcome::Error(message) if !by_key => {
+            hit(Point::LoadsFail);
+            loads.fail(message)
+        }
+        outcome => {
+            hit(Point::LoadsOne);
+            let key = key_for(spec, obj, outcome);
+            run.asks(SHARED, &key, spec.field, obj, true);
+            loads.one(key)
+        }
+    }
+}
+
+/// Awaits what the loader has for `outcome`.
+async fn find<'a, const SHARED: bool>(spec: &Spec, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, gather::LoadError> {
+    hit(Point::LoadsGet);
+    let key = key_for(spec, obj, outcome);
+    run.asks(SHARED, &key, spec.field, obj, false);
+    let found = loads.get(key).await?;
+    if let Some(child) = found {
+        spec.arrives(run, child);
+    }
+    Ok(found)
+}
+
+/// A resolver that awaits one load.
+async fn get<'a, const SHARED: bool>(
+    obj: &'a Obj,
+    Args(spec): Args<'a, Known>,
+    cx: FieldCx<'a>,
+    loads: Loads<'a, ById<SHARED>>,
+    run: &'a Shared,
+) -> Result<Option<&'a Obj>, gather::LoadError> {
+    hit(Point::TypedGet);
+    let run = spec.enter_typed(cx, run);
+    run.started_row(spec.position, spec.field, obj);
+    spec.runs_for(run, obj);
+    drop(run.wait(spec.way.wait(obj.node.id)).await);
+    let loads = if spec.way.reversed {
+        hit(Point::LoadsOf);
+        Loads::of(cx)
+    } else {
+        loads
+    };
+    let found = find(spec, run, obj, loads, spec.outcome(obj)).await;
+    run.reported(spec.field, obj);
+    found
+}
+
+/// A resolver that awaits a load for each item of its list, one after another.
+async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>) -> Result<Vec<Option<&'a Obj>>, gather::LoadError> {
+    hit(Point::TypedGet);
+    let run = &*run.0;
+    run.started_row(spec.position, spec.field, obj);
+    spec.runs_for(run, obj);
+    let found = match spec.outcome(obj) {
+        Outcome::List(items) => {
+            let mut found = Vec::with_capacity(items.len());
+            for item in items {
+                let key = key_for(spec, obj, item);
+                hit(Point::LoadsGet);
+                run.asks(SHARED, &key, spec.field, obj, false);
+                found.push(loads.get(key).await);
+            }
+            found.into_iter().collect()
+        }
+        outcome => find(spec, run, obj, loads, outcome).await.map(|_| Vec::new()),
+    };
+    if let Ok(found) = &found {
+        // The objects arrive when the resolver returns them.
+        found.iter().flatten().for_each(|child| spec.arrives(run, child));
+    }
+    run.reported(spec.field, obj);
+    found
+}
+
+macro_rules! add_loads {
+    ($add:ident, $kind:ty) => {
+        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+            match (spec.way.mode, spec.way.form >> 7) {
+                (Mode::TypedLoad, 0) => builder.field(at, &spec.key, ty, load::<true>),
+                (Mode::TypedLoad, _) => builder.field(at, &spec.key, ty, load::<false>),
+                (_, 0) => builder.field(at, &spec.key, ty, get::<true>),
+                (_, _) => builder.field(at, &spec.key, ty, get::<false>),
+            }
+        }
+    };
+}
+
+add_loads!(add_load, Object<Obj>);
+add_loads!(add_any_load, OneOf<Obj>);

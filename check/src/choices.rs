@@ -27,7 +27,7 @@ impl Rng {
 /// bytes are zero, which leaves a few decisions that stand out among simple ones.
 pub fn bytes_for(seed: u64, index: u64) -> Vec<u8> {
     let mut rng = Rng::new(Rng::new(seed).word() ^ index.wrapping_mul(0xd134_2543_de82_ef95));
-    let len = [24, 48, 96, 192, 192, 384, 768, 2048][rng.below(8)];
+    let len = if cfg!(miri) { [24, 48, 96][rng.below(3)] } else { [24, 48, 96, 192, 192, 384, 768, 2048][rng.below(8)] };
     let zeros = [0, 0, 0, 0, 0, 1, 1, 2][rng.below(8)];
     let mut fill = |len: usize| -> Vec<u8> {
         let mut byte = || {
@@ -36,7 +36,7 @@ pub fn bytes_for(seed: u64, index: u64) -> Vec<u8> {
         };
         (0..len).map(|_| byte()).collect()
     };
-    join(&fill(len), &fill(len / 2 + 32))
+    join(&fill(len), &fill(if cfg!(miri) { len } else { len / 2 + 32 }))
 }
 
 /// Two strings of bytes as one: the length of the first in two bytes, and then both.

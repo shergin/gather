@@ -16,6 +16,7 @@
 //! | `json` | value trees and a strict parser |
 //! | `reference` | the naive executor |
 //! | `render` | one way to compute a model with the engine: kernels, a plan, a schedule |
+//! | `typed` | the same through the typed crate: resolvers and loaders |
 //! | `rig` | what kernels report to while a request runs: events, drops, calls |
 //! | `runner` | a case run and judged |
 //! | `shrink` | a failing case made smaller |
@@ -30,3 +31,4 @@ pub mod render;
 pub mod rig;
 pub mod runner;
 pub mod shrink;
+pub mod typed;

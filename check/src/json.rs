@@ -228,6 +228,88 @@ impl Parser<'_> {
     }
 }
 
+impl Value {
+    /// How many lists and objects are inside each other at most.
+    pub fn depth(&self) -> usize {
+        match self {
+            Value::List(items) => 1 + items.iter().map(Value::depth).max().unwrap_or(0),
+            Value::Object(members) => 1 + members.iter().map(|(_, value)| value.depth()).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The value as JSON. `style` picks among the ways to write the same value: its bits are
+    /// for white space, for escapes that are not needed, and for exponents of floats.
+    pub fn to_json(&self, style: u8) -> String {
+        let mut out = String::new();
+        self.write(style, &mut out);
+        out
+    }
+
+    fn write(&self, style: u8, out: &mut String) {
+        let space = |out: &mut String| {
+            if style & 1 != 0 {
+                out.push_str([" ", "\n", "\t", "\r\n "][out.len() % 4]);
+            }
+        };
+        match self {
+            Value::Null => out.push_str("null"),
+            Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Value::Int(value) => out.push_str(&value.to_string()),
+            // Both forms read back as the same value.
+            Value::Float(value) if style & 4 != 0 => out.push_str(&format!("{value:E}")),
+            Value::Float(value) => out.push_str(&format!("{value:?}")),
+            Value::Str(value) => write_str(value, style, out),
+            Value::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    space(out);
+                    item.write(style, out);
+                    space(out);
+                }
+                out.push(']');
+            }
+            Value::Object(members) => {
+                out.push('{');
+                for (index, (key, value)) in members.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    space(out);
+                    write_str(key, style, out);
+                    space(out);
+                    out.push(':');
+                    space(out);
+                    value.write(style, out);
+                }
+                space(out);
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_str(text: &str, style: u8, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '/' if style & 2 != 0 => out.push_str("\\/"),
+            '\u{8}' if style & 2 != 0 => out.push_str("\\b"),
+            '\u{c}' if style & 2 != 0 => out.push_str("\\f"),
+            character if character < ' ' || (style & 2 != 0 && !character.is_ascii_alphanumeric()) => {
+                character.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out.push_str(&format!("\\u{unit:04X}")));
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+}
+
 /// Where two trees differ.
 #[derive(Debug, PartialEq)]
 pub enum Difference {

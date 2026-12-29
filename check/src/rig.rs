@@ -2,13 +2,17 @@
 //! whose drops are counted, and what was called. One [`Run`] serves one request, and kernels
 //! find it as a context value.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
+use gather_engine::RowId;
+
 use crate::cover::{Point, hit};
-use crate::model::{Model, Obj};
+use crate::model::{Model, Obj, Work};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -33,6 +37,8 @@ pub enum Class {
     Renderings,
     /// A kernel ran twice for one object.
     CalledTwice,
+    /// A kernel ran for an object that nothing reported.
+    CalledUnasked,
     /// A kernel of a field that is not included ran.
     CalledExcluded,
     /// A value was dropped twice or not at all.
@@ -40,12 +46,18 @@ pub enum Class {
     /// A frame does not have the rows that arrived, in the order in which they did, or it was
     /// not its turn.
     Frames,
-    /// A frame was opened while something else could run.
+    /// A frame was opened, or a batcher was released, while something else could run.
     Early,
+    /// An effect started before what it needs was there, or read something else.
+    Needs,
     /// A future was polled though nothing woke it.
     IdlePoll,
     /// A kernel was told something about its field that is not so.
     Told,
+    /// A mistake that should panic did not, or not with its message.
+    Blunder,
+    /// A loader was not called with the keys that were asked for, or twice with one.
+    Loads,
     /// A plan in which nothing is stored was not written on the first poll, or opened a frame.
     PurePlan,
 }
@@ -55,6 +67,91 @@ pub enum Class {
 pub struct Fault {
     pub class: Class,
     pub text: String,
+}
+
+/// A mistake of a kernel that is a panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blunder {
+    /// An object of another Rust type than the position holds.
+    File,
+    /// A row that the frame does not have.
+    PastTheEnd,
+    /// A row read as another type.
+    Read,
+    /// A provided field that is not there.
+    Provided,
+    /// A kept value read as another type.
+    Kept,
+    Args,
+    Artifact,
+    Context,
+    /// A batcher asked for by a field that the writer computes.
+    Batcher,
+    /// A batch resolver that returns fewer results than it has parents.
+    Batch,
+}
+
+/// The key of an object for a loader.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Object(usize),
+    /// A key under which there is nothing.
+    Missing(usize),
+    /// A key whose lookup fails with this message.
+    Failed(String),
+}
+
+/// A row that asked a loader: the key, the object, the field, and when.
+#[derive(Clone)]
+pub struct Ask {
+    key: Key,
+    object: usize,
+    field: usize,
+    at: usize,
+}
+
+/// What one loader was asked for.
+#[derive(Default)]
+struct Asks {
+    /// Since its last call.
+    open: Vec<Ask>,
+    /// The keys it was called with, if it is shared.
+    sent: HashSet<Key>,
+    /// The keys whose call failed as a whole, and with what message.
+    failed: HashMap<Key, String>,
+    /// The objects it has filed as rows.
+    filed: HashSet<usize>,
+}
+
+impl Blunder {
+    pub const ALL: [Blunder; 10] = [
+        Blunder::File,
+        Blunder::PastTheEnd,
+        Blunder::Read,
+        Blunder::Provided,
+        Blunder::Kept,
+        Blunder::Args,
+        Blunder::Artifact,
+        Blunder::Context,
+        Blunder::Batcher,
+        Blunder::Batch,
+    ];
+
+    /// What the panic says.
+    pub fn message(self) -> &'static str {
+        match self {
+            Blunder::File => "rows do not match the position's type: the position holds `gather_check::model::Obj`, the rows are `gather_check::render::Stranger`",
+            Blunder::PastTheEnd => "row out of range",
+            Blunder::Read => "row type mismatch: the row is `gather_check::model::Obj`, read as `gather_check::render::Stranger`",
+            Blunder::Provided => "fields besides its own: there is no field",
+            Blunder::Kept => "no kept value of type `gather_check::render::Stranger` under that number",
+            Blunder::Args => "has no arguments of type `gather_check::render::Stranger`",
+            Blunder::Artifact => "has no artifact of type `gather_check::render::Stranger`",
+            Blunder::Context => "no context value of type `gather_check::render::Stranger`",
+            Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
+            Blunder::Batch => "a batch resolver must return one result per parent",
+        }
+    }
 }
 
 // ---- Drops ------------------------------------------------------------------------------
@@ -79,20 +176,45 @@ impl Drop for Token {
 // ---- Events -----------------------------------------------------------------------------
 
 enum Event {
-    /// A future waits for it: its number and its waker.
-    Waiting(usize, Waker),
+    /// A future waits for it.
+    Waiting(Waiter),
     Happened,
     /// The future that waited is gone, or knows that the event happened.
     Over,
 }
 
+struct Waiter {
+    /// The number of the future.
+    future: usize,
+    waker: Waker,
+    /// For an event of two parts, and how many of them were brought about.
+    parts: Option<(Arc<Parts>, usize)>,
+}
+
+/// An event of two parts. Its future looks at them without a lock, as a future that polls a
+/// channel does, so nothing but the engine's own synchronization makes it see on a poll what was
+/// done before the wake-up that led to the poll.
+#[derive(Default)]
+struct Parts {
+    happened: [AtomicBool; 2],
+}
+
+impl Parts {
+    fn count(&self) -> usize {
+        self.happened.iter().filter(|part| part.load(Ordering::Acquire)).count()
+    }
+}
+
 #[derive(Default)]
 struct Reactor {
     events: Vec<Event>,
-    /// The events that something waits for, by number, in the order in which they were made.
+    /// The events that something waits for, by number, in the order in which they were made. One
+    /// of two parts is there twice.
     waiting: Vec<usize>,
     /// Wakers of futures that have ended.
     late: Vec<Waker>,
+    /// How many calls of [`Run::bring_about`] and [`Run::wake_late`] have not returned.
+    firing: usize,
 }
 
 /// What one future does before it is ready.
@@ -106,11 +228,16 @@ enum Step {
     Yield,
     /// Waits for an event that the runner brings about.
     Event,
+    /// Waits for an event that happens in two parts, and is woken for each.
+    Parts,
     /// Brings about the first event that another future waits for, and then yields.
     Cross,
 }
 
 impl Wait {
+    /// For an event of two parts, and then ready.
+    pub const PARTS: Wait = Wait(0b0101);
+
     /// How many times it is pending, not counting polls that nothing woke it for.
     pub fn steps(self) -> u8 {
         self.0 & 3
@@ -118,7 +245,8 @@ impl Wait {
 
     fn step(self, at: u8) -> Step {
         match self.0 >> (2 + 2 * at) & 3 {
-            0 | 1 => Step::Event,
+            0 => Step::Event,
+            1 => Step::Parts,
             2 => Step::Yield,
             _ => Step::Cross,
         }
@@ -133,6 +261,8 @@ pub struct Waiting<'r> {
     id: usize,
     at: u8,
     event: Option<usize>,
+    /// The parts of the event, how many had happened at the last poll, and the waker of that.
+    parts: Option<(Arc<Parts>, usize, Waker)>,
     polls: usize,
     token: Option<Token>,
     /// Whether nothing else is woken by the wakers it is given.
@@ -162,7 +292,7 @@ impl Future for Waiting<'_> {
                     let event = match self.event {
                         Some(event) => event,
                         None => {
-                            reactor.events.push(Event::Waiting(self.id, cx.waker().clone()));
+                            reactor.events.push(Event::Waiting(Waiter { future: self.id, waker: cx.waker().clone(), parts: None }));
                             let event = reactor.events.len() - 1;
                             reactor.waiting.push(event);
                             drop(reactor);
@@ -170,8 +300,8 @@ impl Future for Waiting<'_> {
                             return Poll::Pending;
                         }
                     };
-                    if let Event::Waiting(_, waker) = &mut reactor.events[event] {
-                        *waker = cx.waker().clone();
+                    if let Event::Waiting(waiter) = &mut reactor.events[event] {
+                        waiter.waker = cx.waker().clone();
                         drop(reactor);
                         // The first poll of a future may be with a waker that wakes nobody, and
                         // then a second one follows at once.
@@ -185,6 +315,13 @@ impl Future for Waiting<'_> {
                     self.event = None;
                     self.at += 1;
                 }
+                Step::Parts => {
+                    if !self.poll_parts(cx) {
+                        return Poll::Pending;
+                    }
+                    self.event = None;
+                    self.at += 1;
+                }
             }
         }
         // Whoever holds a clone of this waker may still call it.
@@ -195,14 +332,49 @@ impl Future for Waiting<'_> {
     }
 }
 
+impl Waiting<'_> {
+    /// Polls an event of two parts. Returns whether both have happened.
+    fn poll_parts(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some((parts, seen, waker)) = &mut self.parts else {
+            let parts = Arc::<Parts>::default();
+            let mut reactor = lock(&self.run.reactor);
+            reactor.events.push(Event::Waiting(Waiter { future: self.id, waker: cx.waker().clone(), parts: Some((parts.clone(), 0)) }));
+            let event = reactor.events.len() - 1;
+            reactor.waiting.extend([event, event]);
+            drop(reactor);
+            self.event = Some(event);
+            self.parts = Some((parts, 0, cx.waker().clone()));
+            return false;
+        };
+        // Whoever brings about a part does it before looking for the waker, so the waker is put
+        // in place before the parts are looked at.
+        if waker.data() != cx.waker().data() {
+            *waker = cx.waker().clone();
+            let event = self.event.expect("a future that waits has an event");
+            if let Event::Waiting(waiter) = &mut lock(&self.run.reactor).events[event] {
+                waiter.waker = waker.clone();
+            }
+        }
+        let count = parts.count();
+        if count == *seen && self.polls != 2 {
+            self.run.fault(Class::IdlePoll, format!("a future was polled {} times and nothing had woken it", self.polls));
+        }
+        *seen = count;
+        if count == 2 {
+            self.parts = None;
+        }
+        count == 2
+    }
+}
+
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.run.resting(self.id);
         let Some(event) = self.event else { return };
         let mut reactor = lock(&self.run.reactor);
-        if let Event::Waiting(_, waker) = std::mem::replace(&mut reactor.events[event], Event::Over) {
+        if let Event::Waiting(waiter) = std::mem::replace(&mut reactor.events[event], Event::Over) {
             reactor.waiting.retain(|waiting| *waiting != event);
-            reactor.late.push(waker);
+            reactor.late.push(waiter.waker);
         }
     }
 }
@@ -211,50 +383,115 @@ impl Drop for Waiting<'_> {
 
 #[derive(Default)]
 struct Calls {
-    /// Counts arrivals and wake-ups, to tell which came first.
+    /// Counts what happens, to tell which came first.
     clock: usize,
     /// The number of futures made.
     futures: usize,
     /// The futures that were woken and not polled since, each with the time of the wake-up.
     runnable: Vec<(usize, usize)>,
-    /// When the first of the objects arrived that are in no frame yet, by position.
-    waiting_since: Vec<Option<usize>>,
     /// How often the kernel of each field ran for each object.
     ran: Vec<u8>,
-    /// The objects that were reported at each position, in order.
-    arrived: Vec<Vec<usize>>,
-    /// How many of them each frame took, by position.
-    opened: Vec<Vec<usize>>,
-    /// How many of them each effect was started with.
+    /// As how many rows each object was reported.
+    rows: Vec<u32>,
+    /// When each field of each object was reported by an effect. 0 if it was not.
+    reported: Vec<usize>,
+    /// By position.
+    places: Vec<Place>,
+    /// The objects that were filed to be shared.
+    filed: HashMap<usize, RowId>,
+    /// The fields that were delivered as text, by object and field.
+    delivered: HashSet<(usize, usize)>,
+    /// By loader: the one that is not shared, and the one that is.
+    asks: [Asks; 2],
+    /// What the failure of a whole call made of fields, by object and field.
+    overrides: HashMap<(usize, usize), String>,
+}
+
+/// What happened at one position.
+#[derive(Default, Clone)]
+struct Place {
+    /// The objects that were reported there, in order.
+    arrived: Vec<usize>,
+    /// When the first of them arrived that are in no frame yet.
+    waiting_since: Option<usize>,
+    /// Its frames: where each starts among the objects, and how many it has.
+    frames: Vec<(usize, usize)>,
+    /// By field: the frames that its effect was started on.
     started: Vec<Vec<usize>>,
+    /// By field: how many objects a resolver of one object at a time was called for.
+    called: Vec<usize>,
 }
 
 pub struct Run {
+    model: Arc<Model>,
+    /// What each position works on for this request.
+    pub work: Vec<Work>,
     drops: Drops,
     reactor: Mutex<Reactor>,
     calls: Mutex<Calls>,
     faults: Mutex<Vec<Fault>>,
+    /// Whether an event happens each time a batcher has nothing to release.
+    pub meddles: bool,
+    /// Whether events happen on other threads.
+    threaded: bool,
+    /// Whether each root field has a scope of its own.
+    serial: bool,
+    /// The mistake that a kernel makes in this run, and whether it made it.
+    pub blunder: Option<Blunder>,
+    made: AtomicBool,
+    /// Whether the first call of a loader has a result too few.
+    miscount: AtomicBool,
+    /// The positions where what arrives, and when, is not known here.
+    opaque: Vec<bool>,
 }
 
+/// How a request runs, besides what its rendering says.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Manner {
+    /// Whether events happen on other threads.
+    pub threaded: bool,
+    /// Whether it is a serial operation.
+    pub serial: bool,
+    pub blunder: Option<Blunder>,
+    /// Whether a loader returns too few results once.
+    pub miscount: bool,
+}
+
+/// The context value under which kernels find their run.
+pub struct Shared(pub Arc<Run>);
+
 impl Run {
-    pub fn new(model: &Model) -> Run {
-        let positions = model.positions.len();
-        let mut arrived = vec![Vec::new(); positions];
-        arrived[model.root].push(model.data.node.id);
-        let mut waiting_since = vec![None; positions];
-        waiting_since[model.root] = Some(0);
-        let calls = Calls {
-            waiting_since,
-            ran: vec![0; model.nodes * Model::MOST_FIELDS],
-            arrived,
-            opened: vec![Vec::new(); positions],
-            started: model.positions.iter().map(|position| vec![0; position.fields.len()]).collect(),
-            ..Calls::default()
+    pub fn new(model: &Arc<Model>, meddles: bool, opaque: Vec<bool>, manner: Manner) -> Run {
+        let cells = model.nodes * Model::MOST_FIELDS;
+        let calls = Calls { ran: vec![0; cells], rows: vec![0; model.nodes], reported: vec![0; cells], places: vec![Place::default(); model.positions.len()], ..Calls::default() };
+        let run = Run {
+            work: model.positions.iter().map(|position| position.work(|when| when.holds(model.conditions))).collect(),
+            model: model.clone(),
+            drops: Drops::default(),
+            reactor: Mutex::default(),
+            calls: Mutex::new(calls),
+            faults: Mutex::default(),
+            meddles,
+            threaded: manner.threaded,
+            serial: manner.serial,
+            blunder: manner.blunder,
+            made: AtomicBool::new(false),
+            miscount: AtomicBool::new(manner.miscount),
+            opaque,
         };
-        Run { drops: Drops::default(), reactor: Mutex::default(), calls: Mutex::new(calls), faults: Mutex::default() }
+        run.arrived(&model.data);
+        run
+    }
+
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
     }
 
     pub fn fault(&self, class: Class, text: String) {
+        // These compare the times of things that happen on different threads.
+        if self.threaded && matches!(class, Class::Early | Class::IdlePoll) {
+            return;
+        }
         lock(&self.faults).push(Fault { class, text });
     }
 
@@ -289,7 +526,7 @@ impl Run {
             calls.futures += 1;
             calls.futures
         };
-        Waiting { run: self, wait, id, at: 0, event: None, polls: 0, token: Some(self.token()), own_waker: true }
+        Waiting { run: self, wait, id, at: 0, event: None, parts: None, polls: 0, token: Some(self.token()), own_waker: true }
     }
 
     /// Like [`wait`](Self::wait), for a task that waits for several things in turn: a late call
@@ -307,55 +544,104 @@ impl Run {
         lock(&self.reactor).waiting.len()
     }
 
-    /// Brings about events, named by their place among those that something waits for.
+    /// Whether something waits for an event, or an event is being brought about by another
+    /// thread.
+    pub fn has_events(&self) -> bool {
+        let reactor = lock(&self.reactor);
+        !reactor.waiting.is_empty() || reactor.firing > 0
+    }
+
+    /// Brings about events, named by their place among those that something waits for. Places
+    /// that are not there are passed over: another thread may have been faster.
     pub fn bring_about(&self, places: &[usize], twice: bool) {
-        let wakers: Vec<(usize, Waker)> = {
+        /// What is left to do for an event outside the lock.
+        enum Then {
+            Wake(Waiter),
+            Part(usize, usize, Arc<Parts>, usize),
+        }
+        let mut then = Vec::with_capacity(places.len());
+        {
             let mut reactor = lock(&self.reactor);
-            let events: Vec<usize> = places.iter().map(|place| reactor.waiting[*place]).collect();
-            reactor.waiting.retain(|event| !events.contains(event));
-            let happen = |event: usize| match std::mem::replace(&mut reactor.events[event], Event::Happened) {
-                Event::Waiting(future, waker) => (future, waker),
-                _ => unreachable!("only events that something waits for are in the list"),
-            };
-            events.into_iter().map(happen).collect()
-        };
+            reactor.firing += 1;
+            let mut taken: Vec<usize> = places.iter().copied().filter(|place| *place < reactor.waiting.len()).collect();
+            let events: Vec<usize> = taken.iter().map(|place| reactor.waiting[*place]).collect();
+            taken.sort_unstable();
+            for place in taken.into_iter().rev() {
+                reactor.waiting.remove(place);
+            }
+            for event in events {
+                let Event::Waiting(waiter) = &mut reactor.events[event] else { unreachable!("only events that something waits for are in the list") };
+                if let Some((parts, brought)) = &mut waiter.parts {
+                    then.push(Then::Part(event, waiter.future, parts.clone(), *brought));
+                    *brought += 1;
+                    continue;
+                }
+                let Event::Waiting(waiter) = std::mem::replace(&mut reactor.events[event], Event::Happened) else { unreachable!("matched above") };
+                then.push(Then::Wake(waiter));
+            }
+        }
         // The lock is released: a waker may do anything.
-        for (future, waker) in wakers {
-            self.runnable(future);
+        for then in then {
+            let waker = match then {
+                Then::Wake(waiter) => {
+                    self.runnable(waiter.future);
+                    waiter.waker
+                }
+                Then::Part(event, future, parts, part) => {
+                    self.runnable(future);
+                    parts.happened[part].store(true, Ordering::Release);
+                    // The future may have seen both parts already, and be gone.
+                    let Event::Waiting(waiter) = &lock(&self.reactor).events[event] else { continue };
+                    waiter.waker.clone()
+                }
+            };
             if twice {
                 hit(Point::TwiceWoken);
                 waker.wake_by_ref();
             }
             waker.wake();
         }
+        lock(&self.reactor).firing -= 1;
     }
 
-    /// Calls the wakers of futures that have ended.
+    /// Calls the wakers of futures that have ended. This counts as bringing about an event: a late
+    /// wake-up may be the one that wakes the request, on behalf of another of the same task that
+    /// found the task queued.
     pub fn wake_late(&self) {
-        let late = std::mem::take(&mut lock(&self.reactor).late);
+        let late = {
+            let mut reactor = lock(&self.reactor);
+            reactor.firing += 1;
+            std::mem::take(&mut reactor.late)
+        };
         if !late.is_empty() {
             hit(Point::LateWake);
         }
         late.into_iter().for_each(Waker::wake);
+        lock(&self.reactor).firing -= 1;
     }
 
     /// How many frames were opened at each position.
     pub fn frames(&self) -> Vec<usize> {
-        lock(&self.calls).opened.iter().map(Vec::len).collect()
+        lock(&self.calls).places.iter().map(|place| place.frames.len()).collect()
     }
 
     // ---- For kernels ---------------------------------------------------------------------
 
-    /// The kernel of `field` runs for `obj`.
-    pub fn called(&self, field: usize, obj: &Obj) {
-        let ran = {
+    /// The kernel of `field` runs for `obj`. One that is `stored` runs once per row. One that
+    /// writes in place runs wherever the row is written.
+    pub fn called(&self, field: usize, obj: &Obj, stored: bool) {
+        let (id, position) = (obj.node.id, obj.node.position);
+        let (ran, rows) = {
             let mut calls = lock(&self.calls);
-            let ran = &mut calls.ran[obj.node.id * Model::MOST_FIELDS + field];
+            let ran = &mut calls.ran[id * Model::MOST_FIELDS + field];
             *ran = ran.saturating_add(1);
-            *ran
+            (u32::from(*ran), calls.rows[id])
         };
-        if ran == 2 {
-            self.fault(Class::CalledTwice, format!("field {field} of position {} ran twice for object #{}", obj.node.position, obj.node.id));
+        if rows == 0 {
+            self.fault(Class::CalledUnasked, format!("field {field} of position {position} ran for object #{id}, which nothing reported"));
+        }
+        if ran > rows && (stored || !self.model.shares) {
+            self.fault(Class::CalledTwice, format!("field {field} of position {position} ran {ran} times for object #{id}, which is {rows} rows"));
         }
     }
 
@@ -377,23 +663,217 @@ impl Run {
         let mut calls = lock(&self.calls);
         calls.clock += 1;
         let now = calls.clock;
-        calls.arrived[obj.node.position].push(obj.node.id);
-        calls.waiting_since[obj.node.position].get_or_insert(now);
+        calls.rows[obj.node.id] += 1;
+        // An object of a type that its field was not planned for arrives nowhere.
+        if let Some(place) = calls.places.get_mut(obj.node.position) {
+            place.arrived.push(obj.node.id);
+            place.waiting_since.get_or_insert(now);
+        }
+    }
+
+    /// The row that `obj` was filed as, if it was.
+    pub fn filed(&self, obj: &Obj) -> Option<RowId> {
+        lock(&self.calls).filed.get(&obj.node.id).copied()
+    }
+
+    /// `obj` was filed as `row`, for whoever refers to it.
+    pub fn file(&self, obj: &Obj, row: RowId) {
+        lock(&self.calls).filed.insert(obj.node.id, row);
+    }
+
+    /// `field` of `obj` was delivered as text, with everything below it.
+    pub fn delivered(&self, field: usize, obj: &Obj) {
+        lock(&self.calls).delivered.insert((obj.node.id, field));
+    }
+
+    pub fn is_delivered(&self, field: usize, id: usize) -> bool {
+        lock(&self.calls).delivered.contains(&(id, field))
+    }
+
+    /// Whether a kernel makes the mistake `blunder` now: once in a run.
+    pub fn makes(&self, blunder: Blunder) -> bool {
+        self.blunder == Some(blunder) && !self.made.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether the mistake of this run was made.
+    pub fn made(&self) -> bool {
+        self.made.load(Ordering::SeqCst)
+    }
+
+    /// An effect reported `field` of `obj`.
+    pub fn reported(&self, field: usize, obj: &Obj) {
+        let mut calls = lock(&self.calls);
+        calls.clock += 1;
+        let now = calls.clock;
+        calls.reported[obj.node.id * Model::MOST_FIELDS + field] = now;
+    }
+
+    /// The time, for something that will be released.
+    pub fn now(&self) -> usize {
+        let mut calls = lock(&self.calls);
+        calls.clock += 1;
+        calls.clock
+    }
+
+    /// The number `id` stands for, by value.
+    pub fn copy_of(&self, id: usize) -> Obj {
+        Obj { node: self.model.catalog[id].clone(), token: Some(self.token()) }
+    }
+
+    /// A resolver of one object at a time is called for `obj`: for all of a frame, in order,
+    /// before anything else happens.
+    pub fn started_row(&self, position: usize, field: usize, obj: &Obj) {
+        let mut calls = lock(&self.calls);
+        let place = &mut calls.places[position];
+        if place.called.is_empty() {
+            place.called = vec![0; self.model.positions[position].fields.len()];
+        }
+        place.called[field] += 1;
+        let expected = place.arrived.get(place.called[field] - 1).copied();
+        drop(calls);
+        if !self.opaque[position] && expected != Some(obj.node.id) {
+            self.fault(Class::Frames, format!("field {field} of position {position} was resolved for object #{}, and it was the turn of {expected:?}", obj.node.id));
+        }
+    }
+
+    /// `obj` asks a loader for `key`, for its field `field`. A load as data makes the loaded
+    /// object a row, once for every row that asks or, if the loader is shared, once.
+    pub fn asks(&self, shared: bool, key: &Key, field: usize, obj: &Obj, as_data: bool) {
+        let mut calls = lock(&self.calls);
+        let calls = &mut *calls;
+        calls.clock += 1;
+        let ask = Ask { key: key.clone(), object: obj.node.id, field, at: calls.clock };
+        let asks = &mut calls.asks[usize::from(shared)];
+        if let (Key::Object(id), true) = (key, as_data) && (!shared || asks.filed.insert(*id)) {
+            calls.rows[*id] += 1;
+        }
+        if shared && asks.sent.contains(key) {
+            hit(Point::LoaderKnown);
+            if let Some(message) = asks.failed.get(key) {
+                calls.overrides.insert((obj.node.id, field), message.clone());
+            }
+            // The call may not have returned. If it fails, this row fails with it.
+            asks.open.push(Ask { at: 0, ..ask });
+            return;
+        }
+        asks.open.push(ask);
+    }
+
+    /// A loader is called with `keys`. Returns who asked for them.
+    pub fn loads(&self, shared: bool, keys: &[Key]) -> Vec<Ask> {
+        let mut calls = lock(&self.calls);
+        let asks = &mut calls.asks[usize::from(shared)];
+        let known: Vec<Ask> = asks.open.extract_if(.., |ask| ask.at == 0).collect();
+        let open = std::mem::take(&mut asks.open);
+        asks.open = known;
+        let mut wanted: Vec<&Key> = Vec::new();
+        for ask in &open {
+            if !(shared && wanted.contains(&&ask.key)) {
+                wanted.push(&ask.key);
+            }
+        }
+        let again = shared && keys.iter().any(|key| asks.sent.contains(key));
+        let text = (wanted != keys.iter().collect::<Vec<_>>() || again).then(|| format!("a loader was called with {keys:?}, and {wanted:?} was asked for since its last call"));
+        if shared {
+            asks.sent.extend(keys.iter().cloned());
+        }
+        let last = open.iter().map(|ask| ask.at).max();
+        if open.iter().any(|ask| ask.field != open[0].field) {
+            hit(Point::LoaderJoined);
+        }
+        drop(calls);
+        if let Some(text) = text {
+            self.fault(Class::Loads, text);
+        }
+        if let Some(last) = last {
+            self.released(last);
+        }
+        open
+    }
+
+    /// Whether a loader returns too few results now: once, in a run that is there for it.
+    pub fn miscounts(&self) -> bool {
+        self.miscount.swap(false, Ordering::SeqCst)
+    }
+
+    /// The call that `asks` waited for failed as a whole.
+    pub fn fail_load(&self, shared: bool, asks: Vec<Ask>, message: String) {
+        let mut calls = lock(&self.calls);
+        let calls = &mut *calls;
+        let mut failed = asks;
+        if shared {
+            let keys: HashSet<Key> = failed.iter().map(|ask| ask.key.clone()).collect();
+            let late = calls.asks[1].open.iter().filter(|ask| ask.at == 0 && keys.contains(&ask.key)).cloned();
+            failed.extend(late.collect::<Vec<_>>());
+            calls.asks[1].failed.extend(keys.into_iter().map(|key| (key, message.clone())));
+        }
+        for ask in failed {
+            calls.overrides.insert((ask.object, ask.field), message.clone());
+        }
+    }
+
+    /// What failures of whole calls made of fields.
+    pub fn overrides(&self) -> HashMap<(usize, usize), String> {
+        lock(&self.calls).overrides.clone()
     }
 
     /// The effect of `field` at `position` starts with the objects `rows`.
     pub fn started(&self, position: usize, field: usize, rows: &[usize]) {
+        let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
-        let from = calls.started[position][field];
-        let to = from + rows.len();
-        calls.started[position][field] = to;
-        let expected = calls.arrived[position].get(from..to);
-        if expected != Some(rows) {
-            let arrived = &calls.arrived[position];
-            let text = format!("field {field} of position {position} started with objects {rows:?}, and {arrived:?} arrived there, {from} of them in earlier frames");
-            drop(calls);
+        let complete = rows.iter().all(|row| needs.iter().all(|need| calls.reported[row * Model::MOST_FIELDS + need.field] != 0));
+        let place = &mut calls.places[position];
+        if place.started.is_empty() {
+            place.started = vec![Vec::new(); self.model.positions[position].fields.len()];
+        }
+        let started = &mut place.started[field];
+        let fresh = |frame: &usize| !started.contains(frame) && place.arrived[place.frames[*frame].0..][..place.frames[*frame].1] == *rows;
+        // An effect that needs nothing starts as soon as its frame is opened.
+        let found = if self.opaque[position] {
+            // Which objects a frame has is seen here first.
+            Some(started.len())
+        } else if needs.is_empty() { Some(started.len()).filter(|next| *next < place.frames.len() && fresh(next)) } else { (0..place.frames.len()).find(fresh) };
+        if let Some(frame) = found {
+            started.push(frame);
+        }
+        let text = found.is_none().then(|| format!("field {field} of position {position} started with objects {rows:?}. {:?} arrived there, in the frames {:?}", place.arrived, place.frames));
+        drop(calls);
+        if let Some(text) = text {
             self.fault(Class::Frames, text);
         }
+        if !complete {
+            self.fault(Class::Needs, format!("field {field} of position {position} started before what it needs was there"));
+        }
+    }
+}
+
+impl Calls {
+    /// Something that the engine should have done before it starts what has waited since
+    /// `since`. Things that wait are started together, so one of them may have brought about
+    /// something else that can run; but not something that was there before the last of them
+    /// began to wait.
+    fn overtaken(&self, model: &Model, work: &[Work], opaque: &[bool], since: usize) -> Option<String> {
+        if let Some((future, _)) = self.runnable.iter().find(|(_, woken)| *woken < since) {
+            return Some(format!("future {future} had been woken and was not polled"));
+        }
+        for (index, (place, position)) in self.places.iter().zip(&model.positions).enumerate() {
+            if opaque[index] || place.frames.is_empty() || position.fields.iter().all(|field| field.links.needs.is_empty()) {
+                continue;
+            }
+            let work = &work[index];
+            for (number, field) in position.fields.iter().enumerate().filter(|(number, field)| work.starts[*number] && !field.links.needs.is_empty()) {
+                for (frame, (from, len)) in place.frames.iter().enumerate() {
+                    let there = |need: &crate::model::Need| {
+                        place.arrived[*from..][..*len].iter().all(|row| (1..since).contains(&self.reported[row * Model::MOST_FIELDS + need.field]))
+                    };
+                    let started = place.started.get(number).is_some_and(|started| started.contains(&frame));
+                    if !started && field.links.needs.iter().all(there) {
+                        return Some(format!("field {number} of position {index} had what it needs and was not started on frame {frame}"));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -401,24 +881,69 @@ impl Run {
     /// A frame of `rows` objects was opened at `position`. A frame has all the objects that
     /// arrived since the last one.
     pub fn opened(&self, position: usize, rows: usize) {
+        if self.serial && position == self.model.root {
+            self.next_scope();
+        }
         let mut calls = lock(&self.calls);
-        let before: usize = calls.opened[position].iter().sum();
-        let arrived = calls.arrived[position].len();
-        calls.opened[position].push(rows);
-        let since = calls.waiting_since[position].take();
-        let earlier = calls.waiting_since.iter().position(|other| other.is_some() && *other < since);
-        // Frames are opened together, so a future may have been woken by the start of another
-        // one. What was woken before the first object arrived was woken before all of them.
-        let overtaken = calls.runnable.iter().any(|(_, woken)| Some(*woken) < since);
+        let place = &mut calls.places[position];
+        let arrived = place.arrived.len();
+        let before = place.frames.last().map_or(0, |(from, len)| from + len);
+        place.frames.push((before.min(arrived), rows.min(arrived - before.min(arrived))));
+        // Then it is not known either how long this one waited.
+        let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
+        let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
+        let overtaken = calls.overtaken(&self.model, &self.work, &self.opaque, since.unwrap_or(0));
         drop(calls);
-        if rows == 0 || before + rows != arrived {
+        if rows == 0 || (!self.opaque[position] && before + rows != arrived) {
             self.fault(Class::Frames, format!("a frame of {rows} was opened at position {position}, where {arrived} objects arrived, {before} of them in earlier frames"));
         }
         if let Some(earlier) = earlier {
             self.fault(Class::Frames, format!("a frame was opened at position {position} before one at position {earlier}, where objects had waited for longer"));
         }
-        if overtaken {
-            self.fault(Class::Early, format!("a frame was opened at position {position} while a future that had been woken was not polled"));
+        if let Some(what) = overtaken {
+            self.fault(Class::Early, format!("a frame was opened at position {position}, and {what}"));
+        }
+    }
+
+    /// The next root field of a serial operation starts. Nothing of the one before is left.
+    fn next_scope(&self) {
+        let kept = lock(&self.drops.0).iter().filter(|times| **times == 0).count();
+        if kept > 0 {
+            self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));
+        }
+        let mut calls = lock(&self.calls);
+        let root = self.model.data.node.id;
+        for id in (0..self.model.nodes).filter(|id| *id != root) {
+            calls.rows[id] = 0;
+            calls.ran[id * Model::MOST_FIELDS..][..Model::MOST_FIELDS].fill(0);
+        }
+        calls.reported.fill(0);
+        calls.filed.clear();
+        calls.delivered.clear();
+        calls.asks = Default::default();
+        calls.places.fill(Place::default());
+        let place = &mut calls.places[self.model.root];
+        place.arrived.push(root);
+        place.waiting_since = Some(0);
+    }
+
+    /// A batcher starts what it was asked for, the last time at `asked`.
+    pub fn released(&self, asked: usize) {
+        let calls = lock(&self.calls);
+        let waiting = calls.places.iter().position(|place| place.waiting_since.is_some_and(|since| since < asked));
+        let what = waiting.map(|position| format!("objects waited for a frame at position {position}")).or_else(|| calls.overtaken(&self.model, &self.work, &self.opaque, asked));
+        drop(calls);
+        if let Some(what) = what {
+            self.fault(Class::Early, format!("a batcher was released, and {what}"));
+        }
+    }
+
+    /// A batcher had nothing to release.
+    pub fn idle(&self) {
+        hit(Point::IdleRelease);
+        if self.meddles && self.waiting() > 0 {
+            hit(Point::Meddle);
+            self.bring_about(&[0], false);
         }
     }
 }

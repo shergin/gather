@@ -10,11 +10,50 @@
 //!   a non-null level there is a violation, without a second error.
 //! * A violation makes the nearest nullable level around it `null`. What is left of the objects
 //!   and lists it passes through is not produced. Errors recorded before it stay.
+//!
+//! Needs and provided fields:
+//!
+//! * A field that an effect needs reads as *failed* if it has an error of its own or a violation
+//!   that reached it, as *null* if it is null without one, and otherwise as a value or as an
+//!   object. A null at a non-null field is a violation. An object or a list of objects reads as an
+//!   object whatever becomes of the fields and items below it.
+//! * An effect that cannot do without a failed field fails its own field, and every field it
+//!   provides, with the engine's message for it: at each field's place, naming that field and the
+//!   first needed one that failed. Needs belong to the effect, in the order they were declared.
+//! * Which other fields run or are provided changes nothing in the response.
+//!
+//! Shared rows: an object is written at every path that leads to it, and the errors below it are
+//! recorded at each of them. An object that no result refers to is not written.
+//!
+//! Fields of abstract types: an object is written at the position for its object type. One of a
+//! type that the field was not planned for is an error at the object's place, which names the type
+//! and the field.
+//!
+//! Text:
+//!
+//! * JSON text stands for the value it is, whatever type is declared: it only has to respect
+//!   whether the value may be null. White space around it is not part of it, and the text `null`
+//!   is a null.
+//! * Text that is checked has to be one JSON value, nested no deeper than `MAX_DEPTH`; anything
+//!   else is an error. Text that is not checked and is blank is an error too: it is no value.
+//! * Text that comes with errors of its own has them recorded in the order they were given, their
+//!   paths going on from the field's. A null among such text is a failure that has its reason: at
+//!   a non-null field it is a violation without another error. Text that is not JSON is an error
+//!   before those that came with it.
+//!
+//! Mistakes of a kernel are errors at the value's place, and the message names the type declared
+//! there: for an item of a list, the type of the item. A field that no effect reported is an error
+//! that names the field.
+//!
+//! `execute_serial` gives the same response as `execute`.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 use gather_engine::PathStep;
 
-use crate::json::Value;
-use crate::model::{Kind, Model, Node, Outcome, Type};
+use crate::json::{self, Value};
+use crate::model::{Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
 
 /// An error of the response.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,24 +69,114 @@ pub struct Expected {
     pub errors: Vec<Failed>,
 }
 
+/// What an effect reads from a field it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Need {
+    Null,
+    Failed,
+    Value(Value),
+    Object,
+}
+
 /// A violation on its way to the nearest nullable level. Its error is recorded.
 struct Violation;
 
 pub fn execute(model: &Model) -> Expected {
-    let mut walk = Walk { model, path: Vec::new(), errors: Vec::new() };
-    let data = walk.object(model.root, &model.data.node).unwrap_or(Value::Null);
+    execute_with(model, &HashMap::new())
+}
+
+/// Like [`execute`], where some fields fail with a message of their own, by object and field: what
+/// becomes of a field whose load was part of a call that failed as a whole.
+pub fn execute_with(model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
+    let mut walk = Walk { overrides: Some(overrides), ..Walk::new(model) };
+    let data = walk.object(&model.data.node).unwrap_or(Value::Null);
     Expected { data, errors: walk.errors }
+}
+
+/// The value of `field` of `node` with its errors, whose paths start below the field. `None` for a
+/// violation.
+pub fn part(model: &Model, node: &Node, field: usize) -> (Option<Value>, Vec<Failed>) {
+    let mut walk = Walk::new(model);
+    let value = walk.field(node, field).ok();
+    (value, walk.errors)
+}
+
+/// What `field` of `node` holds for an effect that needs it. `whole` says that its kernel
+/// delivered it as text: then objects are a value like any other.
+pub fn need(model: &Model, node: &Node, field: usize, whole: bool) -> Need {
+    let declared = &model.positions[node.position].fields[field];
+    let outcome = outcome(model, node, field);
+    match &*outcome {
+        _ if whole => {}
+        Outcome::Object(index) if declared.children.contains(&node.children[field][*index].node.position) => return Need::Object,
+        Outcome::List(_) if declared.ty.kind == Kind::Object => return Need::Object,
+        _ => {}
+    }
+    match part(model, node, field) {
+        (None, _) => Need::Failed,
+        (Some(Value::Null), errors) if errors.is_empty() => Need::Null,
+        (Some(Value::Null), _) => Need::Failed,
+        (Some(value), _) => Need::Value(value),
+    }
+}
+
+/// What `field` of `node` yields: what the data says, or an error if the effect that reports it
+/// cannot do without a field that failed.
+fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcome> {
+    let position = &model.positions[node.position];
+    let needs = &position.fields[position.leader(field)].links.needs;
+    match needs.iter().find(|needed| needed.strict && fails(model, node, needed.field)) {
+        None => Cow::Borrowed(&node.outcomes[field]),
+        Some(failed) => {
+            let (own, other) = (&position.fields[field].key, &position.fields[failed.field].key);
+            Cow::Owned(Outcome::Error(format!("`{own}` could not be resolved because `{other}` failed")))
+        }
+    }
+}
+
+/// Whether an effect that needs `field` of `node` finds that it failed.
+fn fails(model: &Model, node: &Node, field: usize) -> bool {
+    need(model, node, field, false) == Need::Failed
+}
+
+/// A declared type from one level on, as messages name it.
+fn type_name(ty: &Type, level: usize) -> String {
+    let mark = |level: usize| if ty.non_null[level] { "!" } else { "" };
+    if level < ty.depth() {
+        return format!("[{}]{}", type_name(ty, level + 1), mark(level));
+    }
+    let named = match ty.kind {
+        Kind::Int => "Int",
+        Kind::Float => "Float",
+        Kind::Str | Kind::Bool | Kind::Long | Kind::Any => "Scalar",
+        Kind::Object | Kind::Whole => "Object",
+    };
+    format!("{named}{}", mark(level))
 }
 
 struct Walk<'m> {
     model: &'m Model,
+    overrides: Option<&'m HashMap<(usize, usize), String>>,
     path: Vec<PathStep>,
     errors: Vec<Failed>,
 }
 
-impl Walk<'_> {
-    fn object(&mut self, position: usize, node: &Node) -> Result<Value, Violation> {
-        let position = &self.model.positions[position];
+/// What is the same at every level of a field: its declaration, and the objects that its
+/// outcomes name by number.
+struct At<'m> {
+    key: &'m str,
+    ty: &'m Type,
+    positions: &'m [usize],
+    objects: &'m [Obj],
+}
+
+impl<'m> Walk<'m> {
+    fn new(model: &'m Model) -> Self {
+        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new() }
+    }
+
+    fn object(&mut self, node: &'m Node) -> Result<Value, Violation> {
+        let position = &self.model.positions[node.position];
         let mut included = Vec::new();
         let mut members = Vec::new();
         for entry in &position.entries {
@@ -56,32 +185,46 @@ impl Walk<'_> {
                 continue;
             }
             included.push(entry.field);
-            let field = &position.fields[entry.field];
-            self.path.push(PathStep::Key(field.key.clone()));
-            let value = self.value(&field.ty, 0, field.child, &node.outcomes[entry.field], &node.children[entry.field], false);
+            let key = &position.fields[entry.field].key;
+            self.path.push(PathStep::Key(key.clone()));
+            let value = self.field(node, entry.field);
             self.path.pop();
-            members.push((field.key.clone(), value?));
+            members.push((key.clone(), value?));
         }
         Ok(Value::Object(members))
     }
 
-    /// The value at one level of a declared type. `children` are the objects that `outcome`
-    /// names by number.
-    fn value(&mut self, ty: &Type, level: usize, child: Option<usize>, outcome: &Outcome, children: &[crate::model::Obj], is_item: bool) -> Result<Value, Violation> {
-        let nullable = !ty.non_null[level];
+    fn field(&mut self, node: &'m Node, field: usize) -> Result<Value, Violation> {
+        let declared = &self.model.positions[node.position].fields[field];
+        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+        let outcome = match self.overrides.and_then(|overrides| overrides.get(&(node.id, field))) {
+            Some(message) => Cow::Owned(Outcome::Error(message.clone())),
+            None => outcome(self.model, node, field),
+        };
+        self.value(&at, 0, &outcome, false)
+    }
+
+    /// The value at one level of a declared type.
+    fn value(&mut self, at: &At<'m>, level: usize, outcome: &Outcome, is_item: bool) -> Result<Value, Violation> {
+        let nullable = !at.ty.non_null[level];
         let produced = match outcome {
             Outcome::Null if nullable => return Ok(Value::Null),
-            Outcome::Null => self.fail(if is_item { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned()),
+            Outcome::Null => self.value_is_null(is_item),
             Outcome::Error(message) => self.fail(message.clone()),
             Outcome::List(items) => {
-                assert!(level < ty.depth(), "the model has a list where none is declared");
-                self.list(ty, level + 1, child, items, children)
+                assert!(level < at.ty.depth(), "the model has a list where none is declared");
+                self.list(at, level + 1, items)
             }
             Outcome::Object(index) => {
-                assert!(level == ty.depth(), "the model has an object where a list is declared");
-                self.object(child.expect("the model has an object where a leaf is declared"), &children[*index].node)
+                assert!(level == at.ty.depth(), "the model has an object where a list is declared");
+                let node = &at.objects[*index].node;
+                if at.positions.contains(&node.position) {
+                    self.object(node)
+                } else {
+                    self.fail(format!("an object of type {} is not a possible type of field `{}`", node.position, at.key))
+                }
             }
-            Outcome::Int(value) => match (ty.kind, i32::try_from(*value)) {
+            Outcome::Int(value) => match (at.ty.kind, i32::try_from(*value)) {
                 (Kind::Int, Err(_)) => self.fail(format!("Int cannot represent the value {value}")),
                 _ => Ok(Value::Int(*value)),
             },
@@ -89,6 +232,19 @@ impl Walk<'_> {
             Outcome::Float(value) => self.fail(format!("Float cannot represent the value {value}")),
             Outcome::Str(value) => Ok(Value::Str(value.clone())),
             Outcome::Bool(value) => Ok(Value::Bool(*value)),
+            Outcome::Text(text) => return self.text(text, nullable, is_item),
+            Outcome::Mistake(mistake) => {
+                let instead = |what: &str| format!("the resolver returned {what} where the field is declared as `{}`", type_name(at.ty, level));
+                self.fail(match mistake {
+                    Mistake::Leaf => instead("an integer"),
+                    Mistake::List => instead("a list"),
+                    Mistake::Object => instead("an object"),
+                    Mistake::Objects => instead("a list of objects"),
+                    Mistake::Nothing => "the resolver wrote no value".to_owned(),
+                    Mistake::Two => "the resolver wrote more than one value".to_owned(),
+                    Mistake::Unreported => format!("field `{}` was not resolved", at.key),
+                })
+            }
         };
         match produced {
             Err(Violation) if nullable => Ok(Value::Null),
@@ -96,11 +252,33 @@ impl Walk<'_> {
         }
     }
 
-    fn list(&mut self, ty: &Type, level: usize, child: Option<usize>, items: &[Outcome], children: &[crate::model::Obj]) -> Result<Value, Violation> {
+    fn text(&mut self, text: &Text, nullable: bool, is_item: bool) -> Result<Value, Violation> {
+        let json = text.json.trim_matches([' ', '\t', '\n', '\r']);
+        let null = |null: Result<Value, Violation>| if nullable { Ok(Value::Null) } else { null };
+        let value = match json::parse(json.as_bytes()) {
+            _ if text.via != Via::Json && json.is_empty() => null(self.fail("the resolver wrote no value".to_owned())),
+            Ok(Value::Null) if nullable || !text.errors.is_empty() => null(Err(Violation)),
+            Ok(Value::Null) => self.value_is_null(is_item),
+            Ok(value) if text.via != Via::Json || value.depth() <= gather_engine::json::MAX_DEPTH => Ok(value),
+            _ => null(self.fail("the resolver delivered text that is not JSON".to_owned())),
+        };
+        for (message, below) in &text.errors {
+            let path = self.path.iter().chain(below).cloned().collect();
+            self.errors.push(Failed { message: message.clone(), path });
+        }
+        value
+    }
+
+    /// A null where none may be.
+    fn value_is_null(&mut self, is_item: bool) -> Result<Value, Violation> {
+        self.fail(if is_item { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned())
+    }
+
+    fn list(&mut self, at: &At<'m>, level: usize, items: &[Outcome]) -> Result<Value, Violation> {
         let mut values = Vec::new();
         for (index, item) in items.iter().enumerate() {
             self.path.push(PathStep::Index(index));
-            let value = self.value(ty, level, child, item, children, true);
+            let value = self.value(at, level, item, true);
             self.path.pop();
             values.push(value?);
         }

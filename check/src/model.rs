@@ -8,10 +8,11 @@
 use std::fmt;
 use std::sync::Arc;
 
-use gather_engine::{Ty, When};
+use gather_engine::{ObjectId, PathStep, Ty, When};
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
+use crate::json::{self, Value};
 use crate::rig::Token;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,10 @@ pub enum Kind {
     Bool,
     /// A custom scalar whose values are integers of any size.
     Long,
+    /// A custom scalar whose values are any JSON.
+    Any,
+    /// Objects that a kernel delivers as JSON text, at a field without a position for them.
+    Whole,
     Object,
 }
 
@@ -46,8 +51,8 @@ impl Type {
             Kind::Float => Ty::FLOAT,
             Kind::Str => Ty::STRING,
             Kind::Bool => Ty::BOOLEAN,
-            Kind::Long => Ty::SCALAR,
-            Kind::Object => Ty::OBJECT,
+            Kind::Long | Kind::Any => Ty::SCALAR,
+            Kind::Object | Kind::Whole => Ty::OBJECT,
         };
         let marked = |ty: Ty, non_null: bool| if non_null { ty.non_null() } else { ty };
         let (last, lists) = self.non_null.split_last().expect("a type has a level");
@@ -77,13 +82,83 @@ impl Condition {
     }
 }
 
+/// A field that an effect reads before it reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub field: usize,
+    /// Whether the effect fails a row for which this field failed.
+    pub strict: bool,
+}
+
+impl Links {
+    /// Whether nothing links the field with others.
+    pub fn stand_alone(&self) -> bool {
+        self.provided_by.is_none() && self.needs.is_empty() && !self.provides
+    }
+}
+
+#[derive(Default)]
+pub struct Links {
+    /// The effect that reports the field in the same call as its own.
+    pub provided_by: Option<usize>,
+    /// What the field's effect needs, for a field that is not provided.
+    pub needs: Vec<Need>,
+    /// Whether the effect of another field needs this one.
+    pub needed: bool,
+    /// Whether the field's effect provides others.
+    pub provides: bool,
+}
+
 pub struct Field {
     pub key: String,
     pub ty: Type,
-    /// The position its objects go to.
-    pub child: Option<usize>,
-    /// Whether items of its lists of objects may fail. Only an effect can say so.
-    pub failing_items: bool,
+    /// The positions its objects go to: one per object type if it is of an abstract type.
+    pub children: Vec<usize>,
+    /// Whether it may have outcomes that only an effect can report.
+    pub special: bool,
+    /// Whether its objects are rows that it shares with others.
+    pub shared: bool,
+    /// The message with which it fails for every object, if it does.
+    pub doomed: Option<String>,
+    pub links: Links,
+    pub seen: Seen,
+}
+
+/// What some object of the model yields for a field.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    /// The field is null.
+    pub nulls: bool,
+    /// The field fails.
+    pub fails: bool,
+    /// An item of its list is null.
+    pub null_items: bool,
+    /// Objects are where they should not be.
+    pub object_mistakes: bool,
+}
+
+impl Seen {
+    fn see(&mut self, outcome: &Outcome, kind: Kind) {
+        match outcome {
+            Outcome::Null => self.nulls = true,
+            Outcome::Error(_) => self.fails = true,
+            Outcome::List(items) => self.null_items |= items.contains(&Outcome::Null),
+            Outcome::Mistake(mistake) => self.object_mistakes |= kind == Kind::Object || matches!(mistake, Mistake::Object | Mistake::Objects),
+            _ => {}
+        }
+    }
+}
+
+impl Field {
+    /// Whether a pure field cannot do.
+    pub fn effect_only(&self) -> bool {
+        self.special || self.shared || self.links.needed || self.links.provides || !self.links.needs.is_empty()
+    }
+
+    /// Whether its objects have to say which object type they are.
+    pub fn is_abstract(&self) -> bool {
+        self.children.len() > 1
+    }
 }
 
 /// A step in the making of an emission list.
@@ -101,15 +176,46 @@ pub struct Position {
     pub entries: Vec<Entry>,
 }
 
+/// What of a position is worked on, by field.
+pub struct Work {
+    /// Whether the field is computed: some occurrence of it is included, or an effect that
+    /// starts needs it.
+    pub runs: Vec<bool>,
+    /// Whether the kernel of the field runs: because the field does, or one that it provides.
+    pub starts: Vec<bool>,
+}
+
 impl Position {
-    /// Whether any occurrence of `field` has a condition that holds.
-    pub fn runs(&self, field: usize, conditions: u64) -> bool {
-        self.entries.iter().any(|entry| entry.field == field && entry.when.is_some_and(|when| when.holds(conditions)))
+    /// The field whose effect reports `field`.
+    pub fn leader(&self, field: usize) -> usize {
+        self.fields[field].links.provided_by.unwrap_or(field)
     }
 
-    /// Whether `field` runs for any request at all.
-    pub fn may_run(&self, field: usize) -> bool {
-        self.entries.iter().any(|entry| entry.field == field && entry.when.is_some_and(|when| when.always || when.any_of != 0))
+    /// What is worked on if the occurrences for which `holds` are included.
+    pub fn work(&self, holds: impl Fn(Condition) -> bool) -> Work {
+        let count = self.fields.len();
+        let mut work = Work { runs: vec![false; count], starts: vec![false; count] };
+        for entry in &self.entries {
+            work.runs[entry.field] |= entry.when.is_some_and(&holds);
+        }
+        // Needs may chain, but not for longer than there are fields.
+        for _ in 0..=count {
+            for field in 0..count {
+                if work.runs[field] {
+                    let leader = self.leader(field);
+                    work.starts[leader] = true;
+                    for need in &self.fields[leader].links.needs {
+                        work.runs[need.field] = true;
+                    }
+                }
+            }
+        }
+        work
+    }
+
+    /// What is worked on for some request.
+    pub fn possible_work(&self) -> Work {
+        self.work(|when| when.always || when.any_of != 0)
     }
 }
 
@@ -123,19 +229,75 @@ pub enum Outcome {
     Str(String),
     Bool(bool),
     List(Vec<Outcome>),
-    /// An object: its index among the field's children in [`Node::children`].
+    /// An object: its index among the field's children in [`Node::children`]. It may be of a
+    /// type that the field was not planned for.
     Object(usize),
+    /// JSON text, whatever is declared.
+    Text(Text),
+    Mistake(Mistake),
+}
+
+/// A value as text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Text {
+    pub json: String,
+    pub via: Via,
+    /// What failed inside it, for a field and not for an item.
+    pub errors: Vec<(String, Vec<PathStep>)>,
+}
+
+/// How text is handed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// Checked to be JSON.
+    Json,
+    Trusted,
+    /// As a scalar, not checked.
+    Raw,
+}
+
+/// Something that a kernel should not do, and that the engine makes an error of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mistake {
+    /// A leaf where a list or an object is declared.
+    Leaf,
+    /// A list of leaves where none is declared.
+    List,
+    /// A leaf or a list that is not written.
+    Nothing,
+    /// Two values in place of one.
+    Two,
+    /// An effect says nothing about the row.
+    Unreported,
+    /// One object where a leaf or a list is declared.
+    Object,
+    /// A list of objects where a leaf or one object is declared.
+    Objects,
+}
+
+impl Outcome {
+    /// The number of outcomes in it.
+    fn size(&self) -> usize {
+        match self {
+            Outcome::List(items) => 1 + items.iter().map(Outcome::size).sum::<usize>(),
+            _ => 1,
+        }
+    }
 }
 
 /// The data of one object.
 pub struct Node {
     /// Different for every object of a model.
     pub id: usize,
+    /// Its position, or a number that no position has.
     pub position: usize,
     /// By field of the position.
     pub outcomes: Vec<Outcome>,
-    /// The objects of each field, side by side.
+    /// The objects of each field, side by side. An object that is shared is there more than
+    /// once, and one that no outcome names is made and not written.
     pub children: Vec<Vec<Obj>>,
+    /// The number of outcomes at and below the object, each counted wherever it is written.
+    pub weight: usize,
 }
 
 /// An object as kernels are given it: the row type of every position. A copy that a kernel makes
@@ -145,6 +307,13 @@ pub struct Obj {
     pub token: Option<Token>,
 }
 
+impl Obj {
+    /// The object type: the number of the position.
+    pub fn object(&self) -> ObjectId {
+        ObjectId(self.node.position as u32)
+    }
+}
+
 pub struct Model {
     pub positions: Vec<Position>,
     pub root: usize,
@@ -152,6 +321,10 @@ pub struct Model {
     pub data: Obj,
     /// The number of objects.
     pub nodes: usize,
+    /// Whether an object is written at several places.
+    pub shares: bool,
+    /// The objects by number.
+    pub catalog: Vec<Arc<Node>>,
 }
 
 impl Model {
@@ -170,20 +343,40 @@ impl Model {
                 null: choices.pick(&[0, 4, 24, 80]),
                 error: choices.pick(&[0, 3, 12, 50]),
                 condition: choices.pick(&[0, 30, 90]),
+                link: choices.pick(&[0, 0, 60, 130]),
+                share: choices.pick(&[0, 0, 60, 160]),
+                any: choices.pick(&[0, 0, 60, 130]),
+                mistake: choices.pick(&[0, 0, 0, 25]),
             },
             choices,
             positions: Vec::new(),
+            pool: Vec::new(),
             nodes: 0,
             values: 0,
+            shared: 0,
         };
         let root = reader.position(0);
         let node = reader.node(root);
-        let (positions, nodes) = (reader.positions, reader.nodes);
+        let (positions, nodes, shares) = (reader.positions, reader.nodes, reader.shared > 0);
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions, root, conditions, data: Obj { node, token: None }, nodes }
+        Model { positions, root, conditions, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
     }
+}
+
+/// Every object at and below `root`, which are `count` at most, by number. A number that is not
+/// used stands for the root.
+fn catalog(root: &Arc<Node>, count: usize) -> Vec<Arc<Node>> {
+    fn add(node: &Arc<Node>, found: &mut Vec<Option<Arc<Node>>>) {
+        if found[node.id].is_none() {
+            found[node.id] = Some(node.clone());
+            node.children.iter().flatten().for_each(|child| add(&child.node, found));
+        }
+    }
+    let mut found = vec![None; count];
+    add(root, &mut found);
+    found.into_iter().map(|node| node.unwrap_or_else(|| root.clone())).collect()
 }
 
 /// How often things happen in one case, as numbers of bytes out of 256.
@@ -193,22 +386,35 @@ struct Rates {
     null: u8,
     error: u8,
     condition: u8,
+    /// Needs and provided fields.
+    link: u8,
+    share: u8,
+    /// Fields of abstract types.
+    any: u8,
+    mistake: u8,
 }
 
 struct Reader<'c, 'b> {
     choices: &'c mut Choices<'b>,
     rates: Rates,
     positions: Vec<Position>,
+    /// By position: the objects that fields share.
+    pool: Vec<Vec<Arc<Node>>>,
     nodes: usize,
     /// The number of outcomes made so far.
     values: usize,
+    /// The number of outcomes that are written because an object is shared.
+    shared: usize,
 }
 
 const DEEPEST_POSITION: usize = 4;
 const MOST_POSITIONS: usize = 10;
 /// Past these many objects or outcomes, lists are empty.
-const ENOUGH_NODES: usize = 500;
-const ENOUGH_VALUES: usize = 4000;
+const ENOUGH_NODES: usize = if cfg!(miri) { 12 } else { 500 };
+const ENOUGH_VALUES: usize = if cfg!(miri) { 60 } else { 4000 };
+const ENOUGH_SHARED: usize = if cfg!(miri) { 60 } else { 20_000 };
+/// The first number of an object type that no field is planned for.
+const UNPLANNED: usize = 1000;
 
 /// Integers at the edges of their length and of their range.
 const INTS: [i64; 16] = [9, 10, -1, -9, -10, 99, 100, 999, 1000, 65535, 99_999_999, 100_000_000, 2_147_483_647, 2_147_483_646, -2_147_483_648, -2_147_483_647];
@@ -248,7 +454,13 @@ impl Reader<'_, '_> {
             byte => 8 + usize::from(byte - 248) * 2,
         };
         for index in 0..count.min(Model::MOST_FIELDS) {
-            let field = self.field(depth, index);
+            let mut field = self.field(depth, index);
+            if index > 0 && self.choices.odds(self.rates.link / 2) {
+                let by = position.leader(self.choices.below(index));
+                hit(Point::Provided);
+                field.links.provided_by = Some(by);
+                position.fields[by].links.provides = true;
+            }
             position.fields.push(field);
             let hidden = self.choices.odds(self.rates.condition / 6);
             let when = if hidden {
@@ -264,8 +476,41 @@ impl Reader<'_, '_> {
                 position.entries.push(entry);
             }
         }
+        self.link(&mut position);
         self.positions.push(position);
+        self.pool.push(Vec::new());
         self.positions.len() - 1
+    }
+
+    /// Adds needs to the effects of a position.
+    fn link(&mut self, position: &mut Position) {
+        let count = position.fields.len();
+        if self.rates.link == 0 || count < 2 {
+            return;
+        }
+        // An effect needs fields of effects before it, or of effects after it.
+        let backwards = self.choices.byte() % 2 == 1;
+        for effect in 0..count {
+            if position.leader(effect) != effect {
+                continue;
+            }
+            for _ in 0..2 {
+                if !self.choices.odds(self.rates.link) {
+                    break;
+                }
+                let (field, strict) = (self.choices.below(count), self.choices.byte() % 4 != 3);
+                let other = position.leader(field);
+                let known = position.fields[effect].links.needs.iter().any(|need| need.field == field);
+                if known || other == effect || (other > effect) != backwards {
+                    continue;
+                }
+                hit(Point::Needs);
+                position.fields[effect].links.needs.push(Need { field, strict });
+                position.fields[field].links.needed = true;
+                // A provided field is reported by an effect. Any other needed field is one.
+                position.fields[other].links.needed = true;
+            }
+        }
     }
 
     fn condition(&mut self) -> Condition {
@@ -281,12 +526,16 @@ impl Reader<'_, '_> {
 
     fn field(&mut self, depth: usize, index: usize) -> Field {
         let key = if self.choices.odds(6) { format!("{}{index}", self.text()) } else { format!("f{index}") };
-        let kind = match self.choices.byte() % 12 {
+        let kind = match self.choices.byte() % 13 {
             0 | 1 => Kind::Int,
             2 => Kind::Float,
             3 => Kind::Str,
             4 => Kind::Bool,
             5 => Kind::Long,
+            12 => {
+                hit(Point::Text);
+                if self.choices.byte() % 3 == 2 { Kind::Whole } else { Kind::Any }
+            }
             _ if depth >= DEEPEST_POSITION => Kind::Int,
             _ => Kind::Object,
         };
@@ -302,17 +551,24 @@ impl Reader<'_, '_> {
         if non_null.contains(&true) {
             hit(Point::NonNull);
         }
-        let mut failing_items = false;
-        let mut child = None;
+        let mut special = self.choices.odds(self.rates.mistake);
+        let mut shared = false;
+        let mut children = Vec::new();
         if kind == Kind::Object {
             hit(if lists == 0 { Point::NestedObject } else { Point::ObjectList });
-            failing_items = lists > 0 && self.choices.odds(self.rates.error);
-            child = Some(if !self.positions.is_empty() && (self.positions.len() >= MOST_POSITIONS || self.choices.odds(50)) {
-                hit(Point::SharedPosition);
-                self.choices.below(self.positions.len())
-            } else {
-                self.position(depth + 1)
-            });
+            let more = if self.choices.odds(self.rates.any) { 1 + self.choices.below(3) } else { 0 };
+            for _ in 0..=more {
+                let child = self.child(depth);
+                if !children.contains(&child) {
+                    children.push(child);
+                }
+            }
+            let is_abstract = children.len() > 1;
+            if is_abstract {
+                hit(Point::Abstract);
+            }
+            special |= lists > 0 && self.choices.odds(if is_abstract { 90 } else { self.rates.error });
+            shared = self.choices.odds(self.rates.share);
         } else {
             match lists {
                 0 => {}
@@ -321,7 +577,18 @@ impl Reader<'_, '_> {
                 _ => hit(Point::DeepType),
             }
         }
-        Field { key, ty: Type { kind, non_null }, child, failing_items }
+        let doomed = self.choices.odds(self.rates.error / 4).then(|| self.message());
+        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), seen: Seen::default() }
+    }
+
+    /// A position for the objects of a field: a new one, or one that other fields have.
+    fn child(&mut self, depth: usize) -> usize {
+        if !self.positions.is_empty() && (self.positions.len() >= MOST_POSITIONS || self.choices.odds(50)) {
+            hit(Point::SharedPosition);
+            self.choices.below(self.positions.len())
+        } else {
+            self.position(depth + 1)
+        }
     }
 
     fn node(&mut self, position: usize) -> Arc<Node> {
@@ -330,37 +597,95 @@ impl Reader<'_, '_> {
         let count = self.positions[position].fields.len();
         let mut outcomes = Vec::with_capacity(count);
         let mut children = Vec::with_capacity(count);
+        let mut weight = 1;
         for index in 0..count {
             let field = &self.positions[position].fields[index];
-            let shape = Shape { kind: field.ty.kind, lists: field.ty.depth(), child: field.child, failing_items: field.failing_items };
+            let shape = Shape {
+                kind: field.ty.kind,
+                lists: field.ty.depth(),
+                children: field.children.clone(),
+                special: field.special,
+                needed: field.links.needed,
+                shared: field.shared,
+                is_abstract: field.is_abstract(),
+            };
             let mut objects = Vec::new();
-            outcomes.push(self.outcome(shape, id, false, &mut objects));
+            let outcome = match field.doomed.clone() {
+                Some(message) => Outcome::Error(message),
+                None => self.outcome(&shape, shape.lists, id, false, &mut objects),
+            };
+            outcomes.push(outcome);
+            let field = &mut self.positions[position].fields[index];
+            field.seen.see(&outcomes[index], field.ty.kind);
+            weight += outcomes[index].size() + objects.iter().map(|object| object.node.weight).sum::<usize>();
+            if shape.shared && self.choices.odds(self.rates.share / 8) {
+                hit(Point::Unwritten);
+                self.object(&shape, &mut objects);
+            }
             children.push(objects);
         }
-        Arc::new(Node { id, position, outcomes, children })
+        Arc::new(Node { id, position, outcomes, children, weight })
     }
 
-    fn outcome(&mut self, shape: Shape, id: usize, is_item: bool, objects: &mut Vec<Obj>) -> Outcome {
+    /// Adds an object to `objects`, and returns its index there.
+    fn object(&mut self, shape: &Shape, objects: &mut Vec<Obj>) -> usize {
+        let number = self.choices.below(shape.children.len());
+        let position = shape.children[number];
+        let known = self.pool[position].len();
+        let node = if shape.is_abstract && self.choices.odds(self.rates.error) {
+            hit(Point::Unplanned);
+            self.nodes += 1;
+            Arc::new(Node { id: self.nodes - 1, position: UNPLANNED + number, outcomes: Vec::new(), children: Vec::new(), weight: 1 })
+        } else if shape.shared && known > 0 && !self.choices.byte().is_multiple_of(4) {
+            let node = self.pool[position][self.choices.below(known.min(256))].clone();
+            if self.shared + node.weight < ENOUGH_SHARED {
+                hit(Point::Shared);
+                self.shared += node.weight;
+                node
+            } else {
+                self.node(position)
+            }
+        } else {
+            self.node(position)
+        };
+        if shape.shared && node.position == position && !self.pool[position].iter().any(|known| known.id == node.id) {
+            self.pool[position].push(node.clone());
+        }
+        objects.push(Obj { node, token: None });
+        objects.len() - 1
+    }
+
+    /// What a field yields at the level that has `lists` list wrappers left.
+    fn outcome(&mut self, shape: &Shape, lists: usize, id: usize, is_item: bool, objects: &mut Vec<Obj>) -> Outcome {
         self.values += 1;
-        if self.choices.odds(self.rates.null) {
+        let special = !is_item || shape.special || shape.kind != Kind::Object;
+        // A pure list of an abstract type cannot have null items.
+        if (special || !shape.is_abstract) && self.choices.odds(self.rates.null) {
             hit(Point::NullOutcome);
             return Outcome::Null;
         }
-        if (!is_item || shape.failing_items || shape.kind != Kind::Object) && self.choices.odds(self.rates.error) {
+        if special && self.choices.odds(self.rates.error) {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
             return Outcome::Error(self.message());
         }
-        if shape.lists > 0 {
-            return Outcome::List(self.items(Shape { lists: shape.lists - 1, ..shape }, id, objects));
+        if special && self.choices.odds(self.rates.mistake) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
+            hit(Point::Mistake);
+            return Outcome::Mistake(mistake);
+        }
+        if lists > 0 {
+            if matches!(shape.kind, Kind::Any | Kind::Whole) && self.choices.byte() % 4 == 3 {
+                return Outcome::Text(self.json(shape, false, is_item));
+            }
+            return Outcome::List(self.items(shape, lists - 1, id, objects));
         }
         match shape.kind {
+            Kind::Any => Outcome::Text(self.json(shape, true, is_item)),
+            Kind::Whole => Outcome::Text(self.json(shape, false, is_item)),
             Kind::Object => {
-                if self.nodes >= 3 * ENOUGH_NODES {
+                if self.nodes >= 3 * ENOUGH_NODES && (special || !shape.is_abstract) {
                     return Outcome::Null;
                 }
-                let node = self.node(shape.child.expect("a field of objects has a child position"));
-                objects.push(Obj { node, token: None });
-                Outcome::Object(objects.len() - 1)
+                Outcome::Object(self.object(shape, objects))
             }
             Kind::Int if self.choices.odds(self.rates.error) => {
                 hit(Point::IntRange);
@@ -382,7 +707,110 @@ impl Reader<'_, '_> {
         }
     }
 
-    fn items(&mut self, item: Shape, id: usize, objects: &mut Vec<Obj>) -> Vec<Outcome> {
+    /// A mistake that can be made at a level with `lists` list wrappers left.
+    fn mistake(&mut self, shape: &Shape, lists: usize, is_item: bool, objects: &mut Vec<Obj>) -> Option<Mistake> {
+        let leaf = shape.kind != Kind::Object;
+        // The items of a list of objects are objects, nulls and errors.
+        if is_item && !leaf {
+            return None;
+        }
+        let mistake = match self.choices.byte() % 7 {
+            0 => Mistake::Nothing,
+            1 => Mistake::Two,
+            2 => Mistake::Leaf,
+            3 => Mistake::List,
+            4 => Mistake::Unreported,
+            5 => Mistake::Object,
+            _ => Mistake::Objects,
+        };
+        // What an effect reads from a needed field that was not reported, or that holds objects
+        // of another shape than declared, is not documented.
+        let object = !leaf || shape.kind == Kind::Whole;
+        let fits = match mistake {
+            Mistake::Nothing => leaf,
+            Mistake::Two => leaf && !object,
+            Mistake::Leaf => lists > 0 || object,
+            Mistake::List => lists == 0,
+            Mistake::Unreported => !is_item && shape.special && !shape.needed,
+            // At a field without a position an object is a mistake of the plan.
+            Mistake::Object => !is_item && !shape.needed && !shape.shared && (leaf && !object || !leaf && lists > 0),
+            Mistake::Objects => !is_item && !shape.needed && !shape.shared && (leaf && !object || !leaf && lists == 0),
+        };
+        if fits && !leaf && matches!(mistake, Mistake::Object | Mistake::Objects) {
+            for _ in 0..if mistake == Mistake::Object { 1 } else { self.choices.below(3) } {
+                self.planned(shape, objects);
+            }
+        }
+        fits.then_some(mistake)
+    }
+
+    /// Adds an object of a type that the field was planned for.
+    fn planned(&mut self, shape: &Shape, objects: &mut Vec<Obj>) {
+        let node = self.node(shape.children[0]);
+        objects.push(Obj { node, token: None });
+    }
+
+    /// Text at one level of a field: JSON, or now and then something that is not.
+    fn json(&mut self, shape: &Shape, leaf: bool, is_item: bool) -> Text {
+        let value = if self.choices.odds(12) {
+            // Around the limit to which checked text may be nested.
+            let depth = gather_engine::json::MAX_DEPTH - 2 + self.choices.below(5);
+            hit(Point::DeepText);
+            (0..depth).fold(Value::Int(1), |value, level| if level % 2 == 0 { Value::List(vec![value]) } else { Value::Object(vec![("d".into(), value)]) })
+        } else {
+            self.any_value(0)
+        };
+        let mut json = value.to_json(self.choices.byte() % 8);
+        if self.choices.byte() % 8 == 1 {
+            json = format!(" \r\n{json}\t ");
+        }
+        let via = match self.choices.byte() % 4 {
+            2 => Via::Trusted,
+            3 if leaf => Via::Raw,
+            _ => Via::Json,
+        };
+        if self.choices.odds(self.rates.error) {
+            hit(Point::BadText);
+            json = match self.choices.byte() % 6 {
+                0 => String::new(),
+                1 => " \n".into(),
+                // What is not checked must be JSON, or the response is none.
+                _ if via != Via::Json => json,
+                2 => json[..json.len() - json.chars().last().map_or(0, char::len_utf8)].into(),
+                3 => format!("{json},"),
+                4 => format!("{json}{json}"),
+                _ => "[1,]".into(),
+            };
+        }
+        let mut errors = Vec::new();
+        if !is_item && shape.special {
+            hit(Point::TextErrors);
+            for _ in 0..self.choices.below(4) {
+                let steps = self.choices.below(4);
+                let path = (0..steps).map(|_| if self.choices.byte() % 2 == 1 { PathStep::Index(self.choices.below(256)) } else { PathStep::Key(self.text()) }).collect();
+                errors.push((self.message(), path));
+            }
+        }
+        // Only the checked form takes errors along.
+        let via = if errors.is_empty() { via } else { Via::Json };
+        // Two numbers side by side may be another number.
+        debug_assert!(via == Via::Json || json::parse(json.as_bytes()).is_ok() || json.trim().is_empty());
+        Text { json, via, errors }
+    }
+
+    fn any_value(&mut self, depth: usize) -> Value {
+        match self.choices.byte() % 8 {
+            0 => Value::Int(i64::from(self.choices.byte())),
+            1 => Value::Null,
+            2 => Value::Bool(self.choices.byte() % 2 == 1),
+            3 => Value::Float(self.float()),
+            4 | 5 if depth < 3 => Value::List((0..self.choices.below(4)).map(|_| self.any_value(depth + 1)).collect()),
+            6 | 7 if depth < 3 => Value::Object((0..self.choices.below(4)).map(|_| (self.text(), self.any_value(depth + 1))).collect()),
+            _ => Value::Str(self.text()),
+        }
+    }
+
+    fn items(&mut self, shape: &Shape, lists: usize, id: usize, objects: &mut Vec<Obj>) -> Vec<Outcome> {
         let count = match self.choices.byte() {
             byte if byte < 235 => usize::from(byte % 5),
             byte if byte < 250 => 5 + usize::from(byte - 235),
@@ -400,12 +828,12 @@ impl Reader<'_, '_> {
         let mut items = Vec::with_capacity(count);
         for start in starts.iter_mut().take(count) {
             *start = self.choices.taken();
-            items.push(self.outcome(item, id, true, objects));
+            items.push(self.outcome(shape, lists, id, true, objects));
         }
         let end = self.choices.taken();
         for index in PATTERN..count {
             self.choices.go_to(starts[index % PATTERN]);
-            items.push(self.outcome(item, id, true, objects));
+            items.push(self.outcome(shape, lists, id, true, objects));
         }
         self.choices.go_to(end);
         items
@@ -460,13 +888,15 @@ impl Reader<'_, '_> {
     }
 }
 
-/// What the outcomes at one level of a field look like.
-#[derive(Clone, Copy)]
+/// What the outcomes of a field look like.
 struct Shape {
     kind: Kind,
     lists: usize,
-    child: Option<usize>,
-    failing_items: bool,
+    children: Vec<usize>,
+    special: bool,
+    needed: bool,
+    shared: bool,
+    is_abstract: bool,
 }
 
 impl fmt::Display for Condition {
@@ -481,8 +911,14 @@ impl fmt::Display for Model {
             writeln!(f, "position {index}{}", if index == self.root { ", the root" } else { "" })?;
             for field in &position.fields {
                 write!(f, "  {:?}: {} ({:?})", field.key, field.ty.ty(), field.ty.kind)?;
-                if let Some(child) = field.child {
-                    write!(f, " -> position {child}")?;
+                if !field.children.is_empty() {
+                    write!(f, " -> positions {:?}{}", field.children, if field.shared { ", shared" } else { "" })?;
+                }
+                if let Some(by) = field.links.provided_by {
+                    write!(f, ", provided by {:?}", position.fields[by].key)?;
+                }
+                for need in &field.links.needs {
+                    write!(f, ", needs {:?}{}", position.fields[need.field].key, if need.strict { "" } else { " if it can" })?;
                 }
                 writeln!(f)?;
             }
@@ -497,27 +933,31 @@ impl fmt::Display for Model {
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
         writeln!(f, "data")?;
-        self.print_node(f, &self.data.node, 1)
+        self.print_node(f, &self.data.node, 1, &mut Vec::new())
     }
 }
 
-/// How many lines of data a report shows.
+/// How many objects a report shows.
 const MOST_OBJECTS: usize = 60;
 
 impl Model {
-    fn print_node(&self, f: &mut fmt::Formatter<'_>, node: &Node, indent: usize) -> fmt::Result {
-        if node.id == MOST_OBJECTS {
-            writeln!(f, "  ... ({} objects)", self.nodes)?;
-        }
-        if node.id >= MOST_OBJECTS {
-            return Ok(());
-        }
+    fn print_node(&self, f: &mut fmt::Formatter<'_>, node: &Node, indent: usize, shown: &mut Vec<usize>) -> fmt::Result {
         let pad = "  ".repeat(indent);
+        if shown.contains(&node.id) {
+            return writeln!(f, "{pad}object #{}, as above", node.id);
+        }
+        shown.push(node.id);
+        if shown.len() >= MOST_OBJECTS {
+            return if shown.len() == MOST_OBJECTS { writeln!(f, "{pad}... ({} objects)", self.nodes) } else { Ok(()) };
+        }
+        let Some(position) = self.positions.get(node.position) else {
+            return writeln!(f, "{pad}object #{} of the unplanned type {}", node.id, node.position);
+        };
         writeln!(f, "{pad}object #{} at position {}", node.id, node.position)?;
         for (index, outcome) in node.outcomes.iter().enumerate() {
-            writeln!(f, "{pad}  {:?} = {outcome:?}", self.positions[node.position].fields[index].key)?;
+            writeln!(f, "{pad}  {:?} = {outcome:?}", position.fields[index].key)?;
             for child in &node.children[index] {
-                self.print_node(f, &child.node, indent + 2)?;
+                self.print_node(f, &child.node, indent + 2, shown)?;
             }
         }
         Ok(())

@@ -7,6 +7,7 @@ description = "A reference executor and a differential checker for the Gather en
 
 [dependencies]
 gather-engine = { path = "../crates/gather-engine" }
+gather = { path = "../crates/gather" }
 
 [lints]
 workspace = true

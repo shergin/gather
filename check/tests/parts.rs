@@ -1,12 +1,13 @@
 //! The checker's own parts: the bytes of a case, the parser, the reference executor, the
 //! shrinker.
 
-use std::sync::Arc;
+mod common;
 
+use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Condition, Entry, Field, Kind, Model, Node, Obj, Outcome, Position, Type};
-use gather_check::reference::execute;
+use gather_check::model::{Condition, Entry, Kind, Mistake, Model, Need, Outcome, Text, Via};
+use gather_check::reference::{Failed, execute};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
 use gather_engine::PathStep;
@@ -141,32 +142,22 @@ fn trees_are_compared() {
     assert!(matches!(difference(&Value::Float(-0.0), &tree("0")), Some(Difference::SignOfZero(_))));
 }
 
-// ---- The reference executor -------------------------------------------------------------
-
-/// A type with the levels in `marks`, the outermost first: `!` is non-null, `?` is nullable.
-fn ty(kind: Kind, marks: &str) -> Type {
-    Type { kind, non_null: marks.chars().map(|mark| mark == '!').collect() }
-}
-
-/// A position with the fields `f0`, `f1` and so on, each emitted once.
-fn position(fields: &[(Type, Option<usize>)]) -> Position {
-    let field = |(index, (ty, child)): (usize, &(Type, Option<usize>))| Field { key: format!("f{index}"), ty: ty.clone(), child: *child, failing_items: false };
-    Position {
-        fields: fields.iter().enumerate().map(field).collect(),
-        entries: (0..fields.len()).map(|field| Entry { field, when: Some(Condition::ALWAYS), adds: true }).collect(),
+/// Every style gives text that is read back as the same value.
+#[test]
+fn values_are_written_and_read_back() {
+    let text = "a\"\\/\u{0}\u{8}\u{c}\n\r\t\u{1f}\u{7f}é\u{2028}😀";
+    let numbers = [0.1, -0.0, 5e-324, f64::MAX, 1e21, 123_456_789_012_345_680.0].map(Value::Float);
+    let list = numbers.into_iter().chain([Value::Int(i64::MIN), Value::Null, Value::List(vec![]), Value::Object(vec![])]).collect();
+    let value = Value::Object(vec![(text.into(), Value::List(list)), (String::new(), Value::Bool(true)), (text.into(), Value::Str(text.into()))]);
+    assert_eq!(value.depth(), 3);
+    let written: Vec<String> = (0..8).map(|style| value.to_json(style)).collect();
+    for (style, json) in written.iter().enumerate() {
+        assert_eq!(difference(&value, &parse(json.as_bytes()).unwrap()), None, "style {style}: {json}");
+        assert!(!written[..style].contains(json), "style {style} is one of the others");
     }
 }
 
-/// An object of position `position` that yields `fields`, each with its objects.
-fn object(position: usize, fields: Vec<(Outcome, Vec<Obj>)>) -> Obj {
-    let (outcomes, children) = fields.into_iter().unzip();
-    Obj { node: Arc::new(Node { id: 0, position, outcomes, children }), token: None }
-}
-
-/// A model whose root is position 0.
-fn model(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
-    Model { positions, root: 0, conditions, data, nodes: 1 }
-}
+// ---- The reference executor -------------------------------------------------------------
 
 /// Compares the data, as JSON, and the errors, each as a message and its path.
 #[track_caller]
@@ -253,6 +244,123 @@ fn a_field_is_emitted_at_its_first_included_occurrence() {
         root.entries.push(Entry { field: 0, when: Some(Condition::ALWAYS), adds: false });
         let data_of_root = object(0, vec![(Outcome::Int(1), vec![]), (Outcome::Int(2), vec![]), (error("hidden"), vec![])]);
         check_reference(&model(vec![root], conditions, data_of_root), data, &[]);
+    }
+}
+
+/// `{ f0 f1 f2 f3 }`: `f1` needs `f0` and provides `f2`, and `f3` needs `f2`.
+#[test]
+fn a_failed_need_fails_every_field_of_its_effect() {
+    let message = |own: &str, other: &str| format!("`{own}` could not be resolved because `{other}` failed");
+    let messages = [message("f1", "f0"), message("f2", "f0"), message("f3", "f2")];
+    let failed = |first: Option<&'static str>| -> Vec<(String, Vec<PathStep>)> {
+        let own = first.map(|first| (first.to_owned(), vec![key("f0")]));
+        own.into_iter().chain(["f1", "f2", "f3"].iter().zip(&messages).map(|(name, message)| (message.clone(), vec![key(name)]))).collect()
+    };
+    let nulls = r#"{"f0":null,"f1":null,"f2":null,"f3":null}"#;
+    for (mark, outcome, strict, data, errors) in [
+        ("?", Outcome::Int(7), true, r#"{"f0":7,"f1":1,"f2":2,"f3":3}"#, vec![]),
+        ("?", Outcome::Null, true, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![]),
+        ("?", error("x"), true, nulls, failed(Some("x"))),
+        ("?", error("x"), false, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![("x".to_owned(), vec![key("f0")])]),
+        ("!", Outcome::Null, true, "null", failed(None)),
+    ] {
+        let mut root = position(&[(ty(Kind::Int, mark), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None)]);
+        root.fields[1].links.needs = vec![Need { field: 0, strict }];
+        root.fields[2].links.provided_by = Some(1);
+        root.fields[3].links.needs = vec![Need { field: 2, strict: true }];
+        if mark == "!" {
+            // The field itself is not selected, and the ones that need it say that it failed.
+            root.entries[0].when = None;
+        }
+        let outcomes = [outcome, Outcome::Int(1), Outcome::Int(2), Outcome::Int(3)];
+        let model = model(vec![root], 0, object(0, outcomes.map(|outcome| (outcome, vec![])).into()));
+        let data = if mark == "!" { r#"{"f1":null,"f2":null,"f3":null}"# } else { data };
+        let errors: Vec<(&str, &[PathStep])> = errors.iter().map(|(message, path)| (&**message, &**path)).collect();
+        check_reference(&model, data, &errors);
+    }
+}
+
+/// What runs follows from what is selected, what needs it and what it provides.
+#[test]
+fn the_work_of_a_position_follows_its_links() {
+    let mut root = position(&[(ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None)]);
+    root.fields[1].links.needs = vec![Need { field: 0, strict: true }];
+    root.fields[2].links.provided_by = Some(1);
+    for (selected, runs, starts) in [
+        ([true, false, false, false], [true, false, false, false], [true, false, false, false]),
+        ([false, true, false, false], [true, true, false, false], [true, true, false, false]),
+        ([false, false, true, false], [true, false, true, false], [true, true, false, false]),
+        ([false, false, false, true], [false, false, false, true], [false, false, false, true]),
+    ] {
+        for (entry, selected) in root.entries.iter_mut().zip(selected) {
+            entry.when = selected.then_some(Condition::ALWAYS);
+        }
+        let work = root.work(|when| when.holds(0));
+        assert_eq!((work.runs, work.starts), (runs.to_vec(), starts.to_vec()), "{selected:?}");
+    }
+}
+
+/// A list of an object of each of two types, and one of a type that was not planned.
+#[test]
+fn objects_go_to_the_position_of_their_type() {
+    let mut root = position(&[(ty(Kind::Object, "??"), Some(1))]);
+    root.fields[0].children.push(2);
+    let positions = vec![root, position(&[(ty(Kind::Int, "?"), None)]), position(&[(ty(Kind::Str, "?"), None)])];
+    let children = vec![object(1, vec![(Outcome::Int(1), vec![])]), object(9, vec![]), object(2, vec![(Outcome::Str("s".into()), vec![])])];
+    let items = Outcome::List(vec![Outcome::Object(2), Outcome::Object(1), Outcome::Object(0), Outcome::Object(2)]);
+    let errors: [(&str, &[PathStep]); 1] = [("an object of type 9 is not a possible type of field `f0`", &[key("f0"), Index(1)])];
+    check_reference(&model(positions, 0, object(0, vec![(items, children)])), r#"{"f0":[{"f0":"s"},null,{"f0":1},{"f0":"s"}]}"#, &errors);
+}
+
+#[test]
+fn text_is_the_value_it_stands_for() {
+    let deep = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let run = |mark: &str, via, json: &str, errors: &[(&str, &[PathStep])]| {
+        let errors = errors.iter().map(|(message, path)| ((*message).to_owned(), path.to_vec())).collect();
+        execute(&model(vec![position(&[(ty(Kind::Any, mark), None)])], 0, object(0, vec![(Outcome::Text(Text { json: json.into(), via, errors }), vec![])])))
+    };
+    let value = |json: &str| parse(format!(r#"{{"f0":{json}}}"#).as_bytes()).unwrap();
+    let not_json = "the resolver delivered text that is not JSON";
+    let below: &[(&str, &[PathStep])] = &[("in", &[Index(3), key("k")])];
+    for (mark, via, json, inside, data, messages) in [
+        ("?", Via::Json, " [1, null]\n", &[][..], value("[1,null]"), &[][..]),
+        ("!", Via::Json, "null", &[], Value::Null, &[NULL_FIELD]),
+        ("!", Via::Json, "null", below, Value::Null, &["in"]),
+        ("?", Via::Json, "null", below, value("null"), &["in"]),
+        ("!", Via::Json, "[2]", below, value("[2]"), &["in"]),
+        ("?", Via::Json, "[2", below, value("null"), &[not_json, "in"]),
+        ("?", Via::Json, "", &[], value("null"), &[not_json]),
+        ("?", Via::Raw, " ", &[], value("null"), &["the resolver wrote no value"]),
+        ("?", Via::Json, &deep(128), &[], value(&deep(128)), &[]),
+        ("?", Via::Json, &deep(129), &[], value("null"), &[not_json]),
+        ("?", Via::Trusted, &deep(129), &[], value(&deep(129)), &[]),
+    ] {
+        let found = run(mark, via, json, inside);
+        assert_eq!(found.data, data, "{json}");
+        assert_eq!(found.errors.iter().map(|error| &*error.message).collect::<Vec<_>>(), messages, "{json}");
+    }
+    assert_eq!(run("?", Via::Json, "0", below).errors[0].path, [key("f0"), Index(3), key("k")]);
+}
+
+/// The message names the declared type from the level of the mistake on.
+#[test]
+fn mistakes_are_errors_that_name_what_was_declared() {
+    let instead = |what: &str, ty: &str| format!("the resolver returned {what} where the field is declared as `{ty}`");
+    for (marks, kind, outcome, message, at) in [
+        ("!?!", Kind::Int, Mistake::Leaf, instead("an integer", "[[Int!]]!"), None),
+        ("??!", Kind::Float, Mistake::Leaf, instead("an integer", "[Float!]"), Some(0)),
+        ("?", Kind::Str, Mistake::List, instead("a list", "Scalar"), None),
+        ("?!", Kind::Object, Mistake::Object, instead("an object", "[Object!]"), None),
+        ("?", Kind::Object, Mistake::Objects, instead("a list of objects", "Object"), None),
+        ("?", Kind::Int, Mistake::Two, "the resolver wrote more than one value".to_owned(), None),
+        ("?", Kind::Int, Mistake::Nothing, "the resolver wrote no value".to_owned(), None),
+        ("?", Kind::Int, Mistake::Unreported, "field `f0` was not resolved".to_owned(), None),
+    ] {
+        let mistake = Outcome::Mistake(outcome);
+        let outcome = if at.is_some() { Outcome::List(vec![mistake]) } else { mistake };
+        let child = (kind == Kind::Object).then_some(1);
+        let found = execute(&model(vec![position(&[(ty(kind, marks), child)]), position(&[])], 0, object(0, vec![(outcome, vec![])])));
+        assert_eq!(found.errors, [Failed { message, path: [key("f0")].into_iter().chain(at.map(Index)).collect() }]);
     }
 }
 

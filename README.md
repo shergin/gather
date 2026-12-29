@@ -188,6 +188,7 @@ A mistake in how a plan is put together, such as positions that form a cycle, is
 crates/gather-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
 crates/gather/          the typed side: resolvers, typed parameters, loads, the builder
 benches/                a benchmark against hand-written executors; not part of the library
+check/                  a reference executor and a fuzzer that compares the engine with it
 ```
 
 `gather` uses only the public interface of `gather-engine`, and re-exports it as `gather::engine`.
@@ -223,6 +224,15 @@ cargo +nightly miri test -p gather-engine -p gather
 
 `rust-toolchain.toml` selects stable. The libraries need Rust 1.86 or later, for trait upcasting.
 Miri needs a nightly toolchain with the `miri` component.
+
+`check/` makes up plans, data and schedules, and compares what the engine answers with what a naive
+executor does. A few thousand cases run with the other tests; for longer campaigns, on one thread
+per request or with wake-ups from other threads:
+
+```sh
+cargo run --release -p gather-check -- --cases 1000000 --seed 1
+cargo run --release -p gather-check -- --cases 100000 --seed 1 --mode threaded
+```
 
 The benchmark compares the engine with baseline executors on synthetic data. To run one scenario and
 print tab-separated samples:

@@ -1,5 +1,7 @@
 //! A failing case made smaller.
 
+use std::cell::Cell;
+
 /// The smallest string of bytes that was found for which `fails` still holds, starting from
 /// `bytes`. Blocks are deleted or set to zero, then single bytes are lowered, over and over. When
 /// that does not help any more, a byte is lowered and a few after it are deleted at once: a byte
@@ -7,12 +9,12 @@
 /// or `fails` was asked `budget` times.
 pub fn shrink(bytes: &[u8], budget: usize, mut fails: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
     let mut best = bytes.to_vec();
-    let mut left = budget;
+    let left = Cell::new(budget);
     let mut attempt = |best: &mut Vec<u8>, candidate: Vec<u8>| {
-        if left == 0 || candidate == *best {
+        if left.get() == 0 || candidate == *best {
             return false;
         }
-        left -= 1;
+        left.set(left.get() - 1);
         let better = fails(&candidate);
         if better {
             *best = candidate;
@@ -54,6 +56,9 @@ pub fn shrink(bytes: &[u8], budget: usize, mut fails: impl FnMut(&[u8]) -> bool)
             'pairs: for at in 0..best.len() {
                 for lower in [0, best[at] / 2, best[at].saturating_sub(1)] {
                     for (from, size) in (at + 1..best.len()).flat_map(|from| (1..=MOST_DELETED).map(move |size| (from, size))) {
+                        if left.get() == 0 {
+                            return best;
+                        }
                         if best[at] == 0 || from + size > best.len() {
                             continue;
                         }

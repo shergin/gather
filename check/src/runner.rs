@@ -1,76 +1,135 @@
 //! A case run and judged.
 
 use std::cell::{Cell, RefCell};
-use std::future::Future;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Once};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use gather_engine::{Context, Observer, PathStep, Pos, Request, Response, execute};
+use gather_engine::{Context, Observer, PathStep, Pos, Request, Response};
 
 use crate::choices::{Choices, Rng, join, split, to_hex};
 use crate::cover::{Point, hit, next_case};
 use crate::json::{self, Difference, Value};
 use crate::model::Model;
 use crate::reference::{self, Expected};
-use crate::render::{Built, Rendering};
-use crate::rig::{Class, Fault, Run};
+use crate::render::{Built, Pending, Rendering};
+use crate::rig::{Blunder, Class, Fault, Manner, Run, Shared};
 use crate::shrink::shrink;
+use crate::typed::ById;
 
 /// A case as its bytes describe it.
 pub struct Case {
-    pub model: Model,
+    pub model: Arc<Model>,
     pub renderings: Vec<Rendering>,
     /// How many polls the first rendering gets, once more, before it is dropped.
     pub cancel_after: Option<usize>,
+    /// A mistake that a kernel makes in one more run of the first rendering.
+    pub blunder: Option<Blunder>,
+    /// Whether the first rendering runs once more with a loader that returns too few results.
+    pub miscounts: bool,
 }
 
 impl Case {
     pub fn read(bytes: &[u8]) -> Case {
         let (first, second) = split(bytes);
-        let model = Model::read(&mut Choices::new(first));
+        let model = Arc::new(Model::read(&mut Choices::new(first)));
         let mut choices = Choices::new(second);
         let count = 1 + choices.below(3);
         let cancel_after = choices.odds(80).then(|| choices.below(8));
+        let blunder = choices.odds(20).then(|| choices.pick(&Blunder::ALL));
+        let miscounts = choices.odds(40);
         let renderings = (0..count).map(|_| Rendering::read(&mut choices, &model)).collect();
-        Case { model, renderings, cancel_after }
+        Case { model, renderings, cancel_after, blunder, miscounts }
     }
+}
+
+/// Where a case runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// On one thread. Two runs of a case do the same.
+    Plain,
+    /// Events happen on other threads while the request is polled, and the request moves to
+    /// another thread between polls. A failure may need several runs to show.
+    Threaded,
 }
 
 /// Runs the case that `bytes` describe. An error is the first thing found wrong.
 pub fn check(bytes: &[u8]) -> Result<(), Fault> {
+    check_in(bytes, Mode::Plain)
+}
+
+pub fn check_in(bytes: &[u8], mode: Mode) -> Result<(), Fault> {
     next_case();
-    let case = Case::read(bytes);
+    check_case(&Case::read(bytes), mode)
+}
+
+pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
     let expected = reference::execute(&case.model);
-    count(&case, &expected);
-    let mut first: Option<Response> = None;
+    count(case, &expected);
+    let manner = Manner { threaded: mode == Mode::Threaded, ..Manner::default() };
+    let serial = Manner { serial: true, ..manner };
+    // The fields of the root of a serial operation stand alone.
+    let alone = case.model.positions[case.model.root].fields.iter().all(|field| field.links.stand_alone());
+    let mut first: Option<(usize, bool, Response)> = None;
     for (index, rendering) in case.renderings.iter().enumerate() {
         let built = unwinding(|| Ok(rendering.build(&case.model)))?;
-        let response = run(&case.model, rendering, &built, None)?.expect("a request that is not dropped has a response");
-        judge(&expected, &response)?;
-        match &first {
-            None => first = Some(response),
-            Some(first) => {
-                hit(Point::SeveralRenderings);
-                if first.data != response.data || first.errors != response.errors {
-                    let text = format!("rendering {index} gave {:?}, rendering 0 {:?}", String::from_utf8_lossy(&response.data), String::from_utf8_lossy(&first.data));
-                    return Err(Fault { class: Class::Renderings, text });
+        for manner in [Some(manner), alone.then_some(serial)].into_iter().flatten() {
+            if manner.serial {
+                hit(Point::Serial);
+            }
+            let response = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            judge(&expected, &response)?;
+            match &first {
+                Some((other, exact, first)) if *exact && rendering.is_exact() => {
+                    hit(Point::SeveralRenderings);
+                    if first.data != response.data || first.errors != response.errors {
+                        let text = format!("rendering {index} gave {:?}, rendering {other} {:?}", String::from_utf8_lossy(&response.data), String::from_utf8_lossy(&first.data));
+                        return Err(Fault { class: Class::Renderings, text });
+                    }
                 }
+                Some((_, true, _)) => {}
+                _ => first = Some((index, rendering.is_exact(), response)),
+            }
+            if let (0, Some(polls)) = (index, case.cancel_after) {
+                // The same plan again: it can be run any number of times.
+                run(&case.model, rendering, &built, manner, Some(polls))?;
             }
         }
-        if let (0, Some(polls)) = (index, case.cancel_after) {
-            // The same plan again: it can be run any number of times.
-            run(&case.model, rendering, &built, Some(polls))?;
+        // A field delivered as text says nothing of loads that fail below it, and of two rows of
+        // one object only one may be in the call that fails.
+        if rendering.asks_loaders() && rendering.is_exact() && !rendering.has_look_alikes(&case.model) && index == 0 && case.miscounts {
+            let mut overrides = HashMap::new();
+            let manner = Manner { miscount: true, ..manner };
+            let response = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
+            judge(&reference::execute_with(&case.model, &overrides), &response)?;
+        }
+        if let (0, Some(blunder)) = (index, case.blunder) {
+            run_blunder(&case.model, rendering, &built, Manner { blunder: Some(blunder), ..manner })?;
         }
     }
     Ok(())
 }
 
+/// Runs a request in which a kernel makes a mistake that should panic.
+fn run_blunder(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner) -> Result<(), Fault> {
+    let blunder = manner.blunder.expect("the run is for a mistake");
+    let mut made = false;
+    match run_in(model, rendering, built, manner, None, &mut made, &mut HashMap::new()) {
+        Err(Fault { class: Class::Panic, text }) if made && text.contains(blunder.message()) => {
+            hit(Point::Blunder);
+            Ok(())
+        }
+        Err(fault) => Err(fault),
+        Ok(_) if made => Err(Fault { class: Class::Blunder, text: format!("a kernel made the mistake {blunder:?}, and nothing came of it") }),
+        Ok(_) => Ok(()),
+    }
+}
+
 fn count(case: &Case, expected: &Expected) {
     let model = &case.model;
-    if model.positions.iter().any(|position| (0..position.fields.len()).any(|field| !position.runs(field, model.conditions))) {
+    if model.positions.iter().any(|position| position.work(|when| when.holds(model.conditions)).runs.contains(&false)) {
         hit(Point::Excluded);
     }
     if !expected.errors.is_empty() {
@@ -162,21 +221,47 @@ const MOST_POLLS: usize = 50_000;
 
 /// Runs `rendering` to its end, or drops it after `cancel_after` polls. Checks everything but
 /// the response.
-fn run(model: &Model, rendering: &Rendering, built: &Built, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
-    let run = Arc::new(Run::new(model));
-    let context = Context::new().with(run.clone());
+fn run(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
+    run_in(model, rendering, built, manner, cancel_after, &mut false, &mut HashMap::new())
+}
+
+/// Like [`run`], and says whether a kernel made the mistake it was to make, and which fields failed
+/// because the call of a loader did.
+fn run_in(
+    model: &Arc<Model>,
+    rendering: &Rendering,
+    built: &Built,
+    manner: Manner,
+    cancel_after: Option<usize>,
+    made: &mut bool,
+    overrides: &mut HashMap<(usize, usize), String>,
+) -> Result<Option<Response>, Fault> {
+    let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), manner));
+    let mut context = Context::new().with(Shared(run.clone()));
+    if rendering.builder {
+        let [one, other] = rendering.loads;
+        context = context.with(ById::<true> { run: run.clone(), wait: one }).with(ById::<false> { run: run.clone(), wait: other });
+    }
     let watch = Watch { run: &run, rendering };
     let mut request = Request::new(&context).observer(&watch);
     for bit in (0..63).filter(|bit| model.conditions >> bit & 1 == 1) {
         request = request.condition(bit);
     }
     let response = unwinding(|| {
-        let future = execute(&built.kernels, &built.plan, built.at[model.root], &model.data, request);
-        let response = drive(Box::pin(future), &run, rendering, cancel_after);
+        let future = built.execute(&model.data, request, manner.serial);
+        let drive = if manner.threaded { drive_threaded } else { drive };
+        let response = drive(future, &run, rendering, cancel_after);
         // The request is gone, and a late event must find nothing.
         run.wake_late();
         response
-    })?;
+    });
+    *made = run.made();
+    *overrides = run.overrides();
+    // Values are dropped once also when a kernel panics.
+    let response = match response {
+        Err(fault) if *made => return Err(run.check_drops().err().unwrap_or(fault)),
+        response => response?,
+    };
     if let Some(fault) = run.first_fault() {
         return Err(fault);
     }
@@ -190,7 +275,7 @@ fn run(model: &Model, rendering: &Rendering, built: &Built, cancel_after: Option
     Ok(response)
 }
 
-fn drive(mut future: Pin<Box<dyn Future<Output = Response> + Send + '_>>, run: &Run, rendering: &Rendering, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
+fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
     let fault = |class, text: String| Err(Fault { class, text });
     let mut flag = Arc::<Flag>::default();
     let mut step = 0;
@@ -209,7 +294,7 @@ fn drive(mut future: Pin<Box<dyn Future<Output = Response> + Send + '_>>, run: &
             }
             return Ok(Some(response));
         }
-        if polls == 0 && !rendering.ways.iter().flatten().any(|way| way.waits.iter().any(|wait| wait.steps() > 0)) {
+        if polls == 0 && !rendering.has_waits() {
             return fault(Class::PurePlan, "the first poll left the request pending, and nothing has to wait".to_owned());
         }
         if flag.0.load(SeqCst) {
@@ -242,6 +327,87 @@ fn drive(mut future: Pin<Box<dyn Future<Output = Response> + Send + '_>>, run: &
         }
     }
     fault(Class::Hang, format!("the request is pending after {MOST_POLLS} polls"))
+}
+
+/// How many threads bring about events.
+const FIRING: usize = 2;
+
+/// Like [`drive`], with events that happen on other threads at any time. Every other poll is on a
+/// thread of its own.
+fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
+    /// Set when it is dropped, also by a panic, so that the other threads end.
+    struct Over(AtomicBool);
+    struct End<'o>(&'o Over);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.0.store(true, SeqCst);
+        }
+    }
+    let over = Over(AtomicBool::new(false));
+    let fire = |seed: u64| {
+        let mut rng = Rng::new(seed);
+        while !over.0.load(SeqCst) {
+            match run.waiting() {
+                0 => std::thread::yield_now(),
+                waiting => run.bring_about(&[rng.below(waiting)], rng.below(4) == 0),
+            }
+            if rng.below(16) == 0 {
+                run.wake_late();
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let end = End(&over);
+        for (thread, step) in rendering.steps.iter().enumerate().take(FIRING) {
+            let seed = u64::from(*step) << 8 | thread as u64;
+            scope.spawn(move || {
+                if let Err(fault) = unwinding(|| fire(seed)) {
+                    run.fault(fault.class, fault.text);
+                }
+            });
+        }
+        let flag = Arc::<Flag>::default();
+        for polls in 0..MOST_POLLS {
+            if cancel_after == Some(polls) {
+                hit(Point::Cancelled);
+                drop(future);
+                return Ok(None);
+            }
+            flag.0.store(false, SeqCst);
+            let waker = Waker::from(flag.clone());
+            let mut poll = || unwinding(|| Ok(future.as_mut().poll(&mut TaskContext::from_waker(&waker))));
+            let polled = if polls % 2 == 1 {
+                hit(Point::Moved);
+                std::thread::scope(|scope| scope.spawn(poll).join().expect("a panic is caught on its thread"))?
+            } else {
+                poll()?
+            };
+            if let Poll::Ready(response) = polled {
+                drop(future);
+                drop(end);
+                return Ok(Some(response));
+            }
+            hit(Point::Waits);
+            for look in 1.. {
+                if flag.0.load(SeqCst) {
+                    break;
+                }
+                std::thread::yield_now();
+                // Asking for events takes a lock that the other threads take as well. It would
+                // put the threads in order where the engine has to, so it is done now and then.
+                if look % 16 != 0 {
+                    continue;
+                }
+                // The wake-ups of events that have been brought about are over when this says
+                // so, and then the request has been woken if it ever will be.
+                if !run.has_events() && !flag.0.load(SeqCst) {
+                    return Err(Fault { class: Class::LostWake, text: format!("the request is pending after {} polls, every event has happened, and nothing woke it", polls + 1) });
+                }
+            }
+        }
+        Err(Fault { class: Class::Hang, text: format!("the request is pending after {MOST_POLLS} polls") })
+    })
 }
 
 /// Which of `waiting` events happen at step number `step`, by place, in the order in which they
@@ -283,9 +449,9 @@ fn unwinding<T>(f: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
             }
         }));
     });
-    CATCHING.set(true);
+    let before = CATCHING.replace(true);
     let result = catch_unwind(AssertUnwindSafe(f));
-    CATCHING.set(false);
+    CATCHING.set(before);
     result.unwrap_or_else(|_| Err(Fault { class: Class::Panic, text: CAUGHT.take() }))
 }
 
@@ -294,14 +460,17 @@ fn unwinding<T>(f: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
 /// How many candidates are tried to make a failing case smaller.
 const SHRINK_BUDGET: usize = 100_000;
 
+/// How often a case is run on several threads before it is taken not to fail.
+const THREADED_RUNS: usize = 20;
+
 /// Makes a failing case smaller while it fails in the same class: its two parts in turns.
-pub fn shrink_case(bytes: &[u8], class: Class) -> Vec<u8> {
+pub fn shrink_case(bytes: &[u8], mode: Mode, class: Class) -> Vec<u8> {
     let (first, second) = split(bytes);
     let (mut first, mut second) = (first.to_vec(), second.to_vec());
-    let mut left = SHRINK_BUDGET;
+    let (runs, mut left) = if mode == Mode::Threaded { (THREADED_RUNS, SHRINK_BUDGET / 100) } else { (1, SHRINK_BUDGET) };
     let mut fails = |first: &[u8], second: &[u8]| {
         left = left.saturating_sub(1);
-        left > 0 && check(&join(first, second)).is_err_and(|fault| fault.class == class)
+        left > 0 && (0..runs).any(|_| check_in(&join(first, second), mode).is_err_and(|fault| fault.class == class))
     };
     loop {
         let before = (first.clone(), second.clone());
@@ -338,8 +507,8 @@ pub fn describe(bytes: &[u8]) -> String {
                 continue;
             }
         };
-        line(built.plan.to_string());
-        match run(&case.model, rendering, &built, None) {
+        line(built.plan().to_string());
+        match run(&case.model, rendering, &built, Manner::default(), None) {
             Err(fault) => line(format!("{:?}: {}", fault.class, fault.text)),
             Ok(None) => unreachable!("the request is not dropped"),
             Ok(Some(response)) => {
@@ -350,6 +519,9 @@ pub fn describe(bytes: &[u8]) -> String {
     }
     if let Some(polls) = case.cancel_after {
         line(format!("\nrendering 0 is also dropped after {polls} polls"));
+    }
+    if let Some(blunder) = case.blunder {
+        line(format!("\nrendering 0 also runs with the mistake {blunder:?}"));
     }
     out
 }
