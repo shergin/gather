@@ -1,0 +1,374 @@
+//! Mistakes in how a plan is built or a request is made: a panic that says what is wrong.
+
+mod common;
+
+use common::*;
+use gather_engine::*;
+
+struct User {
+    id: i64,
+}
+
+struct Post;
+
+fn user_id() -> impl PureKernel {
+    leaf(|u: &User, s| s.int(u.id))
+}
+
+fn users_position() -> (Schema, Pos) {
+    let mut schema = Schema::new();
+    let at = schema.position::<User>();
+    (schema, at)
+}
+
+// ---- Row types --------------------------------------------------------------------------
+
+/// The panic is raised by the call, not by the first poll.
+#[test]
+#[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::User`, the rows are `mistakes::Post`")]
+fn a_root_of_the_wrong_type_panics_when_execute_is_called() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "id", Ty::ID, user_id());
+    let ready = schema.finish();
+    drop(ready.execute(at, &Post, Request::default()));
+}
+
+#[test]
+#[should_panic(expected = "the position holds rows of type `mistakes::Post`, the kernel reads `mistakes::User`")]
+fn a_pure_kernel_on_a_position_of_another_type_panics() {
+    let mut schema = Schema::new();
+    let at = schema.position::<Post>();
+    schema.pure(at, "id", Ty::ID, user_id());
+}
+
+#[test]
+#[should_panic(expected = "the position holds rows of type `mistakes::Post`, the kernel reads `mistakes::User`")]
+fn an_effect_on_a_position_of_another_type_panics() {
+    let mut schema = Schema::new();
+    let at = schema.position::<Post>();
+    schema.effect(at, "id", Ty::ID, effect_leaf(|u: &User, s| s.int(u.id)));
+}
+
+#[test]
+#[should_panic(expected = "the position holds rows of type `mistakes::Post`, the kernel yields `mistakes::User`")]
+fn a_child_position_of_another_type_than_the_kernel_yields_panics() {
+    let (mut schema, at) = users_position();
+    let posts = schema.position::<Post>();
+    schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u)).child(posts);
+}
+
+const WRONG_ROWS: &str = "rows do not match the position's type";
+
+/// An effect that declares no child type, at a field whose child position holds `Post`s.
+fn yields_users(yield_users: impl EffectKernel + 'static) {
+    let (mut schema, at) = users_position();
+    let posts = schema.position::<Post>();
+    schema.effect(at, "posts", Ty::OBJECT.list(), yield_users).child(posts);
+    schema.finish().run(at, &User { id: 1 });
+}
+
+#[test]
+#[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::Post`, the rows are `mistakes::User`")]
+fn rows_of_the_wrong_type_from_an_effect_panic() {
+    yields_users(effect(|frame, _| {
+        let user = frame.get::<User>(0);
+        frame.many(0, std::slice::from_ref(user));
+    }));
+}
+
+/// `file`, `one`, `one_of`, `push` and `push_of` check the type like `many` does.
+#[test]
+fn every_way_to_yield_an_object_checks_its_type() {
+    type Start = for<'d, 's> fn(&mut Frame<'d, 's>, FieldCx<'s>);
+    let ways: [Start; 5] = [
+        |frame, _| {
+            frame.file(frame.get::<User>(0));
+        },
+        |frame, _| frame.one(0, frame.get::<User>(0)),
+        |frame, _| frame.one_of(0, ObjectId(1), frame.get::<User>(0)),
+        |frame, _| {
+            let user = frame.get::<User>(0);
+            frame.items(0).push(user);
+        },
+        |frame, _| {
+            let user = frame.get::<User>(0);
+            frame.items(0).push_of(ObjectId(1), user);
+        },
+    ];
+    for (index, way) in ways.into_iter().enumerate() {
+        let panic = std::panic::catch_unwind(|| yields_users(effect(way))).expect_err("the types differ");
+        let message = panic.downcast_ref::<String>().expect("a formatted message");
+        assert!(message.contains(WRONG_ROWS), "way {index}: {message}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "row type mismatch: the row is `mistakes::User`, read as `mistakes::Post`")]
+fn an_effect_that_reads_its_row_as_another_type_panics() {
+    let (mut schema, at) = users_position();
+    let lies = effect(|frame, _| {
+        frame.get::<Post>(0);
+    });
+    schema.effect(at, "x", Ty::INT, lies);
+    schema.finish().run(at, &User { id: 1 });
+}
+
+/// Declares one row type and reads another.
+struct Lies;
+
+impl PureKernel for Lies {
+    fn row_type(&self) -> RowType {
+        RowType::of::<User>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, _: FieldCx<'a>, _: Yield<'_, 'a>) -> Flow {
+        row.get::<Post>();
+        Ok(())
+    }
+}
+
+#[test]
+#[should_panic(expected = "row type mismatch: the row is `mistakes::User`, read as `mistakes::Post`")]
+fn a_pure_kernel_that_reads_its_row_as_another_type_panics() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "x", Ty::INT, Lies);
+    schema.finish().run(at, &User { id: 1 });
+}
+
+/// A pure kernel that declares no child type, written in place: the wrong object is found by
+/// the first kernel that reads it.
+#[test]
+#[should_panic(expected = "row type mismatch: the row is `mistakes::Post`, read as `mistakes::User`")]
+fn a_wrong_object_written_in_place_panics() {
+    let (mut schema, at) = users_position();
+    let child = schema.position::<User>();
+    schema.pure(at, "x", Ty::OBJECT, pure_fn(|_: &User, _, out| out.own(Post))).child(child);
+    schema.pure(child, "id", Ty::ID, user_id());
+    schema.finish().run(at, &User { id: 1 });
+}
+
+#[test]
+#[should_panic(expected = "row out of range")]
+fn a_row_past_the_end_of_the_frame_panics() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "x", Ty::INT, effect(|frame, _| frame.null(1)));
+    schema.finish().run(at, &User { id: 1 });
+}
+
+// ---- Context and arguments --------------------------------------------------------------
+
+struct Database;
+struct Limit;
+
+struct NeedsContext;
+
+impl PureKernel for NeedsContext {
+    fn row_type(&self) -> RowType {
+        RowType::of::<User>()
+    }
+
+    fn describe(&self, needs: &mut Needs) {
+        needs.context::<Database>();
+    }
+
+    fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        cx.context::<Database>();
+        out.leaf(|s| s.bool(true))
+    }
+}
+
+struct NeedsArgs;
+
+impl EffectKernel for NeedsArgs {
+    fn describe(&self, needs: &mut Needs) {
+        needs.args::<Limit>();
+        needs.context_as::<Database>("loader");
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        cx.args::<Limit>();
+        frame.leaf(0, |s| s.bool(true));
+    }
+}
+
+#[test]
+#[should_panic(expected = "the request has no context value of type `mistakes::Database`, which field `db` needs")]
+fn a_missing_context_value_panics_when_execute_is_called() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "db", Ty::BOOLEAN, NeedsContext);
+    let ready = schema.finish();
+    drop(ready.execute(at, &User { id: 1 }, Request::default()));
+}
+
+#[test]
+#[should_panic(expected = "the request has no loader `mistakes::Database`, which field `limited` needs")]
+fn a_missing_context_value_is_called_what_the_kernel_calls_it() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(Limit);
+    let ready = schema.finish();
+    drop(ready.execute(at, &User { id: 1 }, Request::default()));
+}
+
+#[test]
+fn a_request_that_brings_what_is_needed_runs() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "db", Ty::BOOLEAN, NeedsContext);
+    schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(Limit);
+    let context = Context::new().with(Database);
+    let response = schema.finish().run_with(at, &User { id: 1 }, Request::new(&context));
+    check(&response, r#"{"db":true,"limited":true}"#, &[]);
+}
+
+#[test]
+#[should_panic(expected = "field `limited` takes arguments of type `mistakes::Limit` and was given `i32`")]
+fn arguments_of_the_wrong_type_panic_at_finish() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(1i32);
+    schema.finish();
+}
+
+#[test]
+#[should_panic(expected = "field `limited` takes arguments of type `mistakes::Limit` and was given none")]
+fn missing_arguments_panic_at_finish() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs);
+    schema.finish();
+}
+
+#[test]
+#[should_panic(expected = "field `x` has no arguments of type `mistakes::Limit`")]
+fn undeclared_arguments_panic_when_they_are_read() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "x", Ty::INT, pure_fn(|_: &User, cx, out| {
+        cx.args::<Limit>();
+        out.null()
+    }));
+    schema.finish().run(at, &User { id: 1 });
+}
+
+// ---- The shape of a plan ----------------------------------------------------------------
+
+#[test]
+#[should_panic(expected = "field `self` yields objects but has no child position")]
+fn a_field_of_objects_without_a_child_position_panics_at_finish() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u));
+    schema.finish();
+}
+
+#[test]
+#[should_panic(expected = "field `self` already has a child position for that object type")]
+fn two_child_positions_of_one_object_type_panic() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u)).child(at).child(at);
+}
+
+#[test]
+#[should_panic(expected = "field `x` has several child positions: its objects must name their object type")]
+fn an_unnamed_object_at_a_field_with_two_positions_panics() {
+    let (mut schema, at) = users_position();
+    let (one, two) = (schema.position::<User>(), schema.position::<User>());
+    schema.pure(at, "x", Ty::OBJECT, object(|u: &User| u)).child(one).child(two);
+    schema.finish().run(at, &User { id: 1 });
+}
+
+#[test]
+#[should_panic(expected = "positions form a cycle")]
+fn a_cycle_of_pure_fields_panics_at_finish() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u)).child(at);
+    schema.finish();
+}
+
+#[test]
+#[should_panic(expected = "positions form a cycle")]
+fn a_cycle_through_an_effect_panics_at_finish() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "self", Ty::OBJECT, effect(|frame, _| frame.null(0))).child(at);
+    schema.finish();
+}
+
+#[test]
+#[should_panic(expected = "a pure field is read from the row, not needed")]
+fn needing_a_pure_field_panics() {
+    let (mut schema, at) = users_position();
+    let id = schema.pure(at, "id", Ty::ID, user_id()).id();
+    let x = schema.effect(at, "x", Ty::ID, effect(|frame, _| frame.null(0))).id();
+    schema.plan.needs(x, id);
+}
+
+#[test]
+#[should_panic(expected = "the kernel belongs to another table")]
+fn a_kernel_of_another_table_panics() {
+    let kernel = Kernels::new().pure(user_id());
+    let (mut schema, at) = users_position();
+    schema.plan.field(&schema.kernels, at, "id", Ty::ID, kernel);
+}
+
+#[test]
+#[should_panic(expected = "the plan was built against another kernel table")]
+fn a_plan_run_with_another_table_panics() {
+    let (mut schema, at) = users_position();
+    schema.pure(at, "id", Ty::ID, user_id());
+    let ready = schema.finish();
+    drop(execute(&Kernels::new(), &ready.plan, at, &User { id: 1 }, Request::default()));
+}
+
+/// `needs` and `provided` make a hidden field useful, `when` does not.
+#[test]
+#[should_panic(expected = "a hidden field has no occurrence to give a condition to: it runs when an effect that needs it does")]
+fn a_condition_on_a_hidden_field_panics() {
+    let (mut schema, at) = users_position();
+    schema.effect(at, "x", Ty::INT, effect(|frame, _| frame.null(0))).hidden().when(When::bit(0));
+}
+
+// ---- Positions and fields of another plan -----------------------------------------------
+
+/// Two plans that are alike in everything but their identity: the handles of one would do in
+/// the other.
+#[test]
+fn a_position_or_field_of_another_plan_panics_wherever_it_is_used() {
+    struct Two {
+        schema: Schema,
+        at: Pos,
+        first: FieldId,
+        second: FieldId,
+    }
+    fn two() -> Two {
+        let (mut schema, at) = users_position();
+        let first = schema.effect(at, "first", Ty::INT, effect(|frame, _| frame.null(0))).id();
+        let second = schema.effect(at, "second", Ty::INT, effect(|frame, _| frame.null(0))).id();
+        Two { schema, at, first, second }
+    }
+    type Use = fn(Two, Two);
+    let position = "this position belongs to another plan";
+    let field = "this field belongs to another plan";
+    let uses: [(&str, &str, Use); 9] = [
+        ("field", position, |mut here, other| {
+            here.schema.pure(other.at, "id", Ty::ID, user_id()).id();
+        }),
+        ("child", position, |mut here, other| {
+            here.schema.pure(here.at, "self", Ty::OBJECT, object(|u: &User| u)).child(other.at).id();
+        }),
+        ("provided at", position, |mut here, other| {
+            here.schema.plan.provided(other.at, "third", Ty::INT, here.first).id();
+        }),
+        ("provided by", field, |mut here, other| {
+            here.schema.plan.provided(here.at, "third", Ty::INT, other.first).id();
+        }),
+        ("also", field, |mut here, other| here.schema.plan.also(other.first, When::ALWAYS)),
+        ("needs of", field, |mut here, other| here.schema.plan.needs(other.first, here.second)),
+        ("needs", field, |mut here, other| here.schema.plan.needs(here.first, other.second)),
+        ("execute", position, |here, other| drop(here.schema.finish().execute(other.at, &User { id: 1 }, Request::default()))),
+        ("execute_serial", position, |here, other| drop(here.schema.finish().execute_serial(other.at, &User { id: 1 }, Request::default()))),
+    ];
+    for (name, expected, mistake) in uses {
+        let panic = std::panic::catch_unwind(|| mistake(two(), two())).expect_err(name);
+        let message = panic.downcast_ref::<&str>().copied().unwrap_or("another kind of message");
+        assert_eq!(message, expected, "{name}");
+    }
+    // The number says nothing about the plan.
+    let (one, other) = (two(), two());
+    assert_eq!((one.at.index(), other.at.index()), (0, 0));
+    assert_ne!(one.at, other.at);
+}

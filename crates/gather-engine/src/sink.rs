@@ -1,0 +1,387 @@
+//! The sink: where a value becomes bytes, and where the declared type is enforced.
+//!
+//! The sink knows the declared type of the value being written, level by level, so `null`
+//! and errors are decided here and not by the value. A kernel writes a leaf by calling
+//! [`Sink::str`], [`Sink::int`] and so on; whatever it calls, the result respects the
+//! declared type or becomes an error with a path.
+
+use std::fmt::Display;
+
+use crate::json::{is_json, trim, write_float, write_int, write_json_str};
+use crate::ty::Ty;
+
+/// A non-null violation travelling up to the nearest nullable level.
+///
+/// Only the sink makes one, after it has recorded the error that caused it. A kernel passes
+/// on the one it was given:
+///
+/// ```compile_fail,E0423
+/// let made_up = gather_engine::Bubble(());
+/// ```
+#[derive(Debug)]
+pub struct Bubble(());
+
+impl Bubble {
+    pub(crate) const fn new() -> Self {
+        Bubble(())
+    }
+}
+
+/// `Ok` if the value was written, `Err` if a non-null violation is travelling up.
+pub type Flow = Result<(), Bubble>;
+
+/// One step of a response path: a response key of the plan (an index into its key table),
+/// a key that is not the plan's (an index into the sink's own), or a list index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Seg(u32);
+
+/// A path step, told apart.
+pub(crate) enum Step {
+    Index(usize),
+    /// A response key of the plan.
+    Key(u32),
+    /// A key inside a value that a kernel delivered whole: one of the sink's own.
+    Foreign(u32),
+}
+
+/// One step of a path below a stored field: a list index, or a key inside a value that a
+/// kernel delivered whole.
+pub(crate) enum Rel {
+    Index(usize),
+    Key(Box<str>),
+}
+
+impl Seg {
+    /// No step: the root, or the field itself in a path relative to a stored field.
+    pub(crate) const NONE: Seg = Seg(u32::MAX);
+    const INDEX: u32 = 1 << 31;
+    const FOREIGN: u32 = 1 << 30;
+
+    pub(crate) fn key(id: u32) -> Seg {
+        assert!(id < Self::FOREIGN, "too many response keys");
+        Seg(id)
+    }
+
+    #[inline]
+    pub(crate) fn index(index: usize) -> Seg {
+        Seg(index as u32 | Self::INDEX)
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self == Self::NONE
+    }
+
+    fn is_index(self) -> bool {
+        !self.is_none() && self.0 & Self::INDEX != 0
+    }
+
+    pub(crate) fn get(self) -> Step {
+        if self.0 & Self::INDEX != 0 {
+            Step::Index((self.0 & !Self::INDEX) as usize)
+        } else if self.0 & Self::FOREIGN != 0 {
+            Step::Foreign(self.0 & !Self::FOREIGN)
+        } else {
+            Step::Key(self.0)
+        }
+    }
+}
+
+/// What the sink knows about the value it is writing: its declared type and the last step of
+/// its path. Inside a list, both are the item's.
+#[derive(Clone, Copy)]
+pub(crate) struct Cur {
+    pub(crate) ty: Ty,
+    pub(crate) seg: Seg,
+}
+
+/// An error as the sink records it: a message and the steps to where it happened, innermost
+/// first. The error starts with the step of the value that failed. Every enclosing object and
+/// list adds its own step as the writer leaves it, so a response without errors spends
+/// nothing on paths.
+pub(crate) struct RawError {
+    pub(crate) message: String,
+    pub(crate) path: Vec<Seg>,
+}
+
+/// Where values are encoded. The write phase has one, which holds the response. The resolve
+/// phase has another, which holds the encoded values of stored fields.
+pub struct Sink {
+    pub(crate) out: Vec<u8>,
+    /// Where the value being written starts. `null` and errors truncate to it, so a value
+    /// that fails after writing part of itself leaves nothing behind.
+    pub(crate) mark: usize,
+    pub(crate) cur: Cur,
+    pub(crate) errors: Vec<RawError>,
+    /// Keys of error paths that are not the plan's: [`Seg`] names them by number.
+    pub(crate) foreign: Vec<Box<str>>,
+}
+
+impl Sink {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Sink { out: Vec::with_capacity(capacity), mark: 0, cur: Cur { ty: Ty::OBJECT, seg: Seg::NONE }, errors: Vec::new(), foreign: Vec::new() }
+    }
+
+    /// Starts a value of type `ty` at path step `seg`. Returns where it starts.
+    #[inline]
+    pub(crate) fn begin(&mut self, ty: Ty, seg: Seg) -> usize {
+        self.cur = Cur { ty, seg };
+        self.mark = self.out.len();
+        self.mark
+    }
+
+    /// The declared type of the value being written.
+    pub fn ty(&self) -> Ty {
+        self.cur.ty
+    }
+
+    /// Whether a leaf may be written here: the declared type is a leaf, and nothing has been written for this value yet.
+    #[inline]
+    fn at_leaf(&self) -> bool {
+        self.cur.ty.is_leaf() && self.out.len() == self.mark
+    }
+
+    /// Writes one leaf value, or a list of leaves, with `write`, and holds it to having
+    /// written something.
+    #[inline]
+    pub fn leaf(&mut self, write: impl FnOnce(&mut Sink) -> Flow) -> Flow {
+        let start = self.out.len();
+        write(self)?;
+        if self.out.len() == start {
+            return self.error("the resolver wrote no value");
+        }
+        Ok(())
+    }
+
+    /// A value of another shape than the declared type: a leaf where a list or an object is
+    /// declared, or a list where none is. This is a mistake in the resolver, not in the
+    /// data, and it is reported like any other failure of the field.
+    #[cold]
+    #[inline(never)]
+    fn misplaced(&mut self, what: &str) -> Flow {
+        if self.out.len() != self.mark {
+            return self.error("the resolver wrote more than one value");
+        }
+        let ty = self.cur.ty;
+        self.error(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
+    }
+
+    #[inline]
+    pub fn str(&mut self, s: &str) -> Flow {
+        if !self.at_leaf() {
+            return self.misplaced("a string");
+        }
+        write_json_str(&mut self.out, s);
+        Ok(())
+    }
+
+    /// Writes an integer. A value outside the 32-bit range is an execution error where the
+    /// declared type is `Int`.
+    #[inline]
+    pub fn int(&mut self, v: i64) -> Flow {
+        if !self.at_leaf() {
+            return self.misplaced("an integer");
+        }
+        if self.cur.ty.is_int() && i64::from(v as i32) != v {
+            return self.int_out_of_range(v);
+        }
+        write_int(&mut self.out, v);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_out_of_range(&mut self, v: i64) -> Flow {
+        self.error(format_args!("Int cannot represent the value {v}"))
+    }
+
+    /// Writes a float. A value that is not finite is an execution error.
+    #[inline]
+    pub fn float(&mut self, v: f64) -> Flow {
+        if !self.at_leaf() {
+            return self.misplaced("a float");
+        }
+        if !v.is_finite() {
+            return self.error(format_args!("Float cannot represent the value {v}"));
+        }
+        write_float(&mut self.out, v);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn bool(&mut self, v: bool) -> Flow {
+        if !self.at_leaf() {
+            return self.misplaced("a boolean");
+        }
+        self.out.extend_from_slice(if v { b"true" } else { b"false" });
+        Ok(())
+    }
+
+    /// Writes a leaf that is already JSON text, such as a custom scalar. The literal `null`
+    /// is a null, and is checked like one; blank text is no value. That the text is one
+    /// well-formed JSON value is the caller's to ensure: it is not checked.
+    #[inline]
+    pub fn raw(&mut self, json: &str) -> Flow {
+        let json = trim(json);
+        if json == "null" {
+            return self.null();
+        }
+        if json.is_empty() {
+            return self.error("the resolver wrote no value");
+        }
+        if !self.at_leaf() {
+            return self.misplaced("a scalar");
+        }
+        self.out.extend_from_slice(json.as_bytes());
+        Ok(())
+    }
+
+    /// Writes a whole value that is JSON text already, whatever the declared type: an object
+    /// or a list that a kernel delivers itself, keys and all. `null` is a null and is checked
+    /// like one. The text is checked for being one well-formed JSON value. That it has the
+    /// declared shape, with the keys, the order and the nullability the selection asks for,
+    /// is the kernel's to ensure.
+    pub fn json(&mut self, json: &str) -> Flow {
+        self.splice(json, false)
+    }
+
+    /// Like [`json`](Self::json), without the check: for text from something that is trusted
+    /// to produce JSON. Text that is not JSON makes a response that is not JSON.
+    pub fn json_trusted(&mut self, json: &str) -> Flow {
+        self.splice(json, true)
+    }
+
+    fn splice(&mut self, json: &str, trusted: bool) -> Flow {
+        let json = trim(json);
+        if json == "null" {
+            return self.null();
+        }
+        if self.out.len() != self.mark {
+            return self.error("the resolver wrote more than one value");
+        }
+        if !trusted && !is_json(json) {
+            return self.error("the resolver delivered text that is not JSON");
+        }
+        self.out.extend_from_slice(json.as_bytes());
+        Ok(())
+    }
+
+    /// The value is null. At a non-null level that is an execution error, and it bubbles.
+    #[inline]
+    pub fn null(&mut self) -> Flow {
+        if self.cur.ty.nullable(0) {
+            self.out.truncate(self.mark);
+            self.out.extend_from_slice(b"null");
+            Ok(())
+        } else {
+            self.record(if self.cur.seg.is_index() { "a non-null list item resolved to null" } else { "a non-null field resolved to null" }.to_owned());
+            self.out.truncate(self.mark);
+            Err(Bubble::new())
+        }
+    }
+
+    /// The value failed. The error is recorded with its path; the value becomes `null` if
+    /// its level is nullable, and bubbles otherwise.
+    #[inline]
+    pub fn error(&mut self, error: impl Display) -> Flow {
+        self.record(error.to_string());
+        self.null_after_error()
+    }
+
+    /// `null` in place of a value whose error is already recorded.
+    #[inline]
+    pub(crate) fn null_after_error(&mut self) -> Flow {
+        self.out.truncate(self.mark);
+        if self.cur.ty.nullable(0) {
+            self.out.extend_from_slice(b"null");
+            Ok(())
+        } else {
+            Err(Bubble::new())
+        }
+    }
+
+    /// The value that starts at `start`, for which `cur` was the sink's state, was not
+    /// written: whoever was to write it returned without a value and without a violation.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn no_value(&mut self, cur: Cur, start: usize) -> Flow {
+        self.cur = cur;
+        self.mark = start;
+        self.error("the resolver wrote no value")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record(&mut self, message: String) {
+        self.errors.push(RawError { message, path: vec![self.cur.seg] });
+    }
+
+    /// Records an error that was stored with a path relative to the current value.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_at(&mut self, message: &str, relative: &[Rel]) {
+        let mut path = Vec::with_capacity(relative.len() + 1);
+        for step in relative.iter().rev() {
+            path.push(match step {
+                Rel::Index(index) => Seg::index(*index),
+                Rel::Key(key) => {
+                    self.foreign.push(key.clone());
+                    Seg(u32::try_from(self.foreign.len() - 1).ok().filter(|id| *id < Seg::FOREIGN).expect("too many keys in error paths") | Seg::FOREIGN)
+                }
+            });
+        }
+        path.push(self.cur.seg);
+        self.errors.push(RawError { message: message.to_owned(), path });
+    }
+
+    /// Adds `seg` to the path of every error recorded since there were `before` of them. An
+    /// object or a list calls this as the writer leaves it, if anything failed inside.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn locate(&mut self, before: usize, seg: Seg) {
+        for error in &mut self.errors[before..] {
+            error.path.push(seg);
+        }
+    }
+
+    /// Writes a list of leaves. Each item is one level deeper in the declared type, with its
+    /// own mark and its own path step. An item that bubbles makes the list `null` if the list
+    /// is nullable, and bubbles further if not.
+    #[inline]
+    pub fn list<I: IntoIterator>(&mut self, items: I, mut each: impl FnMut(&mut Sink, I::Item) -> Flow) -> Flow {
+        if self.cur.ty.depth() == 0 || self.out.len() != self.mark {
+            return self.misplaced("a list");
+        }
+        let (list_mark, list, errors) = (self.mark, self.cur, self.errors.len());
+        self.out.push(b'[');
+        self.cur.ty = list.ty.item();
+        let mut flow = Ok(());
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            self.cur.seg = Seg::index(index);
+            self.mark = self.out.len();
+            let mut written = each(self, item);
+            if written.is_ok() && self.out.len() == self.mark {
+                written = self.error("the resolver wrote no value");
+            }
+            if written.is_err() {
+                flow = written;
+                break;
+            }
+        }
+        self.cur = list;
+        self.mark = list_mark;
+        if self.errors.len() != errors {
+            self.locate(errors, list.seg);
+        }
+        match flow {
+            Ok(()) => {
+                self.out.push(b']');
+                Ok(())
+            }
+            // The error that started the bubble is already recorded.
+            Err(_) => self.null_after_error(),
+        }
+    }
+}

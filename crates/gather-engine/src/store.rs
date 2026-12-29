@@ -1,0 +1,238 @@
+//! The store: what the resolve phase found, for the write phase to read.
+//!
+//! Objects that need something stored are *rows*, numbered in the order they arrive, whatever
+//! their position. For each row the store holds the object, its position, and one [`Slot`]
+//! per stored field of that position. A frame is a list of row numbers.
+//!
+//! Everything is addressed by numbers, so nothing here refers to anything else by reference
+//! except the rows themselves, and the whole store is a handful of vectors.
+
+use crate::plan::{Plan, Pos};
+use crate::row::Row;
+use crate::sink::{Rel, Sink};
+
+/// What a stored field holds for one row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Value {
+    /// Not resolved.
+    Unset,
+    Null,
+    /// A non-null violation inside the value: it leaves no value and travels on.
+    Violation,
+    /// An encoded value: where it is in the store's bytes.
+    Bytes { start: u32, len: u32 },
+    /// One object: a row.
+    One(u32),
+    /// A list of objects: consecutive rows.
+    Run { start: u32, len: u32 },
+    /// A list stored item by item: where its items are in the store's items.
+    Items { start: u32, len: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    pub(crate) value: Value,
+    /// The first error stored for this slot, as its index plus one; 0 if there is none.
+    pub(crate) errors: u32,
+}
+
+const UNSET: Slot = Slot { value: Value::Unset, errors: 0 };
+
+/// One item of a list that is stored item by item.
+#[derive(Clone, Copy)]
+pub(crate) enum Item {
+    Null,
+    /// The item failed: the index of its error.
+    Failed(u32),
+    Row(u32),
+}
+
+/// An error raised while a field was resolved, kept until the writer reaches the field and
+/// knows the path that leads to it.
+pub(crate) struct StoredError {
+    pub(crate) message: String,
+    /// The path below the field, outermost first.
+    pub(crate) relative: Vec<Rel>,
+    /// Whether the next stored error belongs to the same slot.
+    more: bool,
+}
+
+/// No row.
+const NONE: u32 = u32::MAX;
+
+/// One row of the scope.
+struct Stored<'s> {
+    row: Row<'s>,
+    pos: Pos,
+    /// Where the row's slots start.
+    slots: u32,
+    /// The next row of the same position that is in no frame yet.
+    next: u32,
+}
+
+pub(crate) struct Store<'s> {
+    /// Every row, in arrival order.
+    rows: Vec<Stored<'s>>,
+    /// Every slot. A row's slots are consecutive.
+    slots: Vec<Slot>,
+    /// Row numbers, frame by frame.
+    frames: Vec<u32>,
+    /// By position: the first and the last of its rows that are in no frame yet.
+    waiting: Vec<(u32, u32)>,
+    /// Encodes the leaf values of stored fields. Its buffer holds them all.
+    pub(crate) encoder: Sink,
+    items: Vec<Item>,
+    errors: Vec<StoredError>,
+}
+
+impl<'s> Store<'s> {
+    pub(crate) fn new(plan: &Plan) -> Self {
+        // Room for one row at every position: what a request needs that touches one object
+        // per level.
+        let positions = plan.positions.len();
+        let width = plan.positions.iter().map(|position| position.width).sum();
+        Store {
+            rows: Vec::with_capacity(positions),
+            slots: Vec::with_capacity(width),
+            frames: Vec::with_capacity(positions),
+            waiting: vec![(NONE, NONE); positions],
+            encoder: Sink::new(0),
+            items: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// `rows` arrive at `pos`, whose rows have `width` slots each. Returns the number of the
+    /// first, and whether the position had no rows waiting for a frame until now.
+    pub(crate) fn arrive(&mut self, pos: Pos, width: usize, rows: impl ExactSizeIterator<Item = Row<'s>>) -> (u32, bool) {
+        let first = self.rows.len();
+        if rows.len() == 0 {
+            return (first as u32, false);
+        }
+        assert!(first + rows.len() < NONE as usize && self.slots.len() + rows.len() * width < NONE as usize, "too many rows in one scope");
+        let slots = self.slots.len();
+        self.slots.resize(slots + rows.len() * width, UNSET);
+        // Each row is chained to the one after it; the last one's link is cut below.
+        let stored = |(at, row)| Stored { row, pos, slots: (slots + at * width) as u32, next: (first + at + 1) as u32 };
+        self.rows.extend(rows.enumerate().map(stored));
+        let last = self.rows.len() as u32 - 1;
+        self.rows[last as usize].next = NONE;
+        let waiting = &mut self.waiting[pos.index()];
+        let newly = waiting.0 == NONE;
+        if newly {
+            waiting.0 = first as u32;
+        } else {
+            self.rows[waiting.1 as usize].next = first as u32;
+        }
+        self.waiting[pos.index()].1 = last;
+        (first as u32, newly)
+    }
+
+    /// Makes a frame of the rows of `pos` that are in none yet. Returns where the frame
+    /// starts in the list of frames, and how many rows it has.
+    pub(crate) fn open(&mut self, pos: Pos) -> (u32, u32) {
+        let start = self.frames.len();
+        // Every row ends up in exactly one frame, so this is all the room the list still needs.
+        self.frames.reserve(self.rows.len() - start);
+        let mut row = std::mem::replace(&mut self.waiting[pos.index()], (NONE, NONE)).0;
+        while row != NONE {
+            self.frames.push(row);
+            row = self.rows[row as usize].next;
+        }
+        (start as u32, (self.frames.len() - start) as u32)
+    }
+
+    /// The row number at place `at` of the list of frames.
+    #[inline]
+    pub(crate) fn framed(&self, at: u32) -> u32 {
+        self.frames[at as usize]
+    }
+
+    /// Row number `row`: the object, and its position.
+    #[inline]
+    pub(crate) fn row(&self, row: u32) -> (Row<'s>, Pos) {
+        let stored = &self.rows[row as usize];
+        (stored.row, stored.pos)
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, row: u32, col: usize) -> Slot {
+        self.slots[self.rows[row as usize].slots as usize + col]
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, row: u32, col: usize) -> &mut Slot {
+        &mut self.slots[self.rows[row as usize].slots as usize + col]
+    }
+
+    /// Stores `value` for one row of one field, without errors.
+    #[inline]
+    pub(crate) fn put(&mut self, row: u32, col: usize, value: Value) {
+        *self.slot_mut(row, col) = Slot { value, errors: 0 };
+    }
+
+    /// Stores `value` with the errors that were raised while it was resolved.
+    pub(crate) fn put_failed(&mut self, row: u32, col: usize, value: Value, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
+        let first = self.errors.len();
+        self.errors.extend(errors.map(|(message, relative)| StoredError { message, relative, more: true }));
+        let stored = if self.errors.len() > first {
+            self.errors.last_mut().expect("an error was just stored").more = false;
+            u32::try_from(first + 1).expect("too many errors")
+        } else {
+            0
+        };
+        *self.slot_mut(row, col) = Slot { value, errors: stored };
+    }
+
+    /// Adds errors to what is stored for one row of one field. They follow the errors it
+    /// has, so this is for the caller that has just stored the value.
+    pub(crate) fn add_errors(&mut self, row: u32, col: usize, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
+        let first = self.errors.len();
+        self.errors.extend(errors.map(|(message, relative)| StoredError { message, relative, more: true }));
+        if self.errors.len() == first {
+            return;
+        }
+        self.errors.last_mut().expect("an error was just stored").more = false;
+        if self.slot(row, col).errors == 0 {
+            self.slot_mut(row, col).errors = u32::try_from(first + 1).expect("too many errors");
+        } else {
+            // The slot's own errors are the ones stored just before these.
+            self.errors[first - 1].more = true;
+        }
+    }
+
+    /// The errors stored for `slot`, in the order they were raised.
+    pub(crate) fn errors_of(&self, slot: Slot) -> impl Iterator<Item = &StoredError> {
+        let first = (slot.errors as usize).checked_sub(1);
+        let mut more = first.is_some();
+        self.errors[first.unwrap_or(self.errors.len())..].iter().take_while(move |error| std::mem::replace(&mut more, error.more))
+    }
+
+    /// Stores the error of a failed list item. Returns its index.
+    pub(crate) fn item_error(&mut self, message: String) -> u32 {
+        self.errors.push(StoredError { message, relative: Vec::new(), more: false });
+        u32::try_from(self.errors.len() - 1).expect("too many errors")
+    }
+
+    pub(crate) fn error(&self, index: u32) -> &StoredError {
+        &self.errors[index as usize]
+    }
+
+    /// The encoded value at `start`.
+    #[inline]
+    pub(crate) fn bytes(&self, start: u32, len: u32) -> &[u8] {
+        &self.encoder.out[start as usize..][..len as usize]
+    }
+
+    pub(crate) fn items_len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn push_item(&mut self, item: Item) {
+        self.items.push(item);
+    }
+
+    pub(crate) fn items(&self, start: u32, len: u32) -> &[Item] {
+        &self.items[start as usize..][..len as usize]
+    }
+}

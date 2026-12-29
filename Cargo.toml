@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/gather-engine", "crates/gather", "benches"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+# Trait upcasting, for reading a row back as its type.
+rust-version = "1.86"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shergin/gather"
+keywords = ["graphql", "server", "async"]
+categories = ["web-programming", "asynchronous"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.bench]
+inherits = "release"

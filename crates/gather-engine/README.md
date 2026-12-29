@@ -1,0 +1,38 @@
+# gather-engine
+
+The execution core of [Gather](https://github.com/shergin/gather), a GraphQL engine for Rust.
+
+Most users want the [`gather`](https://crates.io/crates/gather) crate instead. It is the typed
+layer for writing resolvers, it builds on the public interface of this crate, and it re-exports
+this crate as `gather::engine`.
+
+This crate runs a plan: what to do for one operation, as plain data. It does so in two phases.
+
+- **Resolve.** Effects, which are anything that may suspend or wants its parents together, run once
+  per frame: the objects that arrived together at one position. Their results are stored.
+- **Write.** Pure fields run when the writer reaches them, straight into the response.
+
+The engine knows nothing of the Rust types that back a schema, of resolvers as a user writes them,
+or of GraphQL documents. User code reaches it as *kernels*: resolvers with their types erased, which
+implement `PureKernel` or `EffectKernel` and are kept in a `Kernels` table.
+
+## Status
+
+This is an early release, and the API will change. There is no parser, schema, validation or
+planner: a plan is built by hand with `PlanBuilder`. It is not usable as a GraphQL server yet.
+
+The crate needs Rust 1.86 or later. It has no `unsafe` code, and no dependencies outside the
+standard library.
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](https://github.com/shergin/gather/blob/main/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/gather/blob/main/LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the
+work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

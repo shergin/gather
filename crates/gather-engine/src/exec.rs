@@ -1,0 +1,215 @@
+//! Entry points: a request, its response, and `execute`.
+
+use std::future::{Future, poll_fn};
+
+use crate::driver::Driver;
+use crate::json::write_json_str;
+use crate::kernel::Kernels;
+use crate::owners::Owners;
+use crate::plan::{FieldKind, Plan, Pos, When};
+use crate::row::Row;
+use crate::scope::{Context, Env, Shared};
+use crate::sink::{RawError, Sink, Step};
+use crate::writer::{Open, Walk};
+
+static NO_CONTEXT: Context = Context::new();
+
+/// Told what the resolve phase does, as it does it. Calls are per frame, so their number
+/// follows the operation and not the size of the result.
+pub trait Observer: Sync {
+    /// A frame of `rows` rows was opened at `pos`.
+    fn frame(&self, pos: Pos, rows: usize) {
+        let _ = (pos, rows);
+    }
+}
+
+/// What varies between executions of one plan.
+#[derive(Clone, Copy)]
+pub struct Request<'r> {
+    /// Context values, read by type.
+    pub context: &'r Context,
+    /// The conditions that hold for this request: bit `n` for `When::bit(n)`.
+    pub conditions: u64,
+    pub observer: Option<&'r dyn Observer>,
+}
+
+impl Default for Request<'static> {
+    fn default() -> Self {
+        Request { context: &NO_CONTEXT, conditions: 0, observer: None }
+    }
+}
+
+impl<'r> Request<'r> {
+    pub fn new(context: &'r Context) -> Self {
+        Request { context, conditions: 0, observer: None }
+    }
+
+    /// The request with condition number `bit` true.
+    pub fn condition(mut self, bit: u32) -> Self {
+        assert!(bit < 63, "a plan has room for 63 conditions");
+        self.conditions |= 1 << bit;
+        self
+    }
+
+    pub fn observer(mut self, observer: &'r dyn Observer) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
+/// One step of an error's path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+/// An execution error, located in the response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+    pub path: Vec<PathStep>,
+}
+
+impl Error {
+    /// The path as it appears in a GraphQL response: `["me","friends",1]`.
+    pub fn path_json(&self) -> String {
+        let steps: Vec<String> = self
+            .path
+            .iter()
+            .map(|step| match step {
+                PathStep::Key(key) => {
+                    let mut json = Vec::with_capacity(key.len() + 2);
+                    write_json_str(&mut json, key);
+                    String::from_utf8(json).expect("a string is encoded as UTF-8")
+                }
+                PathStep::Index(index) => index.to_string(),
+            })
+            .collect();
+        format!("[{}]", steps.join(","))
+    }
+}
+
+pub struct Response {
+    /// The JSON text of `data`.
+    pub data: Vec<u8>,
+    /// Execution errors, in the order the writer met them: document order.
+    pub errors: Vec<Error>,
+}
+
+fn respond(plan: &Plan, sink: Sink) -> Response {
+    let foreign = &sink.foreign;
+    let locate = |error: RawError| Error {
+        message: error.message,
+        path: error
+            .path
+            .into_iter()
+            .rev()
+            .filter(|seg| !seg.is_none())
+            .map(|seg| match seg.get() {
+                Step::Index(index) => PathStep::Index(index),
+                Step::Key(key) => PathStep::Key(plan.keys[key as usize].to_string()),
+                Step::Foreign(key) => PathStep::Key(foreign[key as usize].to_string()),
+            })
+            .collect(),
+    };
+    Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect() }
+}
+
+/// Executes `plan` against `root`, the single object at position `at`. The root is given by
+/// reference, or as a [`Row`] by a caller that has it erased already. (A reference to a
+/// `Box<dyn AnyRow>` is a reference to the box, which is a row type of its own: pass
+/// `&*boxed`.)
+///
+/// A plan in which nothing is stored never creates a store: the writer runs alone, and the
+/// future completes on its first poll.
+///
+/// The plan and the request are checked here, when the call is made, so that a mistake is
+/// reported where it was made and not at the first poll.
+#[track_caller]
+pub fn execute<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+    let root = root.into();
+    plan.check(kernels, request.context);
+    plan.own(at);
+    plan.pos(at).admit(root.row_type());
+    run(kernels, plan, at, root, request)
+}
+
+async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
+    let bits = request.conditions | When::ALWAYS_BIT;
+    let mut sink = Sink::new(256);
+    if !plan.pos(at).stored {
+        let env = Env::new(request.context, bits, None);
+        Walk { plan, kernels, env: &env, store: None, bits }.root(&mut sink, at, root, None);
+        return respond(plan, sink);
+    }
+    {
+        // The owners come first and are dropped last: everything below borrows from them.
+        let owners = Owners::new();
+        let shared = Shared::new();
+        let env = Env::new(request.context, bits, Some((&shared, &owners)));
+        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
+        driver.open_root(at, root);
+        poll_fn(|cx| driver.poll(cx)).await;
+        let env = env.writing();
+        Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits }.root(&mut sink, at, root, Some(0));
+        // The scope ends here, while the response is still the sink: if a kept value's
+        // destructor panics, the sink is dropped with the other locals. As a response on
+        // its way out it would be leaked.
+    }
+    respond(plan, sink)
+}
+
+/// Executes `plan` against `root` as a mutation does: each field of the root is resolved
+/// *and written* before the next one starts, in the order of the selection.
+///
+/// Every root field has an execution scope of its own, so nothing that one field loaded or
+/// kept is seen by the next: a loader called by two root fields is called twice. The pure
+/// fields below a root field are computed when that field is written, and so observe the
+/// state its effects left.
+///
+/// The root fields must stand alone: one that needs another, provides another or is
+/// provided by another cannot be resolved by itself, and such a plan is refused here.
+#[track_caller]
+pub fn execute_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+    let root = root.into();
+    plan.check(kernels, request.context);
+    plan.own(at);
+    plan.pos(at).admit(root.row_type());
+    for field in &plan.pos(at).fields {
+        let alone = field.kind != FieldKind::Provided && field.provides.is_empty() && field.needs.is_empty();
+        assert!(alone, "root field `{}` needs, provides or is provided by another field: it cannot be resolved by itself, as a serial operation requires", field.name);
+    }
+    run_serial(kernels, plan, at, root, request)
+}
+
+async fn run_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
+    let bits = request.conditions | When::ALWAYS_BIT;
+    let position = plan.pos(at);
+    let mut sink = Sink::new(256);
+    let object = Open::root(&mut sink);
+    let mut flow = Ok(());
+    for (index, entry) in position.entries.iter().enumerate() {
+        let written = if position.fields[usize::from(entry.field)].stored && entry.included(bits) {
+            let owners = Owners::new();
+            let shared = Shared::new();
+            let env = Env::new(request.context, bits, Some((&shared, &owners)));
+            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
+            driver.open_root_for(at, root, entry.field);
+            poll_fn(|cx| driver.poll(cx)).await;
+            let env = env.writing();
+            Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits }.root_entry(&mut sink, at, index, root, Some(0))
+        } else {
+            let env = Env::new(request.context, bits, None);
+            Walk { plan, kernels, env: &env, store: None, bits }.root_entry(&mut sink, at, index, root, None)
+        };
+        if let Some(result) = written {
+            flow = result;
+            if flow.is_err() {
+                break;
+            }
+        }
+    }
+    object.close_root(&mut sink, flow);
+    respond(plan, sink)
+}

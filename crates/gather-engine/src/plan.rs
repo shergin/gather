@@ -1,0 +1,718 @@
+//! Plans: what to do for one operation, as plain data.
+//!
+//! A plan is a set of *positions*. A position is a place in the response where objects of
+//! one object type appear under one merged selection; it has the fields selected there, in
+//! the order they are emitted. A field names its kernel by number and holds none, so a plan
+//! can be printed, compared and cached.
+//!
+//! A plan is built with [`PlanBuilder`] and is immutable afterwards. Finishing it decides
+//! what is *stored*: the result of an effect always, and the children of a pure field of
+//! objects when something below them is stored. Everything else is computed by the writer.
+
+use std::any::Any;
+use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use crate::json::write_json_str;
+use crate::kernel::{KernelId, Kernels, Need, Needs};
+use crate::row::RowType;
+use crate::scope::Context;
+use crate::sink::{Cur, Seg};
+use crate::ty::Ty;
+
+/// A position of a plan. It belongs to the plan it was made for; using it with another
+/// panics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Pos {
+    index: u32,
+    /// Tells this plan's positions from another's.
+    plan: u32,
+}
+
+impl Pos {
+    /// The position's number in its plan, from 0.
+    #[inline]
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+}
+
+/// An object type of the schema, by number. A kernel that yields objects at an abstract
+/// field names the object type of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectId(pub u32);
+
+/// A field of a position. Like the position, it belongs to its plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldId {
+    pub(crate) pos: Pos,
+    pub(crate) index: u16,
+}
+
+impl FieldId {
+    pub fn pos(self) -> Pos {
+        self.pos
+    }
+}
+
+/// When something applies: always, never, or under any of a set of conditions.
+///
+/// A condition is one bit, and stands for the whole condition of one occurrence of a field:
+/// its own `@skip`/`@include` and those of everything enclosing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct When(pub(crate) u64);
+
+impl Default for When {
+    fn default() -> Self {
+        When::NEVER
+    }
+}
+
+impl When {
+    pub const NEVER: When = When(0);
+    pub const ALWAYS: When = When(Self::ALWAYS_BIT);
+    pub(crate) const ALWAYS_BIT: u64 = 1 << 63;
+
+    /// Under condition number `bit` (0 to 62).
+    pub const fn bit(bit: u32) -> When {
+        assert!(bit < 63, "a plan has room for 63 conditions");
+        When(1 << bit)
+    }
+
+    pub const fn or(self, other: When) -> When {
+        When(self.0 | other.0)
+    }
+
+    /// Whether this applies for a request whose true conditions are `bits`.
+    #[inline]
+    pub(crate) fn on(self, bits: u64) -> bool {
+        self.0 & bits != 0
+    }
+}
+
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 & Self::ALWAYS_BIT != 0 {
+            return f.write_str("always");
+        }
+        if self.0 == 0 {
+            return f.write_str("never");
+        }
+        let mut first = true;
+        for bit in (0..63).filter(|bit| self.0 >> bit & 1 == 1) {
+            write!(f, "{}c{bit}", if first { "" } else { "|" })?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    Pure(u32),
+    Effect(u32),
+    /// Filled by the effect of another field of the position, in the same call.
+    Provided,
+}
+
+/// One merged field of a position.
+pub struct Field {
+    pub(crate) name: Box<str>,
+    pub(crate) ty: Ty,
+    pub(crate) kind: FieldKind,
+    /// Where the field's objects go: one position, or one per object type for a field of an
+    /// abstract type.
+    pub(crate) children: Vec<Pos>,
+    pub(crate) args: Option<Box<dyn Any + Send + Sync>>,
+    /// What the kernel made of the selection below this field when the plan was built.
+    pub(crate) artifact: Option<Box<dyn Any + Send + Sync>>,
+    /// The type of arguments the kernel reads, checked against `args` when the plan is
+    /// finished.
+    wants_args: Option<Need>,
+    /// The type of `args`.
+    given_args: Option<Need>,
+    /// The type of artifact the kernel reads, and the type of `artifact`, checked likewise.
+    wants_artifact: Option<Need>,
+    given_artifact: Option<Need>,
+    /// For a field of objects: the Rust type the kernel says they have.
+    child_type: Option<RowType>,
+    /// Stored fields of the same position that this effect reads. It starts on a frame once
+    /// their columns are complete, and they are computed even if the client did not select
+    /// them.
+    pub(crate) needs: Vec<u16>,
+    pub(crate) need_cols: Vec<usize>,
+    /// Other fields of the position that this effect fills.
+    pub(crate) provides: Vec<u16>,
+    /// When the resolve phase works on the field: an effect when it or a field it provides
+    /// is wanted, a stored pure field when it is.
+    pub(crate) start: When,
+    /// When the field is computed at all: the conditions of its occurrences, and of the
+    /// effects that need it.
+    pub(crate) run: When,
+    /// Whether the field's results are stored, so that the writer reads them and does not
+    /// compute the field.
+    pub(crate) stored: bool,
+    /// The column that holds the field's results, if it is stored.
+    pub(crate) col: usize,
+    pub(crate) seg: Seg,
+}
+
+impl Field {
+    /// The position of the field's objects, for a field with one.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn child(&self) -> Pos {
+        match self.children[..] {
+            [child] => child,
+            [] => panic!("field `{}` yields objects but has no child position", self.name),
+            _ => panic!("field `{}` has several child positions: its objects must name their object type", self.name),
+        }
+    }
+}
+
+/// One entry of a position's emission list: an occurrence of a field in the response.
+pub(crate) struct Entry {
+    /// The response key, pre-encoded as `,"key":`. The writer turns the first comma of an
+    /// object into its opening brace.
+    pub(crate) key: Box<[u8]>,
+    /// The field's declared type and path step, as the sink wants them.
+    pub(crate) cur: Cur,
+    pub(crate) field: u16,
+    /// This occurrence's own condition.
+    when: When,
+    /// The conditions of earlier occurrences of the same field. If one of them holds, the
+    /// field was already emitted there.
+    earlier: u64,
+}
+
+impl Entry {
+    /// "This occurrence is included and no earlier one was."
+    #[inline]
+    pub(crate) fn included(&self, bits: u64) -> bool {
+        self.when.on(bits) && self.earlier & bits == 0
+    }
+}
+
+pub(crate) struct Position {
+    pub(crate) object: ObjectId,
+    /// The type of the position's rows.
+    pub(crate) rows: RowType,
+    pub(crate) fields: Vec<Field>,
+    /// While the plan is built: every occurrence of a field, in selection order, with its
+    /// condition.
+    occurrences: Vec<(u16, When)>,
+    /// Once the plan is finished: the emission list.
+    pub(crate) entries: Vec<Entry>,
+    /// Fields the resolve phase runs on every frame: effects, and stored pure fields.
+    pub(crate) work: Vec<u16>,
+    /// The number of columns: stored fields.
+    pub(crate) width: usize,
+    /// Whether any entry is conditional. If none is, the writer does not test them.
+    pub(crate) guarded: bool,
+    /// Whether anything at or below this position is stored.
+    pub(crate) stored: bool,
+}
+
+impl Position {
+    /// Checks that a kernel that reads or yields `ty` belongs to this position. `does` is
+    /// "reads" or "yields".
+    #[track_caller]
+    fn bind(&self, ty: RowType, does: &str) {
+        assert!(self.rows == ty, "the position holds rows of type `{}`, the kernel {does} `{}`", self.rows.name(), ty.name());
+    }
+
+    /// Checks that rows of type `ty` may arrive at this position.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn admit(&self, ty: RowType) {
+        if self.rows != ty {
+            wrong_rows(self.rows, ty);
+        }
+    }
+}
+
+#[cold]
+#[track_caller]
+fn wrong_rows(holds: RowType, found: RowType) -> ! {
+    panic!("rows do not match the position's type: the position holds `{}`, the rows are `{}`", holds.name(), found.name())
+}
+
+/// What to do for one operation. Immutable, and shared by every request that runs it.
+pub struct Plan {
+    pub(crate) positions: Vec<Position>,
+    pub(crate) keys: Vec<Box<str>>,
+    /// Tells this plan from another.
+    id: u32,
+    /// The kernel table the plan was built against.
+    kernels: u32,
+    /// The context values that kernels need, each with the first field that needs it.
+    needs: Vec<(Need, Box<str>)>,
+}
+
+impl Plan {
+    #[inline]
+    pub(crate) fn pos(&self, pos: Pos) -> &Position {
+        &self.positions[pos.index()]
+    }
+
+    /// Checks that `pos` is a position of this plan.
+    #[track_caller]
+    pub(crate) fn own(&self, pos: Pos) {
+        assert!(pos.plan == self.id, "this position belongs to another plan");
+    }
+
+    /// Checks that `field` is a field of this plan.
+    #[track_caller]
+    fn own_field(&self, field: FieldId) {
+        assert!(field.pos.plan == self.id, "this field belongs to another plan");
+    }
+
+    /// The number of positions.
+    pub fn positions(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Checks that `kernels` is the table this plan was built against, and that a request
+    /// brings every context value the plan's kernels need. Once per request, before anything
+    /// runs.
+    #[track_caller]
+    pub(crate) fn check(&self, kernels: &Kernels, context: &Context) {
+        assert!(self.kernels == 0 || self.kernels == kernels.id(), "the plan was built against another kernel table");
+        if let Some(lacking) = self.lacking(context) {
+            panic!("{lacking}");
+        }
+    }
+
+    /// What `context` lacks of the values this plan's kernels need: the message that
+    /// executing with it would panic with, or `None` if it has them all. For a caller that
+    /// wants to know before the first execution, as one that serves a subscription does.
+    pub fn lacking(&self, context: &Context) -> Option<String> {
+        let (need, field) = self.needs.iter().find(|(need, _)| !context.has(need.id))?;
+        Some(format!("the request has no {} `{}`, which field `{field}` needs", need.what, (need.name)()))
+    }
+}
+
+fn encode_key(key: &str) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(key.len() + 4);
+    out.push(b',');
+    write_json_str(&mut out, key);
+    out.push(b':');
+    out.into_boxed_slice()
+}
+
+/// Builds a [`Plan`]. Fields are emitted in the order they are added.
+///
+/// A mistake in how a plan is put together is a mistake of the planner, not of a request,
+/// and panics where it is made.
+pub struct PlanBuilder {
+    plan: Plan,
+}
+
+impl Default for PlanBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlanBuilder {
+    pub fn new() -> Self {
+        static PLANS: AtomicU32 = AtomicU32::new(1);
+        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, needs: Vec::new() } }
+    }
+
+    /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
+    pub fn position(&mut self, object: ObjectId, rows: RowType) -> Pos {
+        self.plan.positions.push(Position {
+            object,
+            rows,
+            fields: Vec::new(),
+            occurrences: Vec::new(),
+            entries: Vec::new(),
+            work: Vec::new(),
+            width: 0,
+            guarded: false,
+            stored: false,
+        });
+        Pos { index: u32::try_from(self.plan.positions.len() - 1).expect("too many positions"), plan: self.plan.id }
+    }
+
+    /// Adds a field to position `at`, declared as `ty` and resolved by `kernel`.
+    ///
+    /// A field of objects is then given the position its objects go to, with
+    /// [`FieldRef::child`].
+    #[track_caller]
+    pub fn field(&mut self, kernels: &Kernels, at: Pos, key: &str, ty: Ty, kernel: KernelId) -> FieldRef<'_> {
+        self.plan.own(at);
+        assert!(kernel.table == kernels.id(), "the kernel belongs to another table");
+        assert!(self.plan.kernels == 0 || self.plan.kernels == kernels.id(), "a plan refers to one kernel table");
+        self.plan.kernels = kernels.id();
+        let mut needs = Needs::default();
+        let (kind, child_type) = if kernel.effect {
+            let effect = kernels.effect_at(kernel.index);
+            if let Some(parent) = effect.parent() {
+                self.plan.positions[at.index()].bind(parent, "reads");
+            }
+            effect.describe(&mut needs);
+            (FieldKind::Effect(kernel.index), effect.child())
+        } else {
+            let pure = kernels.pure_at(kernel.index);
+            self.plan.positions[at.index()].bind(pure.row_type(), "reads");
+            pure.describe(&mut needs);
+            (FieldKind::Pure(kernel.index), pure.child_type())
+        };
+        for need in needs.context {
+            if !self.plan.needs.iter().any(|(known, _)| known.id == need.id) {
+                self.plan.needs.push((need, key.into()));
+            }
+        }
+        let id = self.add(at, key, ty, kind);
+        let field = self.field_mut(id);
+        field.wants_args = needs.args;
+        field.wants_artifact = needs.artifact;
+        field.child_type = child_type;
+        FieldRef { builder: self, id }
+    }
+
+    /// Adds a field whose results are reported by the effect of `by`, in the same call.
+    #[track_caller]
+    pub fn provided(&mut self, at: Pos, key: &str, ty: Ty, by: FieldId) -> FieldRef<'_> {
+        self.plan.own(at);
+        self.plan.own_field(by);
+        assert_eq!(at, by.pos, "an effect provides fields of its own position");
+        let fields = &mut self.plan.positions[at.index()].fields;
+        assert!(matches!(fields[usize::from(by.index)].kind, FieldKind::Effect(_)), "only an effect provides fields");
+        let index = u16::try_from(fields.len()).expect("too many fields in one position");
+        fields[usize::from(by.index)].provides.push(index);
+        let id = self.add(at, key, ty, FieldKind::Provided);
+        FieldRef { builder: self, id }
+    }
+
+    fn add(&mut self, pos: Pos, key: &str, ty: Ty, kind: FieldKind) -> FieldId {
+        let seg = Seg::key(u32::try_from(self.plan.keys.len()).expect("too many response keys"));
+        self.plan.keys.push(key.into());
+        let position = &mut self.plan.positions[pos.index()];
+        let index = u16::try_from(position.fields.len()).expect("too many fields in one position");
+        position.fields.push(Field {
+            name: key.into(),
+            ty,
+            kind,
+            children: Vec::new(),
+            args: None,
+            artifact: None,
+            wants_args: None,
+            given_args: None,
+            wants_artifact: None,
+            given_artifact: None,
+            child_type: None,
+            needs: Vec::new(),
+            need_cols: Vec::new(),
+            provides: Vec::new(),
+            start: When::NEVER,
+            run: When::ALWAYS,
+            stored: false,
+            col: 0,
+            seg,
+        });
+        position.occurrences.push((index, When::ALWAYS));
+        FieldId { pos, index }
+    }
+
+    fn field_mut(&mut self, id: FieldId) -> &mut Field {
+        &mut self.plan.positions[id.pos.index()].fields[usize::from(id.index)]
+    }
+
+    /// Another occurrence of `field` in the selection, under another condition. The field
+    /// still has one result and runs once; it is emitted where its first included occurrence
+    /// stands.
+    #[track_caller]
+    pub fn also(&mut self, field: FieldId, when: When) {
+        self.plan.own_field(field);
+        let merged = self.field_mut(field);
+        merged.run = merged.run.or(when);
+        self.plan.positions[field.pos.index()].occurrences.push((field.index, when));
+    }
+
+    /// Declares that effect `effect` reads the stored result of `needed`, a field of the
+    /// same position.
+    #[track_caller]
+    pub fn needs(&mut self, effect: FieldId, needed: FieldId) {
+        self.plan.own_field(effect);
+        self.plan.own_field(needed);
+        assert_eq!(effect.pos, needed.pos, "an effect needs fields of its own position");
+        let fields = &mut self.plan.positions[effect.pos.index()].fields;
+        assert!(matches!(fields[usize::from(effect.index)].kind, FieldKind::Effect(_)), "only an effect has needs");
+        assert!(!matches!(fields[usize::from(needed.index)].kind, FieldKind::Pure(_)), "a pure field is read from the row, not needed");
+        fields[usize::from(effect.index)].needs.push(needed.index);
+    }
+
+    /// Completes the plan: decides what is stored, lays out the columns, and fixes the
+    /// emission lists.
+    #[track_caller]
+    pub fn finish(mut self) -> Plan {
+        let positions = &mut self.plan.positions;
+        for position in positions.iter() {
+            for field in &position.fields {
+                assert!(!field.children.is_empty() || field.child_type.is_none(), "field `{}` yields objects but has no child position", field.name);
+                if let Some(wanted) = field.wants_args {
+                    match field.given_args {
+                        Some(given) => assert!(
+                            given.id == wanted.id,
+                            "field `{}` takes arguments of type `{}` and was given `{}`",
+                            field.name,
+                            (wanted.name)(),
+                            (given.name)()
+                        ),
+                        None => panic!("field `{}` takes arguments of type `{}` and was given none", field.name, (wanted.name)()),
+                    }
+                }
+                if let Some(wanted) = field.wants_artifact {
+                    match field.given_artifact {
+                        Some(given) => assert!(
+                            given.id == wanted.id,
+                            "field `{}` reads an artifact of type `{}` and was given `{}`",
+                            field.name,
+                            (wanted.name)(),
+                            (given.name)()
+                        ),
+                        None => panic!("field `{}` reads an artifact of type `{}` and was given none", field.name, (wanted.name)()),
+                    }
+                }
+            }
+        }
+        for position in positions.iter_mut() {
+            // An effect starts when it or anything it provides is wanted, and a needed field
+            // runs whenever an effect that needs it starts. Needs may chain.
+            let starts = |fields: &[Field], index: usize| match fields[index].kind {
+                FieldKind::Effect(_) => fields[index].provides.iter().fold(fields[index].run, |start, provided| start.or(fields[usize::from(*provided)].run)),
+                _ => When::NEVER,
+            };
+            loop {
+                let mut changed = false;
+                for index in 0..position.fields.len() {
+                    let start = starts(&position.fields, index);
+                    for at in 0..position.fields[index].needs.len() {
+                        let needed = usize::from(position.fields[index].needs[at]);
+                        let run = position.fields[needed].run.or(start);
+                        changed |= run != position.fields[needed].run;
+                        position.fields[needed].run = run;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for index in 0..position.fields.len() {
+                position.fields[index].start = starts(&position.fields, index);
+            }
+        }
+        for position in positions.iter() {
+            waits_in_a_circle(position);
+        }
+        // What is stored, bottom up. Positions form a directed acyclic graph.
+        let mut below = vec![None; positions.len()];
+        for pos in 0..positions.len() {
+            stored_below(positions, pos, &mut below, 0);
+        }
+        for pos in 0..positions.len() {
+            let position = &mut positions[pos];
+            position.stored = below[pos].expect("computed above");
+            let mut width = 0;
+            for (index, field) in position.fields.iter_mut().enumerate() {
+                field.stored = match field.kind {
+                    FieldKind::Effect(_) | FieldKind::Provided => true,
+                    FieldKind::Pure(_) => field.children.iter().any(|child| below[child.index()].expect("computed above")),
+                };
+                if let FieldKind::Pure(_) = field.kind {
+                    field.start = if field.stored { field.run } else { When::NEVER };
+                }
+                if field.stored {
+                    field.col = width;
+                    width += 1;
+                }
+                if field.start != When::NEVER {
+                    position.work.push(index as u16);
+                }
+            }
+            position.width = width;
+            for index in 0..position.fields.len() {
+                let cols = position.fields[index].needs.iter().map(|needed| position.fields[usize::from(*needed)].col).collect();
+                position.fields[index].need_cols = cols;
+            }
+            let occurrences = std::mem::take(&mut position.occurrences);
+            for (at, &(index, when)) in occurrences.iter().enumerate() {
+                let field = &position.fields[usize::from(index)];
+                let earlier = occurrences[..at].iter().filter(|(other, _)| *other == index).fold(0, |bits, (_, when)| bits | when.0);
+                position.entries.push(Entry { key: encode_key(&field.name), cur: Cur { ty: field.ty, seg: field.seg }, field: index, when, earlier });
+            }
+            position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
+        }
+        self.plan
+    }
+}
+
+/// Panics if effects of `position` need each other, directly or through the fields they
+/// provide: none of them could ever start.
+#[track_caller]
+fn waits_in_a_circle(position: &Position) {
+    // The effect that resolves each field: itself, or the one that provides it.
+    let mut by: Vec<usize> = (0..position.fields.len()).collect();
+    for (effect, field) in position.fields.iter().enumerate() {
+        for provided in &field.provides {
+            by[usize::from(*provided)] = effect;
+        }
+    }
+    // 0: not looked at; 1: being followed; 2: known to end.
+    fn follow(position: &Position, by: &[usize], effect: usize, state: &mut [u8]) {
+        state[effect] = 1;
+        for needed in &position.fields[effect].needs {
+            let other = by[usize::from(*needed)];
+            assert!(
+                state[other] != 1,
+                "effects of one position need each other: `{}` needs `{}`, which waits for `{}`",
+                position.fields[effect].name,
+                position.fields[usize::from(*needed)].name,
+                position.fields[effect].name
+            );
+            if state[other] == 0 {
+                follow(position, by, other, state);
+            }
+        }
+        state[effect] = 2;
+    }
+    let mut state = vec![0; position.fields.len()];
+    for effect in 0..position.fields.len() {
+        if state[effect] == 0 {
+            follow(position, &by, effect, &mut state);
+        }
+    }
+}
+
+/// Whether anything at or below position `pos` is stored.
+fn stored_below(positions: &[Position], pos: usize, memo: &mut [Option<bool>], depth: usize) -> bool {
+    if let Some(known) = memo[pos] {
+        return known;
+    }
+    assert!(depth <= positions.len(), "positions form a cycle");
+    let mut stored = false;
+    for field in &positions[pos].fields {
+        // Every child of every field is looked at, so that every position is checked for
+        // cycles.
+        let below = field.children.iter().fold(false, |below, child| below | stored_below(positions, child.index(), memo, depth + 1));
+        stored |= match field.kind {
+            FieldKind::Effect(_) => field.start != When::NEVER,
+            FieldKind::Provided => field.run != When::NEVER,
+            FieldKind::Pure(_) => below,
+        };
+    }
+    memo[pos] = Some(stored);
+    stored
+}
+
+/// A field that was just added, for the rest of its description.
+pub struct FieldRef<'p> {
+    builder: &'p mut PlanBuilder,
+    id: FieldId,
+}
+
+impl FieldRef<'_> {
+    fn field(&mut self) -> &mut Field {
+        self.builder.field_mut(self.id)
+    }
+
+    /// A position for the objects this field yields. A field of an abstract type is given
+    /// one per object type, and each object is routed by the object type its kernel names.
+    #[track_caller]
+    pub fn child(mut self, child: Pos) -> Self {
+        self.builder.plan.own(child);
+        if let Some(ty) = self.field().child_type {
+            self.builder.plan.positions[child.index()].bind(ty, "yields");
+        }
+        let positions = &self.builder.plan.positions;
+        let field = &positions[self.id.pos.index()].fields[usize::from(self.id.index)];
+        let twice = field.children.iter().any(|known| positions[known.index()].object == positions[child.index()].object);
+        assert!(!twice, "field `{}` already has a child position for that object type", field.name);
+        self.field().children.push(child);
+        self
+    }
+
+    /// The field is computed but not emitted: the client did not select it, and an effect
+    /// needs it.
+    pub fn hidden(mut self) -> Self {
+        let index = self.id.index;
+        self.builder.plan.positions[self.id.pos.index()].occurrences.retain(|(field, _)| *field != index);
+        self.field().run = When::NEVER;
+        self
+    }
+
+    /// The field's arguments, as the kernel will read them.
+    pub fn args<A: Any + Send + Sync>(mut self, args: A) -> Self {
+        let field = self.field();
+        field.args = Some(Box::new(args));
+        field.given_args = Some(Need::of::<A>("arguments of type"));
+        self
+    }
+
+    /// What the field's kernel made of the selection below it when the plan was built: a
+    /// statement it compiled, the columns it will fetch. It is plain data, kept with the
+    /// plan, and the kernel reads it back with [`FieldCx::artifact`](crate::FieldCx::artifact).
+    /// This is what lets one kernel serve every plan that reaches its field.
+    pub fn artifact<T: Any + Send + Sync>(mut self, artifact: T) -> Self {
+        let field = self.field();
+        field.artifact = Some(Box::new(artifact));
+        field.given_artifact = Some(Need::of::<T>("an artifact of type"));
+        self
+    }
+
+    /// The condition of this occurrence of the field. Not for a hidden field, which has no
+    /// occurrence: it runs when an effect that needs it does.
+    #[track_caller]
+    pub fn when(mut self, when: When) -> Self {
+        let position = &mut self.builder.plan.positions[self.id.pos.index()];
+        let occurrence = position.occurrences.iter_mut().rev().find(|(field, _)| *field == self.id.index);
+        let occurrence = occurrence.unwrap_or_else(|| panic!("a hidden field has no occurrence to give a condition to: it runs when an effect that needs it does"));
+        occurrence.1 = when;
+        self.field().run = when;
+        self
+    }
+
+    pub fn id(&self) -> FieldId {
+        self.id
+    }
+}
+
+impl fmt::Display for Plan {
+    /// One line per field: its position, key, declared type, how it is resolved, where its
+    /// objects go, and its condition if it has one.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (pos, position) in self.positions.iter().enumerate() {
+            writeln!(f, "P{pos} object {} rows {}", position.object.0, position.rows.name())?;
+            for (index, field) in position.fields.iter().enumerate() {
+                let how = match field.kind {
+                    FieldKind::Pure(kernel) if field.stored => format!("pure K{kernel}, gathered"),
+                    FieldKind::Pure(kernel) => format!("pure K{kernel}"),
+                    FieldKind::Effect(kernel) => format!("effect E{kernel}"),
+                    FieldKind::Provided => "provided".to_owned(),
+                };
+                write!(f, "  {}: {}  {how}", field.name, field.ty)?;
+                for (at, child) in field.children.iter().enumerate() {
+                    write!(f, "{}P{}", if at == 0 { " -> " } else { ", " }, child.index())?;
+                }
+                if !field.needs.is_empty() {
+                    let needs: Vec<&str> = field.needs.iter().map(|needed| &*position.fields[usize::from(*needed)].name).collect();
+                    write!(f, "  needs {}", needs.join(", "))?;
+                }
+                if field.run != When::ALWAYS {
+                    write!(f, "  if {}", field.run)?;
+                }
+                if field.artifact.is_some() {
+                    write!(f, "  artifact")?;
+                }
+                if !position.entries.iter().any(|entry| usize::from(entry.field) == index) {
+                    write!(f, "  hidden")?;
+                }
+                writeln!(f)?;
+            }
+        }
+        Ok(())
+    }
+}

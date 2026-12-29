@@ -1,0 +1,30 @@
+[package]
+name = "gather-benches"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Measures Gather against hand-written depth-first executors."
+
+[features]
+# Runs the benchmark on mimalloc instead of the system allocator (sensitivity check).
+mimalloc = ["dep:mimalloc"]
+# Adds a mode that lists every allocation of one request with its call site, and can trace its
+# instructions: see attribution/run.sh. Off, the benchmark is built without any of it.
+attribution = []
+
+[dependencies]
+gather = { path = "../crates/gather" }
+gather-engine = { path = "../crates/gather-engine" }
+# Short strings held inline, in the baselines that build a value tree.
+compact_str = "0.9"
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+[[bench]]
+name = "exec"
+path = "exec/main.rs"
+harness = false
+
+# Not the workspace's `forbid`: the counting allocator and the baselines have `unsafe` of their
+# own. It is allowed in exec/{alloc,attribution,direct,tree}.rs and nowhere else.
+[lints.rust]
+unsafe_code = "deny"

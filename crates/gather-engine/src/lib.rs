@@ -1,0 +1,63 @@
+//! The execution core of Gather, a GraphQL engine.
+//!
+//! This crate runs a [`Plan`]: what to do for one operation, as plain data. It knows nothing
+//! of Rust types that back a schema, of resolvers as a user writes them, or of documents.
+//! User code reaches it as *kernels* ([`PureKernel`], [`EffectKernel`]) kept in a
+//! [`Kernels`] table.
+//!
+//! The model:
+//!
+//! * **Resolve.** Effects (anything that may suspend or wants its parents together) run
+//!   once per *frame*: the objects that arrived together at one position. Their results are
+//!   stored.
+//! * **Write.** Pure fields run when the writer reaches them, straight into the response.
+//!
+//! A field's result is stored if something other than the writer needs it, or if it cannot
+//! be computed when the writer arrives. Everything else is computed in place.
+//!
+//! The parts, each a module with one job:
+//!
+//! | Module | What it is |
+//! |---|---|
+//! | `plan` | positions, their fields and what is stored: immutable tables |
+//! | `kernel` | the two kernel traits, batchers, and the table that holds kernels |
+//! | `row` | objects with their Rust type erased, checked when read |
+//! | `owners` | the values a request keeps until it ends |
+//! | `store` | what the resolve phase found: one table of rows, a slot per stored field |
+//! | `tasks` | work that is waiting, each with a waker of its own |
+//! | `driver` | the resolve phase: frames, and the rule for when work starts |
+//! | `frame` | what a kernel sees of all that |
+//! | `spawn` | futures as tasks |
+//! | `ty` | declared types |
+//! | `sink` | bytes out, and the declared type enforced |
+//! | `json` | JSON text: writing it and checking it |
+//! | `writer` | the write phase |
+//! | `scope` | the request's context values, and what one execution shares |
+//! | `exec` | a request in, a response out |
+
+mod driver;
+mod exec;
+mod frame;
+pub mod json;
+mod kernel;
+mod owners;
+mod plan;
+mod row;
+mod scope;
+mod sink;
+mod spawn;
+mod store;
+mod tasks;
+mod ty;
+mod writer;
+
+pub use exec::{Error, Observer, PathStep, Request, Response, execute, execute_serial};
+pub use frame::{Encoded, Frame, Items, Needed, RowId, Scope, Target, Yield};
+pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, Kernels, Need, Needs, PureKernel};
+pub use owners::{KeptId, Owners};
+pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, When};
+pub use row::{AnyRow, Row, RowType};
+pub use scope::Context;
+pub use sink::{Bubble, Flow, Sink};
+pub use tasks::Task;
+pub use ty::Ty;

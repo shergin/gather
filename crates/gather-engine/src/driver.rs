@@ -1,0 +1,268 @@
+//! The resolve phase: the driver that runs effects once per frame and releases what waited
+//! for company when nothing else can run.
+//!
+//! One rule decides when work starts: *do everything that can be done now; then start,
+//! together, everything that was waiting for company.* Rows waiting to become a frame, and
+//! work waiting in a batcher, are released when the driver has nothing else to run. There
+//! are no timers and no levels.
+
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use crate::exec::Observer;
+use crate::frame::{Frame, Scope, Target, Yield};
+use crate::kernel::{FieldCx, Kernels};
+use crate::owners::Owners;
+use crate::plan::{FieldKind, Plan, Pos};
+use crate::row::{AnyRow, Row, RowType};
+use crate::scope::{Env, Shared};
+use crate::store::{Store, Value};
+use crate::tasks::{Entry, Node, Task, Tasks};
+
+/// What a scope is while it is resolved, without its tasks: this is what a kernel, a task
+/// or a batcher can reach, through a [`Frame`] or a [`Scope`].
+pub(crate) struct Core<'s> {
+    pub(crate) plan: &'s Plan,
+    pub(crate) kernels: &'s Kernels,
+    pub(crate) env: &'s Env<'s>,
+    pub(crate) owners: &'s Owners,
+    /// The request's true conditions.
+    pub(crate) bits: u64,
+    pub(crate) store: Store<'s>,
+    /// Positions with rows waiting to become a frame, in the order their first row arrived.
+    /// A position is listed once at most.
+    dirty: Vec<Pos>,
+    /// Effects on a frame that have not started, because a field they need is not complete.
+    deferred: Vec<Target>,
+    /// Tasks that were spawned and that the driver has not taken yet.
+    pub(crate) spawned: Vec<Box<dyn Task<'s> + 's>>,
+    observer: Option<&'s dyn Observer>,
+}
+
+impl<'s> Core<'s> {
+    /// `children` arrive at `pos`, to be part of its next frame. Returns the row number of
+    /// the first. Panics if the position holds rows of another type.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn arrive<C: AnyRow>(&mut self, pos: Pos, children: &'s [C]) -> u32 {
+        self.plan.pos(pos).admit(RowType::of::<C>());
+        self.arrive_rows(pos, children.iter().map(|child| Row::of(child)))
+    }
+
+    fn arrive_rows(&mut self, pos: Pos, rows: impl ExactSizeIterator<Item = Row<'s>>) -> u32 {
+        let (first, newly_waiting) = self.store.arrive(pos, self.plan.pos(pos).width, rows);
+        if newly_waiting {
+            self.dirty.push(pos);
+        }
+        first
+    }
+}
+
+pub(crate) struct Driver<'s> {
+    pub(crate) core: Core<'s>,
+    shared: &'s Shared,
+    tasks: Tasks<'s>,
+    /// Tasks woken, to poll in this turn.
+    woken: Vec<u32>,
+    /// Tasks that woke themselves during their own poll. They run again on the next poll of
+    /// the request, after its task has been back to its executor, and nothing is released
+    /// while any is waiting.
+    yielded: Vec<u32>,
+    /// Tasks being taken: `spawned`, swapped out.
+    admitting: Vec<Box<dyn Task<'s> + 's>>,
+    /// For a root object that is resolved one field at a time: its position, and the one
+    /// field this scope resolves.
+    only: Option<(Pos, u16)>,
+}
+
+impl<'s> Driver<'s> {
+    pub(crate) fn new(
+        plan: &'s Plan,
+        kernels: &'s Kernels,
+        env: &'s Env<'s>,
+        shared: &'s Shared,
+        owners: &'s Owners,
+        bits: u64,
+        observer: Option<&'s dyn Observer>,
+    ) -> Self {
+        let core = Core { plan, kernels, env, owners, bits, store: Store::new(plan), dirty: Vec::new(), deferred: Vec::new(), spawned: Vec::new(), observer };
+        Driver { core, shared, tasks: Tasks::default(), woken: Vec::new(), yielded: Vec::new(), admitting: Vec::new(), only: None }
+    }
+
+    /// Makes `root` the one row of position `pos`. Its frame opens on the first poll.
+    pub(crate) fn open_root(&mut self, pos: Pos, root: Row<'s>) {
+        self.core.arrive_rows(pos, std::iter::once(root));
+    }
+
+    /// Like [`open_root`](Self::open_root), for a scope that resolves one field of the root
+    /// and nothing else of it.
+    pub(crate) fn open_root_for(&mut self, pos: Pos, root: Row<'s>, field: u16) {
+        self.only = Some((pos, field));
+        self.open_root(pos, root);
+    }
+
+    /// One poll of the request's resolve phase.
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // The request's task has been back to its executor since these tasks yielded.
+        self.woken.append(&mut self.yielded);
+        loop {
+            if let Some(signal) = self.shared.signal_if_any() {
+                signal.drain(&mut self.woken);
+            }
+            if !self.woken.is_empty() {
+                let mut next = 0;
+                while let Some(&id) = self.woken.get(next) {
+                    next += 1;
+                    self.poll_task(id);
+                }
+                self.woken.clear();
+                continue;
+            }
+            if !self.yielded.is_empty() {
+                // A task that woke itself is runnable, so the request is not quiescent. Let
+                // the executor run other tasks first, as the task asked.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            // Quiescent: nothing can run. Release what was waiting for company: effects whose
+            // needs are met, then rows as frames, then whatever the batchers hold.
+            if self.start_deferred() || self.open_frames() || self.release() {
+                continue;
+            }
+            if self.tasks.live == 0 {
+                return Poll::Ready(());
+            }
+            match self.shared.signal_if_any() {
+                Some(signal) if !signal.park(cx.waker()) => continue,
+                _ => return Poll::Pending,
+            }
+        }
+    }
+
+    fn poll_task(&mut self, id: u32) {
+        let Some(entry) = self.tasks.slab.get_mut(id as usize).and_then(Option::as_mut) else {
+            // A wake for a task that has finished since.
+            return;
+        };
+        entry.node.begin_poll();
+        let poll = entry.task.poll(&mut Context::from_waker(&entry.waker), &mut Scope { core: &mut self.core });
+        let yielded = entry.node.end_poll(poll.is_ready());
+        match poll {
+            Poll::Ready(()) => {
+                self.tasks.slab[id as usize] = None;
+                self.tasks.live -= 1;
+            }
+            Poll::Pending if yielded => self.yielded.push(id),
+            Poll::Pending => {}
+        }
+        self.admit();
+    }
+
+    /// Takes the tasks that were spawned. Each gets a waker of its own and is polled with it
+    /// at once: whatever it was polled with before, if anything, will wake nobody.
+    fn admit(&mut self) {
+        while !self.core.spawned.is_empty() {
+            std::mem::swap(&mut self.core.spawned, &mut self.admitting);
+            for mut task in self.admitting.drain(..) {
+                let id = u32::try_from(self.tasks.slab.len()).expect("too many tasks in one scope");
+                let node = Node::new(Arc::clone(self.shared.signal()), id);
+                let waker = Waker::from(Arc::clone(&node));
+                let poll = task.poll(&mut Context::from_waker(&waker), &mut Scope { core: &mut self.core });
+                let yielded = node.end_poll(poll.is_ready());
+                if poll.is_pending() {
+                    self.tasks.slab.push(Some(Entry { task, node, waker }));
+                    self.tasks.live += 1;
+                    if yielded {
+                        self.yielded.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens a frame at every position that has rows waiting, and starts its work. Returns
+    /// whether there was any.
+    fn open_frames(&mut self) -> bool {
+        if self.core.dirty.is_empty() {
+            return false;
+        }
+        // Starting work may bring rows to further positions. They are listed after these,
+        // and wait for the next time nothing else can run.
+        let (plan, waiting) = (self.core.plan, self.core.dirty.len());
+        for at in 0..waiting {
+            let pos = self.core.dirty[at];
+            let (first, len) = self.core.store.open(pos);
+            if let Some(observer) = self.core.observer {
+                observer.frame(pos, len as usize);
+            }
+            let position = plan.pos(pos);
+            for &field in &position.work {
+                let planned = &position.fields[usize::from(field)];
+                if !planned.start.on(self.core.bits) || self.only.is_some_and(|(root, only)| root == pos && only != field) {
+                    continue;
+                }
+                let target = Target { pos, first, len, field, effect: field };
+                if planned.needs.is_empty() {
+                    self.start(target);
+                } else {
+                    self.core.deferred.push(target);
+                }
+            }
+        }
+        self.core.dirty.drain(..waiting);
+        true
+    }
+
+    /// Starts the work of one field on one frame: an effect, or a pure field whose results
+    /// are stored.
+    fn start(&mut self, target: Target) {
+        let (plan, kernels, env) = (self.core.plan, self.core.kernels, self.core.env);
+        let field = &plan.pos(target.pos).fields[usize::from(target.field)];
+        let cx = FieldCx { field, env };
+        match field.kind {
+            FieldKind::Effect(kernel) => kernels.effect_at(kernel).start(&mut Frame { core: &mut self.core, target }, cx),
+            FieldKind::Pure(kernel) => {
+                let kernel = kernels.pure_at(kernel);
+                for index in 0..target.len {
+                    let (row, _) = self.core.store.row(self.core.store.framed(target.first + index));
+                    // Whatever goes wrong is stored with the row, and raised when it is written.
+                    let _ = kernel.resolve(row, cx, Yield::file(Frame { core: &mut self.core, target }, index as usize));
+                }
+            }
+            FieldKind::Provided => unreachable!("a provided field has no work of its own"),
+        }
+        self.admit();
+    }
+
+    /// Starts every waiting effect whose needed columns are complete. Returns whether any
+    /// started.
+    fn start_deferred(&mut self) -> bool {
+        let mut started = false;
+        let mut at = 0;
+        while let Some(&target) = self.core.deferred.get(at) {
+            let field = &self.core.plan.pos(target.pos).fields[usize::from(target.field)];
+            let store = &self.core.store;
+            let complete = |col: &usize| (0..target.len).all(|row| store.slot(store.framed(target.first + row), *col).value != Value::Unset);
+            if field.need_cols.iter().all(complete) {
+                self.core.deferred.swap_remove(at);
+                self.start(target);
+                started = true;
+            } else {
+                at += 1;
+            }
+        }
+        started
+    }
+
+    /// Lets every batcher start what it holds. Returns whether any did.
+    fn release(&mut self) -> bool {
+        let mut started = false;
+        let mut index = 0;
+        while let Some(batcher) = self.shared.batcher_at(index) {
+            started |= batcher.release(&mut Scope { core: &mut self.core });
+            index += 1;
+        }
+        self.admit();
+        started
+    }
+}

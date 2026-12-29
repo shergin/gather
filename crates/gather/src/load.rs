@@ -1,0 +1,506 @@
+//! Loads as data.
+//!
+//! A resolver that needs a keyed lookup returns a [`Load`], which is only a key. The kernel
+//! maps a frame's rows to keys synchronously; no future exists per row. Keys wait in the
+//! scope's queue for their loader and are sent together when the request is quiescent:
+//! distinct keys only, from every frame and position that asked since the last call.
+//!
+//! Inside an `async fn` the same handle offers `loads.get(key).await`, which joins the same
+//! queue and is answered by the same call.
+//!
+//! The queue is a [`Batcher`]: nothing in the engine knows about loaders.
+
+use std::any::type_name;
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::{Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+
+use gather_engine::{Batcher, EffectKernel, FieldCx, Frame, KeptId, Needs, ObjectId, Pos, RowId, RowType, Scope, Target};
+
+use crate::param::{Call, ParamList};
+use crate::resolve::Sig;
+
+// ---------------------------------------------------------------------------------------
+// What the user writes.
+// ---------------------------------------------------------------------------------------
+
+/// What a loader returns for one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loaded<V> {
+    Found(V),
+    /// No such object: the field is null.
+    Missing,
+    /// The lookup failed for this key: the field is null, with this error.
+    Failed(String),
+}
+
+/// A batched lookup by key. It lives in the request's context.
+pub trait Loader: Send + Sync + 'static {
+    type Key: Clone + Eq + Hash + Send + Sync + 'static;
+    type Value: Send + Sync + 'static;
+
+    /// Whether parents with the same key share one loaded object, so that the loader sees
+    /// each key once and effects below the object run once.
+    const SHARED: bool = true;
+
+    /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order.
+    fn load<'a>(&'a self, keys: &'a [Self::Key]) -> impl Future<Output = Vec<Loaded<Self::Value>>> + Send + 'a;
+}
+
+/// A load, as data: the key, and through its type the loader it is for.
+pub struct Load<L: Loader>(pub(crate) Asked<L::Key>);
+
+/// What a load asks for.
+pub(crate) enum Asked<K> {
+    Key(K),
+    /// No object: the field is null.
+    Nothing,
+    /// The key could not be made: the field fails with this message.
+    Failed(String),
+}
+
+/// The request's handle to loader `L`: what a resolver takes as `users: Loads<UserById>`. It
+/// is a small value, and is passed as one.
+pub struct Loads<'a, L: Loader> {
+    cx: FieldCx<'a>,
+    marker: PhantomData<fn() -> L>,
+}
+
+impl<L: Loader> Clone for Loads<'_, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Loader> Copy for Loads<'_, L> {}
+
+/// Why a `get` did not produce a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadError(pub String);
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl<'a, L: Loader> Loads<'a, L> {
+    /// The handle, from what a kernel is told about its field. A resolver takes it as a
+    /// parameter instead, which also has the loader checked before anything runs.
+    pub fn of(cx: FieldCx<'a>) -> Self {
+        Loads { cx, marker: PhantomData }
+    }
+
+    /// The object with this key.
+    pub fn one(&self, key: L::Key) -> Load<L> {
+        Load(Asked::Key(key))
+    }
+
+    /// No object: the field is null and nothing is loaded.
+    pub fn none(&self) -> Load<L> {
+        Load(Asked::Nothing)
+    }
+
+    /// No key could be made for this object: the field fails with `error`, and nothing is
+    /// loaded.
+    pub fn fail(&self, error: impl std::fmt::Display) -> Load<L> {
+        Load(Asked::Failed(error.to_string()))
+    }
+
+    /// The object with this key, for use inside an `async` resolver. The key joins the same
+    /// queue as keys from [`Loads::one`] and is sent in the same call.
+    pub fn get(&self, key: L::Key) -> Get<'a, L> {
+        Get { cx: self.cx, key: Some(key), ticket: None }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The queue: one per loader per scope.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Entry {
+    /// Waiting for the next call.
+    Open,
+    /// In a call that has not returned.
+    Sent,
+    /// Value `at` of what its call found, which the scope keeps under `values`. `values` is
+    /// absent only while the call's results are being recorded.
+    Found { values: Option<KeptId>, at: u32 },
+    Missing,
+    /// The index of the message in `State::failures`.
+    Failed(u32),
+}
+
+/// One field of one frame that waits for entries.
+struct Waiting<V> {
+    target: Target,
+    /// At a field of an abstract type: how a loaded value says which object type it is.
+    object: Option<fn(&V) -> ObjectId>,
+    /// The rows that still wait, each with its entry.
+    rows: Vec<(usize, u32)>,
+}
+
+/// A position that receives objects from this loader.
+struct Client {
+    child: Pos,
+    /// By entry: the entry's object as a row of `child`, once it has arrived there.
+    rows: Vec<Option<RowId>>,
+}
+
+/// A `get` that waits for its entry.
+struct Ticket {
+    entry: u32,
+    waker: Option<Waker>,
+    answer: Option<Answer>,
+}
+
+/// An answer on its way to a `get` future. A value that was found is named by where it is
+/// kept: the values of one call, and the index among them.
+type Answer = Result<Option<(KeptId, u32)>, LoadError>;
+
+/// Up to this many distinct keys are found by comparing; beyond it, by hashing.
+const SCAN: usize = 16;
+
+struct State<L: Loader> {
+    /// One per distinct key (per key, if the loader is not shared), in arrival order.
+    entries: Vec<Entry>,
+    /// The key of each entry.
+    keys: Vec<L::Key>,
+    index: Option<HashMap<L::Key, u32>>,
+    /// Entries from here on are waiting for the next call.
+    open: usize,
+    clients: Vec<Client>,
+    waiting: Vec<Waiting<L::Value>>,
+    tickets: Vec<Ticket>,
+    /// Tickets that have no answer yet.
+    asked: Vec<u32>,
+    failures: Vec<String>,
+}
+
+/// The scope's queue for loader `L`. It is shared between the driver and `get` futures,
+/// which may be polled on any thread, so its state is behind a lock. No resolver, loader or
+/// waker runs while the lock is held. The key type's own `Eq`, `Hash`, `Clone` and `Drop`
+/// do, and must not reach for a loader.
+pub(crate) struct Queue<L: Loader> {
+    state: Mutex<State<L>>,
+}
+
+impl<L: Loader> Queue<L> {
+    fn new() -> Self {
+        let state = State {
+            entries: Vec::new(),
+            keys: Vec::new(),
+            index: None,
+            open: 0,
+            clients: Vec::new(),
+            waiting: Vec::new(),
+            tickets: Vec::new(),
+            asked: Vec::new(),
+            failures: Vec::new(),
+        };
+        Queue { state: Mutex::new(state) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State<L>> {
+        // The lock guards plain data, so a panic while it was held leaves nothing broken.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<L: Loader> State<L> {
+    /// The entry for `key`: an existing one if the loader is shared and the key is known.
+    fn intern(&mut self, key: L::Key) -> u32 {
+        let next = u32::try_from(self.entries.len()).expect("too many keys for one loader");
+        if L::SHARED {
+            if self.index.is_none() && self.keys.len() >= SCAN {
+                self.index = Some(self.keys.iter().cloned().zip(0..).collect());
+            }
+            match &mut self.index {
+                Some(index) => match index.get(&key) {
+                    Some(known) => return *known,
+                    None => drop(index.insert(key.clone(), next)),
+                },
+                None => {
+                    if let Some(known) = self.keys.iter().position(|known| *known == key) {
+                        return known as u32;
+                    }
+                }
+            }
+        }
+        self.keys.push(key);
+        self.entries.push(Entry::Open);
+        next
+    }
+
+    fn client(&mut self, child: Pos) -> usize {
+        if let Some(known) = self.clients.iter().position(|client| client.child == child) {
+            return known;
+        }
+        self.clients.push(Client { child, rows: Vec::new() });
+        self.clients.len() - 1
+    }
+
+    /// What a `get` is told about `entry`, once it is known.
+    fn answer(&self, entry: u32) -> Option<Answer> {
+        match self.entries[entry as usize] {
+            Entry::Open | Entry::Sent => None,
+            Entry::Found { values, at } => Some(Ok(Some((values.expect("a found value is kept before it is answered"), at)))),
+            Entry::Missing => Some(Ok(None)),
+            Entry::Failed(failure) => Some(Err(LoadError(self.failures[failure as usize].clone()))),
+        }
+    }
+
+    /// Reports every row of `waiting` whose entry has been answered.
+    fn settle<'s>(&mut self, waiting: &mut Waiting<L::Value>, scope: &mut Scope<'_, 's>) {
+        let mut frame = scope.frame(waiting.target);
+        let object = waiting.object;
+        waiting.rows.retain(|&(row, entry)| {
+            match self.entries[entry as usize] {
+                Entry::Open | Entry::Sent => return true,
+                Entry::Found { values, at } => {
+                    let kept = values.expect("a found value is kept before it is reported");
+                    let values: &'s Vec<L::Value> = frame.scope().kept(kept);
+                    let value = &values[at as usize];
+                    // Where the value goes: the field's one position, or the one for the
+                    // object type the value says it is.
+                    let child = match object {
+                        None => frame.child(),
+                        Some(object) => match frame.child_of(object(value)) {
+                            Some(child) => child,
+                            None => {
+                                frame.fail(row, format_args!("an object of type {} is not a possible type of field `{}`", object(value).0, frame.key()));
+                                return false;
+                            }
+                        },
+                    };
+                    // The first reference makes the value a row at that position; later
+                    // ones, from any frame, share it.
+                    let client = self.client(child);
+                    let rows = &mut self.clients[client].rows;
+                    if rows.len() <= entry as usize {
+                        rows.resize(entry as usize + 1, None);
+                    }
+                    let filed = *rows[entry as usize].get_or_insert_with(|| frame.file_at(child, value));
+                    frame.refer(row, filed);
+                }
+                Entry::Missing => frame.null(row),
+                Entry::Failed(failure) => frame.fail(row, &self.failures[failure as usize]),
+            }
+            false
+        });
+    }
+
+    /// Takes the answers that are known for the tickets still waiting, with their wakers.
+    fn answer_tickets(&mut self) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        let mut asked = std::mem::take(&mut self.asked);
+        asked.retain(|&ticket| {
+            let Some(answer) = self.answer(self.tickets[ticket as usize].entry) else { return true };
+            let ticket = &mut self.tickets[ticket as usize];
+            ticket.answer = Some(answer);
+            wakers.extend(ticket.waker.take());
+            false
+        });
+        self.asked = asked;
+        wakers
+    }
+}
+
+impl<L: Loader> Queue<L> {
+    /// One load per row of `frame`: `keys[row]` says what the row needs. Rows whose key is
+    /// already answered are reported at once; the others wait for the loader's next call.
+    fn load(&self, frame: &mut Frame<'_, '_>, keys: Vec<Asked<L::Key>>, object: Option<fn(&L::Value) -> ObjectId>) {
+        let mut state = self.lock();
+        let mut rows = Vec::with_capacity(keys.len());
+        for (row, key) in keys.into_iter().enumerate() {
+            match key {
+                Asked::Key(key) => rows.push((row, state.intern(key))),
+                Asked::Nothing => frame.null(row),
+                Asked::Failed(error) => frame.fail(row, error),
+            }
+        }
+        let mut waiting = Waiting { target: frame.target(), object, rows };
+        state.settle(&mut waiting, &mut frame.scope());
+        if !waiting.rows.is_empty() {
+            state.waiting.push(waiting);
+        }
+    }
+
+    /// A call returned: record its results and report everything that waited for them.
+    fn arrived<'s>(&self, first: usize, sent: usize, loaded: Vec<Loaded<L::Value>>, scope: &mut Scope<'_, 's>) {
+        let mut state = self.lock();
+        if loaded.len() == sent {
+            let mut values = Vec::with_capacity(sent);
+            for (index, loaded) in loaded.into_iter().enumerate() {
+                state.entries[first + index] = match loaded {
+                    Loaded::Found(value) => {
+                        values.push(value);
+                        Entry::Found { values: None, at: values.len() as u32 - 1 }
+                    }
+                    Loaded::Missing => Entry::Missing,
+                    Loaded::Failed(message) => {
+                        state.failures.push(message);
+                        Entry::Failed(state.failures.len() as u32 - 1)
+                    }
+                };
+            }
+            // The values stay where they are until the scope ends.
+            let kept = scope.keep_with_id(values).0;
+            for entry in &mut state.entries[first..first + sent] {
+                if let Entry::Found { values, .. } = entry {
+                    *values = Some(kept);
+                }
+            }
+        } else {
+            state.failures.push(format!("loader `{}` returned {} results for {sent} keys", type_name::<L>(), loaded.len()));
+            let failure = Entry::Failed(state.failures.len() as u32 - 1);
+            state.entries[first..first + sent].fill(failure);
+        }
+        let mut waiting = std::mem::take(&mut state.waiting);
+        waiting.retain_mut(|waiting| {
+            state.settle(waiting, scope);
+            !waiting.rows.is_empty()
+        });
+        state.waiting = waiting;
+        let wakers = state.answer_tickets();
+        drop(state);
+        // Outside the lock: a waker may run arbitrary code.
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+impl<L: Loader> Batcher for Queue<L> {
+    /// Sends the waiting keys in one call.
+    fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
+        let (first, keys) = {
+            let mut state = self.lock();
+            let first = state.open;
+            if first == state.entries.len() {
+                return false;
+            }
+            state.open = state.entries.len();
+            state.entries[first..].fill(Entry::Sent);
+            (first, state.keys[first..].to_vec())
+        };
+        let loader: &'s L = scope.context();
+        let keys: &'s Vec<L::Key> = scope.keep(keys);
+        scope.once(loader.load(keys), move |scope: &mut Scope<'_, 's>, loaded| {
+            scope.batcher(Queue::<L>::new).arrived(first, keys.len(), loaded, scope);
+        });
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The `.await` form.
+// ---------------------------------------------------------------------------------------
+
+/// The future of [`Loads::get`].
+pub struct Get<'a, L: Loader> {
+    cx: FieldCx<'a>,
+    /// The key, until the first poll hands it over.
+    key: Option<L::Key>,
+    /// The ticket this future waits on, while it waits.
+    ticket: Option<u32>,
+}
+
+impl<L: Loader> Unpin for Get<'_, L> {}
+
+impl<'a, L: Loader> Get<'a, L> {
+    fn value(&self, answer: Answer) -> Result<Option<&'a L::Value>, LoadError> {
+        Ok(answer?.map(|(kept, at)| &self.cx.kept::<Vec<L::Value>>(kept)[at as usize]))
+    }
+}
+
+impl<'a, L: Loader> Future for Get<'a, L> {
+    type Output = Result<Option<&'a L::Value>, LoadError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let queue = this.cx.batcher(Queue::<L>::new);
+        // Wakers are cloned and dropped outside the lock: either may run arbitrary code.
+        let waker = cx.waker().clone();
+        let mut state = queue.lock();
+        if let Some(key) = this.key.take() {
+            let entry = state.intern(key);
+            if let Some(answer) = state.answer(entry) {
+                drop(state);
+                return Poll::Ready(this.value(answer));
+            }
+            let ticket = u32::try_from(state.tickets.len()).expect("too many loads in one request");
+            state.tickets.push(Ticket { entry, waker: Some(waker), answer: None });
+            state.asked.push(ticket);
+            this.ticket = Some(ticket);
+            return Poll::Pending;
+        }
+        let ticket = &mut state.tickets[this.ticket.expect("`get` polled after it completed") as usize];
+        match ticket.answer.take() {
+            Some(answer) => {
+                drop(state);
+                this.ticket = None;
+                Poll::Ready(this.value(answer))
+            }
+            None => {
+                // Remember the waker of this poll: inside a foreign combinator it may differ
+                // from the last one.
+                let old = ticket.waker.replace(waker);
+                drop(state);
+                drop(old);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The kernel for a load written as data.
+// ---------------------------------------------------------------------------------------
+
+pub(crate) struct LoadField<P, L: Loader, Params, F> {
+    resolver: F,
+    /// At a field of an abstract type: how a loaded value says which object type it is.
+    object: Option<fn(&L::Value) -> ObjectId>,
+    sig: Sig<P, (L, Params)>,
+}
+
+impl<P, L: Loader, Params, F> LoadField<P, L, Params, F> {
+    pub(crate) fn new(resolver: F, object: Option<fn(&L::Value) -> ObjectId>) -> Self {
+        LoadField { resolver, object, sig: PhantomData }
+    }
+}
+
+impl<P, L, Params, F> EffectKernel for LoadField<P, L, Params, F>
+where
+    P: 'static,
+    L: Loader,
+    Params: ParamList + 'static,
+    F: for<'a> Call<'a, P, Params, Out = Load<L>> + 'static,
+{
+    fn parent(&self) -> Option<RowType> {
+        Some(RowType::of::<P>())
+    }
+
+    fn child(&self) -> Option<RowType> {
+        Some(RowType::of::<L::Value>())
+    }
+
+    fn describe(&self, needs: &mut Needs) {
+        needs.context_as::<L>("loader");
+        Params::describe(needs);
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        // The keys are plain data gathered synchronously. No future exists per row.
+        let keys = (0..frame.len()).map(|row| self.resolver.call(frame.get::<P>(row), cx).0).collect();
+        cx.batcher(Queue::<L>::new).load(frame, keys, self.object);
+    }
+}
