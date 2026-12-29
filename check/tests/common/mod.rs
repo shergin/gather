@@ -14,7 +14,7 @@ pub fn ty(kind: Kind, marks: &str) -> Type {
 
 /// A position with the fields `f0`, `f1` and so on, each emitted once.
 pub fn position(fields: &[(Type, Option<usize>)]) -> Position {
-    let field = |(index, (ty, child)): (usize, &(Type, Option<usize>))| Field { key: format!("f{index}"), ty: ty.clone(), children: child.iter().copied().collect(), special: false, shared: false, doomed: None, links: Links::default(), seen: Seen::default() };
+    let field = |(index, (ty, child)): (usize, &(Type, Option<usize>))| Field { key: format!("f{index}"), ty: ty.clone(), children: child.iter().copied().collect(), special: false, shared: false, doomed: None, links: Links::default(), argument: None, seen: Seen::default() };
     Position {
         fields: fields.iter().enumerate().map(field).collect(),
         entries: (0..fields.len()).map(|field| Entry { field, when: Some(Condition::ALWAYS), adds: true }).collect(),
@@ -29,5 +29,5 @@ pub fn object(position: usize, fields: Vec<(Outcome, Vec<Obj>)>) -> Obj {
 
 /// A model whose root is position 0.
 pub fn model(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
-    Model { positions, root: 0, conditions, data, nodes: 1, shares: false, catalog: vec![] }
+    Model { positions: Arc::new(positions), root: 0, conditions, variables: [0; 4], data, nodes: 1, shares: false, catalog: vec![] }
 }

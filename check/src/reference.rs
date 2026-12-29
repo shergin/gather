@@ -29,6 +29,22 @@
 //!   effect, in the order they were declared.
 //! * Which other fields run or are provided changes nothing in the response.
 //!
+//! Arguments. A field may have an argument, which is a number: one that the plan holds, or one of
+//! the request's variables. It is the same for every object of the request, and changes what the
+//! field yields:
+//!
+//! | Held | Yielded under the argument `n` |
+//! |---|---|
+//! | an integer, a finite float | the sum of the two; that of integers wraps around |
+//! | a string | the string, `#` and `n` |
+//! | a boolean | the other one if `n` is odd |
+//! | a failure | the message, `#` and `n` |
+//! | anything at a field of objects | a failure if `n` leaves 3 when it is divided by 4 |
+//!
+//! It does the same to the items of a list. Nulls, text and mistakes are what they are. Whether a
+//! needed field failed is told by what it yields under its own argument, and the message for it is
+//! the engine's, which no argument changes.
+//!
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
 //! recorded at each of them. An object that no result refers to is not written.
 //!
@@ -153,17 +169,43 @@ pub fn is_unreported(model: &Model, node: &Node, field: usize) -> bool {
     *outcome(model, node, field) == Outcome::Mistake(Mistake::Unreported)
 }
 
-/// What `field` of `node` yields: what the data says, or an error if the effect that reports it
+/// What `field` of `node` yields: what the data says under the field's argument, or an error if the effect that reports it
 /// needs a field that failed.
 fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcome> {
     let position = &model.positions[node.position];
     let needs = &position.fields[position.leader(field)].links.needs;
     match needs.iter().find(|needed| fails(model, node, **needed)) {
-        None => Cow::Borrowed(&node.outcomes[field]),
+        None => under(model.argument(node.position, field), position.fields[field].ty.kind, &node.outcomes[field]),
         Some(failed) => {
             let (own, other) = (&position.fields[field].key, &position.fields[*failed].key);
             Cow::Owned(Outcome::Error(format!("`{own}` could not be resolved because `{other}` failed")))
         }
+    }
+}
+
+/// Whether a field of objects fails under `argument`.
+pub fn refuses(argument: i64) -> bool {
+    argument.rem_euclid(4) == 3
+}
+
+/// What a field of `kind` that holds `held` yields under its argument, if it has one.
+pub fn under(argument: Option<i64>, kind: Kind, held: &Outcome) -> Cow<'_, Outcome> {
+    let Some(argument) = argument else { return Cow::Borrowed(held) };
+    if kind == Kind::Object && refuses(argument) {
+        return Cow::Owned(Outcome::Error(format!("no objects under {argument}")));
+    }
+    Cow::Owned(changed(argument, held))
+}
+
+fn changed(argument: i64, held: &Outcome) -> Outcome {
+    match held {
+        Outcome::Int(value) => Outcome::Int(value.wrapping_add(argument)),
+        Outcome::Float(value) => Outcome::Float(if value.is_finite() { value + argument as f64 } else { *value }),
+        Outcome::Str(value) => Outcome::Str(format!("{value}#{argument}")),
+        Outcome::Bool(value) => Outcome::Bool(*value != (argument.rem_euclid(2) == 1)),
+        Outcome::Error(message) => Outcome::Error(format!("{message}#{argument}")),
+        Outcome::List(items) => Outcome::List(items.iter().map(|item| changed(argument, item)).collect()),
+        held => held.clone(),
     }
 }
 

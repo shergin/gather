@@ -13,6 +13,7 @@ use gather_engine::{ObjectId, PathStep, Ty, When};
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::{self, Value};
+use crate::reference;
 use crate::rig::Token;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +131,18 @@ pub struct Field {
     /// The message with which it fails for every object, if it does.
     pub doomed: Option<String>,
     pub links: Links,
+    pub argument: Option<Argument>,
     pub seen: Seen,
+}
+
+/// Where the argument of a field comes from. It is a number, and what it does to the field is
+/// told in [`reference`](crate::reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Argument {
+    /// The plan holds it.
+    Constant(i64),
+    /// It is one of the request's variables, by number.
+    Variable(usize),
 }
 
 /// What some object of the model yields for a field.
@@ -353,10 +365,14 @@ impl Obj {
     }
 }
 
+/// The variables of a request.
+pub type Variables = [i64; 4];
+
 pub struct Model {
-    pub positions: Vec<Position>,
+    pub positions: Arc<Vec<Position>>,
     pub root: usize,
     pub conditions: u64,
+    pub variables: Variables,
     pub data: Obj,
     /// The number of objects.
     pub nodes: usize,
@@ -400,7 +416,66 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions, root, conditions, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+    }
+
+    /// Gives fields their arguments, and the request its variables. This is read after everything
+    /// else in a case: four variables, and eight decisions that the fields share in turns.
+    pub fn read_arguments(&mut self, choices: &mut Choices<'_>) {
+        if choices.byte().is_multiple_of(4) {
+            return;
+        }
+        self.variables = [(); 4].map(|()| i64::from(choices.byte() as i8));
+        let decisions = [(); 8].map(|()| choices.byte());
+        let requests = [self.variables, self.other_variables()];
+        let positions = Arc::get_mut(&mut self.positions).expect("the model was just made");
+        for (index, field) in positions.iter_mut().flat_map(|position| &mut position.fields).enumerate() {
+            let decision = decisions[index % decisions.len()];
+            let argument = match decision % 4 {
+                0 => continue,
+                1 => {
+                    hit(Point::ArgumentConstant);
+                    Argument::Constant(i64::from(decision >> 2))
+                }
+                _ => {
+                    hit(Point::ArgumentVariable);
+                    Argument::Variable(usize::from(decision >> 2) % 4)
+                }
+            };
+            field.argument = Some(argument);
+            field.seen.fails |= field.ty.kind == Kind::Object && requests.iter().any(|variables| reference::refuses(argument.of(variables)));
+        }
+    }
+
+    /// The variables of another request for the same plan: every one is another number.
+    fn other_variables(&self) -> Variables {
+        self.variables.map(|variable| variable + 1)
+    }
+
+    /// The same model for a request with other variables, if any field takes one.
+    pub fn with_other_variables(&self) -> Option<Model> {
+        let varies = self.positions.iter().flat_map(|position| &position.fields).any(|field| matches!(field.argument, Some(Argument::Variable(_))));
+        varies.then(|| Model {
+            positions: self.positions.clone(),
+            variables: self.other_variables(),
+            data: Obj { node: self.data.node.clone(), token: None },
+            catalog: self.catalog.clone(),
+            ..*self
+        })
+    }
+
+    /// The argument that `field` of `position` has in the request.
+    pub fn argument(&self, position: usize, field: usize) -> Option<i64> {
+        self.positions[position].fields[field].argument.map(|argument| argument.of(&self.variables))
+    }
+}
+
+impl Argument {
+    fn of(self, variables: &Variables) -> i64 {
+        match self {
+            Argument::Constant(argument) => argument,
+            Argument::Variable(index) => variables[index],
+        }
     }
 }
 
@@ -623,7 +698,7 @@ impl Reader<'_, '_> {
             }
         }
         let doomed = self.choices.odds(self.rates.error / 4).then(|| self.message());
-        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), seen: Seen::default() }
+        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, seen: Seen::default() }
     }
 
     /// A position for the objects of a field: a new one, or one that other fields have.
@@ -1016,6 +1091,11 @@ impl fmt::Display for Model {
                 for need in &field.links.needs {
                     write!(f, ", needs {:?}", position.fields[*need].key)?;
                 }
+                match field.argument {
+                    None => {}
+                    Some(Argument::Constant(argument)) => write!(f, ", with the argument {argument}")?,
+                    Some(Argument::Variable(index)) => write!(f, ", with variable {index}")?,
+                }
                 writeln!(f)?;
             }
             let entries = position.entries.iter().map(|entry| {
@@ -1028,6 +1108,7 @@ impl fmt::Display for Model {
             });
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
+        writeln!(f, "variables {:?}", self.variables)?;
         writeln!(f, "data")?;
         self.print_node(f, &self.data.node, 1, &mut Vec::new())
     }

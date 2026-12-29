@@ -12,10 +12,10 @@ use gather_engine::{Context, Observer, PathStep, Pos, Request, Response};
 use crate::choices::{Choices, Rng, join, split, to_hex};
 use crate::cover::{Point, hit, next_case};
 use crate::json::{self, Difference, Value};
-use crate::model::Model;
+use crate::model::{Argument, Model};
 use crate::reference::{self, Expected};
 use crate::render::{Built, Handing, Pending, Rendering};
-use crate::rig::{Blunder, Class, Fault, Manner, Run, Shared};
+use crate::rig::{Blunder, Class, Fault, Manner, Run, Shared, Variables};
 use crate::shrink::shrink;
 use crate::typed::ById;
 
@@ -34,7 +34,7 @@ pub struct Case {
 impl Case {
     pub fn read(bytes: &[u8]) -> Case {
         let (first, second) = split(bytes);
-        let model = Arc::new(Model::read(&mut Choices::new(first)));
+        let mut model = Model::read(&mut Choices::new(first));
         let mut choices = Choices::new(second);
         let count = 1 + choices.below(3);
         let cancel_after = choices.odds(80).then(|| choices.below(8));
@@ -44,7 +44,9 @@ impl Case {
         for rendering in &mut renderings {
             rendering.items = Handing::read(&mut choices);
         }
-        Case { model, renderings, cancel_after, blunder, miscounts }
+        // Read last, so that the bytes before mean the same with arguments and without.
+        model.read_arguments(&mut choices);
+        Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts }
     }
 }
 
@@ -75,6 +77,10 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
     let serial = Manner { serial: true, ..manner };
     // The fields of the root of a serial operation stand alone.
     let alone = case.model.positions[case.model.root].fields.iter().all(|field| field.links.stand_alone());
+    let other = case.model.with_other_variables().map(|model| {
+        let expected = reference::execute(&model);
+        (Arc::new(model), expected)
+    });
     let mut first: Option<(usize, bool, Response)> = None;
     for (index, rendering) in case.renderings.iter().enumerate() {
         let built = unwinding(|| Ok(rendering.build(&case.model)))?;
@@ -100,6 +106,12 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
                 run(&case.model, rendering, &built, manner, Some(polls))?;
             }
         }
+        if let (0, Some((model, expected))) = (index, &other) {
+            // Another request for the same plan, between two that have the first one's variables.
+            hit(Point::OtherVariables);
+            let response = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            judge(expected, &response)?;
+        }
         // A field delivered as text says nothing of loads that fail below it, and of two rows of
         // one object only one may be in the call that fails.
         if rendering.asks_loaders() && rendering.is_exact() && !rendering.has_look_alikes(&case.model) && index == 0 && case.miscounts {
@@ -119,9 +131,20 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
 fn run_blunder(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner) -> Result<(), Fault> {
     let blunder = manner.blunder.expect("the run is for a mistake");
     let mut made = false;
+    if blunder == Blunder::Recipe {
+        return match unwinding(|| Ok(rendering.build_mistyped(model).is_some())) {
+            Err(Fault { text, .. }) if text.contains(blunder.message()) => {
+                hit(Point::MistypedRecipe);
+                Ok(())
+            }
+            Err(fault) => Err(fault),
+            Ok(true) => Err(Fault { class: Class::Blunder, text: "a plan was finished with a recipe for arguments that its kernel does not read".to_owned() }),
+            Ok(false) => Ok(()),
+        };
+    }
     match run_in(model, rendering, built, manner, None, &mut made, &mut HashMap::new()) {
         Err(Fault { class: Class::Panic, text }) if made && text.contains(blunder.message()) => {
-            hit(Point::Blunder);
+            hit(if blunder == Blunder::Variables { Point::LackedVariables } else { Point::Blunder });
             Ok(())
         }
         Err(fault) => Err(fault),
@@ -241,6 +264,11 @@ fn run_in(
 ) -> Result<Option<Response>, Fault> {
     let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
+    let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
+    let lacks = manner.blunder == Some(Blunder::Variables) && model.positions.iter().flat_map(|position| &position.fields).any(|field| takes(&field.argument)) && run.makes(Blunder::Variables);
+    if !lacks {
+        context = context.with(Variables(model.variables));
+    }
     if rendering.builder {
         let [one, other] = rendering.loads;
         context = context.with(ById::<true> { run: run.clone(), wait: one }).with(ById::<false> { run: run.clone(), wait: other });

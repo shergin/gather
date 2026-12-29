@@ -124,6 +124,9 @@ pub struct Field {
     /// abstract type.
     pub(crate) children: Vec<Pos>,
     pub(crate) args: Option<Box<dyn Any + Send + Sync>>,
+    /// For a field whose arguments depend on the request: how they are made, and the number
+    /// of the cell a scope keeps them in.
+    pub(crate) recipe: Option<(Box<dyn Makes>, u32)>,
     /// What the kernel made of the selection below this field when the plan was built.
     pub(crate) artifact: Option<Box<dyn Any + Send + Sync>>,
     /// The type of arguments the kernel reads, checked against `args` when the plan is
@@ -241,8 +244,49 @@ pub struct Plan {
     id: u32,
     /// The kernel table the plan was built against.
     kernels: u32,
-    /// The context values that kernels need, each with the first field that needs it.
+    /// The context values that kernels and recipes need, each with the first field that
+    /// needs it.
     needs: Vec<(Need, Box<str>)>,
+    /// How many fields have a recipe for their arguments.
+    cells: u32,
+}
+
+/// What a plan holds for a field whose arguments depend on the request: plain data, such as
+/// which variable each argument comes from, and how the arguments are made from it.
+///
+/// A plan is shared by every request that runs it, so it cannot hold the arguments
+/// themselves. It holds the recipe. The arguments are made from it once per scope, the first
+/// time the field's kernel asks for them, and stand until the scope ends, so a resolver may
+/// return a borrow of them. What a recipe reads of a request, its variables above all, it
+/// reads from the context.
+pub trait Recipe: Any + Send + Sync {
+    /// The arguments, as the field's kernel reads them.
+    type Args: Any + Send + Sync;
+
+    /// Records what the recipe reads from a request, so that it is checked before anything
+    /// runs.
+    fn describe(&self, needs: &mut Needs) {
+        let _ = needs;
+    }
+
+    /// Makes the arguments for one request.
+    fn make(&self, context: &Context) -> Self::Args;
+}
+
+/// A recipe with the type of its arguments erased.
+pub(crate) trait Makes: Send + Sync {
+    fn describe(&self, needs: &mut Needs);
+    fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync>;
+}
+
+impl<R: Recipe> Makes for R {
+    fn describe(&self, needs: &mut Needs) {
+        Recipe::describe(self, needs);
+    }
+
+    fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync> {
+        Box::new(Recipe::make(self, context))
+    }
 }
 
 /// Why a field has no position for an object it was handed.
@@ -285,6 +329,11 @@ impl Plan {
             (None, []) => panic!("field `{}` yields objects but has no child position", field.name),
             (None, _) => Err(NoChild::Unnamed),
         }
+    }
+
+    /// How many fields have a recipe for their arguments.
+    pub(crate) fn cells(&self) -> usize {
+        self.cells as usize
     }
 
     /// Checks that `pos` is a position of this plan.
@@ -349,7 +398,7 @@ impl Default for PlanBuilder {
 impl PlanBuilder {
     pub fn new() -> Self {
         static PLANS: AtomicU32 = AtomicU32::new(1);
-        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, needs: Vec::new() } }
+        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, needs: Vec::new(), cells: 0 } }
     }
 
     /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
@@ -430,6 +479,7 @@ impl PlanBuilder {
             kind,
             children: Vec::new(),
             args: None,
+            recipe: None,
             artifact: None,
             wants_args: None,
             given_args: None,
@@ -582,6 +632,19 @@ impl PlanBuilder {
             }
             position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
         }
+        let Plan { positions, needs: known, cells, .. } = &mut self.plan;
+        for field in positions.iter_mut().flat_map(|position| &mut position.fields) {
+            let Some((recipe, cell)) = &mut field.recipe else { continue };
+            *cell = *cells;
+            *cells += 1;
+            let mut needs = Needs::default();
+            recipe.describe(&mut needs);
+            for need in needs.context {
+                if !known.iter().any(|(other, _)| other.id == need.id) {
+                    known.push((need, field.name.clone()));
+                }
+            }
+        }
         self.plan
     }
 }
@@ -681,11 +744,23 @@ impl FieldRef<'_> {
         self
     }
 
-    /// The field's arguments, as the kernel will read them.
+    /// The field's arguments, as the kernel will read them: the same for every request.
     pub fn args<A: Any + Send + Sync>(mut self, args: A) -> Self {
         let field = self.field();
         field.args = Some(Box::new(args));
+        field.recipe = None;
         field.given_args = Some(Need::of::<A>("arguments of type"));
+        self
+    }
+
+    /// The field's arguments depend on the request: `recipe` says how they are made
+    /// ([`Recipe`]).
+    pub fn args_from<R: Recipe>(mut self, recipe: R) -> Self {
+        let field = self.field();
+        field.args = None;
+        // `finish` numbers the cell, when it is known which recipes stand.
+        field.recipe = Some((Box::new(recipe), 0));
+        field.given_args = Some(Need::of::<R::Args>("arguments of type"));
         self
     }
 

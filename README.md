@@ -164,6 +164,43 @@ A value or loader that a resolver takes as a parameter and the request does not 
 when `execute` is called, before any resolver runs. A resolver takes up to four parameters after its
 parent. The field's arguments are one of them, as `Args<A>`.
 
+### Arguments made per request
+
+`.args(value)` gives a field the same arguments in every request. A plan is shared, so arguments
+that depend on a request's variables are given as a `Recipe`: plain data kept with the plan, which
+makes them from the context. They are made once per request, or per root field of
+`execute_serial`, when the field first asks for them. The resolver takes `Args<A>` either way.
+
+```rust
+use gather::{Args, Needs, Recipe};
+
+struct Size { px: i64 }
+struct Variables { size: i64 }
+
+/// `icon(px: $size)`: where the argument comes from.
+struct PxFromSize;
+
+impl Recipe for PxFromSize {
+    type Args = Size;
+
+    fn describe(&self, needs: &mut Needs) {
+        needs.context::<Variables>();
+    }
+
+    fn make(&self, context: &Context) -> Size {
+        Size { px: context.get::<Variables>().expect("checked before the request ran").size }
+    }
+}
+
+fn icon(user: &User, Args(size): Args<Size>) -> String {
+    format!("{}-{}.png", user.id, size.px)
+}
+
+b.field(user, "icon", Ty::STRING, icon).args_from(PxFromSize);
+
+let context = Context::new().with(Variables { size: 64 });
+```
+
 ## What holds today
 
 - **No `unsafe` in the library crates.** The workspace forbids it, and both crates inherit that. The

@@ -3,6 +3,7 @@
 //! [`render`](crate::render), so the response must be the same too.
 
 use std::any::type_name;
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use gather::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
-use crate::render::{Known, Mode, Spec, write};
+use crate::render::{Given, Known, Mode, Spec, write};
 use crate::rig::{Blunder, Key, Run, Shared, Wait};
 
 impl Resource for Shared {}
@@ -51,13 +52,14 @@ pub fn can_get(field: &Field) -> bool {
 
 /// The outcome of a leaf field, written with the crate's own implementations of [`Output`].
 struct Answer<'a> {
-    outcome: &'a Outcome,
+    outcome: Cow<'a, Outcome>,
     form: u8,
 }
 
 impl Output for Answer<'_> {
     fn emit(self, sink: &mut Sink) -> Flow {
         let Answer { outcome, form } = self;
+        let outcome = &*outcome;
         let by_ref = form & 1 == 1;
         match outcome {
             Outcome::Null if by_ref => (&None::<String>).emit(sink),
@@ -94,7 +96,7 @@ impl Output for Answer<'_> {
                 match plain {
                     Some(plain) if form == 1 => (&plain).emit(sink),
                     Some(plain) if form == 3 => plain.as_slice().emit_ref(sink),
-                    _ => items.iter().map(|outcome| Answer { outcome, form }).collect::<Vec<_>>().emit(sink),
+                    _ => items.iter().map(|outcome| Answer { outcome: Cow::Borrowed(outcome), form }).collect::<Vec<_>>().emit(sink),
                 }
             }
             Outcome::Text(text) => match text.via {
@@ -110,8 +112,8 @@ impl Output for Answer<'_> {
 // ---- Objects ----------------------------------------------------------------------------
 
 /// What a field of one object yields.
-fn one<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Obj>, String> {
-    match spec.outcome(obj) {
+fn one<'a>(spec: &Given, run: &Run, obj: &'a Obj) -> Result<Option<&'a Obj>, String> {
+    match &*spec.outcome(obj) {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
         Outcome::Object(index) => {
@@ -124,8 +126,8 @@ fn one<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Obj>, Stri
 }
 
 /// What a field of a list of objects without null items yields.
-fn many<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Vec<Obj>>, String> {
-    match spec.outcome(obj) {
+fn many<'a>(spec: &Given, run: &Run, obj: &'a Obj) -> Result<Option<&'a Vec<Obj>>, String> {
+    match &*spec.outcome(obj) {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
         Outcome::List(items) => {
@@ -139,8 +141,8 @@ fn many<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Vec<Obj>>
 }
 
 /// What a field of a list of objects yields, null items and all.
-fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Option<&'a Obj>>>, String> {
-    match spec.outcome(obj) {
+fn spread<'a>(spec: &Given, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Option<&'a Obj>>>, String> {
+    match &*spec.outcome(obj) {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
         Outcome::List(items) => {
@@ -157,7 +159,7 @@ fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Option<
 }
 
 /// What an item of a list of objects is.
-fn item<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Item<'a> {
+fn item<'a>(spec: &Given, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Item<'a> {
     match outcome {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
@@ -171,7 +173,7 @@ fn item<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Item<'a>
 }
 
 /// A list of objects, whatever its items are.
-fn row<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Row<'a> {
+fn row<'a>(spec: &Given, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Row<'a> {
     match outcome {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
@@ -181,8 +183,8 @@ fn row<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Row<'a> {
 }
 
 /// What a field of a list of lists of objects yields.
-fn grid<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Row<'a>>>, String> {
-    match spec.outcome(obj) {
+fn grid<'a>(spec: &Given, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Row<'a>>>, String> {
+    match &*spec.outcome(obj) {
         Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
         Outcome::List(rows) => Ok(Some(rows.iter().map(|outcome| row(spec, run, obj, outcome)).collect())),
@@ -191,7 +193,7 @@ fn grid<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Row<'a>>>
 }
 
 /// The same without nulls and failures: the objects of each inner list lie together.
-fn slices<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Vec<&'a [Obj]> {
+fn slices<'a>(spec: &Given, run: &Run, obj: &'a Obj) -> Vec<&'a [Obj]> {
     let mut rest = spec.objects(obj).as_slice();
     let mut take = |row: Row<'a>| {
         let (taken, after) = rest.split_at(sound(row).len());
@@ -221,17 +223,17 @@ const PLAIN: &str = "the field has a value for every object";
 macro_rules! resolvers {
     ($add:ident, $kind:ty, $ret:ty, |$spec:ident, $run:ident, $obj:ident| $value:expr) => {
         fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
-            fn read<'a>($spec: &'a Spec, $run: &'a Run, $obj: &'a Obj) -> $ret {
+            fn read<'a>($spec: &'a Given, $run: &'a Run, $obj: &'a Obj) -> $ret {
                 $value
             }
 
-            fn pure<'a>(obj: &'a Obj, Args(spec): Args<'a, Known>, run: &'a Shared) -> $ret {
+            fn pure<'a>(obj: &'a Obj, Args(spec): Args<'a, Given>, run: &'a Shared) -> $ret {
                 hit(Point::TypedPure);
                 spec.runs_for(&run.0, obj);
                 read(spec, &run.0, obj)
             }
 
-            async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Known>) -> $ret {
+            async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Given>) -> $ret {
                 hit(Point::TypedEach);
                 let run = spec.enter_typed(cx, run);
                 run.started_row(spec.position, spec.field, obj);
@@ -242,14 +244,14 @@ macro_rules! resolvers {
                 value
             }
 
-            async fn wait<'a>(objects: &[&'a Obj], spec: &'a Spec, run: &'a Run) {
+            async fn wait<'a>(objects: &[&'a Obj], spec: &'a Given, run: &'a Run) {
                 run.started(spec.position, spec.field, &objects.iter().map(|obj| obj.node.id).collect::<Vec<_>>());
                 objects.iter().for_each(|obj| spec.runs_for(run, obj));
                 drop(run.wait(spec.way.wait(objects[0].node.id)).await);
                 objects.iter().for_each(|obj| run.reported(spec.field, obj));
             }
 
-            async fn batch<'a>(objects: Vec<&'a Obj>, cx: FieldCx<'a>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Vec<$ret> {
+            async fn batch<'a>(objects: Vec<&'a Obj>, cx: FieldCx<'a>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Vec<$ret> {
                 hit(Point::TypedBatch);
                 let run = spec.enter_typed(cx, run);
                 wait(&objects, spec, run).await;
@@ -261,11 +263,11 @@ macro_rules! resolvers {
             }
 
             /// One error for the whole frame, if every object has the same one.
-            async fn tried<'a>(objects: Vec<&'a Obj>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Result<Vec<$ret>, String> {
+            async fn tried<'a>(objects: Vec<&'a Obj>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Result<Vec<$ret>, String> {
                 hit(Point::TypedTried);
                 wait(&objects, spec, &run.0).await;
                 let first = spec.outcome(objects[0]);
-                match first {
+                match &*first {
                     Outcome::Error(message) if objects.iter().all(|obj| spec.outcome(obj) == first) => {
                         hit(Point::TypedBatchError);
                         Err(message.clone())
@@ -329,9 +331,9 @@ resolvers!(any_list, List<OneOf<Obj>>, Vec<Obj>, |spec, run, obj| copies(run, ma
 resolvers!(any_list_or_null, List<OneOf<Obj>>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
 resolvers!(any_list_or_error, List<OneOf<Obj>>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
 
-resolvers!(tried, List<Object<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
-resolvers!(tried_owned, List<Object<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
-resolvers!(tried_or_error, List<Object<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, spec.outcome(obj)));
+resolvers!(tried, List<Object<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
+resolvers!(tried_owned, List<Object<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(tried_or_error, List<Object<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, &spec.outcome(obj)));
 
 resolvers!(rows_of_slices, List<List<Object<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
 resolvers!(rows_of_lists, List<List<Object<Obj>>>, Vec<Vec<Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| copies(run, row)).collect());
@@ -342,9 +344,9 @@ resolvers!(rows_of_items, List<List<Object<Obj>>>, Option<Vec<Option<Vec<Option<
 });
 resolvers!(rows_or_error, List<List<Object<Obj>>>, Result<Option<Vec<Row<'a>>>, String>, |spec, run, obj| grid(spec, run, obj));
 
-resolvers!(any_tried, List<OneOf<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
-resolvers!(any_tried_owned, List<OneOf<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
-resolvers!(any_tried_or_error, List<OneOf<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, spec.outcome(obj)));
+resolvers!(any_tried, List<OneOf<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
+resolvers!(any_tried_owned, List<OneOf<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(any_tried_or_error, List<OneOf<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, &spec.outcome(obj)));
 
 resolvers!(any_rows_of_slices, List<List<OneOf<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
 resolvers!(any_rows_of_lists, List<List<OneOf<Obj>>>, Vec<Vec<Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| copies(run, row)).collect());
@@ -527,13 +529,13 @@ fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
 }
 
 /// A load as data.
-fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>, run: &'a Shared) -> Load<ById<SHARED>> {
+fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED>> {
     hit(Point::TypedLoad);
     let run = &run.0;
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
     let by_key = spec.way.form(obj) & 1 == 0;
-    match spec.outcome(obj) {
+    match &*spec.outcome(obj) {
         Outcome::Null if !by_key => {
             hit(Point::LoadsNone);
             loads.none()
@@ -552,7 +554,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Ar
 }
 
 /// Awaits what the loader has for `outcome`.
-async fn find<'a, const SHARED: bool>(spec: &Spec, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, gather::LoadError> {
+async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, gather::LoadError> {
     hit(Point::LoadsGet);
     let key = key_for(spec, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
@@ -566,7 +568,7 @@ async fn find<'a, const SHARED: bool>(spec: &Spec, run: &Run, obj: &Obj, loads: 
 /// A resolver that awaits one load.
 async fn get<'a, const SHARED: bool>(
     obj: &'a Obj,
-    Args(spec): Args<'a, Known>,
+    Args(spec): Args<'a, Given>,
     cx: FieldCx<'a>,
     loads: Loads<'a, ById<SHARED>>,
     run: &'a Shared,
@@ -582,18 +584,18 @@ async fn get<'a, const SHARED: bool>(
     } else {
         loads
     };
-    let found = find(spec, run, obj, loads, spec.outcome(obj)).await;
+    let found = find(spec, run, obj, loads, &spec.outcome(obj)).await;
     run.reported(spec.field, obj);
     found
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>) -> Result<Option<Vec<Option<&'a Obj>>>, gather::LoadError> {
+async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, gather::LoadError> {
     hit(Point::TypedGet);
     let run = &*run.0;
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
-    let found = match spec.outcome(obj) {
+    let found = match &*spec.outcome(obj) {
         Outcome::List(items) => {
             let mut found = Vec::with_capacity(items.len());
             for item in items {

@@ -4,7 +4,9 @@
 //! engine offers. Which way is a matter of the rendering and must not show in the response.
 
 use std::fmt;
+use std::borrow::Cow;
 use std::future::Future;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -15,9 +17,9 @@ use gather_engine::*;
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
-use crate::model::{Condition, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
+use crate::model::{Argument, Condition, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
-use crate::rig::{Blunder, Class, Run, Shared, Starts, Wait, Waiting};
+use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
 
 /// When an effect reports.
@@ -230,7 +232,7 @@ impl Rendering {
 
     /// Whether one object may be several rows at a position.
     pub fn has_look_alikes(&self, model: &Model) -> bool {
-        self.ways.iter().zip(&model.positions).any(|(ways, position)| ways.iter().zip(&position.fields).any(|(way, field)| way.typed && field.shared))
+        self.ways.iter().zip(model.positions.iter()).any(|(ways, position)| ways.iter().zip(&position.fields).any(|(way, field)| way.typed && field.shared))
     }
 
     /// Whether some field asks a loader.
@@ -309,7 +311,7 @@ impl Rendering {
         }
         let mut opaque = vec![false; model.positions.len()];
         let mut closed = opaque.clone();
-        for (ways, position) in self.ways.iter().zip(&model.positions) {
+        for (ways, position) in self.ways.iter().zip(model.positions.iter()) {
             for (_, field) in ways.iter().zip(&position.fields).filter(|(way, _)| way.typed) {
                 for child in &field.children {
                     if field.shared {
@@ -337,6 +339,19 @@ impl Rendering {
     /// The kernels and the plan, with the plan's positions by their numbers in the model.
     pub fn build(&self, model: &Model) -> Built {
         self.count(model);
+        self.build_with(model, None)
+    }
+
+    /// Makes the mistake [`Blunder::Recipe`]: a plan in which the first field that has a kernel and
+    /// takes a variable has a recipe for something else. Returns `None` if there is no such field.
+    pub fn build_mistyped(&self, model: &Model) -> Option<Built> {
+        let takes = |field: &Field| field.links.provided_by.is_none() && matches!(field.argument, Some(Argument::Variable(_)));
+        let mut fields = model.positions.iter().enumerate().flat_map(|(index, position)| position.fields.iter().enumerate().map(move |(number, field)| ((index, number), field)));
+        let (at, _) = fields.find(|(_, field)| takes(field))?;
+        Some(self.build_with(model, Some(at)))
+    }
+
+    fn build_with(&self, model: &Model, mistyped: Option<(usize, usize)>) -> Built {
         let mut maker = if self.builder { Maker::Typed(Builder::new()) } else { Maker::Plain(Kernels::new(), PlanBuilder::new()) };
         let count = model.positions.len();
         let places: Vec<Handle> = (0..count).map(|place| maker.position(ObjectId(self.place(place) as u32))).collect();
@@ -381,9 +396,11 @@ impl Rendering {
                     }
                     None => maker.kernel(handles[index], &spec),
                 };
-                hit(Point::RefArgs);
                 hit(Point::RefArtifact);
-                let mut added = added.args(spec).artifact(Address(index, entry.field));
+                let mut added = give_arguments(added, spec, field.argument).artifact(Address(index, entry.field));
+                if mistyped == Some((index, entry.field)) {
+                    added = added.args_from(Mistyped);
+                }
                 for child in field.children.iter().filter(|_| !is_typed) {
                     hit(Point::RefChild);
                     added = added.child(at[*child]);
@@ -569,8 +586,7 @@ impl Built {
 #[derive(Debug, PartialEq)]
 struct Address(usize, usize);
 
-/// What a kernel knows of a field. It is the field's arguments, and so is found wherever the
-/// field's frame is.
+/// What a kernel knows of a field.
 pub(crate) struct Spec {
     pub(crate) position: usize,
     pub(crate) field: usize,
@@ -605,7 +621,7 @@ pub(crate) type Known = Arc<Spec>;
 impl Spec {
     fn describe(&self, needs: &mut Needs) {
         needs.context::<Shared>();
-        needs.args::<Known>();
+        needs.args::<Given>();
         needs.artifact::<Address>();
     }
 
@@ -637,18 +653,6 @@ impl Spec {
         run
     }
 
-    /// Notes that a resolver runs for `obj`.
-    pub(crate) fn runs_for(&self, run: &Run, obj: &Obj) {
-        if !self.starts {
-            run.fault(Class::CalledExcluded, format!("{} ran, and nothing asks for it", self.name()));
-        }
-        run.called(self.field, obj, self.stored);
-    }
-
-    pub(crate) fn outcome<'o>(&self, obj: &'o Obj) -> &'o Outcome {
-        &obj.node.outcomes[self.field]
-    }
-
     pub(crate) fn objects<'o>(&self, obj: &'o Obj) -> &'o Vec<Obj> {
         &obj.node.children[self.field]
     }
@@ -657,7 +661,7 @@ impl Spec {
         for point in [Point::CxKey, Point::CxTy, Point::CxHolds, Point::CxArgs, Point::CxArtifact] {
             hit(point);
         }
-        let given = cx.args::<Known>();
+        let given = given(run, cx);
         let own = (given.position, given.field) == (self.position, self.field) && *cx.artifact::<Address>() == Address(self.position, self.field);
         let holds = self.occurrences.iter().all(|when| cx.holds(when.when()) == when.holds(self.conditions));
         if !(own && holds && cx.key() == self.key && cx.ty() == self.ty) {
@@ -716,47 +720,6 @@ impl Spec {
     }
 
     // ---- Reporting -----------------------------------------------------------------------
-
-    /// Yields what the field holds for `obj`. `given` says how each of the field's objects is
-    /// handed over, for a kernel that has them kept or filed already.
-    fn give<'a>(&self, run: &Run, obj: &'a Obj, given: Option<Vec<Handed<'a>>>, out: Yield<'_, 'a>) -> Flow {
-        let form = self.way.form(obj);
-        let outcome = self.outcome(obj);
-        let children = self.objects(obj);
-        if let Some(style) = self.style(run, obj) {
-            let (value, errors) = reference::part(run.model(), &obj.node, self.field);
-            let value = value.unwrap_or(Value::Null);
-            hit(if errors.is_empty() { Point::Whole } else { Point::WholeErrors });
-            run.delivered(self.field, obj);
-            // Text that nests deeper than checked text may is handed over unchecked.
-            let via = if style & 8 != 0 || too_deep(&value) { Via::Trusted } else { Via::Json };
-            let errors = errors.into_iter().map(|error| (error.message, error.path)).collect();
-            return give_text(out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
-        }
-        if given.is_none() {
-            self.landing(outcome).into_iter().for_each(|index| self.arrives(run, &children[index]));
-        }
-        if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) {
-            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), form, stored: self.stored };
-            return self.give_value(&source, outcome, 0, self.start(obj.node.id), out);
-        }
-        // The kernel made every object itself.
-        let keep = |out: Yield<'_, 'a>| {
-            hit(Point::YieldKeep);
-            let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
-            out.keep(copies, |kept, out| {
-                let source = Source { run, objects: kept, given: None, any: None, form, stored: self.stored };
-                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
-            })
-        };
-        match outcome {
-            Outcome::Object(_) | Outcome::List(_) => keep(out),
-            _ => {
-                let source = Source { run, objects: children, given: None, any: Some(obj), form, stored: self.stored };
-                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
-            }
-        }
-    }
 
     /// The numbers of the objects in `outcome` that go to a position, in order: all but those that
     /// are where no object is declared, or in a list where none is.
@@ -951,59 +914,6 @@ impl Spec {
         (!self.needed || failed(true) == failed(false)).then_some(style)
     }
 
-    /// Reports the result for `row`, which is `obj`, through its frame. Returns whether anything
-    /// was reported.
-    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) -> bool {
-        let children = self.objects(obj);
-        let whole = self.style(run, obj).is_some();
-        if !whole && *self.outcome(obj) == Outcome::Mistake(Mistake::Unreported) {
-            return false;
-        }
-        let given = if whole || children.is_empty() {
-            None
-        } else if self.shared {
-            // Objects that no result refers to are filed all the same.
-            Some(children.iter().map(|child| self.file(run, frame, child).map_or(Handed::Lent, Handed::Filed)).collect())
-        } else if self.way.form(obj) == 3 {
-            self.landing(self.outcome(obj)).into_iter().for_each(|index| self.arrives(run, &children[index]));
-            // Every other object is one that the kernel made, and has kept.
-            let kept = |(index, child): (usize, &'s Obj)| {
-                if index % 2 == 0 {
-                    return Handed::Lent;
-                }
-                hit(Point::ScopeKeep);
-                Handed::Made(frame.scope().keep(run.copy(child)))
-            };
-            Some(children.iter().enumerate().map(kept).collect())
-        } else {
-            self.file_some(run, frame, obj)
-        };
-        // A violation is stored with the result, and there is nobody to hand it to.
-        hit(Point::FrameAt);
-        let flow = self.give(run, obj, given, frame.at(row));
-        if flow.is_err() {
-            run.fault(Class::Told, format!("a violation came back from the frame of {}", self.name()));
-        }
-        true
-    }
-
-    /// Files the objects of `obj` that the rendering has filed before they are handed over, though
-    /// nobody shares them. `None` if there is none.
-    fn file_some<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, obj: &'s Obj) -> Option<Vec<Handed<'s>>> {
-        let children = self.objects(obj);
-        let start = self.start(obj.node.id);
-        if !(0..children.len()).any(|index| self.items.files(start, index)) {
-            return None;
-        }
-        let mut file = |(index, child)| {
-            let filed = if self.items.files(start, index) { self.file(run, frame, child) } else { None };
-            filed.map_or(Handed::Lent, Handed::Filed)
-        };
-        let given: Vec<Handed<'s>> = children.iter().enumerate().map(&mut file).collect();
-        self.landing(self.outcome(obj)).into_iter().filter(|index| matches!(given[*index], Handed::Lent)).for_each(|index| self.arrives(run, &children[index]));
-        Some(given)
-    }
-
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
     /// not planned for objects of its type.
     fn file<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, child: &'s Obj) -> Option<RowId> {
@@ -1087,6 +997,224 @@ impl Spec {
     }
 }
 
+/// The arguments of a field, as its kernels read them: what is known of the field, which is so
+/// found wherever the field's frame is, and the argument that the field has in the request.
+pub(crate) struct Given {
+    spec: Known,
+    argument: Option<i64>,
+    /// How they were made, if the plan does not hold them.
+    made: Option<Making>,
+}
+
+/// One making of arguments.
+struct Making {
+    /// The scope that they were made for, and the address of its run.
+    scope: usize,
+    run: usize,
+    /// Tells when they are dropped.
+    _token: Token,
+}
+
+impl Deref for Given {
+    type Target = Spec;
+
+    fn deref(&self) -> &Spec {
+        &self.spec
+    }
+}
+
+/// The plan's side of a field that takes a variable.
+struct FromVariable {
+    spec: Known,
+    variable: usize,
+}
+
+impl Recipe for FromVariable {
+    type Args = Given;
+
+    fn describe(&self, needs: &mut Needs) {
+        needs.context::<Variables>();
+        needs.context::<Shared>();
+    }
+
+    fn make(&self, context: &Context) -> Given {
+        let run = &*context.get::<Shared>().expect("it was checked before the request ran").0;
+        let variables = &context.get::<Variables>().expect("it was checked before the request ran").0;
+        // A resolver of the typed crate finds its arguments made when it is called.
+        let scope = run.makes_arguments(self.spec.position, self.spec.field, self.spec.way.typed);
+        Given { spec: self.spec.clone(), argument: Some(variables[self.variable]), made: Some(Making { scope, run: std::ptr::from_ref(run).addr(), _token: run.token() }) }
+    }
+}
+
+/// A recipe for something that no kernel reads.
+struct Mistyped;
+
+impl Recipe for Mistyped {
+    type Args = Stranger;
+
+    fn make(&self, _: &Context) -> Stranger {
+        Stranger
+    }
+}
+
+/// Gives `field` its arguments. In some renderings it is given others before, which must not count.
+fn give_arguments(field: FieldRef<'_>, spec: Known, argument: Option<Argument>) -> FieldRef<'_> {
+    let replaces = argument.is_some() && spec.way.form & 0x10 != 0;
+    if replaces {
+        hit(Point::ArgumentReplaced);
+    }
+    let constant = |argument| Given { spec: spec.clone(), argument, made: None };
+    match argument {
+        Some(Argument::Variable(variable)) => {
+            hit(Point::RefArgsFrom);
+            let field = if replaces { field.args(constant(None)) } else { field };
+            field.args_from(FromVariable { spec, variable })
+        }
+        Some(Argument::Constant(argument)) => {
+            hit(Point::RefArgs);
+            let field = if replaces { field.args_from(FromVariable { spec: spec.clone(), variable: 0 }) } else { field };
+            field.args(constant(Some(argument)))
+        }
+        None => {
+            hit(Point::RefArgs);
+            field.args(constant(None))
+        }
+    }
+}
+
+/// The arguments of the field that `cx` is of, after checks that they are the right ones.
+fn given<'r>(run: &Run, cx: FieldCx<'r>) -> &'r Given {
+    let Address(position, field) = *cx.artifact::<Address>();
+    run.asks_for_arguments(position, field);
+    let given = cx.args::<Given>();
+    given.check(run);
+    given
+}
+
+impl Given {
+    /// Checks that the argument is the request's own, and that it was made for this scope.
+    pub(crate) fn check(&self, run: &Run) {
+        let model = run.model();
+        let recipe = matches!(model.positions[self.position].fields[self.field].argument, Some(Argument::Variable(_)));
+        let argument = model.argument(self.position, self.field);
+        let made = self.made.as_ref().map(|made| (made.run, made.scope));
+        let expected = recipe.then(|| (std::ptr::from_ref(run).addr(), run.scope()));
+        if self.argument != argument || made != expected {
+            let text = format!("{} was given the argument {:?} where {argument:?} is right, made for {made:x?} where {expected:x?} asks", self.name(), self.argument);
+            run.fault(Class::Arguments, text);
+        }
+    }
+
+    /// Notes that a resolver runs for `obj`.
+    pub(crate) fn runs_for(&self, run: &Run, obj: &Obj) {
+        if !self.starts {
+            run.fault(Class::CalledExcluded, format!("{} ran, and nothing asks for it", self.name()));
+        }
+        run.called(self.field, obj, self.stored);
+        self.check(run);
+    }
+
+    /// What the field yields for `obj`.
+    pub(crate) fn outcome<'o>(&self, obj: &'o Obj) -> Cow<'o, Outcome> {
+        let kind = if self.leaf { Kind::Any } else { Kind::Object };
+        reference::under(self.argument, kind, &obj.node.outcomes[self.field])
+    }
+
+    /// Yields what the field holds for `obj`. `given` says how each of the field's objects is
+    /// handed over, for a kernel that has them kept or filed already.
+    fn give<'a>(&self, run: &Run, obj: &'a Obj, given: Option<Vec<Handed<'a>>>, out: Yield<'_, 'a>) -> Flow {
+        let form = self.way.form(obj);
+        let outcome = &*self.outcome(obj);
+        let children = self.objects(obj);
+        if let Some(style) = self.style(run, obj) {
+            let (value, errors) = reference::part(run.model(), &obj.node, self.field);
+            let value = value.unwrap_or(Value::Null);
+            hit(if errors.is_empty() { Point::Whole } else { Point::WholeErrors });
+            run.delivered(self.field, obj);
+            // Text that nests deeper than checked text may is handed over unchecked.
+            let via = if style & 8 != 0 || too_deep(&value) { Via::Trusted } else { Via::Json };
+            let errors = errors.into_iter().map(|error| (error.message, error.path)).collect();
+            return give_text(out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
+        }
+        if given.is_none() {
+            self.landing(outcome).into_iter().for_each(|index| self.arrives(run, &children[index]));
+        }
+        if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) {
+            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), form, stored: self.stored };
+            return self.give_value(&source, outcome, 0, self.start(obj.node.id), out);
+        }
+        // The kernel made every object itself.
+        let keep = |out: Yield<'_, 'a>| {
+            hit(Point::YieldKeep);
+            let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
+            out.keep(copies, |kept, out| {
+                let source = Source { run, objects: kept, given: None, any: None, form, stored: self.stored };
+                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
+            })
+        };
+        match outcome {
+            Outcome::Object(_) | Outcome::List(_) => keep(out),
+            _ => {
+                let source = Source { run, objects: children, given: None, any: Some(obj), form, stored: self.stored };
+                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
+            }
+        }
+    }
+
+    /// Reports the result for `row`, which is `obj`, through its frame. Returns whether anything
+    /// was reported.
+    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) -> bool {
+        let children = self.objects(obj);
+        let whole = self.style(run, obj).is_some();
+        if !whole && *self.outcome(obj) == Outcome::Mistake(Mistake::Unreported) {
+            return false;
+        }
+        let given = if whole || children.is_empty() {
+            None
+        } else if self.shared {
+            // Objects that no result refers to are filed all the same.
+            Some(children.iter().map(|child| self.file(run, frame, child).map_or(Handed::Lent, Handed::Filed)).collect())
+        } else if self.way.form(obj) == 3 {
+            self.landing(&self.outcome(obj)).into_iter().for_each(|index| self.arrives(run, &children[index]));
+            // Every other object is one that the kernel made, and has kept.
+            let kept = |(index, child): (usize, &'s Obj)| {
+                if index % 2 == 0 {
+                    return Handed::Lent;
+                }
+                hit(Point::ScopeKeep);
+                Handed::Made(frame.scope().keep(run.copy(child)))
+            };
+            Some(children.iter().enumerate().map(kept).collect())
+        } else {
+            self.file_some(run, frame, obj)
+        };
+        // A violation is stored with the result, and there is nobody to hand it to.
+        hit(Point::FrameAt);
+        let flow = self.give(run, obj, given, frame.at(row));
+        if flow.is_err() {
+            run.fault(Class::Told, format!("a violation came back from the frame of {}", self.name()));
+        }
+        true
+    }
+
+    /// Files the objects of `obj` that the rendering has filed before they are handed over, though
+    /// nobody shares them. `None` if there is none.
+    fn file_some<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, obj: &'s Obj) -> Option<Vec<Handed<'s>>> {
+        let children = self.objects(obj);
+        let start = self.start(obj.node.id);
+        if !(0..children.len()).any(|index| self.items.files(start, index)) {
+            return None;
+        }
+        let mut file = |(index, child)| {
+            let filed = if self.items.files(start, index) { self.file(run, frame, child) } else { None };
+            filed.map_or(Handed::Lent, Handed::Filed)
+        };
+        let given: Vec<Handed<'s>> = children.iter().enumerate().map(&mut file).collect();
+        self.landing(&self.outcome(obj)).into_iter().filter(|index| matches!(given[*index], Handed::Lent)).for_each(|index| self.arrives(run, &children[index]));
+        Some(given)
+    }
+}
+
 /// Hands `give` the place of a value that is under `lists` lists of one item each.
 fn below<'a>(lists: u8, out: Yield<'_, 'a>, give: impl FnOnce(Yield<'_, 'a>) -> Flow) -> Flow {
     // Boxed, or the closures would have no end of types.
@@ -1162,7 +1290,7 @@ fn write_text(sink: &mut Sink, json: &str, via: Via) -> Flow {
 
 /// Reports row `row` of the field that `frame` reports, and nothing else.
 fn answer_field(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
-    let spec = frame.cx().args::<Known>();
+    let spec = given(run, frame.cx());
     let obj = frame.row(row).get::<Obj>();
     if !spec.runs {
         return spec.waste(run, frame, row, obj);
@@ -1213,7 +1341,7 @@ fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> boo
 /// Reports row `row` of every field that the effect of `frame` fills. A row for which a needed
 /// field failed is the engine's to fail, and is left alone.
 fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
-    let spec = frame.cx().args::<Known>();
+    let spec = given(run, frame.cx());
     if run.blunder.is_some() {
         blunder(run, frame);
     }
@@ -1227,7 +1355,7 @@ fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
     for index in 0..spec.provides {
         hit(Point::FrameProvided);
         let mut other = frame.provided(index);
-        let filled = other.cx().args::<Known>();
+        let filled = given(run, other.cx());
         filled.check_cx(run, other.cx());
         if filled.runs != other.wanted() {
             run.fault(Class::Told, format!("{} was told that {} is wanted: {}", spec.name(), filled.name(), other.wanted()));
@@ -1241,7 +1369,7 @@ fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
 
 /// Reports every row of `frame`.
 fn answer_all(run: &Run, frame: &mut Frame<'_, '_>) {
-    let spec = frame.cx().args::<Known>();
+    let spec = given(run, frame.cx());
     for at in 0..frame.len() {
         answer(run, frame, spec.nth(at, frame.len()));
     }
@@ -1321,7 +1449,7 @@ struct Stranger;
 
 /// Makes the mistake that the run is there for, if it can be made in this frame.
 fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
-    let spec = frame.cx().args::<Known>();
+    let spec = given(run, frame.cx());
     match run.blunder {
         Some(Blunder::File) if spec.runs && !spec.children.is_empty() && run.makes(Blunder::File) => {
             let stranger = Object::from(frame.scope().keep(Stranger));
@@ -1380,11 +1508,12 @@ impl PureKernel for PureField {
         if self.0.is_homeless() && run.makes(Blunder::Homeless) {
             return self.0.settle(obj, out);
         }
-        if self.0.way.form(obj) & 1 == 0 && self.0.outcome(obj) == &Outcome::Mistake(Mistake::Nothing) {
+        let given = given(run, cx);
+        if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
             hit(Point::Unused);
             return Ok(());
         }
-        self.0.give(run, obj, None, out)
+        given.give(run, obj, None, out)
     }
 }
 
@@ -1415,7 +1544,7 @@ impl EffectKernel for EffectField {
                 // The engine has failed the row, at every field of the effect.
                 hit(Point::FailedForNeed);
                 run.reported(spec.field, obj);
-                (0..spec.provides).for_each(|index| run.reported(frame.provided(index).cx().args::<Known>().field, obj));
+                (0..spec.provides).for_each(|index| run.reported(given(run, frame.provided(index).cx()).field, obj));
             }
         }
         let first = ids[0];
@@ -1517,9 +1646,9 @@ impl<const N: usize> Batcher for Queue<N> {
         if !std::ptr::eq(self, &*scope.batcher::<Self>(|| Queue(Mutex::default()))) {
             run.fault(Class::Told, "a scope has two batchers of one type".to_owned());
         }
-        let spec = scope.frame(first.target).cx().args::<Known>();
+        let spec = given(run, scope.frame(first.target).cx());
         let same = |asked: &Asked| {
-            let other = scope.frame(asked.target).cx().args::<Known>();
+            let other = given(run, scope.frame(asked.target).cx());
             (other.position, other.field) == (spec.position, spec.field)
         };
         if !asked.iter().all(same) {

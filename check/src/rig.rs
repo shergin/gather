@@ -59,6 +59,9 @@ pub enum Class {
     Told,
     /// A mistake that should panic did not, or not with its message.
     Blunder,
+    /// A field's arguments are not the request's, or were made for nobody, or twice, or for another
+    /// scope.
+    Arguments,
     /// A loader was not called with the keys that were asked for, or twice with one.
     Loads,
     /// A plan in which nothing is stored was not written on the first poll, or opened a frame.
@@ -94,6 +97,11 @@ pub enum Blunder {
     Batch,
     /// An object for a field that was planned without a position.
     Homeless,
+    /// A request without the variables that a field takes one of.
+    Variables,
+    /// A recipe that makes arguments of another type than the kernel reads. It is refused when
+    /// the plan is finished.
+    Recipe,
 }
 
 /// The key of an object for a loader.
@@ -129,7 +137,7 @@ struct Asks {
 }
 
 impl Blunder {
-    pub const ALL: [Blunder; 11] = [
+    pub const ALL: [Blunder; 13] = [
         Blunder::File,
         Blunder::PastTheEnd,
         Blunder::Read,
@@ -141,6 +149,8 @@ impl Blunder {
         Blunder::Batcher,
         Blunder::Batch,
         Blunder::Homeless,
+        Blunder::Variables,
+        Blunder::Recipe,
     ];
 
     /// What the panic says.
@@ -157,6 +167,8 @@ impl Blunder {
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
             Blunder::Batch => "a batch resolver must return one result per parent",
             Blunder::Homeless => "yields objects but has no child position",
+            Blunder::Variables => "the request has no context value of type `gather_check::rig::Variables`, which field",
+            Blunder::Recipe => "takes arguments of type `gather_check::render::Given` and was given `gather_check::render::Stranger`",
         }
     }
 }
@@ -408,10 +420,25 @@ struct Calls {
     filed: HashMap<usize, RowId>,
     /// The fields that were delivered as text, by object and field.
     delivered: HashSet<(usize, usize)>,
+    arguments: Arguments,
     /// By loader: the one that is not shared, and the one that is.
     asks: [Asks; 2],
     /// What the failure of a whole call made of fields, by object and field.
     overrides: HashMap<(usize, usize), String>,
+}
+
+/// What became of arguments. A scope has its own: those of a serial operation are told apart by
+/// their root fields.
+#[derive(Default)]
+struct Arguments {
+    /// The number of the scope, and its root field.
+    scope: usize,
+    root: Option<usize>,
+    /// The fields whose kernels asked for them, by position and field.
+    asked: HashSet<(usize, usize)>,
+    /// The fields for which some were made, in this scope and in all before.
+    made: HashSet<(usize, usize)>,
+    before: HashSet<(usize, usize)>,
 }
 
 /// How the rig sees that the effect of a field starts.
@@ -477,6 +504,9 @@ pub struct Manner {
     /// Whether a loader returns too few results once.
     pub miscount: bool,
 }
+
+/// The context value that holds the request's variables.
+pub struct Variables(pub crate::model::Variables);
 
 /// The context value under which kernels find their run.
 pub struct Shared(pub Arc<Run>);
@@ -653,6 +683,7 @@ impl Run {
     /// writes in place runs wherever the row is written.
     pub fn called(&self, field: usize, obj: &Obj, stored: bool) {
         let (id, position) = (obj.node.id, obj.node.position);
+        self.enters_scope(position, field);
         let (ran, rows) = {
             let mut calls = lock(&self.calls);
             let ran = &mut calls.ran[id * Model::MOST_FIELDS + field];
@@ -665,6 +696,66 @@ impl Run {
         if ran > rows && (stored || !self.model.shares) {
             self.fault(Class::CalledTwice, format!("field {field} of position {position} ran {ran} times for object #{id}, which is {rows} rows"));
         }
+    }
+
+    /// Something happens to `field` of `position`. If it is another root field of a serial operation
+    /// than the last one, its scope has begun.
+    fn enters_scope(&self, position: usize, field: usize) {
+        if !self.serial || position != self.model.root {
+            return;
+        }
+        let arguments = &mut lock(&self.calls).arguments;
+        if arguments.root.replace(field).is_some_and(|root| root != field) {
+            let before = arguments.before.union(&arguments.made).copied().collect();
+            *arguments = Arguments { scope: arguments.scope + 1, root: Some(field), before, ..Arguments::default() };
+        }
+    }
+
+    /// The number of the scope that runs.
+    pub fn scope(&self) -> usize {
+        lock(&self.calls).arguments.scope
+    }
+
+    /// A kernel asks for the arguments of `field` of `position`.
+    pub fn asks_for_arguments(&self, position: usize, field: usize) {
+        self.enters_scope(position, field);
+        let arguments = &mut lock(&self.calls).arguments;
+        arguments.asked.insert((position, field));
+        if arguments.made.contains(&(position, field)) {
+            hit(Point::ArgumentAgain);
+        }
+    }
+
+    /// The arguments of `field` of `position` are made: once in a scope, when a kernel of the field
+    /// has asked for them. `unseen` says that its kernel is not seen asking. Returns the number of
+    /// the scope.
+    pub fn makes_arguments(&self, position: usize, field: usize, unseen: bool) -> usize {
+        self.enters_scope(position, field);
+        hit(Point::ArgumentMade);
+        let at = (position, field);
+        let fields = &self.model.positions[position];
+        if fields.fields[field].links.provided_by.is_some() {
+            hit(Point::ArgumentProvided);
+        }
+        let wrong = {
+            let arguments = &mut lock(&self.calls).arguments;
+            if arguments.before.contains(&at) {
+                hit(Point::ArgumentAnew);
+            }
+            if !arguments.made.insert(at) {
+                Some("made twice in one scope")
+            } else if !self.work[position].starts[fields.leader(field)] {
+                Some("made, and the field does not run")
+            } else if !unseen && !arguments.asked.contains(&at) {
+                Some("made, and no kernel asked for them")
+            } else {
+                None
+            }
+        };
+        if let Some(what) = wrong {
+            self.fault(Class::Arguments, format!("the arguments of field {field} of position {position} were {what}"));
+        }
+        self.scope()
     }
 
     /// The future with number `future` was woken.
@@ -887,7 +978,7 @@ impl Calls {
         if let Some((future, _)) = self.runnable.iter().find(|(_, woken)| *woken < since) {
             return Some(format!("future {future} had been woken and was not polled"));
         }
-        for (index, (place, position)) in self.places.iter().zip(&model.positions).enumerate() {
+        for (index, (place, position)) in self.places.iter().zip(model.positions.iter()).enumerate() {
             if opaque[index] || place.frames.is_empty() || position.fields.iter().all(|field| field.links.needs.is_empty()) {
                 continue;
             }

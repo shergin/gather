@@ -216,15 +216,19 @@ pub struct FieldCx<'r> {
 }
 
 impl<'r> FieldCx<'r> {
-    /// The field's arguments. Panics if the field was planned with arguments of another
-    /// type, or with none.
+    /// The field's arguments: the ones the plan holds, or the ones the field's
+    /// [recipe](crate::Recipe) makes for this request, which are made the first time they
+    /// are asked for and then stand for the rest of the scope. Panics if the field was
+    /// planned with arguments of another type, or with none.
+    #[inline]
     #[track_caller]
     pub fn args<A: Any>(&self) -> &'r A {
-        self.field
-            .args
-            .as_deref()
-            .and_then(|args| args.downcast_ref())
-            .unwrap_or_else(|| panic!("field `{}` has no arguments of type `{}`", self.field.name, type_name::<A>()))
+        let args: Option<&'r (dyn Any + Send + Sync)> = match (&self.field.args, &self.field.recipe) {
+            (Some(args), _) => Some(&**args),
+            (None, Some((recipe, cell))) => Some(self.env.made.get(*cell as usize, || recipe.make(self.env.context))),
+            (None, None) => None,
+        };
+        args.and_then(|args| args.downcast_ref()).unwrap_or_else(|| panic!("field `{}` has no arguments of type `{}`", self.field.name, type_name::<A>()))
     }
 
     /// What this field's kernel made of the selection below it when the plan was built

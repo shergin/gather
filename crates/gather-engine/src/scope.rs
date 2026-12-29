@@ -89,25 +89,49 @@ impl Shared {
     }
 }
 
+/// The arguments that were made for a scope: each by its field's recipe, from the request,
+/// the first time a kernel asked for them. Nothing is set up for a scope that asks for none.
+pub(crate) struct Made {
+    /// How many fields of the plan have a recipe.
+    cells: usize,
+    made: OnceLock<Box<[Cell]>>,
+}
+
+/// The arguments of one field, once they are made.
+type Cell = OnceLock<Box<dyn Any + Send + Sync>>;
+
+impl Made {
+    pub(crate) const fn new(cells: usize) -> Self {
+        Made { cells, made: OnceLock::new() }
+    }
+
+    /// The arguments in `cell`, made by `make` if this is the first time they are asked for.
+    pub(crate) fn get(&self, cell: usize, make: impl FnOnce() -> Box<dyn Any + Send + Sync>) -> &(dyn Any + Send + Sync) {
+        let made = self.made.get_or_init(|| (0..self.cells).map(|_| OnceLock::new()).collect());
+        &**made[cell].get_or_init(make)
+    }
+}
+
 /// What the kernels of one scope are given to read.
 pub(crate) struct Env<'r> {
     pub(crate) context: &'r Context,
     /// The request's true conditions.
     pub(crate) bits: u64,
+    pub(crate) made: &'r Made,
     /// Absent when the writer runs alone.
     shared: Option<&'r Shared>,
     owners: Option<&'r Owners>,
 }
 
 impl<'r> Env<'r> {
-    pub(crate) fn new(context: &'r Context, bits: u64, resolving: Option<(&'r Shared, &'r Owners)>) -> Self {
-        Env { context, bits, shared: resolving.map(|(shared, _)| shared), owners: resolving.map(|(_, owners)| owners) }
+    pub(crate) fn new(context: &'r Context, bits: u64, made: &'r Made, resolving: Option<(&'r Shared, &'r Owners)>) -> Self {
+        Env { context, bits, made, shared: resolving.map(|(shared, _)| shared), owners: resolving.map(|(_, owners)| owners) }
     }
 
     /// The same, for the write phase: what was kept can still be read, and nothing can be
     /// left for a driver that has finished.
     pub(crate) fn writing(&self) -> Env<'r> {
-        Env { context: self.context, bits: self.bits, shared: None, owners: self.owners }
+        Env { context: self.context, bits: self.bits, made: self.made, shared: None, owners: self.owners }
     }
 
     #[track_caller]

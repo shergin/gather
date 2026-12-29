@@ -43,6 +43,54 @@ pub trait Resource: Any + Send + Sync {}
 ///
 /// Arguments are one struct per field, so that two arguments of the same type cannot be
 /// swapped. The wrapper tells them from a context value.
+///
+/// A plan gives a field its arguments in one of two ways, and the resolver cannot tell
+/// which. `.args(value)` gives the same arguments to every request. `.args_from(recipe)`
+/// gives a [`Recipe`](crate::Recipe): plain data kept with the plan, from which the arguments
+/// are made for each request, once, when the field first asks for them. What the recipe
+/// reads of a request, its variables above all, it finds in the context.
+///
+/// ```
+/// use futures::executor::block_on;
+/// use gather::{Args, Builder, Context, Needs, Recipe, Request, Ty};
+///
+/// struct Shop { prices: Vec<i64> }
+/// struct First(usize);
+///
+/// /// The request's variables, as some layer above made them.
+/// struct Variables { first: usize }
+///
+/// /// The plan's side of `prices(first: $first)`: where the argument comes from.
+/// struct FirstFromVariable;
+///
+/// impl Recipe for FirstFromVariable {
+///     type Args = First;
+///
+///     fn describe(&self, needs: &mut Needs) {
+///         needs.context::<Variables>();
+///     }
+///
+///     fn make(&self, context: &Context) -> First {
+///         First(context.get::<Variables>().expect("checked before the request ran").first)
+///     }
+/// }
+///
+/// fn prices(shop: &Shop, Args(First(first)): Args<First>) -> Vec<i64> {
+///     shop.prices.iter().take(*first).copied().collect()
+/// }
+///
+/// let mut b = Builder::new();
+/// let shop = b.position::<Shop>();
+/// b.field(shop, "prices", Ty::INT.list(), prices).args_from(FirstFromVariable);
+/// let prepared = b.finish();
+///
+/// let root = Shop { prices: vec![3, 5, 8] };
+/// for (first, expected) in [(1, "[3]"), (2, "[3,5]")] {
+///     let context = Context::new().with(Variables { first });
+///     let response = block_on(prepared.execute(shop, &root, Request::new(&context)));
+///     assert_eq!(response.data, format!(r#"{{"prices":{expected}}}"#).into_bytes());
+/// }
+/// ```
 pub struct Args<'a, A>(pub &'a A);
 
 /// Something a resolver may take as a parameter, found by its type.

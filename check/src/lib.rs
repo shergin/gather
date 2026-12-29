@@ -5,7 +5,8 @@
 //!
 //! A case is a string of bytes and nothing else. The first part of it makes a
 //! [`Model`](model::Model): positions, fields, data and conditions. The second part makes
-//! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. The model
+//! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is left
+//! of it gives fields of the model arguments, and the request variables to take them from. The model
 //! alone decides the response, so every rendering must give the same one, and it must be the one
 //! that [`reference`] gives.
 //!

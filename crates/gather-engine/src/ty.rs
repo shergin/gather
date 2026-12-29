@@ -73,7 +73,7 @@ impl Ty {
     #[inline]
     pub(crate) fn item(self) -> Ty {
         debug_assert!(self.depth() > 0);
-        Ty((self.0 & LEVELS) >> 1 | self.0 & KINDS | (self.0 & DEPTHS) - (1 << DEPTH))
+        Ty((self.0 & LEVELS) >> 1 | self.0 & KINDS | ((self.0 & DEPTHS) - (1 << DEPTH)))
     }
 
     /// The type `level` list wrappers down.

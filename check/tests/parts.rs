@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Condition, Entry, Kind, Mistake, Model, Outcome, Text, Via};
+use gather_check::model::{Argument, Condition, Entry, Kind, Mistake, Model, Outcome, Text, Via};
 use gather_check::reference::{Failed, execute};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
@@ -328,6 +328,24 @@ fn a_failed_need_fails_every_field_of_its_effect() {
         let errors: Vec<(&str, &[PathStep])> = errors.iter().map(|(message, path)| (&**message, &**path)).collect();
         check_reference(&model, data, &errors);
     }
+}
+
+/// Each kind of outcome under an argument, which is one of the request's variables or a constant.
+#[test]
+fn an_argument_changes_what_a_field_yields() {
+    let leaf = ty(Kind::Custom, "?");
+    let mut fields = position(&[(ty(Kind::Custom, "??"), None), (leaf, None), (ty(Kind::Object, "?"), Some(1)), (ty(Kind::Object, "?"), Some(1))]);
+    for (field, argument) in fields.fields.iter_mut().zip([Argument::Variable(2), Argument::Constant(-5), Argument::Variable(2), Argument::Constant(4)]) {
+        field.argument = Some(argument);
+    }
+    let items = vec![Outcome::Int(1), Outcome::Float(0.5), Outcome::Str("a".into()), Outcome::Bool(true), Outcome::Null];
+    let below = || object(1, vec![]);
+    let data = object(0, vec![(Outcome::List(items), vec![]), (error("x"), vec![]), (Outcome::Object(0), vec![below()]), (Outcome::Object(0), vec![below()])]);
+    let mut model = model(vec![fields, position(&[])], 0, data);
+    model.variables = [0, 0, 2, 0];
+    check_reference(&model, r##"{"f0":[3,2.5,"a#2",true,null],"f1":null,"f2":{},"f3":{}}"##, &[("x#-5", &[key("f1")])]);
+    let other = model.with_other_variables().expect("a field takes a variable");
+    check_reference(&other, r##"{"f0":[4,3.5,"a#3",false,null],"f1":null,"f2":null,"f3":{}}"##, &[("x#-5", &[key("f1")]), ("no objects under 3", &[key("f2")])]);
 }
 
 /// What runs follows from what is selected, what needs it and what it provides.

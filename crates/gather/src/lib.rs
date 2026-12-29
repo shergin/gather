@@ -58,5 +58,5 @@ pub use resolve::{Leaf, List, Object, OneOf, Resolver, Typed, Yielded, by_ref};
 pub use gather_engine as engine;
 pub use gather_engine::{
     AnyRow, Context, EffectKernel, Error, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, Kernels, Needed, Needs, ObjectId, Observer, PathStep, Plan, Pos, PureKernel,
-    Request, Response, Row, RowType, Sink, Ty, When, Yield,
+    Recipe, Request, Response, Row, RowType, Sink, Ty, When, Yield,
 };

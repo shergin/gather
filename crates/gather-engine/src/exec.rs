@@ -8,7 +8,7 @@ use crate::kernel::Kernels;
 use crate::owners::Owners;
 use crate::plan::{FieldKind, Plan, Pos, When};
 use crate::row::Row;
-use crate::scope::{Context, Env, Shared};
+use crate::scope::{Context, Env, Made, Shared};
 use crate::sink::{RawError, Sink, Step};
 use crate::writer::{Open, Walk};
 
@@ -139,7 +139,8 @@ async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, r
     let bits = request.conditions | When::ALWAYS_BIT;
     let mut sink = Sink::new(256);
     if !plan.pos(at).stored {
-        let env = Env::new(request.context, bits, None);
+        let made = Made::new(plan.cells());
+        let env = Env::new(request.context, bits, &made, None);
         Walk { plan, kernels, env: &env, store: None, bits }.root(&mut sink, at, root, None);
         return respond(plan, sink);
     }
@@ -147,7 +148,8 @@ async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, r
         // The owners come first and are dropped last: everything below borrows from them.
         let owners = Owners::new();
         let shared = Shared::new();
-        let env = Env::new(request.context, bits, Some((&shared, &owners)));
+        let made = Made::new(plan.cells());
+        let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
         let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
         driver.open_root(at, root);
         poll_fn(|cx| driver.poll(cx)).await;
@@ -193,14 +195,16 @@ async fn run_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row
         let written = if position.fields[usize::from(entry.field)].stored && entry.included(bits) {
             let owners = Owners::new();
             let shared = Shared::new();
-            let env = Env::new(request.context, bits, Some((&shared, &owners)));
+            let made = Made::new(plan.cells());
+            let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
             let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
             driver.open_root_for(at, root, entry.field);
             poll_fn(|cx| driver.poll(cx)).await;
             let env = env.writing();
             Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits }.root_entry(&mut sink, at, index, root, Some(0))
         } else {
-            let env = Env::new(request.context, bits, None);
+            let made = Made::new(plan.cells());
+            let env = Env::new(request.context, bits, &made, None);
             Walk { plan, kernels, env: &env, store: None, bits }.root_entry(&mut sink, at, index, root, None)
         };
         if let Some(result) = written {
