@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Condition, Entry, Kind, Mistake, Model, Need, Outcome, Text, Via};
+use gather_check::model::{Condition, Entry, Kind, Mistake, Model, Outcome, Text, Via};
 use gather_check::reference::{Failed, execute};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
@@ -257,19 +257,18 @@ fn a_failed_need_fails_every_field_of_its_effect() {
         own.into_iter().chain(["f1", "f2", "f3"].iter().zip(&messages).map(|(name, message)| (message.clone(), vec![key(name)]))).collect()
     };
     let nulls = r#"{"f0":null,"f1":null,"f2":null,"f3":null}"#;
-    for (mark, outcome, strict, data, errors) in [
-        ("?", Outcome::Int(7), true, r#"{"f0":7,"f1":1,"f2":2,"f3":3}"#, vec![]),
-        ("?", Outcome::Null, true, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![]),
-        ("?", error("x"), true, nulls, failed(Some("x"))),
+    for (mark, outcome, data, errors) in [
+        ("?", Outcome::Int(7), r#"{"f0":7,"f1":1,"f2":2,"f3":3}"#, vec![]),
+        ("?", Outcome::Null, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![]),
+        ("?", error("x"), nulls, failed(Some("x"))),
         // What nobody reports is a failure like any other to those that need it.
-        ("?", Outcome::Mistake(Mistake::Unreported), true, nulls, failed(Some("field `f0` was not resolved"))),
-        ("?", error("x"), false, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![("x".to_owned(), vec![key("f0")])]),
-        ("!", Outcome::Null, true, "null", failed(None)),
+        ("?", Outcome::Mistake(Mistake::Unreported), nulls, failed(Some("field `f0` was not resolved"))),
+        ("!", Outcome::Null, "null", failed(None)),
     ] {
         let mut root = position(&[(ty(Kind::Int, mark), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None)]);
-        root.fields[1].links.needs = vec![Need { field: 0, strict }];
+        root.fields[1].links.needs = vec![0];
         root.fields[2].links.provided_by = Some(1);
-        root.fields[3].links.needs = vec![Need { field: 2, strict: true }];
+        root.fields[3].links.needs = vec![2];
         if mark == "!" {
             // The field itself is not selected, and the ones that need it say that it failed.
             root.entries[0].when = None;
@@ -286,7 +285,7 @@ fn a_failed_need_fails_every_field_of_its_effect() {
 #[test]
 fn the_work_of_a_position_follows_its_links() {
     let mut root = position(&[(ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None)]);
-    root.fields[1].links.needs = vec![Need { field: 0, strict: true }];
+    root.fields[1].links.needs = vec![0];
     root.fields[2].links.provided_by = Some(1);
     for (selected, runs, starts) in [
         ([true, false, false, false], [true, false, false, false], [true, false, false, false]),
@@ -302,16 +301,20 @@ fn the_work_of_a_position_follows_its_links() {
     }
 }
 
-/// A list of an object of each of two types, and one of a type that was not planned.
+/// A list of an object of each of two types, one of a type that was not planned, and one that does
+/// not say its type.
 #[test]
 fn objects_go_to_the_position_of_their_type() {
     let mut root = position(&[(ty(Kind::Object, "??"), Some(1))]);
     root.fields[0].children.push(2);
     let positions = vec![root, position(&[(ty(Kind::Int, "?"), None)]), position(&[(ty(Kind::Str, "?"), None)])];
     let children = vec![object(1, vec![(Outcome::Int(1), vec![])]), object(9, vec![]), object(2, vec![(Outcome::Str("s".into()), vec![])])];
-    let items = Outcome::List(vec![Outcome::Object(2), Outcome::Object(1), Outcome::Object(0), Outcome::Object(2)]);
-    let errors: [(&str, &[PathStep]); 1] = [("an object of type 9 is not a possible type of field `f0`", &[key("f0"), Index(1)])];
-    check_reference(&model(positions, 0, object(0, vec![(items, children)])), r#"{"f0":[{"f0":"s"},null,{"f0":1},{"f0":"s"}]}"#, &errors);
+    let items = Outcome::List(vec![Outcome::Object(2), Outcome::Object(1), Outcome::Object(0), Outcome::Object(2), Outcome::Mistake(Mistake::Unnamed)]);
+    let errors: [(&str, &[PathStep]); 2] = [
+        ("an object of type 9 is not a possible type of field `f0`", &[key("f0"), Index(1)]),
+        ("the resolver did not say which type of object it returned for field `f0`", &[key("f0"), Index(4)]),
+    ];
+    check_reference(&model(positions, 0, object(0, vec![(items, children)])), r#"{"f0":[{"f0":"s"},null,{"f0":1},{"f0":"s"},null]}"#, &errors);
 }
 
 #[test]

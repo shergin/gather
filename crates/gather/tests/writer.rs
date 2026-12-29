@@ -147,13 +147,13 @@ struct FriendItems {
 impl EffectKernel for FriendItems {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for row in 0..frame.len() {
-            let me = frame.get::<Me>(row);
-            let mut list = frame.items(row);
-            let first = list.keep(Friend { id: 1 });
-            list.push(first);
-            if self.null { list.push_null() } else { list.push_error("x") }
-            list.push(&me.friends[2]);
-            list.finish();
+            let me = frame.row(row).get::<Me>();
+            let first = frame.scope().keep(Friend { id: 1 });
+            let _ = frame.at(row).list(|list| {
+                list.push(first)?;
+                if self.null { list.null() } else { list.fail("x") }?;
+                list.push(&me.friends[2])
+            });
         }
     }
 }

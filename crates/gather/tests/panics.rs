@@ -27,14 +27,12 @@ struct YieldsNumbers {
 
 impl EffectKernel for YieldsNumbers {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-        assert_eq!((frame.len(), frame.get::<Post>(0).title.len()), (1, 0));
-        let number = frame.keep(1u64);
+        assert_eq!((frame.len(), frame.row(0).get::<Post>().title.len()), (1, 0));
+        let number = frame.scope().keep(1u64);
         if self.item_by_item {
-            let mut list = frame.items(0);
-            list.push(number);
-            list.finish();
+            let _ = frame.at(0).list(|list| list.push(number));
         } else {
-            frame.one(0, number);
+            let _ = frame.at(0).one(number);
         }
     }
 
@@ -167,8 +165,8 @@ struct ReadsUsers;
 
 impl EffectKernel for ReadsUsers {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-        let id = frame.get::<User>(0).id;
-        frame.leaf(0, |sink| id.emit(sink));
+        let id = frame.row(0).get::<User>().id;
+        let _ = frame.at(0).leaf(|sink| id.emit(sink));
     }
 }
 
@@ -235,7 +233,7 @@ impl PureKernel for ListsPosts {
     }
 
     fn resolve<'a>(&self, row: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
-        out.many(std::slice::from_ref(row.get::<Post>()))
+        out.list(|items| items.push(row.get::<Post>()))
     }
 }
 

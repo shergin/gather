@@ -131,7 +131,7 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
-use gather_engine::{AnyRow, EffectKernel, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{self as engine, AnyRow, EffectKernel, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
 
 use crate::load::{Load, LoadField, Loader};
 use crate::output::Output;
@@ -224,6 +224,8 @@ pub mod how {
     pub struct Plain;
     /// Objects by reference.
     pub struct Lent;
+    /// `Option<T>`: `T` read as `How`, or no value.
+    pub struct Maybe<How = Plain>(PhantomData<fn() -> How>);
     /// `Result<T, E>`: `T` read as `How`, or an error at the field.
     pub struct Tried<How = Plain>(PhantomData<fn() -> How>);
     /// `Vec<R>`: one result per parent, each read as `How`.
@@ -233,10 +235,11 @@ pub mod how {
 /// What a resolver may return for one object, for a field of kind `K`.
 ///
 /// * A leaf: any [`Output`], which covers `Option` and `Result` by itself.
-/// * An object: `&C` or `Option<&C>`; or `C` or `Option<C>`, by value.
-/// * A list of objects: `&[C]`, `&Vec<C>` or `Option<&[C]>`; or `Vec<C>` or
-///   `Option<Vec<C>>`, by value.
-/// * `Result` of any of the object forms: an error fails the field for that object.
+/// * An object: `&C`, or `C` by value.
+/// * A list of objects: `&[C]`, `&Vec<C>`, or `Vec<C>` by value; or `Vec<&C>` and
+///   `Vec<Option<&C>>` for objects that do not lie together.
+/// * `Option` of any of the object forms: `None` is no value.
+/// * `Result` of any of them: an error fails the field for that object.
 ///
 /// The same result serves a pure resolver and an effect. Where it ends up, in the response
 /// or in a frame, is the engine's business.
@@ -256,253 +259,161 @@ impl<T: Output> Yielded<Leaf> for T {
     }
 }
 
-impl<C: AnyRow> Yielded<Object<C>, how::Lent> for &C {
+/// How an object of type `C` is handed to the engine at a field of kind `Self`: as it is,
+/// or saying which object type it is.
+pub trait Hands<C>: Objects {
+    fn hand(child: &C) -> engine::Object<'_>;
+
+    /// Hands over objects that lie together, as the items of a list.
     #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.one(self)
+    fn hand_all<'a>(items: &mut engine::Items<'_, 'a>, children: &'a [C]) -> Flow {
+        children.iter().try_for_each(|child| items.push(Self::hand(child)))
     }
 }
 
-impl<C: AnyRow> Yielded<Object<C>, how::Lent> for Option<&C> {
+impl<C: AnyRow> Hands<C> for Object<C> {
     #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(child) => out.one(child),
-            None => out.null(),
+    fn hand(child: &C) -> engine::Object<'_> {
+        child.into()
+    }
+}
+
+impl<C: AnyRow> Hands<C> for ListOf<C> {
+    #[inline]
+    fn hand(child: &C) -> engine::Object<'_> {
+        child.into()
+    }
+
+    #[inline]
+    fn hand_all<'a>(items: &mut engine::Items<'_, 'a>, children: &'a [C]) -> Flow {
+        items.extend(children)
+    }
+}
+
+impl<C: Typed> Hands<C> for OneOf<C> {
+    #[inline]
+    fn hand(child: &C) -> engine::Object<'_> {
+        engine::Object::from(child).of(child.object())
+    }
+}
+
+impl<C: Typed> Hands<C> for ListOfAny<C> {
+    #[inline]
+    fn hand(child: &C) -> engine::Object<'_> {
+        engine::Object::from(child).of(child.object())
+    }
+}
+
+/// A list of objects that lie together.
+#[inline]
+fn list<'a, C, K: Hands<C>>(out: Yield<'_, 'a>, children: &'a [C]) -> Flow {
+    out.list(|items| K::hand_all(items, children))
+}
+
+/// The forms of one object, for a kind of field and the rows it takes.
+macro_rules! one_object {
+    ($kind:ident, $rows:ident) => {
+        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &C {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.one(<$kind<C>>::hand(self))
+            }
         }
-    }
-}
 
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for &[C] {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.many(self)
-    }
-}
-
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for &Vec<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.many(self)
-    }
-}
-
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for Option<&[C]> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(children) => out.many(children),
-            None => out.null(),
+        impl<C: $rows> Yielded<$kind<C>> for C {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.keep(self, |kept, out| out.one(<$kind<C>>::hand(kept)))
+            }
         }
-    }
+    };
 }
 
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for Option<&Vec<C>> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(children) => out.many(children),
-            None => out.null(),
+/// The forms of a list of objects, for a kind of field and the rows it takes.
+macro_rules! list_of_objects {
+    ($kind:ident, $rows:ident) => {
+        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &[C] {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                list::<C, $kind<C>>(out, self)
+            }
         }
-    }
-}
 
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for Vec<&C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.each(self.into_iter().map(Some))
-    }
-}
-
-impl<C: AnyRow> Yielded<ListOf<C>, how::Lent> for Vec<Option<&C>> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.each(self.into_iter())
-    }
-}
-
-impl<C: AnyRow> Yielded<Object<C>> for C {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.own(self)
-    }
-}
-
-impl<C: AnyRow> Yielded<Object<C>> for Option<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(child) => out.own(child),
-            None => out.null(),
+        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &Vec<C> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                list::<C, $kind<C>>(out, self)
+            }
         }
-    }
-}
 
-impl<C: AnyRow> Yielded<ListOf<C>> for Vec<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.own_many(self)
-    }
-}
-
-impl<C: AnyRow> Yielded<ListOf<C>> for Option<Vec<C>> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(children) => out.own_many(children),
-            None => out.null(),
+        impl<C: $rows> Yielded<$kind<C>> for Vec<C> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                // An empty list has nothing the engine would have to keep.
+                if self.is_empty() {
+                    return out.list(|_| Ok(()));
+                }
+                out.keep(self, |kept, out| list::<C, $kind<C>>(out, kept))
+            }
         }
-    }
-}
 
-// Fields of an abstract type: the same forms, with each object naming its object type.
-
-impl<C: Typed> Yielded<OneOf<C>, how::Lent> for &C {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.one_of(self.object(), self)
-    }
-}
-
-impl<C: Typed> Yielded<OneOf<C>, how::Lent> for Option<&C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(child) => out.one_of(child.object(), child),
-            None => out.null(),
+        impl<C: $rows> Yielded<$kind<C>, how::Lent> for Vec<&C> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| self.into_iter().try_for_each(|child| items.push(<$kind<C>>::hand(child))))
+            }
         }
-    }
-}
 
-impl<C: Typed> Yielded<OneOf<C>> for C {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.own_of(self.object(), self)
-    }
-}
-
-impl<C: Typed> Yielded<OneOf<C>> for Option<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(child) => out.own_of(child.object(), child),
-            None => out.null(),
+        impl<C: $rows> Yielded<$kind<C>, how::Lent> for Vec<Option<&C>> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| {
+                    self.into_iter().try_for_each(|child| match child {
+                        Some(child) => items.push(<$kind<C>>::hand(child)),
+                        None => items.null(),
+                    })
+                })
+            }
         }
-    }
+    };
 }
 
-impl<C: Typed> Yielded<ListOfAny<C>, how::Lent> for &[C] {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.many_of(self, C::object)
-    }
-}
+one_object!(Object, AnyRow);
+one_object!(OneOf, Typed);
+list_of_objects!(ListOf, AnyRow);
+list_of_objects!(ListOfAny, Typed);
 
-impl<C: Typed> Yielded<ListOfAny<C>, how::Lent> for &Vec<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.many_of(self, C::object)
-    }
-}
+// What may be absent, and what may fail.
 
-impl<C: Typed> Yielded<ListOfAny<C>, how::Lent> for Option<&[C]> {
+impl<K: Objects, How, T: Yielded<K, How>> Yielded<K, how::Maybe<How>> for Option<T> {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
         Self: 'a,
     {
         match self {
-            Some(children) => out.many_of(children, C::object),
-            None => out.null(),
-        }
-    }
-}
-
-impl<C: Typed> Yielded<ListOfAny<C>, how::Lent> for Option<&Vec<C>> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(children) => out.many_of(children, C::object),
-            None => out.null(),
-        }
-    }
-}
-
-impl<C: Typed> Yielded<ListOfAny<C>> for Vec<C> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        out.own_many_of(self, C::object)
-    }
-}
-
-impl<C: Typed> Yielded<ListOfAny<C>> for Option<Vec<C>> {
-    #[inline]
-    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-    where
-        Self: 'a,
-    {
-        match self {
-            Some(children) => out.own_many_of(children, C::object),
+            Some(value) => value.yielded(out),
             None => out.null(),
         }
     }
@@ -537,7 +448,7 @@ impl<K, How, R: Yielded<K, How>> Batched<K, how::Rows<How>> for Vec<R> {
         assert_eq!(self.len(), frame.len(), "a batch resolver must return one result per parent");
         for (row, result) in self.into_iter().enumerate() {
             // Whatever goes wrong is stored with the row, and raised when it is written.
-            let _ = result.yielded(frame.yield_at(row));
+            let _ = result.yielded(frame.at(row));
         }
     }
 }
@@ -552,7 +463,7 @@ impl<K, How, R: Yielded<K, How>, E: Display> Batched<K, how::Tried<how::Rows<How
             Err(error) => {
                 let message = error.to_string();
                 for row in 0..frame.len() {
-                    frame.fail(row, &message);
+                    let _ = frame.at(row).fail(&message);
                 }
             }
         }
@@ -683,7 +594,7 @@ where
             |row| self.0.call(row.get::<P>(), cx),
             |frame, row, value| {
                 // Whatever goes wrong is stored with the row, and raised when it is written.
-                let _ = value.yielded(frame.yield_at(row));
+                let _ = value.yielded(frame.at(row));
             },
         );
     }
@@ -729,7 +640,7 @@ where
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
-        let parents = (0..frame.len()).map(|row| frame.get::<P>(row)).collect();
+        let parents = (0..frame.len()).map(|row| frame.row(row).get::<P>()).collect();
         frame.once(self.0.call(parents, cx), |frame, results| results.report_all(frame));
     }
 }

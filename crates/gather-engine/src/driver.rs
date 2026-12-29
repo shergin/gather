@@ -40,17 +40,30 @@ pub(crate) struct Core<'s> {
 }
 
 impl<'s> Core<'s> {
-    /// `children` arrive at `pos`, to be part of its next frame. Returns the row number of
-    /// the first. Panics if the position holds rows of another type.
+    /// `row` arrives at `pos`, to be part of its next frame. Returns its row number. Panics
+    /// if the position holds rows of another type.
     #[inline]
     #[track_caller]
-    pub(crate) fn arrive<C: AnyRow>(&mut self, pos: Pos, children: &'s [C]) -> u32 {
-        self.plan.pos(pos).admit(RowType::of::<C>());
-        self.arrive_rows(pos, children.iter().map(|child| Row::of(child)))
+    pub(crate) fn arrive(&mut self, pos: Pos, row: Row<'s>) -> u32 {
+        let position = self.plan.pos(pos);
+        position.admit_row(row);
+        let (number, newly_waiting) = self.store.arrive(pos, position.width, row);
+        if newly_waiting {
+            self.dirty.push(pos);
+        }
+        number
     }
+}
 
-    fn arrive_rows(&mut self, pos: Pos, rows: impl ExactSizeIterator<Item = Row<'s>>) -> u32 {
-        let (first, newly_waiting) = self.store.arrive(pos, self.plan.pos(pos).width, rows);
+impl<'s> Core<'s> {
+    /// Like [`arrive`](Self::arrive), for objects of one type that arrive together. Returns
+    /// the row number of the first; the others follow it.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn arrive_all<C: AnyRow>(&mut self, pos: Pos, objects: &'s [C]) -> u32 {
+        let position = self.plan.pos(pos);
+        position.admit(RowType::of::<C>());
+        let (first, newly_waiting) = self.store.arrive_all(pos, position.width, objects.iter().map(|object| Row::of(object)));
         if newly_waiting {
             self.dirty.push(pos);
         }
@@ -91,7 +104,7 @@ impl<'s> Driver<'s> {
 
     /// Makes `root` the one row of position `pos`. Its frame opens on the first poll.
     pub(crate) fn open_root(&mut self, pos: Pos, root: Row<'s>) {
-        self.core.arrive_rows(pos, std::iter::once(root));
+        self.core.arrive(pos, root);
     }
 
     /// Like [`open_root`](Self::open_root), for a scope that resolves one field of the root
@@ -226,7 +239,18 @@ impl<'s> Driver<'s> {
         let field = &plan.pos(target.pos).fields[usize::from(target.field)];
         let cx = FieldCx { field, env };
         match field.kind {
-            FieldKind::Effect(kernel) => kernels.effect_at(kernel).start(&mut Frame { core: &mut self.core, target }, cx),
+            FieldKind::Effect(kernel) => {
+                let mut frame = Frame { core: &mut self.core, target };
+                if !field.needs.is_empty() {
+                    // A row for which a needed field failed fails here, at every field of
+                    // the effect, and the kernel leaves it alone.
+                    frame.fail_for_needs();
+                    for index in 0..field.provides.len() {
+                        frame.provided(index).fail_for_needs();
+                    }
+                }
+                kernels.effect_at(kernel).start(&mut frame, cx)
+            }
             FieldKind::Pure(kernel) => {
                 let kernel = kernels.pure_at(kernel);
                 for index in 0..target.len {
@@ -234,9 +258,9 @@ impl<'s> Driver<'s> {
                     // Whatever goes wrong is stored with the row, and raised when it is written.
                     let _ = kernel.resolve(row, cx, Yield::file(Frame { core: &mut self.core, target }, index as usize));
                     // A kernel that yielded nothing gets the answer it would get from the writer.
-                    let mut frame = Frame { core: &mut self.core, target };
+                    let frame = Frame { core: &mut self.core, target };
                     if frame.unset(index as usize) {
-                        frame.fail(index as usize, "the resolver wrote no value");
+                        let _ = Yield::file(frame, index as usize).fail("the resolver wrote no value");
                     }
                 }
             }

@@ -14,7 +14,7 @@ use crate::cover::{Point, hit, next_case};
 use crate::json::{self, Difference, Value};
 use crate::model::Model;
 use crate::reference::{self, Expected};
-use crate::render::{Built, Pending, Rendering};
+use crate::render::{Built, Handing, Pending, Rendering};
 use crate::rig::{Blunder, Class, Fault, Manner, Run, Shared};
 use crate::shrink::shrink;
 use crate::typed::ById;
@@ -40,7 +40,10 @@ impl Case {
         let cancel_after = choices.odds(80).then(|| choices.below(8));
         let blunder = choices.odds(20).then(|| choices.pick(&Blunder::ALL));
         let miscounts = choices.odds(40);
-        let renderings = (0..count).map(|_| Rendering::read(&mut choices, &model)).collect();
+        let mut renderings: Vec<Rendering> = (0..count).map(|_| Rendering::read(&mut choices, &model)).collect();
+        for rendering in &mut renderings {
+            rendering.items = Handing::read(&mut choices);
+        }
         Case { model, renderings, cancel_after, blunder, miscounts }
     }
 }

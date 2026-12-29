@@ -92,6 +92,8 @@ pub enum Blunder {
     Batcher,
     /// A batch resolver that returns fewer results than it has parents.
     Batch,
+    /// An object for a field that was planned without a position.
+    Homeless,
 }
 
 /// The key of an object for a loader.
@@ -127,7 +129,7 @@ struct Asks {
 }
 
 impl Blunder {
-    pub const ALL: [Blunder; 10] = [
+    pub const ALL: [Blunder; 11] = [
         Blunder::File,
         Blunder::PastTheEnd,
         Blunder::Read,
@@ -138,6 +140,7 @@ impl Blunder {
         Blunder::Context,
         Blunder::Batcher,
         Blunder::Batch,
+        Blunder::Homeless,
     ];
 
     /// What the panic says.
@@ -153,6 +156,7 @@ impl Blunder {
             Blunder::Context => "no context value of type `gather_check::render::Stranger`",
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
             Blunder::Batch => "a batch resolver must return one result per parent",
+            Blunder::Homeless => "yields objects but has no child position",
         }
     }
 }
@@ -840,7 +844,7 @@ impl Run {
         let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
         let missing: Vec<(usize, usize)> =
-            rows.iter().flat_map(|row| needs.iter().map(|need| (*row, need.field))).filter(|(row, field)| calls.reported[row * Model::MOST_FIELDS + field] == 0).collect();
+            rows.iter().flat_map(|row| needs.iter().map(|need| (*row, *need))).filter(|(row, field)| calls.reported[row * Model::MOST_FIELDS + field] == 0).collect();
         // What will still be reported is waited for.
         let early = missing.iter().find(|(row, field)| !reference::is_unreported(&self.model, &self.model.catalog[*row], *field)).copied();
         let busy = !calls.runnable.is_empty() || calls.places.iter().any(|place| place.waiting_since.is_some());
@@ -890,8 +894,8 @@ impl Calls {
             let work = &work[index];
             for (number, field) in position.fields.iter().enumerate().filter(|(number, field)| work.starts[*number] && !field.links.needs.is_empty()) {
                 for (frame, (from, len)) in place.frames.iter().enumerate() {
-                    let there = |need: &crate::model::Need| {
-                        place.arrived[*from..][..*len].iter().all(|row| (1..since).contains(&self.reported[row * Model::MOST_FIELDS + need.field]))
+                    let there = |need: &usize| {
+                        place.arrived[*from..][..*len].iter().all(|row| (1..since).contains(&self.reported[row * Model::MOST_FIELDS + *need]))
                     };
                     let started = place.started.get(number).is_some_and(|started| started.contains(&frame));
                     if !started && field.links.needs.iter().all(there) {

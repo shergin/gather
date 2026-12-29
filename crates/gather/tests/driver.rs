@@ -533,7 +533,7 @@ impl EffectKernel for TwoSteps {
                     row.gate.wait(100).await;
                     row.id
                 };
-                frame.once(second, move |frame, id| frame.leaf(index, |sink| id.emit(sink)));
+                frame.once(second, move |frame, id| drop(frame.at(index).leaf(|sink| id.emit(sink))));
             },
         );
     }

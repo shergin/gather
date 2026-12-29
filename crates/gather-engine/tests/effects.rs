@@ -60,7 +60,7 @@ fn slow_id() -> impl EffectKernel {
                     item.id
                 }
             },
-            |frame, row, id| frame.leaf(row, |s| s.int(id)),
+            |frame, row, id| drop(frame.at(row).leaf(|s| s.int(id))),
         );
     })
     .on::<Item>()
@@ -73,7 +73,7 @@ fn one_future_for_a_frame_that_is_ready_at_once() {
     let (ready, query, item) = items_plan(|schema, item| {
         let n = effect(|frame, _| {
             let len = frame.len();
-            frame.once(async move { len as i64 }, |frame, n| (0..frame.len()).for_each(|row| frame.leaf(row, |s| s.int(n + row as i64))));
+            frame.once(async move { len as i64 }, |frame, n| (0..frame.len()).for_each(|row| drop(frame.at(row).leaf(|s| s.int(n + row as i64)))));
         });
         schema.effect(item, "n", Ty::INT, n);
     });
@@ -89,13 +89,13 @@ fn one_future_for_a_frame_that_is_ready_at_once() {
 fn one_future_for_a_frame_that_waits_and_is_woken() {
     let (ready, query, _) = items_plan(|schema, item| {
         let n = effect(|frame, _| {
-            let items: Vec<&Item> = (0..frame.len()).map(|row| frame.get(row)).collect();
+            let items: Vec<&Item> = (0..frame.len()).map(|row| frame.row(row).get()).collect();
             frame.once(
                 async move {
                     items[0].gate.wait(1).await;
                     items.iter().map(|item| item.id).sum::<i64>()
                 },
-                |frame, sum| (0..frame.len()).for_each(|row| frame.leaf(row, |s| s.int(sum))),
+                |frame, sum| (0..frame.len()).for_each(|row| drop(frame.at(row).leaf(|s| s.int(sum)))),
             );
         });
         schema.effect(item, "n", Ty::INT, n);
@@ -153,8 +153,8 @@ fn a_row_that_fails_does_not_touch_the_others() {
                     }
                 },
                 |frame, row, result| match result {
-                    Ok(id) => frame.leaf(row, |s| s.int(id)),
-                    Err(error) => frame.fail(row, error),
+                    Ok(id) => drop(frame.at(row).leaf(|s| s.int(id))),
+                    Err(error) => drop(frame.at(row).fail(error)),
                 },
             );
         });
@@ -183,7 +183,7 @@ fn a_poll_without_a_wake_up_polls_no_row() {
                         .await
                     }
                 },
-                |frame, row, ()| frame.leaf(row, |s| s.bool(true)),
+                |frame, row, ()| drop(frame.at(row).leaf(|s| s.bool(true))),
             );
         });
         schema.effect(item, "v", Ty::BOOLEAN, v);
@@ -222,19 +222,19 @@ fn nested_effects_open_one_frame_per_position() {
                         }
                     },
                     |frame, row, child| {
-                        let child = frame.keep(child);
-                        frame.one(row, child);
+                        let child = frame.scope().keep(child);
+                        let _ = frame.at(row).one(child);
                     },
                 );
             });
             schema.effect(item, "child", Ty::OBJECT, one.on::<Item>().yields::<Item>()).child(child);
             let many = effect(|frame, _| {
                 for row in 0..frame.len() {
-                    let item = frame.get::<Item>(row);
+                    let item = frame.row(row).get::<Item>();
                     // The second row has no children.
                     let count = if item.id == 20 { 0 } else { 2 };
-                    let children = frame.keep((0..count).map(|n| item.child(item.id + n)).collect::<Vec<_>>());
-                    frame.many(row, children);
+                    let children = frame.scope().keep((0..count).map(|n| item.child(item.id + n)).collect::<Vec<_>>());
+                    let _ = all(frame.at(row), children);
                 }
             });
             schema.effect(child, "list", Ty::OBJECT.list(), many.on::<Item>().yields::<Item>()).child(grandchild);
@@ -268,8 +268,8 @@ fn a_slow_row_does_not_delay_the_children_of_a_fast_row() {
                     }
                 },
                 |frame, row, child| {
-                    let child = frame.keep(child);
-                    frame.one(row, child);
+                    let child = frame.scope().keep(child);
+                    let _ = frame.at(row).one(child);
                 },
             );
         });
@@ -304,8 +304,8 @@ fn lists_that_arrive_in_waves_are_written_where_they_belong() {
                     }
                 },
                 |frame, row, children| {
-                    let children = frame.keep(children);
-                    frame.many(row, children);
+                    let children = frame.scope().keep(children);
+                    let _ = all(frame.at(row), children);
                 },
             );
         });
@@ -364,8 +364,8 @@ fn the_same_pure_kernel_writes_in_place_when_nothing_below_is_stored() {
 fn objects_returned_by_value_are_kept_when_gathered() {
     let (ready, query, _) = items_plan(|schema, item| {
         let child = schema.position::<Item>();
-        schema.pure(item, "one", Ty::OBJECT, pure_fn(|item: &Item, _, out| out.own(item.child(item.id + 1)))).child(child);
-        let many = pure_fn(|item: &Item, _, out| out.own_many((0..item.id).map(|n| item.child(n)).collect()));
+        schema.pure(item, "one", Ty::OBJECT, pure_fn(|item: &Item, _, out| owned(out, item.child(item.id + 1)))).child(child);
+        let many = pure_fn(|item: &Item, _, out| all_owned(out, (0..item.id).map(|n| item.child(n)).collect()));
         schema.pure(item, "many", Ty::OBJECT.list(), many).child(child);
         schema.effect(child, "id", Ty::INT, logged_id());
     });
@@ -378,8 +378,8 @@ fn an_effect_can_report_through_a_yield() {
     let (ready, query, _) = items_plan(|schema, item| {
         let v = effect(|frame, _| {
             for row in 0..frame.len() {
-                let id = frame.get::<Item>(row).id;
-                let _ = frame.yield_at(row).leaf(|s| s.int(id));
+                let id = frame.row(row).get::<Item>().id;
+                let _ = frame.at(row).leaf(|s| s.int(id));
             }
         });
         schema.effect(item, "v", Ty::INT, v);
@@ -400,14 +400,14 @@ fn a_task_written_by_hand_reports_through_its_target() {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            scope.frame(self.1).leaf(0, |s| s.str("done"));
+            let _ = scope.frame(self.1).at(0).leaf(|s| s.str("done"));
             Poll::Ready(())
         }
     }
     let (ready, query, _) = items_plan(|schema, item| {
         let v = effect(|frame, _| {
             let target = frame.target();
-            frame.spawn(Box::new(Countdown(3, target)));
+            frame.scope().spawn(Box::new(Countdown(3, target)));
         });
         schema.effect(item, "v", Ty::STRING, v);
     });
@@ -425,7 +425,7 @@ fn a_callback_may_start_another_future() {
                         yield_times(2).await;
                         9
                     },
-                    |frame, v| frame.leaf(0, |s| s.int(v)),
+                    |frame, v| drop(frame.at(0).leaf(|s| s.int(v))),
                 );
             });
         });
@@ -441,7 +441,7 @@ fn a_kept_value_is_found_again_by_number() {
             let (id, kept) = frame.scope().keep_with_id(41i64);
             assert_eq!((*kept, *cx.kept::<i64>(id)), (41, 41));
             let kept = *frame.scope().kept::<i64>(id);
-            frame.leaf(0, |s| s.int(kept + 1));
+            let _ = frame.at(0).leaf(|s| s.int(kept + 1));
         });
         schema.effect(item, "v", Ty::INT, v);
     });

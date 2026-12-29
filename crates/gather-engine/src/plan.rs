@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::json::write_json_str;
 use crate::kernel::{KernelId, Kernels, Need, Needs};
-use crate::row::RowType;
+use crate::row::{Row, RowType};
 use crate::scope::Context;
 use crate::sink::{Cur, Seg};
 use crate::ty::Ty;
@@ -157,19 +157,6 @@ pub struct Field {
     pub(crate) seg: Seg,
 }
 
-impl Field {
-    /// The position of the field's objects, for a field with one.
-    #[inline]
-    #[track_caller]
-    pub(crate) fn child(&self) -> Pos {
-        match self.children[..] {
-            [child] => child,
-            [] => panic!("field `{}` yields objects but has no child position", self.name),
-            _ => panic!("field `{}` has several child positions: its objects must name their object type", self.name),
-        }
-    }
-}
-
 /// One entry of a position's emission list: an occurrence of a field in the response.
 pub(crate) struct Entry {
     /// The response key, pre-encoded as `,"key":`. The writer turns the first comma of an
@@ -229,6 +216,15 @@ impl Position {
             wrong_rows(self.rows, ty);
         }
     }
+
+    /// Panics if `row` is not of the type this position holds.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn admit_row(&self, row: Row<'_>) {
+        if !row.is_of(&self.rows) {
+            wrong_rows(self.rows, row.row_type());
+        }
+    }
 }
 
 #[cold]
@@ -249,10 +245,46 @@ pub struct Plan {
     needs: Vec<(Need, Box<str>)>,
 }
 
+/// Why a field has no position for an object it was handed.
+#[derive(Clone, Copy)]
+pub(crate) enum NoChild {
+    /// The object says it is of a type the field was not planned for.
+    Unplanned(ObjectId),
+    /// The field has a position per object type, and the object names none.
+    Unnamed,
+}
+
+impl NoChild {
+    /// The error this is, at `field`.
+    #[cold]
+    pub(crate) fn at(self, field: &Field) -> String {
+        match self {
+            NoChild::Unplanned(object) => format!("an object of type {} is not a possible type of field `{}`", object.0, field.name),
+            NoChild::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", field.name),
+        }
+    }
+}
+
 impl Plan {
     #[inline]
     pub(crate) fn pos(&self, pos: Pos) -> &Position {
         &self.positions[pos.index()]
+    }
+
+    /// The position an object of `field` goes to: the one for the object type it names, or
+    /// the field's only one if it names none. An object that names a type the field was not
+    /// planned for, or none where there are several, is a mistake of the resolver, and the
+    /// error says so. (A field of objects that was given no position at all is a mistake of
+    /// the plan, and panics.)
+    #[inline]
+    #[track_caller]
+    pub(crate) fn child_for(&self, field: &Field, object: Option<ObjectId>) -> Result<Pos, NoChild> {
+        match (object, &field.children[..]) {
+            (None, [child]) => Ok(*child),
+            (Some(object), children) => children.iter().copied().find(|child| self.pos(*child).object == object).ok_or(NoChild::Unplanned(object)),
+            (None, []) => panic!("field `{}` yields objects but has no child position", field.name),
+            (None, _) => Err(NoChild::Unnamed),
+        }
     }
 
     /// Checks that `pos` is a position of this plan.

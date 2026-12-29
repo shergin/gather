@@ -574,8 +574,8 @@ struct YieldsNumbers;
 impl EffectKernel for YieldsNumbers {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for row in 0..frame.len() {
-            let number = frame.keep(1u64);
-            frame.one(row, number);
+            let number = frame.scope().keep(1u64);
+            let _ = frame.at(row).one(number);
         }
     }
 

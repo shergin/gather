@@ -86,8 +86,8 @@ fn objects_returned_by_value_are_written_in_place() {
     let mut schema = Schema::new();
     let at = schema.position::<User>();
     let child = post_position(&mut schema);
-    schema.pure(at, "one", Ty::OBJECT, pure_fn(|u: &User, _, out| out.own(post(u.id, "made")))).child(child);
-    schema.pure(at, "many", Ty::OBJECT.list(), pure_fn(|u: &User, _, out| out.own_many(vec![post(u.id, "a"), post(8, "b")]))).child(child);
+    schema.pure(at, "one", Ty::OBJECT, pure_fn(|u: &User, _, out| owned(out, post(u.id, "made")))).child(child);
+    schema.pure(at, "many", Ty::OBJECT.list(), pure_fn(|u: &User, _, out| all_owned(out, vec![post(u.id, "a"), post(8, "b")]))).child(child);
     check_written(schema, at, &user(), r#"{"one":{"id":7,"title":"made"},"many":[{"id":7,"title":"a"},{"id":8,"title":"b"}]}"#);
 }
 

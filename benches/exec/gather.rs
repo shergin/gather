@@ -247,16 +247,14 @@ impl EffectKernel for Feed {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for row in 0..frame.len() {
-            let root = frame.get::<FeedRoot>(row);
-            let mut list = frame.items(row);
-            for entry in root.feed {
-                match entry {
-                    Entry::Post(e) => list.push_of(POST, e),
-                    Entry::Photo(e) => list.push_of(PHOTO, e),
-                    Entry::Event(e) => list.push_of(EVENT, e),
-                }
-            }
-            list.finish();
+            let root = frame.row(row).get::<FeedRoot>();
+            let _ = frame.at(row).list(|list| {
+                root.feed.iter().try_for_each(|entry| match entry {
+                    Entry::Post(e) => list.push(gather_engine::Object::from(e).of(POST)),
+                    Entry::Photo(e) => list.push(gather_engine::Object::from(e).of(PHOTO)),
+                    Entry::Event(e) => list.push(gather_engine::Object::from(e).of(EVENT)),
+                })
+            });
         }
     }
 }

@@ -17,14 +17,15 @@
 //!   that reached it, as *null* if it is null without one, and otherwise as a value or as an
 //!   object. A null at a non-null field is a violation. An object or a list of objects reads as an
 //!   object whatever becomes of the fields and items below it.
-//! * A field that its effect did not report for a row reads as failed for that row, and an effect
-//!   that needs it runs all the same: the fields it fills are what they are without the need, or
-//!   fail for it. A field that is reported late is not one that is not reported.
+//! * A field that its effect did not report for a row reads as failed for that row. A field that is
+//!   reported late is not one that is not reported.
 //! * Objects read as an object also where the declared type wants another shape of them, which is
-//!   an error when they are written.
-//! * An effect that cannot do without a failed field fails its own field, and every field it
-//!   provides, with the engine's message for it: at each field's place, naming that field and the
-//!   first needed one that failed. Needs belong to the effect, in the order they were declared.
+//!   an error when they are written. At a field declared a leaf they are an error at once, and read
+//!   as failed.
+//! * A row for which a needed field failed is failed at the effect's own field and at every field it
+//!   provides, whatever the kernel would have yielded, with the engine's message for it: at each
+//!   field's place, naming that field and the first needed one that failed. Needs belong to the
+//!   effect, in the order they were declared.
 //! * Which other fields run or are provided changes nothing in the response.
 //!
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
@@ -32,7 +33,7 @@
 //!
 //! Fields of abstract types: an object is written at the position for its object type. One of a
 //! type that the field was not planned for is an error at the object's place, which names the type
-//! and the field.
+//! and the field. So is one that does not say its type where the field has several positions.
 //!
 //! Text:
 //!
@@ -133,14 +134,14 @@ pub fn is_unreported(model: &Model, node: &Node, field: usize) -> bool {
 }
 
 /// What `field` of `node` yields: what the data says, or an error if the effect that reports it
-/// cannot do without a field that failed.
+/// needs a field that failed.
 fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcome> {
     let position = &model.positions[node.position];
     let needs = &position.fields[position.leader(field)].links.needs;
-    match needs.iter().find(|needed| needed.strict && fails(model, node, needed.field)) {
+    match needs.iter().find(|needed| fails(model, node, **needed)) {
         None => Cow::Borrowed(&node.outcomes[field]),
         Some(failed) => {
-            let (own, other) = (&position.fields[field].key, &position.fields[failed.field].key);
+            let (own, other) = (&position.fields[field].key, &position.fields[*failed].key);
             Cow::Owned(Outcome::Error(format!("`{own}` could not be resolved because `{other}` failed")))
         }
     }
@@ -252,6 +253,7 @@ impl<'m> Walk<'m> {
                     Mistake::List => instead("a list"),
                     Mistake::Object => instead("an object"),
                     Mistake::Objects => instead("a list of objects"),
+                    Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
                     Mistake::Nothing => "the resolver wrote no value".to_owned(),
                     Mistake::Two => "the resolver wrote more than one value".to_owned(),
                     Mistake::Unreported => format!("field `{}` was not resolved", at.key),

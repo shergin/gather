@@ -48,7 +48,7 @@ where
             if stored {
                 let each = effect(move |frame, cx| {
                     for row in 0..frame.len() {
-                        let _ = resolve(frame.get(row), cx, frame.yield_at(row));
+                        let _ = resolve(frame.row(row).get(), cx, frame.at(row));
                     }
                 });
                 schema.effect(thing, "v", ty, each);
@@ -95,7 +95,7 @@ fn the_value_added_last_is_the_one_a_kernel_reads() {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     schema.pure(query, "pure", Ty::STRING, pure_fn(|_: &Thing, cx, out| out.leaf(|s| s.str(cx.context::<Viewer>().0))));
-    schema.effect(query, "effect", Ty::STRING, effect(|frame, cx| frame.leaf(0, |s| s.str(cx.context::<Viewer>().0))));
+    schema.effect(query, "effect", Ty::STRING, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.str(cx.context::<Viewer>().0)))));
     let ready = schema.finish();
     let first = Context::new().with(Viewer("a"));
     let second = first.clone().with(Viewer("b"));
@@ -115,7 +115,7 @@ fn a_plan_says_what_a_context_lacks() {
             needs.context_as::<Shared>("service");
         }
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-            frame.null(0);
+            let _ = frame.at(0).null();
         }
     }
     let mut schema = Schema::new();
@@ -207,13 +207,14 @@ fn effects(keys: &[&str], provides: &[(&str, &str)], needs: &[(&str, &str)]) -> 
     let mut fields: Vec<(&str, FieldId)> = Vec::new();
     for (number, key) in keys.iter().enumerate() {
         let log = log.clone();
+        let provided = provides.iter().filter(|(by, _)| by == key).count();
         let writes = effect(move |frame, _| {
             log.push(number as i64);
             // Late, so that whoever needs it has to wait.
             frame.once(yield_times(2), move |frame, ()| {
-                frame.leaf(0, |s| s.int(number as i64));
-                for index in 0..frame.provided_len() {
-                    frame.provided(index).unwrap().leaf(0, |s| s.int(100 + number as i64));
+                let _ = frame.at(0).leaf(|s| s.int(number as i64));
+                for index in 0..provided {
+                    let _ = frame.provided(index).at(0).leaf(|s| s.int(100 + number as i64));
                 }
             });
         });
@@ -290,29 +291,27 @@ fn needs_that_meet_again_run() {
 fn base() -> impl EffectKernel {
     effect(|frame, _| {
         for row in 0..frame.len() {
-            match frame.get::<Thing>(row).id {
-                2 => frame.null(row),
-                3 => frame.fail(row, "no base"),
-                id => frame.leaf(row, |s| s.int(id * 10)),
+            match frame.row(row).get::<Thing>().id {
+                2 => drop(frame.at(row).null()),
+                3 => drop(frame.at(row).fail("no base")),
+                id => drop(frame.at(row).leaf(|s| s.int(id * 10))),
             }
         }
     })
 }
 
-/// Writes for every row what the first need of the frame's effect holds.
-fn copy_need(mut frame: Frame<'_, '_>) {
+/// Writes for every row what the first need of the frame's effect holds. A row for which it
+/// failed is failed already.
+fn copy_need(frame: &mut Frame<'_, '_>) {
     for row in 0..frame.len() {
         let text = match frame.need(0, row) {
             Needed::Value(value) => String::from_utf8(value.as_bytes().to_vec()).unwrap(),
             Needed::Null => "none".to_owned(),
             Needed::Object => "object".to_owned(),
-            Needed::Failed => {
-                frame.fail_for_need(0, row);
-                continue;
-            }
+            Needed::Failed => continue,
         };
-        let key = frame.key();
-        frame.leaf(row, |s| s.str(&format!("{key} {text}")));
+        let key = frame.cx().key();
+        let _ = frame.at(row).leaf(|s| s.str(&format!("{key} {text}")));
     }
 }
 
@@ -322,13 +321,11 @@ fn copy_need(mut frame: Frame<'_, '_>) {
 fn a_provided_field_reads_the_needs_of_its_effect() {
     let (ready, query) = things(|schema, thing| {
         let own = effect(|frame, _| {
-            assert_eq!((frame.key(), frame.provided_len()), ("own", 2));
-            for index in 0..frame.provided_len() {
-                copy_need(frame.provided(index).unwrap());
+            assert_eq!(frame.cx().key(), "own");
+            for index in 0..2 {
+                copy_need(&mut frame.provided(index));
             }
-            // A helper that takes its frame by value leaves this one usable.
-            copy_need(frame.reborrow());
-            assert_eq!(frame.key(), "own");
+            copy_need(frame);
         });
         let own = schema.effect(thing, "own", Ty::STRING, own).id();
         schema.plan.provided(thing, "p", Ty::STRING, own);
@@ -344,19 +341,18 @@ fn a_provided_field_reads_the_needs_of_its_effect() {
     check(&ready.run(query, &root(&[1, 2, 3])), data, &[&failed[0], &failed[1], &failed[2], r#"no base @ ["things",2,"base"]"#]);
 }
 
-/// The frame of a provided field counts what its effect provides, and gives the same frames.
+/// The frame of a provided field gives the frames of the others that its effect provides.
 #[test]
 fn a_provided_frame_leads_to_its_siblings() {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     let own = effect(|frame, _| {
-        frame.null(0);
-        let mut first = frame.provided(0).unwrap();
-        assert_eq!(first.provided_len(), 2);
-        for index in 0..first.provided_len() {
-            let mut frame = first.provided(index).unwrap();
-            let key = frame.key();
-            frame.leaf(0, |s| s.str(key));
+        let _ = frame.at(0).null();
+        let mut first = frame.provided(0);
+        for index in 0..2 {
+            let mut frame = first.provided(index);
+            let key = frame.cx().key();
+            let _ = frame.at(0).leaf(|s| s.str(key));
         }
     });
     let own = schema.effect(query, "own", Ty::STRING, own).id();
@@ -379,7 +375,7 @@ impl Batcher for Late {
             let (args, artifact, viewer) = (cx.args::<i64>(), cx.artifact::<&str>(), cx.context::<Viewer>());
             let text = format!("{} {} {args} {artifact} {} {}", cx.key(), cx.ty(), viewer.0, cx.holds(When::bit(4)));
             for row in 0..frame.len() {
-                frame.leaf(row, |s| s.str(&text));
+                let _ = frame.at(row).leaf(|s| s.str(&text));
             }
         }
         !targets.is_empty()
@@ -391,17 +387,17 @@ fn a_batcher_reads_what_each_field_was_planned_with() {
     let mut schema = Schema::new();
     let (query, thing) = (schema.position::<Root>(), schema.position::<Thing>());
     schema.pure(query, "things", Ty::OBJECT.list(), list(|r: &Root| &r.things[..])).child(thing);
-    let waits = || {
-        effect(|frame, cx| {
+    let waits = |provided: usize| {
+        effect(move |frame, cx| {
             let late = cx.batcher(Late::default);
             late.0.lock().unwrap().push(frame.target());
-            for index in 0..frame.provided_len() {
-                late.0.lock().unwrap().push(frame.provided(index).unwrap().target());
+            for index in 0..provided {
+                late.0.lock().unwrap().push(frame.provided(index).target());
             }
         })
     };
-    schema.effect(query, "a", Ty::STRING, waits()).args(1i64).artifact("x");
-    let b = schema.effect(thing, "b", Ty::STRING.non_null(), waits()).args(2i64).artifact("y").id();
+    schema.effect(query, "a", Ty::STRING, waits(0)).args(1i64).artifact("x");
+    let b = schema.effect(thing, "b", Ty::STRING.non_null(), waits(1)).args(2i64).artifact("y").id();
     schema.plan.provided(thing, "p", Ty::ID, b).args(3i64).artifact("z");
     let (ready, context) = (schema.finish(), Context::new().with(Viewer("ada")));
     for (bit, holds) in [(4, true), (5, false)] {
@@ -433,17 +429,19 @@ fn filed(kernel: impl EffectKernel + 'static) -> (Ready, Pos, [Pos; 2]) {
 fn a_child_is_filed_at_one_of_the_fields_positions() {
     let (ready, query, [even, odd]) = filed(effect(|frame, _| {
         // Object types are numbered as the positions are: 2 and 3 are the field's.
-        let children = [frame.child_of(ObjectId(2)).unwrap(), frame.child_of(ObjectId(3)).unwrap()];
-        assert_eq!([0, 1, 9].map(|object| frame.child_of(ObjectId(object))), [None; 3]);
+        let children = [2, 3].map(|object| frame.child(Some(ObjectId(object))).map(Pos::index));
+        assert_eq!(children, [Some(2), Some(3)]);
+        assert_eq!([0, 1, 9].map(|object| frame.child(Some(ObjectId(object)))), [None; 3]);
+        assert_eq!(frame.child(None), None, "it has two");
         let mut known: Vec<(i64, RowId)> = Vec::new();
         for row in 0..frame.len() {
-            let thing = frame.get::<Thing>(row);
+            let thing = frame.row(row).get::<Thing>();
             let child = match known.iter().find(|(id, _)| *id == thing.id) {
                 Some((_, child)) => *child,
-                None => frame.file_at(children[usize::from(thing.id % 2 != 0)], thing),
+                None => frame.file(Object::from(thing).of(ObjectId(2 + (thing.id % 2) as u32))).expect("the field has a position for both types"),
             };
             known.push((thing.id, child));
-            frame.refer(row, child);
+            let _ = frame.at(row).one(child);
         }
     }));
     let (response, frames) = ready.run_observed(query, &root(&[1, 2, 1, 4, 2, 1]));
@@ -452,18 +450,20 @@ fn a_child_is_filed_at_one_of_the_fields_positions() {
     assert_eq!((frames.at(even), frames.at(odd)), (vec![2], vec![1]));
 }
 
+/// A field that has no position for an object files nothing, whatever the reason.
 #[test]
-#[should_panic(expected = "field `v` sends no objects to that position")]
-fn a_position_that_is_not_the_fields_panics() {
-    let mut schema = Schema::new();
-    let (query, own, other) = (schema.position::<Thing>(), schema.position::<Thing>(), schema.position::<Thing>());
-    let files = effect(|frame, _| {
-        let (elsewhere, thing) = (frame.provided(0).unwrap().child(), frame.get::<Thing>(0));
-        frame.file_at(elsewhere, thing);
-    });
-    let v = schema.effect(query, "v", Ty::OBJECT, files).child(own).id();
-    schema.plan.provided(query, "p", Ty::OBJECT, v).child(other);
-    schema.finish().run(query, &Thing { id: 1 });
+fn an_object_that_the_field_has_no_position_for_is_not_filed() {
+    let (ready, query, positions) = filed(effect(|frame, _| {
+        for row in 0..frame.len() {
+            let thing = frame.row(row).get::<Thing>();
+            assert_eq!(frame.file(thing), None, "it does not say which of two types it is");
+            assert_eq!(frame.file(Object::from(thing).of(ObjectId(9))), None, "the field was not planned for that type");
+            let _ = frame.at(row).null();
+        }
+    }));
+    let (response, frames) = ready.run_observed(query, &root(&[1, 2]));
+    check(&response, r#"{"things":[{"v":null},{"v":null}]}"#, &[]);
+    assert_eq!(positions.map(|at| frames.at(at)), [vec![], vec![]]);
 }
 
 // ---- Lists of references ----------------------------------------------------------------
@@ -471,19 +471,27 @@ fn a_position_that_is_not_the_fields_panics() {
 /// `{ things { id } }` from references, last first. Thing 0 stands for a null item. If
 /// something below is stored, so is the list.
 fn each(ty: Ty, by_effect: bool, below: bool, ids: &[i64]) -> (Response, Vec<usize>) {
-    fn items(root: &Root) -> impl ExactSizeIterator<Item = Option<&Thing>> {
+    fn optional<'a>(out: Yield<'_, 'a>, mut children: impl Iterator<Item = Option<&'a Thing>>) -> Flow {
+        out.list(|items| {
+            children.try_for_each(|child| match child {
+                Some(child) => items.push(child),
+                None => items.null(),
+            })
+        })
+    }
+    fn items(root: &Root) -> impl Iterator<Item = Option<&Thing>> {
         root.things.iter().rev().map(|thing| (thing.id != 0).then_some(thing))
     }
     let mut schema = Schema::new();
     let (query, thing) = (schema.position::<Root>(), schema.position::<Thing>());
     if by_effect {
         let each = effect(|frame, _| {
-            let root = frame.get(0);
-            let _ = frame.yield_at(0).each(items(root));
+            let root = frame.row(0).get();
+            let _ = optional(frame.at(0), items(root));
         });
         schema.effect(query, "things", ty, each).child(thing);
     } else {
-        schema.pure(query, "things", ty, pure_fn(|root: &Root, _, out| out.each(items(root)))).child(thing);
+        schema.pure(query, "things", ty, pure_fn(|root: &Root, _, out| optional(out, items(root)))).child(thing);
     }
     if below {
         schema.effect(thing, "id", Ty::ID, effect_leaf(|thing: &Thing, s| s.int(thing.id)));
@@ -546,7 +554,7 @@ fn trusted_json_is_not_looked_at() {
         1 => out.leaf(|s| s.json_trusted(" {\"a\": ")),
         2 => out.leaf(|s| s.json_trusted("\nnull")),
         3 => out.leaf(|s| s.json_trusted(" \t")),
-        _ => out.raw_trusted("[1] "),
+        _ => out.raw(Raw::new("[1] ").trusted()),
     });
     let data = r#"{"things":[{"v":{"a":,"tail":1},{"v":null,"tail":2},{"v":null,"tail":3},{"v":[1],"tail":4}]}"#;
     check_both(Ty::OBJECT, &[1, 2, 3, 4], whole, data, &[r#"the resolver wrote no value @ ["things",2,"v"]"#]);
@@ -588,10 +596,11 @@ fn with_errors(ty: Ty, json: &'static str, errors: &[(&str, Vec<PathStep>)]) -> 
     let (ready, query) = things(|schema, thing| {
         let reports = effect(move |frame, _| {
             for row in (0..frame.len()).rev() {
-                match frame.get::<Thing>(row).id {
-                    2 => frame.raw_with_errors(row, "[2]", []),
-                    _ => frame.raw_with_errors(row, json, errors.clone()),
-                }
+                let raw = match frame.row(row).get::<Thing>().id {
+                    2 => Raw::new("[2]"),
+                    _ => errors.iter().fold(Raw::new(json), |raw, (message, path)| raw.error(message.as_str(), path.clone())),
+                };
+                let _ = frame.at(row).raw(raw);
             }
         });
         schema.effect(thing, "v", ty, reports);
@@ -680,17 +689,17 @@ fn text_that_is_not_json_with_errors() {
 #[test]
 fn a_value_with_errors_is_needed_and_provided() {
     let (ready, query) = things(|schema, thing| {
-        let reader = effect(|frame, _| copy_need(frame.reborrow())).on::<Thing>();
+        let reader = effect(|frame, _| copy_need(frame)).on::<Thing>();
         let reader = schema.effect(thing, "reader", Ty::STRING, reader).id();
         let own = effect(|frame, _| {
-            let values: Vec<&str> = (0..frame.len()).map(|row| ["[null]", "null", "[]"][frame.get::<Thing>(row).id as usize]).collect();
+            let values: Vec<&str> = (0..frame.len()).map(|row| ["[null]", "null", "[]"][frame.row(row).get::<Thing>().id as usize]).collect();
             for row in 0..frame.len() {
-                frame.null(row);
+                let _ = frame.at(row).null();
             }
-            let mut frame = frame.provided(0).unwrap();
+            let mut frame = frame.provided(0);
             for (row, value) in values.into_iter().enumerate() {
-                let error = (value != "[]").then(|| ("inside".to_owned(), vec![PathStep::Index(0)]));
-                frame.raw_with_errors(row, value, error);
+                let raw = Raw::new(value);
+                let _ = frame.at(row).raw(if value == "[]" { raw } else { raw.error("inside", vec![PathStep::Index(0)]) });
             }
         });
         let own = schema.effect(thing, "own", Ty::INT, own).id();
@@ -719,7 +728,7 @@ fn an_artifact_is_read_beside_the_arguments() {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     let pure = schema.kernels.pure(pure_fn(|_: &Thing, cx, out| out.leaf(|s| write(cx, s))));
-    let stored = schema.kernels.effect(effect(|frame, cx| frame.leaf(0, |s| write(cx, s))));
+    let stored = schema.kernels.effect(effect(|frame, cx| drop(frame.at(0).leaf(|s| write(cx, s)))));
     for (key, kernel, columns, limit) in [("a", pure, vec!["x"], 1i64), ("b", stored, vec!["x", "y"], 2), ("c", pure, vec!["z"], 3), ("d", stored, vec![], 4)] {
         schema.plan.field(&schema.kernels, query, key, Ty::STRING, kernel).artifact(Statement(columns)).args(limit);
     }
@@ -735,7 +744,7 @@ fn an_artifact_is_read_beside_the_arguments() {
 fn read_artifact(describe: impl FnOnce(FieldRef<'_>)) {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
-    describe(schema.effect(query, "v", Ty::INT, effect(|frame, cx| frame.leaf(0, |s| s.int(cx.artifact::<Statement>().0.len() as i64)))));
+    describe(schema.effect(query, "v", Ty::INT, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.int(cx.artifact::<Statement>().0.len() as i64))))));
     schema.finish().run(query, &Thing { id: 1 });
 }
 
@@ -760,7 +769,7 @@ fn declared_artifact(describe: impl FnOnce(FieldRef<'_>)) {
             needs.artifact::<Statement>();
         }
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
-            frame.leaf(0, |s| s.int(cx.artifact::<Statement>().0.len() as i64));
+            let _ = frame.at(0).leaf(|s| s.int(cx.artifact::<Statement>().0.len() as i64));
         }
     }
     let mut schema = Schema::new();
@@ -794,7 +803,7 @@ fn an_artifact_lives_as_long_as_the_plan() {
     let value: Arc<dyn Any + Send + Sync> = Arc::new(1i64);
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
-    schema.effect(query, "v", Ty::INT, effect(|frame, cx| frame.leaf(0, |s| s.int(*cx.artifact::<Held>().0.downcast_ref().unwrap())))).artifact(Held(value.clone()));
+    schema.effect(query, "v", Ty::INT, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.int(*cx.artifact::<Held>().0.downcast_ref().unwrap()))))).artifact(Held(value.clone()));
     let ready = schema.finish();
     for _ in 0..2 {
         check(&ready.run(query, &Thing { id: 1 }), r#"{"v":1}"#, &[]);

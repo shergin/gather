@@ -245,6 +245,21 @@ where
     PureFn { child: Some(RowType::of::<C>()), f, row: PhantomData }
 }
 
+/// Yields a list of the objects of a slice.
+pub fn all<'a, C: AnyRow>(out: Yield<'_, 'a>, objects: &'a [C]) -> Flow {
+    out.list(|items| objects.iter().try_for_each(|object| items.push(object)))
+}
+
+/// Yields one object by value.
+pub fn owned<C: AnyRow>(out: Yield<'_, '_>, object: C) -> Flow {
+    out.keep(object, |kept, out| out.one(kept))
+}
+
+/// Yields a list of objects by value.
+pub fn all_owned<C: AnyRow>(out: Yield<'_, '_>, objects: Vec<C>) -> Flow {
+    out.keep(objects, |kept, out| all(out, kept))
+}
+
 /// A pure leaf.
 pub fn leaf<P: Any>(f: impl Fn(&P, &mut Sink) -> Flow + Send + Sync + 'static) -> impl PureKernel {
     pure_fn(move |parent: &P, _, out| out.leaf(|sink| f(parent, sink)))
@@ -265,7 +280,7 @@ pub fn maybe<P: Any, C: AnyRow>(f: impl Fn(&P) -> Option<&C> + Send + Sync + 'st
 
 /// A pure list of objects.
 pub fn list<P: Any, C: AnyRow>(f: impl Fn(&P) -> &[C] + Send + Sync + 'static) -> impl PureKernel {
-    pure_objects::<P, C, _>(move |parent, _, out| out.many(f(parent)))
+    pure_objects::<P, C, _>(move |parent, _, out| all(out, f(parent)))
 }
 
 pub struct EffectFn<F> {
@@ -317,8 +332,8 @@ where
 pub fn effect_leaf<P: Any>(f: impl Fn(&P, &mut Sink) -> Flow + Send + Sync + 'static) -> impl EffectKernel {
     effect(move |frame, _| {
         for row in 0..frame.len() {
-            let parent = frame.get::<P>(row);
-            frame.leaf(row, |sink| f(parent, sink));
+            let parent = frame.row(row).get::<P>();
+            let _ = frame.at(row).leaf(|sink| f(parent, sink));
         }
     })
     .on::<P>()

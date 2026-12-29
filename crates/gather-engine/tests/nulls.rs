@@ -111,7 +111,7 @@ fn a_null_or_failed_object_follows_the_same_rules() {
         }
         let response = run_me(Ty::OBJECT, |schema, me| {
             let friend = schema.position::<Friend>();
-            let v = effect(move |frame, _| if fails { frame.fail(0, "boom") } else { frame.null(0) });
+            let v = effect(move |frame, _| if fails { drop(frame.at(0).fail("boom")) } else { drop(frame.at(0).null()) });
             schema.effect(me, "v", ty, v).child(friend);
         });
         check(&response, expected, errors);
@@ -168,8 +168,8 @@ fn a_failing_item_nulls_the_nearest_nullable_level() {
                 let friend = schema.position::<Friend>();
                 if effect_list {
                     let friends = effect(|frame, _| {
-                        let me = frame.get::<Me>(0);
-                        frame.many(0, &me.friends);
+                        let me = frame.row(0).get::<Me>();
+                        let _ = all(frame.at(0), &me.friends);
                     });
                     schema.effect(me, "friends", ty, friends.on::<Me>().yields::<Friend>()).child(friend);
                 } else {

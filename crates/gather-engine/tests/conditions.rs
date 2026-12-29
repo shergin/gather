@@ -152,18 +152,16 @@ fn number(json: &Encoded<'_>) -> i64 {
 /// Twice what it needs, 0 without it. Logs -1 when it starts.
 fn estimate() -> impl EffectKernel {
     effect(|frame, _| {
-        frame.get::<Product>(0).log.push(-1);
+        frame.row(0).get::<Product>().log.push(-1);
         for row in 0..frame.len() {
-            let needed = match frame.need(0, row) {
-                Needed::Value(json) => Some(number(&json)),
-                Needed::Null => Some(0),
-                Needed::Failed => None,
+            let weight = match frame.need(0, row) {
+                Needed::Value(json) => number(&json),
+                Needed::Null => 0,
+                // The row is failed already.
+                Needed::Failed => continue,
                 Needed::Object => panic!("a weight is a leaf"),
             };
-            match needed {
-                Some(weight) => frame.leaf(row, |s| s.int(weight * 2)),
-                None => frame.fail_for_need(0, row),
-            }
+            let _ = frame.at(row).leaf(|s| s.int(weight * 2));
         }
     })
     .on::<Product>()
@@ -220,7 +218,8 @@ fn a_failed_need_fails_the_dependent_at_its_own_path() {
     }
 }
 
-/// For a non-null field, a null is itself a failure.
+/// For a non-null field, a null is itself a failure. A row for which the needed field failed is
+/// failed before the effect starts.
 #[test]
 fn a_need_tells_null_failure_value_and_object_apart() {
     fn tell() -> impl EffectKernel {
@@ -228,28 +227,29 @@ fn a_need_tells_null_failure_value_and_object_apart() {
             for row in 0..frame.len() {
                 let told = match frame.need(0, row) {
                     Needed::Null => "null".to_owned(),
-                    Needed::Failed => "failed".to_owned(),
+                    Needed::Failed => continue,
                     Needed::Value(json) => format!("value {}", number(&json)),
                     Needed::Object => "object".to_owned(),
                 };
-                frame.leaf(row, |s| s.str(&told));
+                let _ = frame.at(row).leaf(|s| s.str(&told));
             }
         })
     }
-    for (ty, third) in [(Ty::INT, "null"), (Ty::INT.non_null(), "failed")] {
+    let failed = |row| format!(r#"`told` could not be resolved because `weight` failed @ ["products",{row},"told"]"#);
+    for (ty, third, errors) in [(Ty::INT, r#""null""#, vec![failed(1)]), (Ty::INT.non_null(), "null", vec![failed(1), failed(2)])] {
         let (ready, query) = product_plan(|schema, product| {
             let weight = schema.effect(product, "weight", ty, weight()).hidden().id();
             let told = schema.effect(product, "told", Ty::STRING, tell()).id();
             schema.plan.needs(told, weight);
         });
-        let expected = format!(r#"{{"products":[{{"told":"value 10"}},{{"told":"failed"}},{{"told":"{third}"}}]}}"#);
-        check(&ready.run(query, &products(&[1, 2, 3]).0), &expected, &[]);
+        let expected = format!(r#"{{"products":[{{"told":"value 10"}},{{"told":null}},{{"told":{third}}}]}}"#);
+        check(&ready.run(query, &products(&[1, 2, 3]).0), &expected, &errors.iter().map(String::as_str).collect::<Vec<_>>());
     }
     let (ready, query) = product_plan(|schema, product| {
         let same = schema.position::<Product>();
         let itself = effect(|frame, _| {
-            let product = frame.get::<Product>(0);
-            frame.one(0, product);
+            let product = frame.row(0).get::<Product>();
+            let _ = frame.at(0).one(product);
         });
         let itself = schema.effect(product, "self", Ty::OBJECT, itself).child(same).hidden().id();
         let told = schema.effect(product, "told", Ty::STRING, tell()).id();
@@ -264,14 +264,14 @@ fn a_need_tells_null_failure_value_and_object_apart() {
 fn a_null_reads_the_same_however_it_was_reported() {
     type Report = for<'d, 's> fn(&mut Frame<'d, 's>, usize);
     let ways: [Report; 4] = [
-        |frame, row| frame.null(row),
-        |frame, row| frame.leaf(row, |s| s.null()),
-        |frame, row| _ = frame.yield_at(row).null(),
-        |frame, row| frame.raw(row, "null"),
+        |frame, row| drop(frame.at(row).null()),
+        |frame, row| drop(frame.at(row).leaf(|s| s.null())),
+        |frame, row| _ = frame.at(row).null(),
+        |frame, row| drop(frame.at(row).raw("null")),
     ];
     for (way, report) in ways.into_iter().enumerate() {
         for ty in [Ty::INT, Ty::OBJECT, Ty::INT.list(), Ty::INT.non_null().list()] {
-            for (ty, told) in [(ty, "null"), (ty.non_null(), "failed")] {
+            for (ty, told) in [(ty, r#""null""#), (ty.non_null(), "null")] {
                 let (ready, query) = product_plan(|schema, product| {
                     let below = schema.position::<Product>();
                     let null = effect(move |frame, _| (0..frame.len()).for_each(|row| report(frame, row)));
@@ -281,24 +281,26 @@ fn a_null_reads_the_same_however_it_was_reported() {
                     schema.plan.needs(reader, null);
                 });
                 let response = ready.run(query, &products(&[1, 2]).0);
-                let expected = format!(r#"{{"products":[{{"told":"{told}"}},{{"told":"{told}"}}]}}"#);
+                let expected = format!(r#"{{"products":[{{"told":{told}}},{{"told":{told}}}]}}"#);
                 assert_eq!(std::str::from_utf8(&response.data).unwrap(), expected, "way {way} at `{ty}`");
-                assert!(response.errors.is_empty());
+                let failed = "`told` could not be resolved because `null` failed";
+                let errors: Vec<&str> = response.errors.iter().map(|error| &*error.message).collect();
+                assert_eq!(errors, if ty.nullable(0) { vec![] } else { vec![failed; 2] }, "way {way} at `{ty}`");
             }
         }
     }
 }
 
-/// Writes what the first field that the effect needs holds for each row.
+/// Writes what the first field that the effect needs holds for each row for which it did not fail.
 fn tell(frame: &mut Frame<'_, '_>) {
     for row in 0..frame.len() {
         let told = match frame.need(0, row) {
             Needed::Null => "null".to_owned(),
-            Needed::Failed => "failed".to_owned(),
+            Needed::Failed => continue,
             Needed::Value(json) => format!("value {}", std::str::from_utf8(json.as_bytes()).unwrap().replace('"', "'")),
             Needed::Object => "object".to_owned(),
         };
-        frame.leaf(row, |s| s.str(&told));
+        let _ = frame.at(row).leaf(|s| s.str(&told));
     }
 }
 
@@ -319,15 +321,15 @@ fn odd_ones(yields: usize) -> impl EffectKernel {
             },
             |frame, row, id| {
                 if id % 2 == 1 {
-                    frame.leaf(row, |s| s.int(id));
+                    let _ = frame.at(row).leaf(|s| s.int(id));
                 }
             },
         );
     })
 }
 
-/// The effect starts once nothing is left that could report the missing rows. It reads a failure
-/// for those and the value for the others.
+/// The effect starts once nothing is left that could report the missing rows. Those are failed, and
+/// it reads the value for the others.
 #[test]
 fn a_dependent_of_a_field_that_is_not_reported_starts_anyway() {
     for yields in [0, 2] {
@@ -343,17 +345,23 @@ fn a_dependent_of_a_field_that_is_not_reported_starts_anyway() {
             schema.plan.needs(told, some);
         });
         let data = concat!(
-            r#"{"products":[{"some":1,"told":"value 1"},{"some":null,"told":"failed"},"#,
-            r#"{"some":3,"told":"value 3"},{"some":null,"told":"failed"}]}"#
+            r#"{"products":[{"some":1,"told":"value 1"},{"some":null,"told":null},"#,
+            r#"{"some":3,"told":"value 3"},{"some":null,"told":null}]}"#
         );
-        let errors = [1, 3].map(|row| format!(r#"field `some` was not resolved @ ["products",{row},"some"]"#));
-        check(&ready.run(query, &products(&[1, 2, 3, 4]).0), data, &errors.each_ref().map(String::as_str));
+        let errors: Vec<String> = [1, 3]
+            .into_iter()
+            .flat_map(|row| {
+                let own = format!(r#"field `some` was not resolved @ ["products",{row},"some"]"#);
+                [own, format!(r#"`told` could not be resolved because `some` failed @ ["products",{row},"told"]"#)]
+            })
+            .collect();
+        check(&ready.run(query, &products(&[1, 2, 3, 4]).0), data, &errors.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(starts.get(), [4], "it starts once, on the whole frame");
     }
 }
 
-/// `last` needs `middle`, which needs a field that is not reported for every row. `middle` reports
-/// all of its rows once it has started, so `last` waits for it and finds a value in each.
+/// `last` needs `middle`, which needs a field that is not reported for the second row. `middle`
+/// reports the first row once it has started, so `last` waits for it and finds that value.
 fn check_chain_behind_a_field_that_is_not_reported(order: [&str; 3]) {
     let (ready, query) = product_plan(|schema, product| {
         let ids = order.map(|key| match key {
@@ -364,15 +372,18 @@ fn check_chain_behind_a_field_that_is_not_reported(order: [&str; 3]) {
         schema.plan.needs(find("last"), find("middle"));
         schema.plan.needs(find("middle"), find("some"));
     });
-    let row = |some: &str| {
-        let fields = order.iter().filter_map(|key| match *key {
-            "middle" => Some(format!(r#""middle":"{some}""#)),
-            "last" => Some(format!(r#""last":"value '{some}'""#)),
-            _ => None,
-        });
+    let selected: Vec<&str> = order.into_iter().filter(|key| *key != "some").collect();
+    let row = |values: [&str; 2]| {
+        let fields = selected.iter().map(|key| format!(r#""{key}":{}"#, values[usize::from(*key == "last")]));
         format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
     };
-    check(&ready.run(query, &products(&[1, 2]).0), &format!(r#"{{"products":[{},{}]}}"#, row("value 1"), row("failed")), &[]);
+    let data = format!(r#"{{"products":[{},{}]}}"#, row([r#""value 1""#, r#""value 'value 1'""#]), row(["null", "null"]));
+    let errors = selected.iter().map(|key| {
+        let needed = if *key == "last" { "middle" } else { "some" };
+        format!(r#"`{key}` could not be resolved because `{needed}` failed @ ["products",1,"{key}"]"#)
+    });
+    let errors: Vec<String> = errors.collect();
+    check(&ready.run(query, &products(&[1, 2]).0), &data, &errors.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 #[test]
@@ -398,7 +409,7 @@ fn a_dependent_waits_for_the_whole_needed_column() {
                         p.id
                     }
                 },
-                |frame, row, id| frame.leaf(row, |s| s.int(id)),
+                |frame, row, id| drop(frame.at(row).leaf(|s| s.int(id))),
             );
         });
         let weight = schema.effect(product, "weight", Ty::INT, slow).id();
@@ -433,9 +444,9 @@ fn needs_chain_through_hidden_fields() {
 /// Fills `inStock`, and `reviews` as a provided field. Logs which of the two it was asked for.
 fn gateway() -> impl EffectKernel {
     effect(|frame, _| {
-        let log = &frame.get::<Product>(0).log;
-        log.push(i64::from(frame.wanted()) * 10 + i64::from(frame.provided(0).is_some()));
-        let ids: Vec<i64> = (0..frame.len()).map(|row| frame.get::<Product>(row).id).collect();
+        let log = &frame.row(0).get::<Product>().log;
+        log.push(i64::from(frame.wanted()) * 10 + i64::from(frame.provided(0).wanted()));
+        let ids: Vec<i64> = (0..frame.len()).map(|row| frame.row(row).get::<Product>().id).collect();
         frame.once(
             async move {
                 yield_times(2).await;
@@ -444,11 +455,11 @@ fn gateway() -> impl EffectKernel {
             |frame, ids| {
                 for (row, id) in ids.into_iter().enumerate() {
                     if frame.wanted() {
-                        frame.leaf(row, |s| s.bool(id % 2 == 1));
+                        let _ = frame.at(row).leaf(|s| s.bool(id % 2 == 1));
                     }
-                    if let Some(mut reviews) = frame.provided(0) {
-                        if id == 2 { reviews.fail(row, "no reviews") } else { reviews.leaf(row, |s| s.int(id * 100)) }
-                    }
+                    // What is yielded for a field that is not selected goes nowhere.
+                    let mut reviews = frame.provided(0);
+                    let _ = if id == 2 { reviews.at(row).fail("no reviews") } else { reviews.at(row).leaf(|s| s.int(id * 100)) };
                 }
             },
         );
@@ -498,11 +509,9 @@ fn an_effect_that_runs_only_for_a_provided_field_gets_its_needs() {
         let own = effect(|frame, _| {
             let found = matches!(frame.need(0, 0), Needed::Value(_));
             if frame.wanted() {
-                frame.leaf(0, |s| s.bool(found));
+                let _ = frame.at(0).leaf(|s| s.bool(found));
             }
-            if let Some(mut other) = frame.provided(0) {
-                other.leaf(0, |s| s.bool(found));
-            }
+            let _ = frame.provided(0).at(0).leaf(|s| s.bool(found));
         });
         let own = schema.effect(product, "own", Ty::BOOLEAN, own).when(When::bit(0)).id();
         schema.plan.provided(product, "other", Ty::BOOLEAN, own);

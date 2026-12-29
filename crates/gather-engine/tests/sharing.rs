@@ -39,17 +39,17 @@ fn rows_that_refer_to_one_filed_child_share_its_effect() {
     let owner = effect(|frame, _| {
         let mut filed: Vec<(i64, RowId)> = Vec::new();
         for row in 0..frame.len() {
-            let id = frame.get::<Post>(row).owner;
+            let id = frame.row(row).get::<Post>().owner;
             let child = match filed.iter().find(|(known, _)| *known == id) {
                 Some((_, child)) => *child,
                 None => {
-                    let user = frame.keep(User { id });
-                    let child = frame.file(user);
+                    let user = frame.scope().keep(User { id });
+                    let child = frame.file(user).expect("the field has one position");
                     filed.push((id, child));
                     child
                 }
             };
-            frame.refer(row, child);
+            let _ = frame.at(row).one(child);
         }
     });
     schema.effect(post, "owner", Ty::OBJECT, owner.on::<Post>().yields::<User>()).child(user);
@@ -82,8 +82,8 @@ fn two_parent_positions_feed_one_frame() {
                         }
                     },
                     |frame, row, user| {
-                        let user = frame.keep(user);
-                        frame.one(row, user);
+                        let user = frame.scope().keep(user);
+                        let _ = frame.at(row).one(user);
                     },
                 );
             });
@@ -116,18 +116,17 @@ fn lists_that_share_an_item_file_it_once() {
     let (query, post, user) = (schema.position::<Root>(), schema.position::<Post>(), schema.position::<User>());
     schema.pure(query, "posts", Ty::OBJECT.list(), list(|r: &Root| &r.posts[..])).child(post);
     let readers = effect(|frame, _| {
-        let shared = frame.keep(User { id: 50 });
-        let shared = frame.file(shared);
+        let shared = frame.scope().keep(User { id: 50 });
+        let shared = frame.file(shared).expect("the field has one position");
         for row in 0..frame.len() {
-            let owner = frame.keep(User { id: frame.get::<Post>(row).owner });
-            let mut items = frame.items(row);
-            items.refer(shared);
-            items.push(owner);
-            items.push_null();
-            if row == 2 {
-                items.refer(shared);
-            }
-            items.finish();
+            let id = frame.row(row).get::<Post>().owner;
+            let owner = frame.scope().keep(User { id });
+            let _ = frame.at(row).list(|items| {
+                items.push(shared)?;
+                items.push(owner)?;
+                items.null()?;
+                if row == 2 { items.push(shared) } else { Ok(()) }
+            });
         }
     });
     schema.effect(post, "readers", Ty::OBJECT.list(), readers.on::<Post>().yields::<User>()).child(user);
@@ -149,12 +148,10 @@ fn an_error_below_a_shared_item_is_reported_at_every_place() {
     let (query, post, user) = (schema.position::<Root>(), schema.position::<Post>(), schema.position::<User>());
     schema.pure(query, "posts", Ty::OBJECT.list(), list(|r: &Root| &r.posts[..])).child(post);
     let readers = effect(|frame, _| {
-        let shared = frame.keep(User { id: 50 });
-        let shared = frame.file(shared);
+        let shared = frame.scope().keep(User { id: 50 });
+        let shared = frame.file(shared).expect("the field has one position");
         for row in 0..frame.len() {
-            let mut items = frame.items(row);
-            items.refer(shared);
-            items.finish();
+            let _ = frame.at(row).list(|items| items.push(shared));
         }
     });
     schema.effect(post, "readers", Ty::OBJECT.list(), readers).child(user);
@@ -190,12 +187,12 @@ fn run_abstract(ty: Ty, v: impl EffectKernel + 'static) -> (Response, [Vec<i64>;
 fn objects_of_two_types_are_shared_at_an_abstract_field() {
     // As the one object of each row.
     let one = effect(|frame, _| {
-        let user = frame.keep(User { id: 1 });
-        let tag = frame.keep(Tag { id: 2 });
-        let user = frame.file_of(USER, user).expect("the field has a position for users");
-        let tag = frame.file_of(TAG, tag).expect("the field has a position for tags");
+        let user = frame.scope().keep(User { id: 1 });
+        let tag = frame.scope().keep(Tag { id: 2 });
+        let user = frame.file(Object::from(user).of(USER)).expect("the field has a position for users");
+        let tag = frame.file(Object::from(tag).of(TAG)).expect("the field has a position for tags");
         for (row, child) in [tag, user, tag].into_iter().enumerate() {
-            frame.refer(row, child);
+            let _ = frame.at(row).one(child);
         }
     });
     let (response, ran, frames) = run_abstract(Ty::OBJECT, one);
@@ -204,16 +201,16 @@ fn objects_of_two_types_are_shared_at_an_abstract_field() {
 
     // As items of each row's list, among items that are not shared.
     let items = effect(|frame, _| {
-        let user = frame.keep(User { id: 1 });
-        let tag = frame.keep(Tag { id: 2 });
-        let (user, tag) = (frame.file_of(USER, user).unwrap(), frame.file_of(TAG, tag).unwrap());
+        let user = frame.scope().keep(User { id: 1 });
+        let tag = frame.scope().keep(Tag { id: 2 });
+        let (user, tag) = (frame.file(Object::from(user).of(USER)).unwrap(), frame.file(Object::from(tag).of(TAG)).unwrap());
         for row in 0..frame.len() {
-            let own = frame.keep(Tag { id: 10 + row as i64 });
-            let mut items = frame.items(row);
-            items.refer(tag);
-            items.push_of(TAG, own);
-            items.refer(user);
-            items.finish();
+            let own = frame.scope().keep(Tag { id: 10 + row as i64 });
+            let _ = frame.at(row).list(|items| {
+                items.push(tag)?;
+                items.push(Object::from(own).of(TAG))?;
+                items.push(user)
+            });
         }
     });
     let (response, ran, frames) = run_abstract(Ty::OBJECT.list(), items);
@@ -222,15 +219,15 @@ fn objects_of_two_types_are_shared_at_an_abstract_field() {
     assert_eq!((ran, frames), ([vec![1], vec![2, 10, 11, 12]], [vec![1], vec![4]]));
 }
 
-/// `file_of` a type the field was not planned for files nothing. The kernel decides what that
+/// An object of a type the field was not planned for is not filed. The kernel decides what that
 /// means.
 #[test]
 fn an_object_of_an_unplanned_type_is_not_filed() {
     let kernel = effect(|frame, _| {
-        let tag = frame.keep(Tag { id: 2 });
-        assert!(frame.file_of(UNPLANNED, tag).is_none());
+        let tag = frame.scope().keep(Tag { id: 2 });
+        assert!(frame.file(Object::from(tag).of(UNPLANNED)).is_none());
         for row in 0..frame.len() {
-            frame.null(row);
+            let _ = frame.at(row).null();
         }
     });
     let (response, ran, frames) = run_abstract(Ty::OBJECT, kernel);
@@ -242,10 +239,10 @@ fn an_object_of_an_unplanned_type_is_not_filed() {
 #[test]
 fn a_filed_object_nobody_refers_to_is_not_written() {
     let kernel = effect(|frame, _| {
-        let user = frame.keep(User { id: 1 });
-        frame.file_of(USER, user);
+        let user = frame.scope().keep(User { id: 1 });
+        frame.file(Object::from(user).of(USER));
         for row in 0..frame.len() {
-            frame.null(row);
+            let _ = frame.at(row).null();
         }
     });
     let (response, ran, _) = run_abstract(Ty::OBJECT, kernel);

@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use gather::engine::Object;
 use gather::*;
 
 struct Post {
@@ -37,20 +38,23 @@ struct Feed {
 impl EffectKernel for Feed {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for row in 0..frame.len() {
-            let root = frame.get::<Root>(row);
-            let mut list = frame.items(row);
-            list.push_of(POST, list.keep(Post { id: 1, owner: 7 }));
-            list.push_of(PHOTO, list.keep(Photo { url: "p", owner: 8 }));
-            list.push_of(EVENT, list.keep(Event { owner: 7 }));
-            list.push_null();
-            if let Some(post) = &root.borrowed {
-                list.push_of(POST, post);
-            }
-            if self.unplanned {
-                list.push_of(UNPLANNED, list.keep(Unplanned));
-            }
-            list.push_of(PHOTO, list.keep(Photo { url: "q", owner: 9 }));
-            list.finish();
+            let root = frame.row(row).get::<Root>();
+            let post = frame.scope().keep(Post { id: 1, owner: 7 });
+            let photos = frame.scope().keep([Photo { url: "p", owner: 8 }, Photo { url: "q", owner: 9 }]);
+            let event = frame.scope().keep(Event { owner: 7 });
+            let _ = frame.at(row).list(|list| {
+                list.push(Object::from(post).of(POST))?;
+                list.push(Object::from(&photos[0]).of(PHOTO))?;
+                list.push(Object::from(event).of(EVENT))?;
+                list.null()?;
+                if let Some(post) = &root.borrowed {
+                    list.push(Object::from(post).of(POST))?;
+                }
+                if self.unplanned {
+                    list.push(Object::from(&Unplanned).of(UNPLANNED))?;
+                }
+                list.push(Object::from(&photos[1]).of(PHOTO))
+            });
         }
     }
 

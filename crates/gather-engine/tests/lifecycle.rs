@@ -43,7 +43,7 @@ fn slow_id(fails: bool) -> impl EffectKernel {
                     item.id
                 }
             },
-            |frame, row, id| frame.leaf(row, |s| s.int(id)),
+            |frame, row, id| drop(frame.at(row).leaf(|s| s.int(id))),
         );
     })
 }
@@ -56,9 +56,9 @@ fn plan(fails: bool) -> (Ready, Pos) {
     schema.effect(item, "id", Ty::INT, slow_id(false));
     let copies = effect(|frame, _| {
         for row in 0..frame.len() {
-            let item = frame.get::<Item>(row);
-            let copy = frame.keep(Item::new(item.id * 10, &item.gate, &item.drops));
-            frame.one(row, copy);
+            let item = frame.row(row).get::<Item>();
+            let copy = frame.scope().keep(Item::new(item.id * 10, &item.gate, &item.drops));
+            let _ = frame.at(row).one(copy);
         }
     });
     schema.effect(item, "copy", Ty::OBJECT, copies).child(copy);
@@ -140,14 +140,10 @@ fn many_kept_values_stay_where_they_are_and_are_dropped_once() {
     let (query, copy) = (schema.position::<Many>(), schema.position::<Copy>());
     let made = drops.clone();
     let copies = effect(move |frame, _| {
-        let count = frame.get::<Many>(0).0;
-        let mut items = frame.items(0);
-        for id in 0..count {
-            let copy = items.keep(Copy { id, address: Mutex::default(), _token: made.token() });
-            *copy.address.lock().unwrap() = std::ptr::from_ref(copy).addr();
-            items.push(copy);
-        }
-        items.finish();
+        let count = frame.row(0).get::<Many>().0;
+        let copies: Vec<&Copy> = (0..count).map(|id| frame.scope().keep(Copy { id, address: Mutex::default(), _token: made.token() })).collect();
+        copies.iter().for_each(|copy| *copy.address.lock().unwrap() = std::ptr::from_ref(*copy).addr());
+        let _ = frame.at(0).list(|items| copies.into_iter().try_for_each(|copy| items.push(copy)));
     });
     schema.effect(query, "copies", Ty::OBJECT.list(), copies).child(copy);
     let id = effect(|frame, _| {
@@ -160,13 +156,13 @@ fn many_kept_values_stay_where_they_are_and_are_dropped_once() {
                     copy.id
                 }
             },
-            |frame, row, id| frame.leaf(row, |s| s.int(id as i64)),
+            |frame, row, id| drop(frame.at(row).leaf(|s| s.int(id as i64))),
         );
     });
     schema.effect(copy, "id", Ty::ID, id);
     let wait = effect(|frame, _| {
-        let gate = &frame.get::<Many>(0).1;
-        frame.once(gate.wait(1), |frame, ()| frame.null(0));
+        let gate = &frame.row(0).get::<Many>().1;
+        frame.once(gate.wait(1), |frame, ()| drop(frame.at(0).null()));
     });
     schema.effect(query, "wait", Ty::INT, wait);
     let ready = schema.finish();
@@ -283,7 +279,7 @@ fn both_plan() -> (Ready, Pos) {
                     if both.first.load(Ordering::Acquire) && both.second.load(Ordering::Acquire) { Poll::Ready(()) } else { Poll::Pending }
                 })
             },
-            |frame, row, ()| frame.leaf(row, |s| s.bool(true)),
+            |frame, row, ()| drop(frame.at(row).leaf(|s| s.bool(true))),
         );
     });
     schema.effect(query, "both", Ty::BOOLEAN, wait);

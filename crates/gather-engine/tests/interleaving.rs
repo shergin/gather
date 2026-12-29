@@ -33,11 +33,11 @@ fn child_after_event<C: AnyRow>(sign: i64, make: fn(i64) -> C) -> impl EffectKer
     effect(move |frame, _| {
         let target = frame.target();
         for row in 0..frame.len() {
-            let parent = frame.get::<Parent>(row);
+            let parent = frame.row(row).get::<Parent>();
             let event = async move { parent.gate.wait(sign * parent.id).await };
             frame.scope().once(event, move |scope, ()| {
                 let child = scope.keep(make(sign * parent.id));
-                scope.frame(target).one(row, child);
+                let _ = scope.frame(target).at(row).one(child);
             });
         }
     })
@@ -48,9 +48,9 @@ fn frame_ids<C: AnyRow>(log: &Log, id: fn(&C) -> i64) -> impl EffectKernel + use
     let log = log.clone();
     effect(move |frame, _| {
         for row in 0..frame.len() {
-            let id = id(frame.get(row));
+            let id = id(frame.row(row).get());
             log.push(id);
-            frame.leaf(row, |s| s.int(id));
+            let _ = frame.at(row).leaf(|s| s.int(id));
         }
         log.push(0);
     })
@@ -81,8 +81,8 @@ fn two_sides() -> Plan2 {
             // The needed value is this row's, wherever the row is.
             let Needed::Value(json) = frame.need(0, row) else { panic!("the id is a value") };
             let id: i64 = std::str::from_utf8(json.as_bytes()).unwrap().parse().unwrap();
-            assert_eq!(id, frame.get::<Left>(row).0);
-            frame.leaf(row, |s| s.int(2 * id));
+            assert_eq!(id, frame.row(row).get::<Left>().0);
+            let _ = frame.at(row).leaf(|s| s.int(2 * id));
         }
     });
     let twice = schema.effect(left, "twice", Ty::INT, twice).id();
@@ -147,15 +147,16 @@ fn one_effect_that_files_alternately() {
     schema.pure(query, "parents", Ty::OBJECT.list(), list(|r: &Root| &r.0[..])).child(parent);
     let gateway = effect(|frame, _| {
         for row in 0..frame.len() {
-            let id = frame.get::<Parent>(row).id;
-            let mut items = frame.items(row);
-            for n in 1..=2 {
-                items.push_of(LEFT, items.keep(Left(10 * id + n)));
-                items.push_of(RIGHT, items.keep(Right(10 * id + n)));
-            }
-            items.finish();
-            let list = frame.keep(Lists((1..=id).map(|n| Leaf(100 * id + n)).collect()));
-            frame.provided(0).expect("the field is selected").many(row, &list.0);
+            let id = frame.row(row).get::<Parent>().id;
+            let pairs = frame.scope().keep([1, 2].map(|n| (Left(10 * id + n), Right(10 * id + n))));
+            let _ = frame.at(row).list(|items| {
+                pairs.iter().try_for_each(|(left, right)| {
+                    items.push(Object::from(left).of(LEFT))?;
+                    items.push(Object::from(right).of(RIGHT))
+                })
+            });
+            let list = frame.scope().keep(Lists((1..=id).map(|n| Leaf(100 * id + n)).collect()));
+            let _ = all(frame.provided(0).at(row), &list.0);
         }
     });
     let gateway = schema.effect(parent, "both", Ty::OBJECT.list(), gateway).child(left).child(right).id();

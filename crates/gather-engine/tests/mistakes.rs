@@ -71,28 +71,34 @@ fn yields_users(yield_users: impl EffectKernel + 'static) {
 #[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::Post`, the rows are `mistakes::User`")]
 fn rows_of_the_wrong_type_from_an_effect_panic() {
     yields_users(effect(|frame, _| {
-        let user = frame.get::<User>(0);
-        frame.many(0, std::slice::from_ref(user));
+        let user = frame.row(0).get::<User>();
+        let _ = all(frame.at(0), std::slice::from_ref(user));
     }));
 }
 
-/// `file`, `one`, `one_of`, `push` and `push_of` check the type like `many` does.
+/// `file`, `one` and `push` check the type, whether or not the object names its object type.
 #[test]
 fn every_way_to_yield_an_object_checks_its_type() {
     type Start = for<'d, 's> fn(&mut Frame<'d, 's>, FieldCx<'s>);
     let ways: [Start; 5] = [
         |frame, _| {
-            frame.file(frame.get::<User>(0));
-        },
-        |frame, _| frame.one(0, frame.get::<User>(0)),
-        |frame, _| frame.one_of(0, ObjectId(1), frame.get::<User>(0)),
-        |frame, _| {
-            let user = frame.get::<User>(0);
-            frame.items(0).push(user);
+            frame.file(frame.row(0).get::<User>());
         },
         |frame, _| {
-            let user = frame.get::<User>(0);
-            frame.items(0).push_of(ObjectId(1), user);
+            let user = frame.row(0).get::<User>();
+            let _ = frame.at(0).one(user);
+        },
+        |frame, _| {
+            let user = frame.row(0).get::<User>();
+            let _ = frame.at(0).one(Object::from(user).of(ObjectId(1)));
+        },
+        |frame, _| {
+            let user = frame.row(0).get::<User>();
+            let _ = frame.at(0).list(|items| items.push(user));
+        },
+        |frame, _| {
+            let user = frame.row(0).get::<User>();
+            let _ = frame.at(0).list(|items| items.push(Object::from(user).of(ObjectId(1))));
         },
     ];
     for (index, way) in ways.into_iter().enumerate() {
@@ -107,7 +113,7 @@ fn every_way_to_yield_an_object_checks_its_type() {
 fn an_effect_that_reads_its_row_as_another_type_panics() {
     let (mut schema, at) = users_position();
     let lies = effect(|frame, _| {
-        frame.get::<Post>(0);
+        frame.row(0).get::<Post>();
     });
     schema.effect(at, "x", Ty::INT, lies);
     schema.finish().run(at, &User { id: 1 });
@@ -142,7 +148,7 @@ fn a_pure_kernel_that_reads_its_row_as_another_type_panics() {
 fn a_wrong_object_written_in_place_panics() {
     let (mut schema, at) = users_position();
     let child = schema.position::<User>();
-    schema.pure(at, "x", Ty::OBJECT, pure_fn(|_: &User, _, out| out.own(Post))).child(child);
+    schema.pure(at, "x", Ty::OBJECT, pure_fn(|_: &User, _, out| owned(out, Post))).child(child);
     schema.pure(child, "id", Ty::ID, user_id());
     schema.finish().run(at, &User { id: 1 });
 }
@@ -151,7 +157,7 @@ fn a_wrong_object_written_in_place_panics() {
 #[should_panic(expected = "row out of range")]
 fn a_row_past_the_end_of_the_frame_panics() {
     let (mut schema, at) = users_position();
-    schema.effect(at, "x", Ty::INT, effect(|frame, _| frame.null(1)));
+    schema.effect(at, "x", Ty::INT, effect(|frame, _| drop(frame.at(1).null())));
     schema.finish().run(at, &User { id: 1 });
 }
 
@@ -187,7 +193,7 @@ impl EffectKernel for NeedsArgs {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         cx.args::<Limit>();
-        frame.leaf(0, |s| s.bool(true));
+        let _ = frame.at(0).leaf(|s| s.bool(true));
     }
 }
 
@@ -264,15 +270,6 @@ fn two_child_positions_of_one_object_type_panic() {
 }
 
 #[test]
-#[should_panic(expected = "field `x` has several child positions: its objects must name their object type")]
-fn an_unnamed_object_at_a_field_with_two_positions_panics() {
-    let (mut schema, at) = users_position();
-    let (one, two) = (schema.position::<User>(), schema.position::<User>());
-    schema.pure(at, "x", Ty::OBJECT, object(|u: &User| u)).child(one).child(two);
-    schema.finish().run(at, &User { id: 1 });
-}
-
-#[test]
 #[should_panic(expected = "positions form a cycle")]
 fn a_cycle_of_pure_fields_panics_at_finish() {
     let (mut schema, at) = users_position();
@@ -284,7 +281,7 @@ fn a_cycle_of_pure_fields_panics_at_finish() {
 #[should_panic(expected = "positions form a cycle")]
 fn a_cycle_through_an_effect_panics_at_finish() {
     let (mut schema, at) = users_position();
-    schema.effect(at, "self", Ty::OBJECT, effect(|frame, _| frame.null(0))).child(at);
+    schema.effect(at, "self", Ty::OBJECT, effect(|frame, _| drop(frame.at(0).null()))).child(at);
     schema.finish();
 }
 
@@ -293,7 +290,7 @@ fn a_cycle_through_an_effect_panics_at_finish() {
 fn needing_a_pure_field_panics() {
     let (mut schema, at) = users_position();
     let id = schema.pure(at, "id", Ty::ID, user_id()).id();
-    let x = schema.effect(at, "x", Ty::ID, effect(|frame, _| frame.null(0))).id();
+    let x = schema.effect(at, "x", Ty::ID, effect(|frame, _| drop(frame.at(0).null()))).id();
     schema.plan.needs(x, id);
 }
 
@@ -319,7 +316,7 @@ fn a_plan_run_with_another_table_panics() {
 #[should_panic(expected = "a hidden field has no occurrence to give a condition to: it runs when an effect that needs it does")]
 fn a_condition_on_a_hidden_field_panics() {
     let (mut schema, at) = users_position();
-    schema.effect(at, "x", Ty::INT, effect(|frame, _| frame.null(0))).hidden().when(When::bit(0));
+    schema.effect(at, "x", Ty::INT, effect(|frame, _| drop(frame.at(0).null()))).hidden().when(When::bit(0));
 }
 
 // ---- Positions and fields of another plan -----------------------------------------------
@@ -336,8 +333,8 @@ fn a_position_or_field_of_another_plan_panics_wherever_it_is_used() {
     }
     fn two() -> Two {
         let (mut schema, at) = users_position();
-        let first = schema.effect(at, "first", Ty::INT, effect(|frame, _| frame.null(0))).id();
-        let second = schema.effect(at, "second", Ty::INT, effect(|frame, _| frame.null(0))).id();
+        let first = schema.effect(at, "first", Ty::INT, effect(|frame, _| drop(frame.at(0).null()))).id();
+        let second = schema.effect(at, "second", Ty::INT, effect(|frame, _| drop(frame.at(0).null()))).id();
         Two { schema, at, first, second }
     }
     type Use = fn(Two, Two);

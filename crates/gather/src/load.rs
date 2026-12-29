@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Batcher, EffectKernel, FieldCx, Frame, KeptId, Needs, ObjectId, Pos, RowId, RowType, Scope, Target};
+use gather_engine::{Batcher, EffectKernel, FieldCx, Frame, KeptId, Needs, Object, ObjectId, Pos, RowId, RowType, Scope, Target};
 
 use crate::param::{Call, ParamList};
 use crate::resolve::Sig;
@@ -268,30 +268,27 @@ impl<L: Loader> State<L> {
                     let kept = values.expect("a found value is kept before it is reported");
                     let values: &'s Vec<L::Value> = frame.scope().kept(kept);
                     let value = &values[at as usize];
-                    // Where the value goes: the field's one position, or the one for the
-                    // object type the value says it is.
-                    let child = match object {
-                        None => frame.child(),
-                        Some(object) => match frame.child_of(object(value)) {
-                            Some(child) => child,
-                            None => {
-                                frame.fail(row, format_args!("an object of type {} is not a possible type of field `{}`", object(value).0, frame.key()));
-                                return false;
-                            }
-                        },
-                    };
-                    // The first reference makes the value a row at that position; later
-                    // ones, from any frame, share it.
-                    let client = self.client(child);
-                    let rows = &mut self.clients[client].rows;
-                    if rows.len() <= entry as usize {
-                        rows.resize(entry as usize + 1, None);
-                    }
-                    let filed = *rows[entry as usize].get_or_insert_with(|| frame.file_at(child, value));
-                    frame.refer(row, filed);
+                    // At a field of an abstract type the value says which object type it is.
+                    let named = object.map(|object| object(value));
+                    let found = named.into_iter().fold(Object::from(value), Object::of);
+                    // The first reference makes the value a row at the position it goes to;
+                    // later ones, from any frame, share that row. Where the field has no
+                    // position for it, handing the value over says why.
+                    let filed = frame.child(named).and_then(|child| {
+                        let client = self.client(child);
+                        let rows = &mut self.clients[client].rows;
+                        if rows.len() <= entry as usize {
+                            rows.resize(entry as usize + 1, None);
+                        }
+                        if rows[entry as usize].is_none() {
+                            rows[entry as usize] = frame.file(found);
+                        }
+                        rows[entry as usize]
+                    });
+                    let _ = frame.at(row).one(filed.map_or(found, Object::from));
                 }
-                Entry::Missing => frame.null(row),
-                Entry::Failed(failure) => frame.fail(row, &self.failures[failure as usize]),
+                Entry::Missing => drop(frame.at(row).null()),
+                Entry::Failed(failure) => drop(frame.at(row).fail(&self.failures[failure as usize])),
             }
             false
         });
@@ -322,8 +319,8 @@ impl<L: Loader> Queue<L> {
         for (row, key) in keys.into_iter().enumerate() {
             match key {
                 Asked::Key(key) => rows.push((row, state.intern(key))),
-                Asked::Nothing => frame.null(row),
-                Asked::Failed(error) => frame.fail(row, error),
+                Asked::Nothing => drop(frame.at(row).null()),
+                Asked::Failed(error) => drop(frame.at(row).fail(error)),
             }
         }
         let mut waiting = Waiting { target: frame.target(), object, rows };
@@ -500,7 +497,7 @@ where
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         // The keys are plain data gathered synchronously. No future exists per row.
-        let keys = (0..frame.len()).map(|row| self.resolver.call(frame.get::<P>(row), cx).0).collect();
+        let keys = (0..frame.len()).map(|row| self.resolver.call(frame.row(row).get::<P>(), cx).0).collect();
         cx.batcher(Queue::<L>::new).load(frame, keys, self.object);
     }
 }

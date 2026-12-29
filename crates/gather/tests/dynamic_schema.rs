@@ -105,16 +105,19 @@ impl Dynamic {
         }
     }
 
-    /// A list that may hold nulls. The forms that yield references one by one have none for a
-    /// list that is null itself, so that is an error here.
-    fn items(&self, name: &str) -> Result<Vec<Option<&Dynamic>>, String> {
-        let Value::List(values) = self.get(name) else { return Err(format!("`{name}` holds {}, not a list", self.get(name).what())) };
+    /// A list that may hold nulls, and may be null itself.
+    fn items(&self, name: &str) -> Result<Option<Vec<Option<&Dynamic>>>, String> {
+        let values = match self.get(name) {
+            Value::Null => return Ok(None),
+            Value::List(values) => values,
+            other => return Err(format!("`{name}` holds {}, not a list", other.what())),
+        };
         let item = |value| match value {
             &Value::Null => Ok(None),
             Value::Object(object) => Ok(Some(object)),
             other => Err(format!("`{name}` holds {} in a list of objects", other.what())),
         };
-        values.iter().map(item).collect()
+        values.iter().map(item).collect::<Result<_, _>>().map(Some)
     }
 
     /// The objects of a list, last first: they do not lie together in that order.
@@ -175,11 +178,11 @@ fn awaits_load<F: for<'a> Fn(&'a Dynamic, Loads<'a, Tables>) -> BoxFuture<'a, Fo
     f
 }
 
-fn picks<F: for<'a> Fn(&'a Dynamic) -> Result<Vec<Option<&'a Dynamic>>, String>>(f: F) -> F {
+fn picks<F: for<'a> Fn(&'a Dynamic) -> Result<Option<Vec<Option<&'a Dynamic>>>, String>>(f: F) -> F {
     f
 }
 
-fn awaits_items<F: for<'a> Fn(&'a Dynamic) -> BoxFuture<'a, Result<Vec<Option<&'a Dynamic>>, String>>>(f: F) -> F {
+fn awaits_items<F: for<'a> Fn(&'a Dynamic) -> BoxFuture<'a, Result<Option<Vec<Option<&'a Dynamic>>>, String>>>(f: F) -> F {
     f
 }
 
@@ -493,8 +496,8 @@ impl Yielded<AnyKind> for Held<'_> {
     {
         match self {
             Held::Leaf(value) => out.leaf(|sink| value.emit_ref(sink)),
-            Held::One(Ok(Some(object))) => out.one_of(object.object, object),
-            Held::Many(Ok(Some(objects))) => out.many_of(objects, Dynamic::object),
+            Held::One(Ok(Some(object))) => out.one(engine::Object::from(object).of(object.object)),
+            Held::Many(Ok(Some(objects))) => out.list(|items| objects.iter().try_for_each(|object| items.push(engine::Object::from(object).of(object.object)))),
             Held::One(Ok(None)) | Held::Many(Ok(None)) => out.null(),
             Held::One(Err(error)) | Held::Many(Err(error)) => out.fail(error),
         }
@@ -984,29 +987,27 @@ fn static_above_dynamic_above_static() {
 }
 
 /// A union of a dynamic and a typed object type. `any_of` takes positions of one Rust type,
-/// so this is a kernel written by hand, and so is a list with null items.
+/// so this is a kernel written by hand.
 #[test]
-fn a_union_over_two_rust_types_and_null_items_take_a_kernel() {
+fn a_union_over_two_rust_types_takes_a_kernel() {
     const STATS: ObjectId = ObjectId(100);
 
     struct Mixed;
     impl EffectKernel for Mixed {
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
             for row in 0..frame.len() {
-                let Value::List(values) = frame.get::<Dynamic>(row).get("mixed") else { return frame.null(row) };
-                let mut items = frame.items(row);
-                for value in values {
-                    match value {
-                        Value::Object(object) => items.push_of(object.object, object),
+                let Value::List(values) = frame.row(row).get::<Dynamic>().get("mixed") else { return drop(frame.at(row).null()) };
+                let _ = frame.at(row).list(|items| {
+                    values.iter().try_for_each(|value| match value {
+                        Value::Object(object) => items.push(engine::Object::from(object).of(object.object)),
                         Value::Native(native) => match native.downcast_ref::<Stats>() {
-                            Some(stats) => items.push_of(STATS, stats),
-                            None => items.push_error("another native type"),
+                            Some(stats) => items.push(engine::Object::from(stats).of(STATS)),
+                            None => items.fail("another native type"),
                         },
-                        Value::Null => items.push_null(),
-                        other => items.push_error(other.what()),
-                    }
-                }
-                items.finish();
+                        Value::Null => items.null(),
+                        other => items.fail(other.what()),
+                    })
+                });
             }
         }
     }

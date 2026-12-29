@@ -79,8 +79,8 @@ fn give<'a>(value: Option<&'a Value>, out: Yield<'_, 'a>) -> Flow {
         None | Some(Value::Null) => out.null(),
         Some(Value::Int(value)) => out.leaf(|sink| sink.int(*value)),
         Some(Value::Text(value)) => out.leaf(|sink| sink.str(value)),
-        Some(Value::One(child)) => out.one_of(child.object(), child),
-        Some(Value::Many(children)) => out.many_of(children, Entity::object),
+        Some(Value::One(child)) => out.one(engine::Object::from(child).of(child.object())),
+        Some(Value::Many(children)) => out.list(|items| children.iter().try_for_each(|child| items.push(engine::Object::from(child).of(child.object())))),
         Some(Value::Failed(message)) => out.fail(message),
     }
 }
@@ -262,8 +262,8 @@ impl EffectKernel for RootFetch {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         frame.once(cx.context::<Supergraph>().query(self.subgraph, self.query), |frame, answer| {
-            let answer = frame.keep(answer);
-            deliver(frame, 0, "", answer, 0);
+            let answer = frame.scope().keep(answer);
+            deliver(frame, 0, 0, "", answer, 0);
         });
     }
 }
@@ -290,6 +290,8 @@ struct Fetch {
     within: &'static str,
     /// Whether the fetch waits for other positions' ([`Queue`]), or is one call per frame.
     merged: bool,
+    /// How many fields it provides besides the one it is planned at.
+    provides: usize,
 }
 
 const UPC: Required = Required::Row("upc");
@@ -297,7 +299,7 @@ const ID: Required = Required::Row("id");
 
 fn fetch(subgraph: &'static str, typename: &'static str) -> Fetch {
     let key = if typename == "User" { ID } else { UPC };
-    Fetch { subgraph, typename, key, requires: &[], within: "", merged: false }
+    Fetch { subgraph, typename, key, requires: &[], within: "", merged: false, provides: 0 }
 }
 
 fn merged(subgraph: &'static str, typename: &'static str) -> Fetch {
@@ -305,18 +307,23 @@ fn merged(subgraph: &'static str, typename: &'static str) -> Fetch {
 }
 
 impl Fetch {
-    /// What the subgraph is sent for one row, or the number of the need that failed.
-    fn representation(&self, frame: &Frame<'_, '_>, row: usize) -> Result<Representation, usize> {
+    /// The same fetch, planned to provide `count` fields.
+    fn providing(self, count: usize) -> Fetch {
+        Fetch { provides: count, ..self }
+    }
+
+    /// What the subgraph is sent for one row. Nothing if a need failed: the row is failed already.
+    fn representation(&self, frame: &Frame<'_, '_>, row: usize) -> Option<Representation> {
         let value = |required: &Required| match *required {
-            Required::Row(name) => match frame.get::<Entity>(row).at(name) {
-                Some(Value::Int(value)) => Ok((name, value.to_string())),
-                Some(Value::Text(value)) => Ok((name, format!("{value:?}"))),
-                _ => Ok((name, "null".to_owned())),
+            Required::Row(name) => match frame.row(row).get::<Entity>().at(name) {
+                Some(Value::Int(value)) => Some((name, value.to_string())),
+                Some(Value::Text(value)) => Some((name, format!("{value:?}"))),
+                _ => Some((name, "null".to_owned())),
             },
             Required::Need(name, index) => match frame.need(index, row) {
-                Needed::Value(json) => Ok((name, String::from_utf8(json.as_bytes().to_vec()).unwrap())),
-                Needed::Null => Ok((name, "null".to_owned())),
-                Needed::Failed => Err(index),
+                Needed::Value(json) => Some((name, String::from_utf8(json.as_bytes().to_vec()).unwrap())),
+                Needed::Null => Some((name, "null".to_owned())),
+                Needed::Failed => None,
                 Needed::Object => panic!("`{name}` is an object"),
             },
         };
@@ -324,32 +331,30 @@ impl Fetch {
     }
 }
 
-/// Column `index` of a fetch, if the request wants it: the field the fetch is planned at, then
-/// the ones it provides.
-fn column<'f, 's>(frame: &'f mut Frame<'_, 's>, index: usize) -> Option<Frame<'f, 's>> {
-    match index.checked_sub(1) {
-        None => frame.wanted().then(|| frame.reborrow()),
-        Some(provided) => frame.provided(provided),
-    }
+/// Calls `f` with each column of a fetch: the field the fetch is planned at, then the `provides`
+/// ones it provides.
+fn columns<'s>(frame: &mut Frame<'_, 's>, provides: usize, mut f: impl FnMut(&mut Frame<'_, 's>)) {
+    f(frame);
+    (0..provides).for_each(|index| f(&mut frame.provided(index)));
 }
 
 /// Where a subgraph has the field that `column` reports.
 fn path(column: &Frame<'_, '_>, within: &str) -> String {
-    if within.is_empty() { column.key().to_owned() } else { format!("{within}.{}", column.key()) }
+    if within.is_empty() { column.cx().key().to_owned() } else { format!("{within}.{}", column.cx().key()) }
 }
 
-/// Reports entity number `index` of `answer` for `row`, field by field.
-fn deliver<'s>(frame: &mut Frame<'_, 's>, row: usize, within: &str, answer: &'s Answer, index: usize) {
-    for at in 0..=frame.provided_len() {
-        let Some(mut column) = column(frame, at) else { continue };
-        match answer {
+/// Reports entity number `index` of `answer` for `row`, field by field. What the request does not
+/// want goes nowhere.
+fn deliver<'s>(frame: &mut Frame<'_, 's>, row: usize, provides: usize, within: &str, answer: &'s Answer, index: usize) {
+    columns(frame, provides, |column| {
+        let _ = match answer {
             Ok(entities) => {
-                let found = entities[index].as_ref().and_then(|found| found.at(&path(&column, within)));
-                let _ = give(found, column.yield_at(row));
+                let found = entities[index].as_ref().and_then(|found| found.at(&path(column, within)));
+                give(found, column.at(row))
             }
-            Err(message) => column.fail(row, message),
-        }
-    }
+            Err(message) => column.at(row).fail(message),
+        };
+    });
 }
 
 /// The number of `asked` among `known`, which it is added to if it is new.
@@ -370,20 +375,17 @@ impl EffectKernel for Fetch {
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
-        let columns = 0..=frame.provided_len();
-        let wanted: Vec<String> = columns.clone().filter_map(|at| column(frame, at).map(|column| path(&column, self.within))).collect();
+        let mut wanted: Vec<String> = Vec::new();
+        columns(frame, self.provides, |column| {
+            if column.wanted() {
+                wanted.push(path(column, self.within));
+            }
+        });
         // The distinct entities, and the rows with the number of theirs.
         let (mut asked, mut rows) = (Vec::new(), Vec::new());
         for row in 0..frame.len() {
-            match self.representation(frame, row) {
-                Ok(representation) => rows.push((row, intern(&mut asked, representation))),
-                Err(need) => {
-                    for at in columns.clone() {
-                        if let Some(mut column) = column(frame, at) {
-                            column.fail_for_need(need, row);
-                        }
-                    }
-                }
+            if let Some(representation) = self.representation(frame, row) {
+                rows.push((row, intern(&mut asked, representation)));
             }
         }
         if rows.is_empty() {
@@ -395,9 +397,9 @@ impl EffectKernel for Fetch {
             return cx.batcher(Queue::default).ask(asks.collect(), &mut frame.scope());
         }
         frame.once(cx.context::<Supergraph>().entities(self.subgraph, self.typename, asked, wanted), move |frame, answer| {
-            let answer = frame.keep(answer);
+            let answer = frame.scope().keep(answer);
             for (row, entity) in rows {
-                deliver(frame, row, self.within, answer, entity);
+                deliver(frame, row, self.provides, self.within, answer, entity);
             }
         });
     }
@@ -436,7 +438,7 @@ impl Call {
     fn settle(&self, ask: &Ask, scope: &mut Scope<'_, '_>) {
         let answer = scope.kept::<Answer>(self.answer.unwrap());
         let index = self.asked.iter().position(|asked| *asked == ask.asked).unwrap();
-        deliver(&mut scope.frame(ask.target), ask.row, ask.fetch.within, answer, index);
+        deliver(&mut scope.frame(ask.target), ask.row, ask.fetch.provides, ask.fetch.within, answer, index);
     }
 }
 
@@ -539,7 +541,7 @@ const TOP_PRODUCTS: RootFetch = RootFetch { subgraph: "products", query: "topPro
 const ME: RootFetch = RootFetch { subgraph: "accounts", query: "me" };
 const LATEST: RootFetch = RootFetch { subgraph: "reviews", query: "latest" };
 const ESTIMATE: Fetch =
-    Fetch { subgraph: "inventory", typename: "Product", key: UPC, requires: &[Required::Row("price"), Required::Row("weight")], within: "", merged: false };
+    Fetch { subgraph: "inventory", typename: "Product", key: UPC, requires: &[Required::Row("price"), Required::Row("weight")], within: "", merged: false, provides: 0 };
 
 // ---- The query over all subgraphs --------------------------------------------------------
 
@@ -733,7 +735,7 @@ fn estimate_plan(estimate: Ty) -> Op<Entity> {
     let mut b = Builder::new();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
-    let price = b.field(product, "price", Ty::INT, fetch("products", "Product")).when(When::bit(0)).id();
+    let price = b.field(product, "price", Ty::INT, fetch("products", "Product").providing(1)).when(When::bit(0)).id();
     let weight = b.provided(product, "weight", Ty::INT, price).hidden().id();
     let estimate = b.field(product, "shippingEstimate", estimate, ESTIMATE_LATE).when(When::bit(1)).id();
     b.needs(estimate, price);
@@ -798,8 +800,8 @@ fn a_late_key_is_carried_to_a_shared_position_by_a_new_row() {
             for row in 0..frame.len() {
                 let Needed::Value(json) = frame.need(0, row) else { panic!("no sku") };
                 let sku = ["sku-a", "sku-b", "sku-c"].into_iter().find(|sku| json.as_bytes() == format!("{sku:?}").as_bytes()).unwrap();
-                let carrier = frame.keep(entity("Dimensions", [("sku", Value::Text(sku))]));
-                frame.one(row, carrier);
+                let carrier = frame.scope().keep(entity("Dimensions", [("sku", Value::Text(sku))]));
+                let _ = frame.at(row).one(carrier);
             }
         }
     }
@@ -831,11 +833,11 @@ fn a_fetch_asks_for_the_fields_that_are_wanted() {
         b.field(me, "reviews", review.list(), fetch("reviews", "User"));
         b.field(review, "author", author.object(), Get("author"));
         let by = if anchored {
-            let anchor = b.field(author, "", Ty::SCALAR, Fetch { merged, ..fetch("accounts", "User") }).hidden().id();
+            let anchor = b.field(author, "", Ty::SCALAR, Fetch { merged, provides: 2, ..fetch("accounts", "User") }).hidden().id();
             b.provided(author, "name", Ty::STRING, anchor).when(When::bit(0));
             anchor
         } else {
-            b.field(author, "name", Ty::STRING, Fetch { merged, ..fetch("accounts", "User") }).when(When::bit(0)).id()
+            b.field(author, "name", Ty::STRING, Fetch { merged, provides: 1, ..fetch("accounts", "User") }).when(When::bit(0)).id()
         };
         b.provided(author, "email", Ty::STRING, by).when(When::bit(1));
         let op = Op::new(b, root);
@@ -971,9 +973,9 @@ fn a_required_field_that_failed_fails_everything_the_dependent_provides() {
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let dimensions = position(&mut b, "Dimensions");
-    let price = b.field(product, "price", Ty::INT, fetch("products", "Product")).hidden().id();
+    let price = b.field(product, "price", Ty::INT, fetch("products", "Product").providing(1)).hidden().id();
     let weight = b.provided(product, "weight", Ty::INT, price).hidden().id();
-    let estimate = b.field(product, "shippingEstimate", Ty::INT, ESTIMATE_LATE).when(When::bit(0)).id();
+    let estimate = b.field(product, "shippingEstimate", Ty::INT, ESTIMATE_LATE.providing(1)).when(When::bit(0)).id();
     b.provided(product, "dimensions", dimensions.object(), estimate).when(When::bit(1));
     b.field(dimensions, "weight", Ty::INT, Get("weight"));
     b.needs(estimate, price);
@@ -1007,19 +1009,18 @@ fn the_frame_of_a_provided_field_reads_the_needs_of_its_effect() {
     struct Copies;
     impl EffectKernel for Copies {
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-            for (at, row) in (0..=frame.provided_len()).flat_map(|at| (0..3).map(move |row| (at, row))) {
-                let mut column = column(frame, at).unwrap();
-                let json = match column.need(0, row) {
-                    Needed::Value(json) => String::from_utf8(json.as_bytes().to_vec()).unwrap(),
-                    Needed::Null => "null".to_owned(),
-                    Needed::Failed => {
-                        column.fail_for_need(0, row);
-                        continue;
-                    }
-                    Needed::Object => panic!("a price is a leaf"),
-                };
-                column.raw(row, &json);
-            }
+            columns(frame, 1, |column| {
+                for row in 0..column.len() {
+                    let json = match column.need(0, row) {
+                        Needed::Value(json) => String::from_utf8(json.as_bytes().to_vec()).unwrap(),
+                        Needed::Null => "null".to_owned(),
+                        // The row is failed already, for both fields.
+                        Needed::Failed => continue,
+                        Needed::Object => panic!("a price is a leaf"),
+                    };
+                    let _ = column.at(row).raw(json.as_str());
+                }
+            });
         }
     }
     let mut b = Builder::new();
@@ -1036,19 +1037,18 @@ fn the_frame_of_a_provided_field_reads_the_needs_of_its_effect() {
     assert_eq!(ran.errors, [error("first"), error("second")]);
 }
 
-/// What `provided_len` counts, `provided` finds, also on the frame of a provided field: both
-/// speak of the effect that is running.
+/// `provided` speaks of the effect that is running, also on the frame of a provided field.
 #[test]
 fn the_frame_of_a_provided_field_finds_the_fields_of_its_effect() {
     struct Pair;
     impl EffectKernel for Pair {
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-            frame.null(0);
-            let mut second = frame.provided(0).unwrap();
-            assert_eq!((second.key(), second.provided_len()), ("second", 1));
-            let mut again = second.provided(0).unwrap();
-            assert_eq!(again.key(), "second");
-            again.null(0);
+            let _ = frame.at(0).null();
+            let mut second = frame.provided(0);
+            assert_eq!(second.cx().key(), "second");
+            let mut again = second.provided(0);
+            assert_eq!(again.cx().key(), "second");
+            let _ = again.at(0).null();
         }
     }
     let mut b = Builder::new();
@@ -1113,7 +1113,7 @@ impl EffectKernel for PagedReviews {
 struct Pages(Mutex<Vec<Target>>);
 
 fn upc(frame: &Frame<'_, '_>, row: usize) -> Representation {
-    let Some(Value::Text(upc)) = frame.get::<Entity>(row).at("upc") else { panic!("no upc") };
+    let Some(Value::Text(upc)) = frame.row(row).get::<Entity>().at("upc") else { panic!("no upc") };
     vec![("upc", format!("{upc:?}"))]
 }
 
@@ -1143,9 +1143,9 @@ impl Batcher for Pages {
                 for row in 0..frame.len() {
                     let index = asked.iter().position(|asked| *asked == upc(&frame, row)).unwrap();
                     match answer.as_ref().map(|found| found[index].as_ref().and_then(|found| found.at("reviews"))) {
-                        Ok(Some(Value::Many(reviews))) => frame.many(row, &reviews[..first.min(reviews.len())]),
-                        Ok(_) => frame.null(row),
-                        Err(message) => frame.fail(row, message),
+                        Ok(Some(Value::Many(reviews))) => drop(frame.at(row).list(|items| reviews.iter().take(first).try_for_each(|review| items.push(review)))),
+                        Ok(_) => drop(frame.at(row).null()),
+                        Err(message) => drop(frame.at(row).fail(message)),
                     }
                 }
             }
@@ -1216,18 +1216,18 @@ impl EffectKernel for Complete {
         let compiled: &'s Compiled = cx.artifact();
         let (mut asked, mut rows) = (Vec::new(), Vec::new());
         for row in 0..frame.len() {
-            let Some(Value::One(reference)) = frame.get::<Entity>(row).at(cx.key()) else { panic!("no reference") };
+            let Some(Value::One(reference)) = frame.row(row).get::<Entity>().at(cx.key()) else { panic!("no reference") };
             let Some(Value::Int(key)) = reference.at(compiled.key) else { panic!("no key") };
             rows.push(intern(&mut asked, vec![(compiled.key, key.to_string())]));
         }
         let answer = cx.context::<Supergraph>().entities(compiled.subgraph, compiled.typename, asked, compiled.fields.clone());
         frame.once(answer, |frame, answer| {
-            let answer = frame.keep(answer);
+            let answer = frame.scope().keep(answer);
             for (row, index) in rows.into_iter().enumerate() {
                 match answer.as_ref().map(|found| &found[index]) {
-                    Ok(Some(found)) => frame.one(row, found),
-                    Ok(None) => frame.null(row),
-                    Err(message) => frame.fail(row, message),
+                    Ok(Some(found)) => drop(frame.at(row).one(found)),
+                    Ok(None) => drop(frame.at(row).null()),
+                    Err(message) => drop(frame.at(row).fail(message)),
                 }
             }
         });

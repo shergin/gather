@@ -44,12 +44,14 @@ fn feed(ty: Ty, below: bool, kernel: impl EffectKernel + 'static) -> (Response, 
 fn a_mixed_list_routes_each_item_to_its_position() {
     for below in [false, true] {
         let items = effect(|frame, _| {
-            let mut items = frame.items(0);
-            items.push_of(POST, items.keep(Post { id: 1 }));
-            items.push_of(PHOTO, items.keep(Photo { url: "p" }));
-            items.push_null();
-            items.push_of(POST, items.keep(Post { id: 2 }));
-            items.finish();
+            let (one, two) = frame.scope().keep((Post { id: 1 }, Post { id: 2 }));
+            let photo = frame.scope().keep(Photo { url: "p" });
+            let _ = frame.at(0).list(|items| {
+                items.push(Object::from(one).of(POST))?;
+                items.push(Object::from(photo).of(PHOTO))?;
+                items.null()?;
+                items.push(Object::from(two).of(POST))
+            });
         });
         let (response, frames) = feed(Ty::OBJECT.list(), below, items);
         check(&response, r#"{"feed":[{"id":1},{"url":"p"},null,{"id":2}]}"#, &[]);
@@ -77,15 +79,15 @@ fn failed_null_and_unplanned_items_follow_the_item_level() {
             (object.non_null().list().non_null(), "null"),
         ] {
             let items = effect(move |frame, _| {
-                let mut items = frame.items(0);
-                items.push_of(POST, &Post { id: 1 });
-                match second {
-                    Second::Null => items.push_null(),
-                    Second::Failed => items.push_error("boom"),
-                    Second::Unplanned => items.push_of(OTHER, &Other),
-                }
-                items.push_of(PHOTO, &Photo { url: "p" });
-                items.finish();
+                let _ = frame.at(0).list(|items| {
+                    items.push(Object::from(&Post { id: 1 }).of(POST))?;
+                    match second {
+                        Second::Null => items.null(),
+                        Second::Failed => items.fail("boom"),
+                        Second::Unplanned => items.push(Object::from(&Other).of(OTHER)),
+                    }?;
+                    items.push(Object::from(&Photo { url: "p" }).of(PHOTO))
+                });
             });
             let strict = ty != object.list();
             let null = strict.then_some(r#"a non-null list item resolved to null @ ["feed",1]"#);
@@ -97,7 +99,7 @@ fn failed_null_and_unplanned_items_follow_the_item_level() {
 
 #[test]
 fn an_empty_list_of_items() {
-    let (response, frames) = feed(Ty::OBJECT.non_null().list().non_null(), true, effect(|frame, _| frame.items(0).finish()));
+    let (response, frames) = feed(Ty::OBJECT.non_null().list().non_null(), true, effect(|frame, _| drop(frame.at(0).list(|_| Ok(())))));
     check(&response, r#"{"feed":[]}"#, &[]);
     assert_eq!(frames, [vec![], vec![]]);
 }
@@ -112,13 +114,11 @@ fn items_of_several_rows_do_not_mix() {
     let items = effect(|frame, _| {
         // Reported last row first.
         for index in (0..frame.len()).rev() {
-            let post = frame.get::<Post>(index);
-            let mut items = frame.items(index);
-            for _ in 0..post.id {
-                items.push(post);
-            }
-            items.push_error(format_args!("end of {}", post.id));
-            items.finish();
+            let post = frame.row(index).get::<Post>();
+            let _ = frame.at(index).list(|items| {
+                (0..post.id).try_for_each(|_| items.push(post))?;
+                items.fail(format_args!("end of {}", post.id))
+            });
         }
     });
     schema.effect(row, "items", Ty::OBJECT.list(), items).child(item);
@@ -126,13 +126,6 @@ fn items_of_several_rows_do_not_mix() {
     let response = schema.finish().run(query, &Rows([1, 2].map(|id| Post { id }).into()));
     let errors = [r#"end of 1 @ ["rows",0,"items",1]"#, r#"end of 2 @ ["rows",1,"items",2]"#];
     check(&response, r#"{"rows":[{"items":[{"id":1},null]},{"items":[{"id":2},{"id":2},null]}]}"#, &errors);
-}
-
-/// A list that is started and not finished is not a result.
-#[test]
-fn items_that_are_not_finished_leave_the_field_unresolved() {
-    let (response, _) = feed(Ty::OBJECT.list(), false, effect(|frame, _| frame.items(0).push_null()));
-    check(&response, r#"{"feed":null}"#, &[r#"field `feed` was not resolved @ ["feed"]"#]);
 }
 
 // ---- One object of an abstract type -----------------------------------------------------
@@ -166,13 +159,13 @@ fn pets(effect_it: bool, below: bool) -> Response {
     if effect_it {
         let it = effect(|frame, _| {
             for row in 0..frame.len() {
-                let pet = frame.get::<Pet>(row);
-                frame.one_of(row, pet_object(pet), pet);
+                let pet = frame.row(row).get::<Pet>();
+                let _ = frame.at(row).one(Object::from(pet).of(pet_object(pet)));
             }
         });
         schema.effect(pet, "it", Ty::OBJECT, it).child(cat).child(dog);
     } else {
-        schema.pure(pet, "it", Ty::OBJECT, pure_fn(|pet: &Pet, _, out| out.one_of(pet_object(pet), pet))).child(cat).child(dog);
+        schema.pure(pet, "it", Ty::OBJECT, pure_fn(|pet: &Pet, _, out| out.one(Object::from(pet).of(pet_object(pet))))).child(cat).child(dog);
     }
     schema.pure(cat, "meow", Ty::STRING, leaf(|p: &Pet, s| s.str(p.name)));
     if below {

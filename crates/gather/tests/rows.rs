@@ -34,9 +34,8 @@ impl<T: 'static> EffectKernel for Look<T> {
         let mut addresses = Vec::new();
         for row in 0..frame.len() {
             assert_eq!(frame.row(row).type_name(), std::any::type_name::<T>());
-            assert!(std::ptr::eq(frame.row(row).get::<T>(), frame.get::<T>(row)));
-            addresses.push(std::ptr::from_ref(frame.get::<T>(row)).addr());
-            frame.null(row);
+            addresses.push(std::ptr::from_ref(frame.row(row).get::<T>()).addr());
+            let _ = frame.at(row).null();
         }
         cx.context::<Seen>().0.lock().unwrap().push(addresses);
     }

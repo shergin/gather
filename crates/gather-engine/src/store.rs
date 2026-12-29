@@ -23,9 +23,9 @@ pub(crate) enum Value {
     Bytes { start: u32, len: u32 },
     /// One object: a row.
     One(u32),
-    /// A list of objects: consecutive rows.
+    /// A list of objects that are rows one after another: the first, and how many.
     Run { start: u32, len: u32 },
-    /// A list stored item by item: where its items are in the store's items.
+    /// A list of objects item by item: where its items are in the store's items.
     Items { start: u32, len: u32 },
 }
 
@@ -102,30 +102,48 @@ impl<'s> Store<'s> {
         }
     }
 
-    /// `rows` arrive at `pos`, whose rows have `width` slots each. Returns the number of the
-    /// first, and whether the position had no rows waiting for a frame until now.
-    pub(crate) fn arrive(&mut self, pos: Pos, width: usize, rows: impl ExactSizeIterator<Item = Row<'s>>) -> (u32, bool) {
-        let first = self.rows.len();
-        if rows.len() == 0 {
+    /// `row` arrives at `pos`, whose rows have `width` slots each. Returns its number, and
+    /// whether the position had no rows waiting for a frame until now.
+    pub(crate) fn arrive(&mut self, pos: Pos, width: usize, row: Row<'s>) -> (u32, bool) {
+        let (number, slots) = (self.rows.len(), self.slots.len());
+        assert!(number < (NONE - 1) as usize && slots < NONE as usize - width, "too many rows in one scope");
+        self.slots.extend(std::iter::repeat_n(UNSET, width));
+        self.rows.push(Stored { row, pos, slots: slots as u32, next: NONE });
+        let number = number as u32;
+        let waiting = &mut self.waiting[pos.index()];
+        let newly = waiting.0 == NONE;
+        if newly {
+            waiting.0 = number;
+        } else {
+            self.rows[waiting.1 as usize].next = number;
+        }
+        self.waiting[pos.index()].1 = number;
+        (number, newly)
+    }
+
+    /// Like [`arrive`](Self::arrive), for rows that arrive together. Returns the number of
+    /// the first; the others follow it.
+    pub(crate) fn arrive_all(&mut self, pos: Pos, width: usize, rows: impl ExactSizeIterator<Item = Row<'s>>) -> (u32, bool) {
+        let (first, slots, count) = (self.rows.len(), self.slots.len(), rows.len());
+        if count == 0 {
             return (first as u32, false);
         }
-        assert!(first + rows.len() < NONE as usize && self.slots.len() + rows.len() * width < NONE as usize, "too many rows in one scope");
-        let slots = self.slots.len();
-        self.slots.resize(slots + rows.len() * width, UNSET);
+        assert!(first + count < NONE as usize && slots + count * width < NONE as usize, "too many rows in one scope");
+        self.slots.resize(slots + count * width, UNSET);
         // Each row is chained to the one after it; the last one's link is cut below.
         let stored = |(at, row)| Stored { row, pos, slots: (slots + at * width) as u32, next: (first + at + 1) as u32 };
         self.rows.extend(rows.enumerate().map(stored));
-        let last = self.rows.len() as u32 - 1;
+        let (first, last) = (first as u32, self.rows.len() as u32 - 1);
         self.rows[last as usize].next = NONE;
         let waiting = &mut self.waiting[pos.index()];
         let newly = waiting.0 == NONE;
         if newly {
-            waiting.0 = first as u32;
+            waiting.0 = first;
         } else {
-            self.rows[waiting.1 as usize].next = first as u32;
+            self.rows[waiting.1 as usize].next = first;
         }
         self.waiting[pos.index()].1 = last;
-        (first as u32, newly)
+        (first, newly)
     }
 
     /// Makes a frame of the rows of `pos` that are in none yet. Returns where the frame
@@ -230,6 +248,11 @@ impl<'s> Store<'s> {
 
     pub(crate) fn push_item(&mut self, item: Item) {
         self.items.push(item);
+    }
+
+    /// `count` rows as items, from row `first` on.
+    pub(crate) fn push_rows(&mut self, first: u32, count: usize) {
+        self.items.extend((first..first + count as u32).map(Item::Row));
     }
 
     pub(crate) fn items(&self, start: u32, len: u32) -> &[Item] {

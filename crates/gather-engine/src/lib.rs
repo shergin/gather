@@ -52,7 +52,7 @@ mod ty;
 mod writer;
 
 pub use exec::{Error, Observer, PathStep, Request, Response, execute, execute_serial};
-pub use frame::{Encoded, Frame, Items, Needed, RowId, Scope, Target, Yield};
+pub use frame::{Encoded, Frame, Items, Needed, Object, Raw, RowId, Scope, Target, Yield};
 pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, Kernels, Need, Needs, PureKernel};
 pub use owners::{KeptId, Owners};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, When};

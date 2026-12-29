@@ -105,7 +105,7 @@ impl<'s> Frame<'_, 's> {
         }
         if !waiting.is_empty() {
             let (left, target) = (waiting.len(), self.target);
-            self.spawn(Box::new(Each { cells: waiting, left, done, target, ready: Arc::default(), woken: Vec::new(), started: false }));
+            self.scope().spawn(Box::new(Each { cells: waiting, left, done, target, ready: Arc::default(), woken: Vec::new(), started: false }));
         }
     }
 }

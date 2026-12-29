@@ -47,7 +47,7 @@ impl Loader {
 
 fn fill(scope: &mut Scope<'_, '_>, waiting: &[(i64, Target, usize)]) {
     for (key, target, row) in waiting {
-        scope.frame(*target).leaf(*row, |s| s.str(&format!("u{key}")));
+        let _ = scope.frame(*target).at(*row).leaf(|s| s.str(&format!("u{key}")));
     }
 }
 
@@ -72,7 +72,7 @@ fn ask_now() -> impl EffectKernel {
     effect(|frame, cx| {
         let loader = cx.batcher(Loader::default);
         for row in 0..frame.len() {
-            loader.ask(frame.get::<Row>(row).id, frame.target(), row);
+            loader.ask(frame.row(row).get::<Row>().id, frame.target(), row);
         }
     })
 }
@@ -159,7 +159,7 @@ fn a_parked_future_does_not_hold_back_a_release() {
     let wait = gate.clone();
     let slow = effect(move |frame, _| {
         let gate = wait.clone();
-        frame.once(async move { gate.wait(1).await }, |frame, ()| frame.leaf(0, |s| s.str("slow")));
+        frame.once(async move { gate.wait(1).await }, |frame, ()| drop(frame.at(0).leaf(|s| s.str("slow"))));
     });
     let (ready, query) = two_positions(slow, ask_now());
     let backend = Backend::default();

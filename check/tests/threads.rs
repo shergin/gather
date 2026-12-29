@@ -9,7 +9,7 @@ use std::sync::Arc;
 use common::*;
 use gather_check::choices::{bytes_for, to_hex};
 use gather_check::model::{Kind, Outcome};
-use gather_check::render::{self, Rendering, Way};
+use gather_check::render::{self, Handing, Rendering, Way};
 use gather_check::rig::Wait;
 use gather_check::runner::{Case, Mode, check_case, check_in};
 
@@ -25,7 +25,7 @@ fn waiting(mode: render::Mode) -> Case {
     let mut model = model(positions, 0, root);
     model.nodes = 3;
     let way = |mode| Way { mode, form: 0, waits: [Wait::PARTS; 4], reversed: false, named: false, typed: false, whole: None };
-    let rendering = Rendering { ways: vec![vec![way(render::Mode::Pure)], vec![way(mode)]], reversed: false, typed: true, meddles: false, builder: false, loads: [Wait(0); 2], steps: [0; 8] };
+    let rendering = Rendering { ways: vec![vec![way(render::Mode::Pure)], vec![way(mode)]], reversed: false, typed: true, meddles: false, builder: false, loads: [Wait(0); 2], steps: [0; 8], items: Handing::default() };
     Case { model: Arc::new(model), renderings: vec![rendering], cancel_after: None, blunder: None, miscounts: false }
 }
 

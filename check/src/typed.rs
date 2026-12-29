@@ -27,13 +27,12 @@ impl Typed for Obj {
 pub fn can_resolve(field: &Field) -> bool {
     let seen = &field.seen;
     // A resolver reports one field, reads no other, and says of an object only what its type
-    // lets it. There is no form for a list that may be null and have null items, and none for
-    // null items at a field of an abstract type.
+    // lets it. There is no form for an item that failed,
+    // and none for text with errors inside.
     let linked = field.links.provides || !field.links.needs.is_empty() || field.links.provided_by.is_some();
-    let list = !seen.null_items || !(seen.nulls || field.is_abstract());
     // The objects of a shared field may be more than its value has.
     let shared = field.shared && field.ty.depth() > 0;
-    !linked && !shared && !field.special && !seen.object_mistakes && list
+    !linked && !shared && !field.special && !seen.object_mistakes && !seen.failing_items && !seen.text_errors && !(seen.unplanned && !field.is_abstract())
 }
 
 /// Whether `field` can be resolved by a load. Nobody but the engine knows when that reports, so
@@ -44,8 +43,7 @@ pub fn can_load(field: &Field) -> bool {
 
 /// Whether `field` can be resolved by a resolver that awaits loads.
 pub fn can_get(field: &Field) -> bool {
-    let list = field.ty.depth() == 1 && !field.is_abstract() && !field.seen.nulls;
-    field.ty.kind == Kind::Object && !field.links.needed && (field.ty.depth() == 0 || list)
+    field.ty.kind == Kind::Object && !field.links.needed
 }
 
 // ---- Leaves -----------------------------------------------------------------------------
@@ -140,9 +138,10 @@ fn many<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<&'a Vec<Obj>>
     }
 }
 
-/// What a field of a list of objects yields that is never null.
-fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Vec<Option<&'a Obj>>, String> {
+/// What a field of a list of objects yields, null items and all.
+fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Option<&'a Obj>>>, String> {
     match spec.outcome(obj) {
+        Outcome::Null => Ok(None),
         Outcome::Error(message) => Err(message.clone()),
         Outcome::List(items) => {
             let children = spec.objects(obj);
@@ -151,7 +150,7 @@ fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Vec<Option<&'a Obj
                 Outcome::Object(index) => Some(&children[*index]),
                 _ => None,
             };
-            Ok(items.iter().map(item).collect())
+            Ok(Some(items.iter().map(item).collect()))
         }
         _ => unreachable!("the field yields a list of objects"),
     }
@@ -259,9 +258,14 @@ resolvers!(vec_or_error, ListOf<Obj>, Result<Option<&'a Vec<Obj>>, String>, |spe
 resolvers!(list, ListOf<Obj>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
 resolvers!(list_or_null, ListOf<Obj>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
 resolvers!(list_or_error, ListOf<Obj>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+resolvers!(items_or_null, ListOf<Obj>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
+resolvers!(any_items, ListOfAny<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_items_or_null, ListOfAny<Obj>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
+resolvers!(any_items_or_error, ListOfAny<Obj>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
+resolvers!(any_refs, ListOfAny<Obj>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
 resolvers!(refs, ListOf<Obj>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
-resolvers!(items, ListOf<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
-resolvers!(items_or_error, ListOf<Obj>, Result<Vec<Option<&'a Obj>>, String>, |spec, run, obj| spread(spec, run, obj));
+resolvers!(items, ListOf<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(items_or_error, ListOf<Obj>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
 
 resolvers!(any_slice, ListOfAny<Obj>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
 resolvers!(any_slice_or_null, ListOfAny<Obj>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
@@ -305,6 +309,7 @@ pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field
         }
         return match (told, form & 3) {
             (0, _) if field.seen.null_items => items(builder, at, spec, ty),
+            (1, _) if field.seen.null_items => items_or_null(builder, at, spec, ty),
             (_, _) if field.seen.null_items => items_or_error(builder, at, spec, ty),
             (0, 0) => slice(builder, at, spec, ty),
             (0, 1) => vec(builder, at, spec, ty),
@@ -334,8 +339,15 @@ pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field
         };
     }
     let ty = if non_null[0] { any.list().non_null() } else { any.list() };
+    if spec.way.mode == Mode::TypedGet {
+        return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
+    }
     match (told, form & 3) {
-        (0, 0 | 3) => any_slice(builder, at, spec, ty),
+        (0, _) if field.seen.null_items => any_items(builder, at, spec, ty),
+        (1, _) if field.seen.null_items => any_items_or_null(builder, at, spec, ty),
+        (_, _) if field.seen.null_items => any_items_or_error(builder, at, spec, ty),
+        (0, 3) => any_refs(builder, at, spec, ty),
+        (0, 0) => any_slice(builder, at, spec, ty),
         (0, 1) => any_vec(builder, at, spec, ty),
         (0, _) => any_list(builder, at, spec, ty),
         (1, 0 | 3) => any_slice_or_null(builder, at, spec, ty),
@@ -464,7 +476,7 @@ async fn get<'a, const SHARED: bool>(
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>) -> Result<Vec<Option<&'a Obj>>, gather::LoadError> {
+async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Known>) -> Result<Option<Vec<Option<&'a Obj>>>, gather::LoadError> {
     hit(Point::TypedGet);
     let run = &*run.0;
     run.started_row(spec.position, spec.field, obj);
@@ -478,11 +490,12 @@ async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: 
                 run.asks(SHARED, &key, spec.field, obj, false);
                 found.push(loads.get(key).await);
             }
-            found.into_iter().collect()
+            found.into_iter().collect::<Result<Vec<_>, _>>().map(Some)
         }
-        outcome => find(spec, run, obj, loads, outcome).await.map(|_| Vec::new()),
+        // A key that is not there, or whose lookup fails, stands for the whole list.
+        outcome => find(spec, run, obj, loads, outcome).await.map(|_| None),
     };
-    if let Ok(found) = &found {
+    if let Ok(Some(found)) = &found {
         // The objects arrive when the resolver returns them.
         found.iter().flatten().for_each(|child| spec.arrives(run, child));
     }

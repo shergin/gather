@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use gather::engine::json::{MAX_DEPTH, is_json, write_int, write_json_str};
-use gather::engine::{Batcher, PlanBuilder, Scope, Target};
+use gather::engine::{Batcher, PlanBuilder, Raw, Scope, Target};
 use gather::*;
 use kit::{Frames, Gate, Op, Stepped, WakeSelf, block_on, check, in_time, text};
 
@@ -430,7 +430,7 @@ impl<P: 'static> EffectKernel for Source<P> {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         let database = cx.context::<Database>();
-        let keys: Vec<Option<i64>> = (0..frame.len()).map(|row| (self.key)(frame.get(row))).collect();
+        let keys: Vec<Option<i64>> = (0..frame.len()).map(|row| (self.key)(frame.row(row).get())).collect();
         match self.how {
             How::AtOnce => deliver(frame, database.run(&asked(cx, self.paged), &keys)),
             How::Later => frame.once(database.run_later(asked(cx, self.paged), keys), deliver),
@@ -443,9 +443,12 @@ fn deliver(frame: &mut Frame<'_, '_>, answers: Vec<Answer>) {
     assert_eq!(answers.len(), frame.len());
     for (row, answer) in answers.into_iter().enumerate() {
         match answer {
-            Answer::Null => frame.null(row),
-            Answer::Json(json, errors) => frame.raw_with_errors(row, &json, errors),
-            Answer::Failed(error) => frame.fail(row, error),
+            Answer::Null => drop(frame.at(row).null()),
+            Answer::Json(json, errors) => {
+                let raw = errors.into_iter().fold(Raw::new(&json), |raw, (message, path)| raw.error(message, path));
+                drop(frame.at(row).raw(raw))
+            },
+            Answer::Failed(error) => drop(frame.at(row).fail(error)),
         }
     }
 }
@@ -678,10 +681,11 @@ fn one_call_fills_sibling_fields() {
             if frame.wanted() {
                 deliver(frame, database.answers(cx.artifact(), &keys));
             }
-            if let Some(mut frame) = frame.provided(0) {
-                // The frame of a provided field tells of that field, so each has its own artifact.
-                let answers = database.answers(frame.cx().artifact(), &keys);
-                deliver(&mut frame, answers);
+            // The frame of a provided field tells of that field, so each has its own artifact.
+            let mut other = frame.provided(0);
+            if other.wanted() {
+                let answers = database.answers(other.cx().artifact(), &keys);
+                deliver(&mut other, answers);
             }
         }
     }
@@ -893,24 +897,24 @@ fn a_value_and_its_error_are_reported_together() {
     struct Reports(usize);
     impl EffectKernel for Reports {
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-            let missing = || ("part of it is missing".to_owned(), vec![PathStep::Index(1)]);
+            let incomplete = || Raw::new("[1,null]").error("part of it is missing", vec![PathStep::Index(1)]);
             match self.0 {
                 0 => {
-                    frame.raw(0, "[]");
-                    frame.fail(0, "failed");
+                    let _ = frame.at(0).raw("[]");
+                    let _ = frame.at(0).fail("failed");
                 }
                 1 => {
-                    frame.fail(0, "failed");
-                    frame.raw(0, "[]");
+                    let _ = frame.at(0).fail("failed");
+                    let _ = frame.at(0).raw("[]");
                 }
-                2 => frame.raw_with_errors(0, "[1,null]", [missing()]),
+                2 => drop(frame.at(0).raw(incomplete())),
                 3 => {
-                    frame.raw_with_errors(0, "[1,null]", [missing()]);
-                    frame.raw(0, "[1,2]");
+                    let _ = frame.at(0).raw(incomplete());
+                    let _ = frame.at(0).raw("[1,2]");
                 }
                 _ => {
-                    frame.fail(0, "failed");
-                    frame.raw_with_errors(0, "[1,null]", [missing()]);
+                    let _ = frame.at(0).fail("failed");
+                    let _ = frame.at(0).raw(incomplete());
                 }
             }
         }
@@ -936,7 +940,7 @@ struct Says {
 impl EffectKernel for Says {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for (row, text) in self.texts.iter().enumerate() {
-            if self.trusted { frame.raw_trusted(row, text) } else { frame.raw(row, text) }
+            if self.trusted { drop(frame.at(row).raw(Raw::new(text).trusted())) } else { drop(frame.at(row).raw(text.as_str())) }
         }
     }
 }
@@ -1149,7 +1153,7 @@ fn another_effect_reads_the_text() {
                     Needed::Failed => -1,
                     Needed::Object => -2,
                 };
-                frame.leaf(row, |sink| sink.int(length));
+                let _ = frame.at(row).leaf(|sink| sink.int(length));
             }
         }
     }
@@ -1270,10 +1274,10 @@ impl EffectKernel for PostRows {
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
-        let keys = (0..frame.len()).map(|row| person_key(frame.get(row))).collect();
+        let keys = (0..frame.len()).map(|row| person_key(frame.row(row).get())).collect();
         frame.once(cx.context::<Database>().post_rows(keys), |frame, lists| {
-            for (row, posts) in frame.keep(lists).iter().enumerate() {
-                frame.many(row, posts);
+            for (row, posts) in frame.scope().keep(lists).iter().enumerate() {
+                let _ = frame.at(row).list(|items| posts.iter().try_for_each(|post| items.push(post)));
             }
         });
     }
@@ -1382,10 +1386,10 @@ fn a_pure_kernel_delivers_trusted_text() {
 
         fn resolve<'a>(&self, row: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
             match row.get::<Person>().id {
-                1 => out.raw_trusted(r#" {"card":[1]} "#),
-                2 => out.raw_trusted("null"),
-                3 => out.raw_trusted(r#"{"card":"#),
-                4 => out.raw_trusted(" "),
+                1 => out.raw(Raw::new(r#" {"card":[1]} "#).trusted()),
+                2 => out.raw(Raw::new("null").trusted()),
+                3 => out.raw(Raw::new(r#"{"card":"#).trusted()),
+                4 => out.raw(Raw::new(" ").trusted()),
                 _ => out.one(row.get::<Person>()),
             }
         }

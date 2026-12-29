@@ -51,6 +51,13 @@ impl<'a> Row<'a> {
         AnyRow::row_type_name(self.0)
     }
 
+    /// Whether the object is of type `ty`.
+    #[inline]
+    pub(crate) fn is_of(self, ty: &RowType) -> bool {
+        let any: &dyn Any = self.0;
+        any.type_id() == ty.id
+    }
+
     /// The object's Rust type, as the type of a row.
     pub fn row_type(self) -> RowType {
         let any: &dyn Any = self.0;

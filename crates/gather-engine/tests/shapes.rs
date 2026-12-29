@@ -279,7 +279,7 @@ fn a_pure_kernel_that_yields_nothing_is_told_the_same_when_it_is_gathered() {
             let odd = pure_fn(move |item: &Item, _, out| match (item.id, ty.depth()) {
                 (2, _) => Ok(()),
                 (_, 0) => out.one(item),
-                _ => out.many(std::slice::from_ref(item)),
+                _ => all(out, std::slice::from_ref(item)),
             });
             schema.pure(item, "v", ty, odd).child(child);
             if below {
@@ -306,7 +306,7 @@ fn a_violation_that_a_pure_kernel_swallows() {
         schema.pure(query, "outer", Ty::OBJECT, object(|i: &Item| i)).child(outer);
         schema.pure(query, "w", Ty::INT, leaf(|_: &Item, s| s.int(1)));
         let swallow = pure_fn(move |item: &Item, _, out| {
-            let _ = if in_list { out.many(std::slice::from_ref(item)) } else { out.one(item) };
+            let _ = if in_list { all(out, std::slice::from_ref(item)) } else { out.one(item) };
             Ok(())
         });
         let strict = Ty::OBJECT.non_null();
@@ -352,7 +352,7 @@ fn run_objects(ty: Ty, objects: Objects) -> Response {
         Objects::Effect(report) => {
             let kernel = effect(move |frame, _| {
                 for index in 0..frame.len() {
-                    report(frame, index, frame.get(index));
+                    report(frame, index, frame.row(index).get());
                 }
             });
             schema.effect(row, "v", ty, kernel).child(child)
@@ -394,56 +394,50 @@ fn check_objects_written(ty: Ty, objects: Objects, value: &str) {
 
 const YIELD_ONE: [YieldObjects; 3] = [
     |r, out| out.one(&r.0[0]),
-    |_, out| out.own(Item { id: 1 }),
-    |r, out| out.one_of(CHILD, &r.0[0]),
+    |_, out| owned(out, Item { id: 1 }),
+    |r, out| out.one(Object::from(&r.0[0]).of(CHILD)),
 ];
 
 const YIELD_MANY: [YieldObjects; 2] = [
-    |r, out| out.many(&r.0),
-    |_, out| out.own_many(root().0),
+    |r, out| all(out, &r.0),
+    |_, out| all_owned(out, root().0),
 ];
 
 const YIELD_NONE: [YieldObjects; 2] = [
-    |_, out| out.many::<Item>(&[]),
-    |_, out| out.own_many(Vec::<Item>::new()),
+    |_, out| out.list(|_| Ok(())),
+    |_, out| all_owned(out, Vec::<Item>::new()),
 ];
 
 const REPORT_ONE: [FrameObjects; 4] = [
-    |frame, row, r| frame.one(row, &r.0[0]),
-    |frame, row, r| frame.one_of(row, CHILD, &r.0[0]),
+    |frame, row, r| drop(frame.at(row).one(&r.0[0])),
+    |frame, row, r| drop(frame.at(row).one(Object::from(&r.0[0]).of(CHILD))),
     |frame, row, r| {
-        let child = frame.file(&r.0[0]);
-        frame.refer(row, child);
+        let child = frame.file(&r.0[0]).expect("the field has one position");
+        let _ = frame.at(row).one(child);
     },
     |frame, row, r| {
-        let child = frame.file_of(CHILD, &r.0[0]).expect("the field was planned for that type");
-        frame.refer(row, child);
+        let child = frame.file(Object::from(&r.0[0]).of(CHILD)).expect("the field was planned for that type");
+        let _ = frame.at(row).one(child);
     },
 ];
 
 const REPORT_MANY: [FrameObjects; 4] = [
-    |frame, row, r| frame.many(row, &r.0),
+    |frame, row, r| drop(all(frame.at(row), &r.0)),
     |frame, row, r| {
-        let mut items = frame.items(row);
-        r.0.iter().for_each(|item| items.push(item));
-        items.finish();
+        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.push(Row::of(item))));
     },
     |frame, row, r| {
-        let mut items = frame.items(row);
-        r.0.iter().for_each(|item| items.push_of(CHILD, item));
-        items.finish();
+        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.push(Object::from(item).of(CHILD))));
     },
     |frame, row, r| {
-        let children = [0, 1].map(|index| frame.file(&r.0[index]));
-        let mut items = frame.items(row);
-        children.into_iter().for_each(|child| items.refer(child));
-        items.finish();
+        let children = [0, 1].map(|index| frame.file(&r.0[index]).expect("the field has one position"));
+        let _ = frame.at(row).list(|items| children.into_iter().try_for_each(|child| items.push(child)));
     },
 ];
 
 const REPORT_NONE: [FrameObjects; 2] = [
-    |frame, row, _| frame.many::<Item>(row, &[]),
-    |frame, row, _| frame.items(row).finish(),
+    |frame, row, _| drop(all::<Item>(frame.at(row), &[])),
+    |frame, row, _| drop(frame.at(row).list(|_| Ok(()))),
 ];
 
 /// Every way there is to do what `yields` and `reports` do.
@@ -485,11 +479,11 @@ fn a_list_of_objects_where_another_shape_is_declared() {
 #[test]
 fn a_misplaced_list_with_null_and_failed_items() {
     let objects = Objects::Effect(|frame, row, r| {
-        let mut items = frame.items(row);
-        items.push(&r.0[0]);
-        items.push_null();
-        items.push_error("failed");
-        items.finish();
+        let _ = frame.at(row).list(|items| {
+            items.push(&r.0[0])?;
+            items.null()?;
+            items.fail("failed")
+        });
     });
     for ty in [Ty::INT, Ty::OBJECT, Ty::OBJECT.non_null().list().list()] {
         check_objects_refused(ty, objects, "a list of objects");

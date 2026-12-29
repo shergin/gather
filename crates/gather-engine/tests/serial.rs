@@ -40,8 +40,8 @@ fn add(by: i64, log: &Log) -> impl EffectKernel + use<> {
             log.push(-by);
         };
         frame.once(work, move |frame, ()| {
-            let payload = frame.keep(Payload(by));
-            frame.one(0, payload);
+            let payload = frame.scope().keep(Payload(by));
+            let _ = frame.at(0).one(payload);
         });
     })
     .on::<Root>()
@@ -116,7 +116,7 @@ fn a_waiting_field_holds_back_the_next() {
         let wait = effect(move |frame, _| {
             log.push(name);
             let gate = gate.clone();
-            frame.once(async move { gate.wait(name).await }, move |frame, ()| frame.leaf(0, |s| s.int(name)));
+            frame.once(async move { gate.wait(name).await }, move |frame, ()| drop(frame.at(0).leaf(|s| s.int(name))));
         });
         schema.effect(query, &format!("f{name}"), Ty::INT, wait);
     }
@@ -138,7 +138,7 @@ fn failing(log: &Log) -> impl EffectKernel + use<> {
     let log = log.clone();
     effect(move |frame, _| {
         log.push(7);
-        frame.fail(0, "refused");
+        let _ = frame.at(0).fail("refused");
     })
 }
 
@@ -242,7 +242,7 @@ impl Batcher for Queue {
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let waiting = std::mem::take(&mut *self.1.lock().unwrap());
         for target in &waiting {
-            scope.frame(*target).leaf(0, |s| s.int(1));
+            let _ = scope.frame(*target).at(0).leaf(|s| s.int(1));
         }
         !waiting.is_empty()
     }
@@ -265,7 +265,7 @@ fn each_root_field_has_a_scope_of_its_own() {
         let ask = effect(move |frame, cx| {
             // What the field before this one kept is gone.
             assert!(drops.get().iter().all(|count| *count == 1));
-            frame.keep(drops.token());
+            frame.scope().keep(drops.token());
             let queue = cx.batcher(|| {
                 made.0.lock().unwrap().push("made");
                 Queue(made.clone(), Mutex::default())
@@ -310,7 +310,7 @@ fn pure_root_fields_take_their_turn() {
     mutation.schema.pure(query, "self", Ty::OBJECT, object(|r: &Root| r)).child(gathered);
     let slow = effect(|frame, cx| {
         let counter: &Counter = cx.context();
-        frame.once(yield_times(2), |frame, ()| frame.leaf(0, |s| s.int(counter.0.fetch_add(10, SeqCst))));
+        frame.once(yield_times(2), |frame, ()| drop(frame.at(0).leaf(|s| s.int(counter.0.fetch_add(10, SeqCst)))));
     });
     mutation.schema.effect(gathered, "slow", Ty::INT, slow);
     mutation.schema.pure(query, "after", Ty::INT, count());
@@ -341,9 +341,9 @@ fn dropping_a_serial_request_drops_every_value_once() {
     for name in [1, 2, 3] {
         let (gate, drops) = (gate.clone(), drops.clone());
         let wait = effect(move |frame, _| {
-            frame.keep(drops.token());
+            frame.scope().keep(drops.token());
             let gate = gate.clone();
-            frame.once(async move { gate.wait(name).await }, |frame, ()| frame.null(0));
+            frame.once(async move { gate.wait(name).await }, |frame, ()| drop(frame.at(0).null()));
         });
         schema.effect(query, &format!("f{name}"), Ty::INT, wait);
     }
@@ -400,8 +400,8 @@ fn needs_below_the_root_are_accepted() {
     let double = effect(|frame, _| {
         let Needed::Value(json) = frame.need(0, 0) else { panic!("the weight is a value") };
         let weight: i64 = std::str::from_utf8(json.as_bytes()).unwrap().parse().unwrap();
-        frame.leaf(0, |s| s.int(2 * weight));
-        frame.provided(0).unwrap().leaf(0, |s| s.int(3 * weight));
+        let _ = frame.at(0).leaf(|s| s.int(2 * weight));
+        let _ = frame.provided(0).at(0).leaf(|s| s.int(3 * weight));
     });
     let double = mutation.schema.effect(mutation.payload, "double", Ty::INT, double).id();
     mutation.schema.plan.needs(double, weight);

@@ -82,14 +82,6 @@ impl Condition {
     }
 }
 
-/// A field that an effect reads before it reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Need {
-    pub field: usize,
-    /// Whether the effect fails a row for which this field failed.
-    pub strict: bool,
-}
-
 impl Links {
     /// Whether nothing links the field with others.
     pub fn stand_alone(&self) -> bool {
@@ -102,7 +94,7 @@ pub struct Links {
     /// The effect that reports the field in the same call as its own.
     pub provided_by: Option<usize>,
     /// What the field's effect needs, for a field that is not provided.
-    pub needs: Vec<Need>,
+    pub needs: Vec<usize>,
     /// Whether the effect of another field needs this one.
     pub needed: bool,
     /// Whether the field's effect provides others.
@@ -114,7 +106,7 @@ pub struct Field {
     pub ty: Type,
     /// The positions its objects go to: one per object type if it is of an abstract type.
     pub children: Vec<usize>,
-    /// Whether it may have outcomes that only an effect can report.
+    /// Whether an effect may leave rows of it unreported.
     pub special: bool,
     /// Whether its objects are rows that it shares with others.
     pub shared: bool,
@@ -131,8 +123,14 @@ pub struct Seen {
     pub nulls: bool,
     /// The field fails.
     pub fails: bool,
+    /// An item of its list is an error.
+    pub failing_items: bool,
     /// An item of its list is null.
     pub null_items: bool,
+    /// Its text comes with errors inside.
+    pub text_errors: bool,
+    /// An object is of a type that the field was not planned for.
+    pub unplanned: bool,
     /// Objects are where they should not be.
     pub object_mistakes: bool,
 }
@@ -142,7 +140,11 @@ impl Seen {
         match outcome {
             Outcome::Null => self.nulls = true,
             Outcome::Error(_) => self.fails = true,
-            Outcome::List(items) => self.null_items |= items.contains(&Outcome::Null),
+            Outcome::Text(text) => self.text_errors |= !text.errors.is_empty(),
+            Outcome::List(items) => {
+                self.null_items |= items.contains(&Outcome::Null);
+                self.failing_items |= kind == Kind::Object && items.iter().any(|item| matches!(item, Outcome::Error(_) | Outcome::Mistake(_)));
+            }
             Outcome::Mistake(mistake) => self.object_mistakes |= kind == Kind::Object || matches!(mistake, Mistake::Object | Mistake::Objects),
             _ => {}
         }
@@ -205,7 +207,7 @@ impl Position {
                     let leader = self.leader(field);
                     work.starts[leader] = true;
                     for need in &self.fields[leader].links.needs {
-                        work.runs[need.field] = true;
+                        work.runs[*need] = true;
                     }
                 }
             }
@@ -269,6 +271,8 @@ pub enum Mistake {
     Two,
     /// An effect says nothing about the row.
     Unreported,
+    /// An object that does not say which of several object types it is.
+    Unnamed,
     /// One object where a leaf or a list is declared.
     Object,
     /// A list of objects where a leaf or one object is declared.
@@ -498,14 +502,14 @@ impl Reader<'_, '_> {
                 if !self.choices.odds(self.rates.link) {
                     break;
                 }
-                let (field, strict) = (self.choices.below(count), self.choices.byte() % 4 != 3);
+                let field = self.choices.below(count);
                 let other = position.leader(field);
-                let known = position.fields[effect].links.needs.iter().any(|need| need.field == field);
+                let known = position.fields[effect].links.needs.contains(&field);
                 if known || other == effect || (other > effect) != backwards {
                     continue;
                 }
                 hit(Point::Needs);
-                position.fields[effect].links.needs.push(Need { field, strict });
+                position.fields[effect].links.needs.push(field);
                 position.fields[field].links.needed = true;
                 // More of them that are not reported.
                 position.fields[field].special |= self.choices.odds(self.rates.mistake.saturating_mul(4));
@@ -553,7 +557,7 @@ impl Reader<'_, '_> {
         if non_null.contains(&true) {
             hit(Point::NonNull);
         }
-        let mut special = self.choices.odds(self.rates.mistake);
+        let special = self.choices.odds(self.rates.mistake);
         let mut shared = false;
         let mut children = Vec::new();
         if kind == Kind::Object {
@@ -569,7 +573,6 @@ impl Reader<'_, '_> {
             if is_abstract {
                 hit(Point::Abstract);
             }
-            special |= lists > 0 && self.choices.odds(if is_abstract { 90 } else { self.rates.error });
             shared = self.choices.odds(self.rates.share);
         } else {
             match lists {
@@ -620,6 +623,7 @@ impl Reader<'_, '_> {
             outcomes.push(outcome);
             let field = &mut self.positions[position].fields[index];
             field.seen.see(&outcomes[index], field.ty.kind);
+            field.seen.unplanned |= objects.iter().any(|object| object.node.position >= UNPLANNED);
             weight += outcomes[index].size() + objects.iter().map(|object| object.node.weight).sum::<usize>();
             if shape.shared && self.choices.odds(self.rates.share / 8) {
                 hit(Point::Unwritten);
@@ -635,7 +639,7 @@ impl Reader<'_, '_> {
         let number = self.choices.below(shape.children.len());
         let position = shape.children[number];
         let known = self.pool[position].len();
-        let node = if shape.is_abstract && self.choices.odds(self.rates.error) {
+        let node = if self.choices.odds(self.rates.error / 2) {
             hit(Point::Unplanned);
             self.nodes += 1;
             Arc::new(Node { id: self.nodes - 1, position: UNPLANNED + number, outcomes: Vec::new(), children: Vec::new(), weight: 1 })
@@ -661,33 +665,31 @@ impl Reader<'_, '_> {
     /// What a field yields at the level that has `lists` list wrappers left.
     fn outcome(&mut self, shape: &Shape, lists: usize, id: usize, is_item: bool, objects: &mut Vec<Obj>) -> Outcome {
         self.values += 1;
-        let special = !is_item || shape.special || shape.kind != Kind::Object;
-        // A pure list of an abstract type cannot have null items.
-        if (special || !shape.is_abstract) && self.choices.odds(self.rates.null) {
+        if self.choices.odds(self.rates.null) {
             hit(Point::NullOutcome);
             return Outcome::Null;
         }
-        if special && self.choices.odds(self.rates.error) {
+        if self.choices.odds(self.rates.error) {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
             return Outcome::Error(self.message());
         }
         // A needed field with mistakes makes them often: a frame is complete if none does.
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
-        if special && self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
+        if self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
             hit(Point::Mistake);
             return Outcome::Mistake(mistake);
         }
         if lists > 0 {
             if matches!(shape.kind, Kind::Any | Kind::Whole) && self.choices.byte() % 4 == 3 {
-                return Outcome::Text(self.json(shape, false, is_item));
+                return Outcome::Text(self.json(false, is_item));
             }
             return Outcome::List(self.items(shape, lists - 1, id, objects));
         }
         match shape.kind {
-            Kind::Any => Outcome::Text(self.json(shape, true, is_item)),
-            Kind::Whole => Outcome::Text(self.json(shape, false, is_item)),
+            Kind::Any => Outcome::Text(self.json(true, is_item)),
+            Kind::Whole => Outcome::Text(self.json(false, is_item)),
             Kind::Object => {
-                if self.nodes >= 3 * ENOUGH_NODES && (special || !shape.is_abstract) {
+                if self.nodes >= 3 * ENOUGH_NODES {
                     return Outcome::Null;
                 }
                 Outcome::Object(self.object(shape, objects))
@@ -715,7 +717,12 @@ impl Reader<'_, '_> {
     /// A mistake that can be made at a level with `lists` list wrappers left.
     fn mistake(&mut self, shape: &Shape, lists: usize, is_item: bool, objects: &mut Vec<Obj>) -> Option<Mistake> {
         let leaf = shape.kind != Kind::Object;
-        // The items of a list of objects are objects, nulls and errors.
+        // An object says nothing of its type where there are several.
+        if lists == 0 && shape.is_abstract && !self.choices.byte().is_multiple_of(3) {
+            hit(Point::Unnamed);
+            return Some(Mistake::Unnamed);
+        }
+        // Otherwise the items of a list of objects are objects, nulls and errors.
         if is_item && !leaf {
             return None;
         }
@@ -737,6 +744,7 @@ impl Reader<'_, '_> {
             Mistake::Two => leaf && !object,
             Mistake::Leaf => lists > 0 || object,
             Mistake::List => lists == 0,
+            Mistake::Unnamed => false,
             Mistake::Unreported => !is_item && shape.special,
             // At a field without a position an object is a mistake of the plan.
             Mistake::Object => !is_item && !shape.shared && (leaf && !object || !leaf && lists > 0),
@@ -757,7 +765,7 @@ impl Reader<'_, '_> {
     }
 
     /// Text at one level of a field: JSON, or now and then something that is not.
-    fn json(&mut self, shape: &Shape, leaf: bool, is_item: bool) -> Text {
+    fn json(&mut self, leaf: bool, is_item: bool) -> Text {
         let value = if self.choices.odds(12) {
             // Around the limit to which checked text may be nested.
             let depth = gather_engine::json::MAX_DEPTH - 2 + self.choices.below(5);
@@ -794,7 +802,7 @@ impl Reader<'_, '_> {
             };
         }
         let mut errors = Vec::new();
-        if !is_item && shape.special {
+        if !is_item && self.choices.byte() % 3 == 2 {
             hit(Point::TextErrors);
             for _ in 0..self.choices.below(4) {
                 let steps = self.choices.below(4);
@@ -802,8 +810,8 @@ impl Reader<'_, '_> {
                 errors.push((self.message(), path));
             }
         }
-        // Only the checked form takes errors along.
-        let via = if errors.is_empty() { via } else { Via::Json };
+        // The sink takes no errors along.
+        let via = if !errors.is_empty() && via == Via::Raw { Via::Trusted } else { via };
         // Two numbers side by side may be another number.
         debug_assert!(via == Via::Json || json::parse(json.as_bytes()).is_ok() || json.trim().is_empty());
         Text { json, via, errors }
@@ -930,7 +938,7 @@ impl fmt::Display for Model {
                     write!(f, ", provided by {:?}", position.fields[by].key)?;
                 }
                 for need in &field.links.needs {
-                    write!(f, ", needs {:?}{}", position.fields[need.field].key, if need.strict { "" } else { " if it can" })?;
+                    write!(f, ", needs {:?}", position.fields[*need].key)?;
                 }
                 writeln!(f)?;
             }

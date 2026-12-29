@@ -250,13 +250,16 @@ impl Sink {
         self.splice(json, true)
     }
 
-    fn splice(&mut self, json: &str, trusted: bool) -> Flow {
+    pub(crate) fn splice(&mut self, json: &str, trusted: bool) -> Flow {
         let json = trim(json);
         if json == "null" {
             return self.null();
         }
         if self.out.len() != self.mark {
             return self.error("the resolver wrote more than one value");
+        }
+        if trusted && json.is_empty() {
+            return self.error("the resolver wrote no value");
         }
         if !trusted && !is_json(json) {
             return self.error("the resolver delivered text that is not JSON");

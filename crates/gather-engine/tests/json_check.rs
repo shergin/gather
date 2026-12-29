@@ -211,7 +211,7 @@ fn a_response_takes_what_is_json_and_leaves_the_space_around_it() {
     let write = |text: &str| {
         let mut schema = Schema::new();
         let query = schema.position::<String>();
-        schema.pure(query, "v", Ty::OBJECT, pure_fn(|text: &String, _, out| out.raw(text)));
+        schema.pure(query, "v", Ty::OBJECT, pure_fn(|text: &String, _, out| out.raw(text.as_str())));
         schema.finish().run(query, &text.to_owned())
     };
     for value in ["null", "1", r#""\u00a0 ""#, "[ 1 ]", "{ }"] {

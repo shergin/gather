@@ -99,18 +99,16 @@ struct Estimate;
 
 impl EffectKernel for Estimate {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-        frame.get::<Product>(0).ran.record(&[-1]);
+        frame.row(0).get::<Product>().ran.record(&[-1]);
         for row in 0..frame.len() {
             let weight = match frame.need(0, row) {
-                Needed::Value(json) => Ok(std::str::from_utf8(json.as_bytes()).unwrap().parse::<i64>().expect("a value, not null")),
-                Needed::Null => Ok(0),
-                Needed::Failed => Err(()),
+                Needed::Value(json) => std::str::from_utf8(json.as_bytes()).unwrap().parse::<i64>().expect("a value, not null"),
+                Needed::Null => 0,
+                // The row is failed already.
+                Needed::Failed => continue,
                 Needed::Object => panic!("a weight is a leaf"),
             };
-            match weight {
-                Ok(weight) => frame.leaf(row, |sink| (weight * 2).emit(sink)),
-                Err(()) => frame.fail_for_need(0, row),
-            }
+            let _ = frame.at(row).leaf(|sink| (weight * 2).emit(sink));
         }
     }
 }
@@ -179,11 +177,11 @@ fn a_need_tells_null_failure_and_value_apart() {
             for row in 0..frame.len() {
                 let told = match frame.need(0, row) {
                     Needed::Null => "null".to_owned(),
-                    Needed::Failed => "failed".to_owned(),
+                    Needed::Failed => continue,
                     Needed::Value(json) => format!("value {}", std::str::from_utf8(json.as_bytes()).unwrap()),
                     Needed::Object => "object".to_owned(),
                 };
-                frame.leaf(row, |sink| told.emit(sink));
+                let _ = frame.at(row).leaf(|sink| told.emit(sink));
             }
         }
     }
@@ -194,9 +192,10 @@ fn a_need_tells_null_failure_and_value_apart() {
             b.needs(told, weight);
         });
         // For a non-null field a null is itself a failure.
-        let third = if ty == Ty::INT { "null" } else { "failed" };
-        let expected = format!(r#"{{"products":[{{"told":"value 10"}},{{"told":"failed"}},{{"told":"{third}"}}]}}"#);
-        check(&run(&built, query, &products(&[1, 2, 3]).0), &expected, &[]);
+        let failed = [1, 2].map(|row| format!(r#"`told` could not be resolved because `weight` failed @ ["products",{row},"told"]"#));
+        let (third, failed) = if ty == Ty::INT { (r#""null""#, &failed[..1]) } else { ("null", &failed[..]) };
+        let expected = format!(r#"{{"products":[{{"told":"value 10"}},{{"told":null}},{{"told":{third}}}]}}"#);
+        check(&run(&built, query, &products(&[1, 2, 3]).0), &expected, &failed.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }
 
@@ -341,9 +340,9 @@ struct Gateway;
 
 impl EffectKernel for Gateway {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
-        let ids: Vec<i64> = (0..frame.len()).map(|row| frame.get::<Product>(row).id).collect();
-        let ran = frame.get::<Product>(0).ran.clone();
-        let asked = [i64::from(frame.wanted()), i64::from(frame.provided(0).is_some())];
+        let ids: Vec<i64> = (0..frame.len()).map(|row| frame.row(row).get::<Product>().id).collect();
+        let ran = frame.row(0).get::<Product>().ran.clone();
+        let asked = [i64::from(frame.wanted()), i64::from(frame.provided(0).wanted())];
         frame.once(
             async move {
                 ran.record(&asked);
@@ -353,11 +352,10 @@ impl EffectKernel for Gateway {
             |frame, results| {
                 for (row, (in_stock, reviews)) in results.into_iter().enumerate() {
                     if frame.wanted() {
-                        frame.leaf(row, |sink| in_stock.emit(sink));
+                        let _ = frame.at(row).leaf(|sink| in_stock.emit(sink));
                     }
-                    if let Some(mut provided) = frame.provided(0) {
-                        if reviews == 200 { provided.fail(row, "no reviews") } else { provided.leaf(row, |sink| reviews.emit(sink)) }
-                    }
+                    let mut provided = frame.provided(0);
+                    let _ = if reviews == 200 { provided.at(row).fail("no reviews") } else { provided.at(row).leaf(|sink| reviews.emit(sink)) };
                 }
             },
         );
@@ -411,11 +409,9 @@ impl EffectKernel for NeedsAndProvides {
         for row in 0..frame.len() {
             let found = matches!(frame.need(0, row), Needed::Value(_));
             if frame.wanted() {
-                frame.leaf(row, |sink| found.emit(sink));
+                let _ = frame.at(row).leaf(|sink| found.emit(sink));
             }
-            if let Some(mut provided) = frame.provided(0) {
-                provided.leaf(row, |sink| found.emit(sink));
-            }
+            let _ = frame.provided(0).at(row).leaf(|sink| found.emit(sink));
         }
     }
 }

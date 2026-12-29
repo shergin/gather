@@ -1129,9 +1129,9 @@ struct PinnedPosts;
 impl EffectKernel for PinnedPosts {
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
         for row in 0..frame.len() {
-            match frame.get::<User>(row).pinned() {
-                Some(post) => frame.one(row, post),
-                None => frame.null(row),
+            match frame.row(row).get::<User>().pinned() {
+                Some(post) => drop(frame.at(row).one(post)),
+                None => drop(frame.at(row).null()),
             }
         }
     }

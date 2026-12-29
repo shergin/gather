@@ -80,6 +80,56 @@ impl Way {
     }
 }
 
+/// How kernels hand over the items of lists of objects: eight decisions, which every list goes
+/// through from a place of its own. All zeros is one [`Items::push`] of a lent object after
+/// another.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Handing(pub [u8; 8]);
+
+impl Handing {
+    pub fn read(choices: &mut Choices<'_>) -> Handing {
+        let mut items = [0; 8];
+        items.fill_with(|| choices.byte());
+        Handing(items)
+    }
+
+    /// The decision about item `index` of the list that starts at place `start`.
+    fn at(&self, start: usize, index: usize) -> u8 {
+        self.0[(start + index) % 8]
+    }
+
+    /// Whether the item is given with [`Items::extend`].
+    fn extends(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) & 3 != 0
+    }
+
+    /// Whether it is given together with the item after it, if both can be.
+    fn joins(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) & 2 != 0 && self.extends(start, index + 1)
+    }
+
+    /// Whether a frame has the item filed before the list is made.
+    fn files(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) >> 2 & 3 == 3
+    }
+
+    /// Whether no objects at all are given before the item, or after the last one.
+    fn adds_none(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) >> 4 & 3 == 3
+    }
+}
+
+/// An object of a field, as a kernel hands it over.
+#[derive(Clone, Copy)]
+enum Handed<'a> {
+    /// From where it lies, among the field's objects.
+    Lent,
+    /// A copy that the kernel made and has kept.
+    Made(&'a Obj),
+    /// The row that it was filed as.
+    Filed(RowId),
+}
+
 /// How one model is run.
 #[derive(Clone, Debug)]
 pub struct Rendering {
@@ -97,6 +147,8 @@ pub struct Rendering {
     pub loads: [Wait; 2],
     /// What happens when the request waits, step after step, over and over.
     pub steps: [u8; 8],
+    /// How the items of lists of objects are handed over.
+    pub items: Handing,
 }
 
 impl Rendering {
@@ -138,7 +190,7 @@ impl Rendering {
             way
         };
         let ways = model.positions.iter().map(|position| position.fields.iter().map(&mut way).collect()).collect();
-        Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, loads, steps }
+        Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, loads, steps, items: Handing::default() }
     }
 
     /// Whether any future has to wait.
@@ -280,7 +332,7 @@ impl Rendering {
                     children: field.children.iter().map(|child| (at[*child], ObjectId(*child as u32))).collect(),
                     shared: field.shared,
                     needed: field.links.needed,
-                    needs: position.fields[position.leader(entry.field)].links.needs.iter().map(|need| (need.field, need.strict)).collect(),
+                    needs: position.fields[position.leader(entry.field)].links.needs.clone(),
                     provides: position.fields.iter().filter(|other| other.links.provided_by == Some(entry.field)).count(),
                     occurrences: position.entries.iter().filter(|other| other.field == entry.field).filter_map(|entry| entry.when).collect(),
                     runs: work.runs[entry.field],
@@ -288,6 +340,7 @@ impl Rendering {
                     stored: self.is_stored(model, index, entry.field),
                     conditions: model.conditions,
                     way,
+                    items: self.items,
                     typed: self.typed,
                 });
                 let is_typed = way.typed;
@@ -322,7 +375,7 @@ impl Rendering {
             }
             for (field, id) in position.fields.iter().zip(&ids) {
                 for need in &field.links.needs {
-                    maker.needs(*id, ids[need.field]);
+                    maker.needs(*id, ids[*need]);
                 }
             }
         }
@@ -501,8 +554,8 @@ pub(crate) struct Spec {
     pub(crate) shared: bool,
     /// Whether an effect needs it.
     pub(crate) needed: bool,
-    /// The fields that its effect needs, and whether it fails if they do.
-    pub(crate) needs: Vec<(usize, bool)>,
+    /// The fields that its effect needs.
+    pub(crate) needs: Vec<usize>,
     /// How many fields its effect provides besides.
     pub(crate) provides: usize,
     pub(crate) occurrences: Vec<Condition>,
@@ -514,6 +567,7 @@ pub(crate) struct Spec {
     /// The conditions of the request.
     pub(crate) conditions: u64,
     pub(crate) way: Way,
+    pub(crate) items: Handing,
     pub(crate) typed: bool,
 }
 
@@ -587,9 +641,42 @@ impl Spec {
         self.children.iter().any(|(_, object)| *object == obj.object())
     }
 
-    /// Whether objects are reported with their object type.
+    /// Whether objects are reported with their object type where they need not be.
     fn names(&self) -> bool {
         self.children.len() > 1 || self.way.named
+    }
+
+    /// `obj` as the engine takes it. With its object type where there are several, or where it is
+    /// another one than the field's.
+    fn object<'a>(&self, obj: &'a Obj) -> Object<'a> {
+        let object = if self.way.form & 4 == 0 {
+            hit(Point::ObjectFromRef);
+            Object::from(obj)
+        } else {
+            hit(Point::ObjectFromRow);
+            Object::from(Row::of(obj))
+        };
+        if self.names() || !self.plans(obj) {
+            hit(Point::ObjectOf);
+            object.of(obj.object())
+        } else {
+            object
+        }
+    }
+
+    /// Whether the field has objects of a declared type and no position for them, so that its
+    /// kernel has to deliver text.
+    fn is_homeless(&self) -> bool {
+        self.children.is_empty() && self.ty.is_object() && self.ty.depth() < 2
+    }
+
+    /// Yields `obj` at such a field.
+    fn settle<'a>(&self, obj: &'a Obj, out: Yield<'_, 'a>) -> Flow {
+        match self.ty.depth() {
+            0 => out.one(obj),
+            _ if self.way.form & 1 == 0 => out.list(|items| items.push(obj)),
+            _ => out.list(|items| items.extend(std::slice::from_ref(obj))),
+        }
     }
 
     /// Notes that `obj` is reported.
@@ -601,40 +688,31 @@ impl Spec {
 
     // ---- Reporting -----------------------------------------------------------------------
 
-    /// Reports through a `Yield`.
-    fn give<'a>(&self, run: &Run, obj: &'a Obj, form: u8, out: Yield<'_, 'a>) -> Flow {
-        let outcome = &obj.node.outcomes[self.field];
-        let children = &obj.node.children[self.field][..];
-        if let Some((style, json)) = self.whole(run, obj) {
-            hit(Point::Whole);
+    /// Yields what the field holds for `obj`. `given` says how each of the field's objects is
+    /// handed over, for a kernel that has them kept or filed already.
+    fn give<'a>(&self, run: &Run, obj: &'a Obj, given: Option<Vec<Handed<'a>>>, out: Yield<'_, 'a>) -> Flow {
+        let form = self.way.form(obj);
+        let outcome = self.outcome(obj);
+        let children = self.objects(obj);
+        if let Some(style) = self.style(run, obj) {
+            let (value, errors) = reference::part(run.model(), &obj.node, self.field);
+            let value = value.unwrap_or(Value::Null);
+            hit(if errors.is_empty() { Point::Whole } else { Point::WholeErrors });
             run.delivered(self.field, obj);
-            return give_text(out, &json, if style & 8 == 0 { Via::Json } else { Via::Trusted }, style & 16 == 0);
+            // Text that nests deeper than checked text may is handed over unchecked.
+            let via = if style & 8 != 0 || too_deep(&value) { Via::Trusted } else { Via::Json };
+            let errors = errors.into_iter().map(|error| (error.message, error.path)).collect();
+            return give_text(out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
         }
+        if let Outcome::Text(text) = outcome {
+            return give_text(out, text, form & 1 == 0);
+        }
+        if given.is_none() {
+            children.iter().for_each(|child| self.arrives(run, child));
+        }
+        let given = given.as_deref();
+        let lend = |index: usize| self.lend(children, given, index);
         match outcome {
-            Outcome::Text(text) => give_text(out, &text.json, text.via, form & 1 == 0),
-            Outcome::Mistake(mistake @ (Mistake::Object | Mistake::Objects)) => {
-                // The objects of a field of leaves are any at all: nobody will look at them.
-                let objects = if self.leaf { std::slice::from_ref(obj) } else { children };
-                children.iter().for_each(|child| self.arrives(run, child));
-                let named = !self.leaf && self.names();
-                match (mistake, named, form & 1) {
-                    (Mistake::Object, false, 0) => out.one(&objects[0]),
-                    (Mistake::Object, false, _) => out.own(run.copy(&objects[0])),
-                    (Mistake::Object, true, 0) => out.one_of(objects[0].object(), &objects[0]),
-                    (Mistake::Object, true, _) => out.own_of(objects[0].object(), run.copy(&objects[0])),
-                    // To an effect that needs a field of leaves, objects given one by one are
-                    // objects, and given together a failure. The way would show.
-                    (_, false, _) if self.leaf && self.needed => out.many(objects),
-                    (_, false, 0) => out.many(objects),
-                    (_, false, _) => out.each(objects.iter().map(Some)),
-                    (_, true, 0) => out.many_of(objects, Obj::object),
-                    (_, true, _) => out.own_many_of(objects.iter().map(|object| run.copy(object)).collect(), Obj::object),
-                }
-            }
-            Outcome::Mistake(_) => {
-                hit(Point::YieldLeaf);
-                out.leaf(|sink| write(sink, outcome, form))
-            }
             Outcome::Null if !self.leaf || form == 1 => {
                 hit(Point::YieldNull);
                 out.null()
@@ -643,68 +721,154 @@ impl Spec {
                 hit(Point::YieldFail);
                 out.fail(message)
             }
-            _ if self.leaf => {
+            Outcome::Object(index) if form == 1 && given.is_none() => {
+                hit(Point::YieldKeep);
+                out.keep(run.copy(&children[*index]), |kept, out| out.one(self.object(kept)))
+            }
+            Outcome::Object(index) => {
+                hit(Point::YieldOne);
+                out.one(lend(*index))
+            }
+            Outcome::Mistake(Mistake::Unnamed) => out.one(obj),
+            Outcome::List(items) if !self.leaf && form == 1 && given.is_none() && !items.contains(&Outcome::Mistake(Mistake::Unnamed)) => {
+                hit(Point::YieldKeep);
+                let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
+                out.keep(copies, |kept, out| self.give_list(out, items, kept, None, None, obj.node.id))
+            }
+            Outcome::List(items) if !self.leaf => self.give_list(out, items, children, given, Some(obj), obj.node.id),
+            // The objects of a field of leaves are any at all: nobody will look at them.
+            Outcome::Mistake(Mistake::Object) if self.leaf => out.one(obj),
+            Outcome::Mistake(Mistake::Objects) if self.leaf => {
+                hit(Point::YieldList);
+                out.list(|items| items.push(obj))
+            }
+            Outcome::Mistake(Mistake::Object) => out.one(lend(0)),
+            Outcome::Mistake(Mistake::Objects) => {
+                hit(Point::YieldList);
+                out.list(|items| (0..children.len()).try_for_each(|index| items.push(lend(index))))
+            }
+            _ => {
                 hit(Point::YieldLeaf);
                 out.leaf(|sink| write(sink, outcome, form))
             }
-            Outcome::Object(index) => {
-                let child = &children[*index];
-                self.arrives(run, child);
-                match (form & 1, self.names()) {
-                    (0, false) => {
-                        hit(Point::YieldOne);
-                        out.one(child)
-                    }
-                    (0, true) => {
-                        hit(Point::YieldOneOf);
-                        out.one_of(child.object(), child)
-                    }
-                    (_, false) => {
-                        hit(Point::YieldOwn);
-                        out.own(run.copy(child))
-                    }
-                    (_, true) => {
-                        hit(Point::YieldOwnOf);
-                        out.own_of(child.object(), run.copy(child))
+        }
+    }
+
+    /// The object with number `index` among `objects`, handed over as `given` says.
+    fn lend<'a>(&self, objects: &'a [Obj], given: Option<&[Handed<'a>]>, index: usize) -> Object<'a> {
+        match given.map_or(Handed::Lent, |given| given[index]) {
+            Handed::Lent => self.object(&objects[index]),
+            Handed::Made(kept) => self.object(kept),
+            Handed::Filed(row) => {
+                hit(Point::ObjectFromId);
+                row.into()
+            }
+        }
+    }
+
+    /// Where the decisions about the list that the field holds for the object with number `id`
+    /// start.
+    fn start(&self, id: usize) -> usize {
+        id + self.field
+    }
+
+    /// Yields a list of objects, which are items of `objects`, in the mix of ways that the
+    /// rendering has for it. `unnamed` is an object for an item that does not say its type.
+    fn give_list<'a>(&self, out: Yield<'_, 'a>, items: &[Outcome], objects: &'a [Obj], given: Option<&[Handed<'a>]>, unnamed: Option<&'a Obj>, id: usize) -> Flow {
+        hit(Point::YieldList);
+        // Now and then the kernel does not look at what becomes of each item, and says that all
+        // is well.
+        let deaf = unnamed.is_some() && self.way.form >> (2 * (id % 4)) & 3 == 2;
+        let start = self.start(id);
+        let handed = |index: usize| given.map_or(Handed::Lent, |given| given[index]);
+        // Objects that do not name their type, where they need not, can be given many at a time.
+        let plain = |object: &Obj| self.children.len() == 1 && self.plans(object);
+        // Whether item `at` is the object with number `index`, lent from where it lies.
+        let lies = |at: usize, index: usize| items.get(at) == Some(&Outcome::Object(index)) && matches!(handed(index), Handed::Lent) && plain(&objects[index]);
+        if self.stored {
+            self.count_items(items, |index| matches!(handed(index), Handed::Filed(_)) || !self.plans(&objects[index]));
+        }
+        out.list(|list| {
+            let mut at = 0;
+            while at <= items.len() {
+                if self.items.adds_none(start, at) {
+                    hit(Point::ExtendNone);
+                    let flow = list.extend(&objects[..0]);
+                    if !deaf {
+                        flow?;
                     }
                 }
-            }
-            Outcome::List(items) => {
-                children.iter().for_each(|child| self.arrives(run, child));
-                let plain = items.len() == children.len();
-                let copies = || children.iter().map(|child| run.copy(child)).collect();
-                match (form, self.names()) {
-                    (0 | 3, false) if plain => {
-                        hit(Point::YieldMany);
-                        out.many(children)
+                let Some(item) = items.get(at) else { break };
+                let extends = self.items.extends(start, at);
+                let mut count = 1;
+                let flow = match item {
+                    Outcome::Object(index) if extends && lies(at, *index) => {
+                        while self.items.joins(start, at + count - 1) && lies(at + count, index + count) {
+                            count += 1;
+                        }
+                        hit(if count == 1 { Point::ExtendOne } else { Point::ExtendMany });
+                        list.extend(&objects[*index..index + count])
                     }
-                    (1, false) if plain => {
-                        hit(Point::YieldOwnMany);
-                        out.own_many(copies())
+                    Outcome::Object(index) => match handed(*index) {
+                        Handed::Made(kept) if extends && plain(kept) => {
+                            hit(Point::ExtendOne);
+                            list.extend(std::slice::from_ref(kept))
+                        }
+                        _ => {
+                            hit(Point::ItemsPush);
+                            list.push(self.lend(objects, given, *index))
+                        }
+                    },
+                    Outcome::Error(message) => {
+                        hit(Point::ItemsFail);
+                        list.fail(message)
                     }
-                    (0 | 2, true) if plain => {
-                        hit(Point::YieldManyOf);
-                        out.many_of(children, Obj::object)
-                    }
-                    (_, true) if plain => {
-                        hit(Point::YieldOwnManyOf);
-                        out.own_many_of(copies(), Obj::object)
+                    Outcome::Mistake(Mistake::Unnamed) => {
+                        let object = unnamed.expect("a list with an item that does not say its type is given with one");
+                        // Which objects these are does not matter: none of them gets anywhere.
+                        while extends && count < objects.len() && self.items.joins(start, at + count - 1) && items.get(at + count) == Some(item) {
+                            count += 1;
+                        }
+                        if extends {
+                            hit(Point::ExtendUnnamed);
+                            list.extend(if count == 1 { std::slice::from_ref(object) } else { &objects[..count] })
+                        } else {
+                            list.push(object)
+                        }
                     }
                     _ => {
-                        hit(Point::YieldEach);
-                        let items: Vec<Option<&'a Obj>> = items
-                            .iter()
-                            .map(|item| match item {
-                                Outcome::Object(index) => Some(&children[*index]),
-                                _ => None,
-                            })
-                            .collect();
-                        out.each(items.into_iter())
+                        hit(Point::ItemsNull);
+                        list.null()
                     }
+                };
+                if deaf {
+                    hit(Point::Deaf);
+                } else {
+                    flow?;
                 }
+                at += count;
             }
-            _ => unreachable!("a field of objects yields objects"),
-        }
+            Ok(())
+        })
+    }
+
+    /// Notes where in a list that is stored the first item is that is something else than a new
+    /// row: from there on the engine keeps its items one by one. `known` tells of an object
+    /// whether it is such an item.
+    fn count_items(&self, items: &[Outcome], known: impl Fn(usize) -> bool) {
+        let other = |item: &Outcome| !matches!(item, Outcome::Object(index) if !known(*index));
+        hit(match items.iter().position(other) {
+            None if items.is_empty() => Point::StoredEmpty,
+            None => Point::StoredRows,
+            Some(0) => Point::SwitchFirst,
+            Some(at) if at + 1 == items.len() => Point::SwitchLast,
+            Some(at) => {
+                if items[at + 1..].iter().any(|item| !other(item)) {
+                    hit(Point::SwitchBetween);
+                }
+                Point::SwitchMiddle
+            }
+        });
     }
 
     /// The style in which the kernel delivers the field of `obj` whole, if it does.
@@ -716,285 +880,129 @@ impl Spec {
         (!self.needed || failed(true) == failed(false)).then_some(style)
     }
 
-    /// The value of the field as text and the style of that, if the kernel delivers it whole and
-    /// it can be delivered without errors.
-    fn whole(&self, run: &Run, obj: &Obj) -> Option<(u8, String)> {
-        let style = self.style(run, obj)?;
-        match reference::part(run.model(), &obj.node, self.field) {
-            // Text that nests deeper than checked text may is handed over unchecked.
-            (Some(value), errors) if errors.is_empty() => Some((if too_deep(&value) { style | 8 } else { style }, value.to_json(style & 7))),
-            _ => None,
-        }
-    }
-
-    /// Reports the value of the field as text with the errors inside it. Returns whether that can
-    /// be done.
-    fn report_whole_with_errors(&self, run: &Run, frame: &mut Frame<'_, '_>, row: usize, obj: &Obj, style: u8) -> bool {
-        let (value, errors) = reference::part(run.model(), &obj.node, self.field);
-        let value = value.unwrap_or(Value::Null);
-        if too_deep(&value) {
+    /// Reports the result for `row`, which is `obj`, through its frame. Returns whether anything
+    /// was reported.
+    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) -> bool {
+        let children = self.objects(obj);
+        let whole = self.style(run, obj).is_some();
+        if !whole && *self.outcome(obj) == Outcome::Mistake(Mistake::Unreported) {
             return false;
         }
-        hit(Point::Whole);
-        hit(Point::WholeErrors);
-        hit(Point::FrameRawWithErrors);
-        run.delivered(self.field, obj);
-        frame.raw_with_errors(row, &value.to_json(style & 7), errors.into_iter().map(|error| (error.message, error.path)));
-        true
-    }
-
-    /// Whether [`give`](Self::give) can report the outcome of `obj`.
-    fn can_give(&self, obj: &Obj) -> bool {
-        match &obj.node.outcomes[self.field] {
-            Outcome::Text(text) => text.errors.is_empty(),
-            Outcome::Mistake(mistake) => *mistake != Mistake::Unreported,
-            _ if self.leaf => true,
-            _ if self.shared => false,
-            Outcome::List(items) if self.children.len() > 1 => items.iter().all(|item| matches!(item, Outcome::Object(_))),
-            Outcome::List(items) => !items.iter().any(|item| matches!(item, Outcome::Error(_))),
-            _ => true,
-        }
-    }
-
-    /// Reports the result for `row`, which is `obj`, through its frame.
-    /// Returns whether anything was reported.
-    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) -> bool {
-        let form = self.way.form(obj);
-        let outcome = &obj.node.outcomes[self.field];
-        let children = &obj.node.children[self.field][..];
-        if self.whole(run, obj).is_none() && self.style(run, obj).is_some_and(|style| self.report_whole_with_errors(run, frame, row, obj, style)) {
-            return true;
-        }
-        if let Some((style, json)) = self.whole(run, obj).filter(|(style, _)| style & 24 != 24) {
-            hit(Point::Whole);
-            run.delivered(self.field, obj);
-            if style & 8 == 0 {
-                hit(Point::FrameRaw);
-                frame.raw(row, &json);
-            } else {
-                hit(Point::FrameRawTrusted);
-                frame.raw_trusted(row, &json);
-            }
-            return true;
-        }
-        match outcome {
-            // A list that is not finished is not reported.
-            Outcome::Mistake(Mistake::Unreported) => {
-                if !self.leaf && self.ty.depth() == 1 && form & 1 == 1 {
-                    frame.items(row).push_null();
+        let given = if whole || children.is_empty() {
+            None
+        } else if self.shared {
+            // Objects that no result refers to are filed all the same.
+            Some(children.iter().map(|child| self.file(run, frame, child).map_or(Handed::Lent, Handed::Filed)).collect())
+        } else if self.way.form(obj) == 3 {
+            children.iter().for_each(|child| self.arrives(run, child));
+            // Every other object is one that the kernel made, and has kept.
+            let kept = |(index, child): (usize, &'s Obj)| {
+                if index % 2 == 0 {
+                    return Handed::Lent;
                 }
-                return false;
-            }
-            Outcome::Text(text) if !text.errors.is_empty() => {
-                hit(Point::FrameRawWithErrors);
-                frame.raw_with_errors(row, &text.json, text.errors.iter().cloned());
-                return true;
-            }
-            Outcome::Text(text) if form < 2 => {
-                match text.via {
-                    Via::Json => {
-                        hit(Point::FrameRaw);
-                        frame.raw(row, &text.json);
-                    }
-                    Via::Trusted => {
-                        hit(Point::FrameRawTrusted);
-                        frame.raw_trusted(row, &text.json);
-                    }
-                    Via::Raw => frame.leaf(row, |sink| write(sink, outcome, form)),
-                }
-                return true;
-            }
-            Outcome::Mistake(mistake @ (Mistake::Object | Mistake::Objects)) if form < 2 => {
-                let objects = if self.leaf { std::slice::from_ref(obj) } else { children };
-                children.iter().for_each(|child| self.arrives(run, child));
-                match mistake {
-                    Mistake::Object if self.names() && !self.leaf => frame.one_of(row, objects[0].object(), &objects[0]),
-                    Mistake::Object => frame.one(row, &objects[0]),
-                    _ if self.names() && !self.leaf => {
-                        let mut list = frame.items(row);
-                        objects.iter().for_each(|object| list.push_of(object.object(), object));
-                        list.finish();
-                    }
-                    _ => frame.many(row, objects),
-                }
-                return true;
-            }
-            Outcome::Mistake(_) | Outcome::Text(_) => {
-                let _ = self.give(run, obj, form, frame.yield_at(row));
-                return true;
-            }
-            _ => {}
-        }
-        if (form == 2 || (form == 3 && !self.leaf)) && self.can_give(obj) {
-            hit(Point::FrameYieldAt);
-            // A violation is stored with the result, and there is nobody to hand it to.
-            let _ = self.give(run, obj, form - 2, frame.yield_at(row));
-            return true;
-        }
-        match outcome {
-            Outcome::Null if !self.leaf || form == 1 => {
-                hit(Point::FrameNull);
-                frame.null(row);
-            }
-            Outcome::Error(message) if !self.leaf || form == 1 => {
-                hit(Point::FrameFail);
-                frame.fail(row, message);
-            }
-            _ if self.leaf => {
-                hit(Point::FrameLeaf);
-                frame.leaf(row, |sink| write(sink, outcome, form));
-            }
-            Outcome::Object(index) => {
-                let child = &children[*index];
-                if self.shared && let Some(filed) = self.file(run, frame, child, form) {
-                    hit(Point::FrameRefer);
-                    frame.refer(row, filed);
-                } else {
-                    self.arrives(run, child);
-                    let child = if form == 0 {
-                        child
-                    } else {
-                        hit(Point::FrameKeep);
-                        frame.keep(run.copy(child))
-                    };
-                    if self.names() || self.shared {
-                        hit(Point::FrameOneOf);
-                        frame.one_of(row, child.object(), child);
-                    } else {
-                        hit(Point::FrameOne);
-                        frame.one(row, child);
-                    }
-                }
-            }
-            Outcome::List(items) => {
-                if self.shared {
-                    self.report_filed(run, frame, row, items, children, form);
-                    return true;
-                }
-                children.iter().for_each(|child| self.arrives(run, child));
-                // Every other list of plain objects goes item by item as well.
-                if items.len() == children.len() && obj.node.id % 8 < 4 && !self.names() {
-                    hit(Point::FrameMany);
-                    if form == 0 {
-                        frame.many(row, children);
-                    } else {
-                        hit(Point::FrameKeep);
-                        let kept: &'s Vec<Obj> = frame.keep(children.iter().map(|child| run.copy(child)).collect());
-                        frame.many(row, kept);
-                    }
-                    return true;
-                }
-                hit(Point::FrameItems);
-                let mut list = frame.items(row);
-                for (at, item) in items.iter().enumerate() {
-                    let Outcome::Object(index) = item else {
-                        push_other(&mut list, item);
-                        continue;
-                    };
-                    let child = if (at + usize::from(form)).is_multiple_of(2) {
-                        &children[*index]
-                    } else {
-                        hit(Point::ItemsKeep);
-                        list.keep(run.copy(&children[*index]))
-                    };
-                    self.push(&mut list, child);
-                }
-                hit(Point::ItemsFinish);
-                list.finish();
-            }
-            _ => unreachable!("a field of objects yields objects"),
-        }
-        // Objects that no result refers to are filed all the same.
-        if self.shared {
-            children.iter().for_each(|child| _ = self.file(run, frame, child, form));
-        }
-        true
-    }
-
-    fn push<'s>(&self, list: &mut Items<'_, 's>, child: &'s Obj) {
-        if self.names() || self.shared {
-            hit(Point::ItemsPushOf);
-            list.push_of(child.object(), child);
+                hit(Point::ScopeKeep);
+                Handed::Made(frame.scope().keep(run.copy(child)))
+            };
+            Some(children.iter().enumerate().map(kept).collect())
         } else {
-            hit(Point::ItemsPush);
-            list.push(child);
+            self.file_some(run, frame, obj)
+        };
+        // A violation is stored with the result, and there is nobody to hand it to.
+        hit(Point::FrameAt);
+        let flow = self.give(run, obj, given, frame.at(row));
+        if flow.is_err() {
+            run.fault(Class::Told, format!("a violation came back from the frame of {}", self.name()));
         }
+        true
     }
 
-    /// Reports a list whose objects are filed first, for this field and others.
-    fn report_filed<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, items: &[Outcome], children: &'s [Obj], form: u8) {
-        let filed: Vec<Option<RowId>> = children.iter().map(|child| self.file(run, frame, child, form)).collect();
-        hit(Point::FrameItems);
-        let mut list = frame.items(row);
-        for item in items {
-            match item {
-                Outcome::Object(index) => match filed[*index] {
-                    Some(filed) => {
-                        hit(Point::ItemsRefer);
-                        list.refer(filed);
-                    }
-                    None => self.push(&mut list, &children[*index]),
-                },
-                item => push_other(&mut list, item),
-            }
+    /// Files the objects of `obj` that the rendering has filed before they are handed over, though
+    /// nobody shares them. `None` if there is none.
+    fn file_some<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, obj: &'s Obj) -> Option<Vec<Handed<'s>>> {
+        let children = self.objects(obj);
+        let start = self.start(obj.node.id);
+        if !(0..children.len()).any(|index| self.items.files(start, index)) {
+            return None;
         }
-        hit(Point::ItemsFinish);
-        list.finish();
+        let mut file = |(index, child)| {
+            let filed = if self.items.files(start, index) { self.file(run, frame, child) } else { None };
+            filed.map_or(Handed::Lent, Handed::Filed)
+        };
+        let given: Vec<Handed<'s>> = children.iter().enumerate().map(&mut file).collect();
+        children.iter().zip(&given).filter(|(_, handed)| matches!(handed, Handed::Lent)).for_each(|(child, _)| self.arrives(run, child));
+        Some(given)
     }
 
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
     /// not planned for objects of its type.
-    fn file<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, child: &'s Obj, form: u8) -> Option<RowId> {
+    fn file<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, child: &'s Obj) -> Option<RowId> {
+        hit(Point::FrameFile);
         if let Some(filed) = run.filed(child) {
+            if frame.file(filed) != Some(filed) {
+                run.fault(Class::Told, format!("a row that was filed is another one when {} files it again", self.name()));
+            }
             return Some(filed);
         }
-        let child = if form == 0 {
-            child
-        } else {
-            hit(Point::FrameKeep);
-            frame.keep(run.copy(child))
-        };
-        let filed = match self.children[..] {
-            [_] if !self.way.named => {
-                hit(Point::FrameFile);
-                frame.file(child)
-            }
-            _ if form.is_multiple_of(2) => {
-                hit(Point::FrameFileOf);
-                let filed = frame.file_of(child.object(), child);
-                if filed.is_some() != self.plans(child) {
-                    run.fault(Class::Told, format!("{} filed an object of type {} as {filed:?}", self.name(), child.object().0));
-                }
-                filed?
-            }
-            _ => {
-                hit(Point::FrameFileAt);
-                let (at, _) = *self.children.iter().find(|(_, object)| *object == child.object())?;
-                frame.file_at(at, child)
-            }
-        };
+        let object = if self.way.form & 8 == 0 { self.object(child) } else { self.object(frame.scope().keep(run.copy(child))) };
+        let filed = frame.file(object);
+        if filed.is_some() != self.plans(child) {
+            run.fault(Class::Told, format!("{} filed an object of type {} as {filed:?}", self.name(), child.object().0));
+        }
+        let filed = filed?;
         run.arrived(child);
         run.file(child, filed);
         Some(filed)
     }
 
+    /// Yields something for a field that the request does not want, and checks that nothing is
+    /// done with it.
+    fn waste<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) {
+        hit(Point::Wasted);
+        let called = |what: &str| run.fault(Class::CalledExcluded, format!("{what} was called for {}, which the request does not want", self.name()));
+        if self.shared {
+            for child in self.objects(obj) {
+                let filed = frame.file(self.object(child));
+                let _ = filed.map(|filed| frame.at(row).one(filed));
+            }
+        }
+        hit(Point::FrameAt);
+        let out = frame.at(row);
+        let flow = match (obj.node.id + usize::from(self.way.form)) % 7 {
+            0 => out.null(),
+            1 => out.fail("wasted"),
+            2 => out.raw("}"),
+            3 => out.one(obj),
+            4 => out.leaf(|_| {
+                called("`leaf`");
+                Ok(())
+            }),
+            5 => out.list(|_| {
+                called("`list`");
+                Ok(())
+            }),
+            _ => out.keep(run.copy(obj), |_, _| {
+                called("`keep`");
+                Ok(())
+            }),
+        };
+        if flow.is_err() {
+            run.fault(Class::Told, format!("a violation came back from {}, which the request does not want", self.name()));
+        }
+    }
+
     /// Checks what a frame says of itself, and returns the ids of its rows.
     fn check_frame(&self, run: &Run, frame: &mut Frame<'_, '_>) -> Vec<usize> {
-        use Point::*;
-        for point in [FrameLen, FrameIsEmpty, FrameRow, FrameTy, FrameKey, FrameWanted, FrameProvidedLen, FrameCx, FrameReborrow] {
+        for point in [Point::FrameLen, Point::FrameRow, Point::FrameWanted, Point::FrameCx, Point::FrameChild] {
             hit(point);
         }
         self.check_cx(run, frame.cx());
-        let mut told = !frame.is_empty() && frame.ty() == self.ty && frame.key() == self.key && frame.wanted() == self.runs;
-        for (pos, object) in &self.children {
-            hit(FrameChildOf);
-            told &= frame.child_of(*object) == Some(*pos) && frame.child_of(ObjectId(u32::MAX)).is_none();
-        }
-        if let [(pos, _)] = self.children[..] {
-            hit(FrameChild);
-            told &= frame.child() == pos;
-        }
-        let frame = frame.reborrow();
+        let mut told = frame.len() > 0 && frame.wanted() == self.runs && frame.child(Some(ObjectId(u32::MAX))).is_none();
+        told &= self.children.iter().all(|(pos, object)| frame.child(Some(*object)) == Some(*pos));
+        told &= frame.child(None)
+            == match self.children[..] {
+                [(pos, _)] => Some(pos),
+                _ => None,
+            };
         let rows: Vec<usize> = (0..frame.len()).map(|row| frame.row(row).get::<Obj>().node.id).collect();
         if !told {
             run.fault(Class::Told, format!("the frame of {} does not describe it", self.name()));
@@ -1013,19 +1021,28 @@ fn too_deep(value: &Value) -> bool {
     value.depth() > gather_engine::json::MAX_DEPTH
 }
 
-/// Reports text through a `Yield`: with its own methods, or through the sink.
-fn give_text(out: Yield<'_, '_>, json: &str, via: Via, direct: bool) -> Flow {
-    match via {
-        Via::Json if direct => {
-            hit(Point::YieldRaw);
-            out.raw(json)
-        }
-        Via::Trusted if direct => {
-            hit(Point::YieldRawTrusted);
-            out.raw_trusted(json)
-        }
-        via => out.leaf(|sink| write_text(sink, json, via)),
+/// Yields text: with [`Yield::raw`], or through the sink if it comes without errors.
+fn give_text(out: Yield<'_, '_>, text: &Text, direct: bool) -> Flow {
+    if text.via == Via::Raw || !(direct || !text.errors.is_empty()) {
+        return out.leaf(|sink| write_text(sink, &text.json, text.via));
     }
+    hit(Point::YieldRaw);
+    if text.via == Via::Json && text.errors.is_empty() {
+        hit(Point::RawFrom);
+        return out.raw(text.json.as_str());
+    }
+    hit(Point::RawNew);
+    let raw = Raw::new(&text.json);
+    let raw = if text.via == Via::Trusted {
+        hit(Point::RawTrusted);
+        raw.trusted()
+    } else {
+        raw
+    };
+    out.raw(text.errors.iter().fold(raw, |raw, (message, path)| {
+        hit(Point::RawError);
+        raw.error(message.as_str(), path.clone())
+    }))
 }
 
 fn write_text(sink: &mut Sink, json: &str, via: Via) -> Flow {
@@ -1045,39 +1062,24 @@ fn write_text(sink: &mut Sink, json: &str, via: Via) -> Flow {
     }
 }
 
-/// Pushes an item that is not an object.
-fn push_other(list: &mut Items<'_, '_>, item: &Outcome) {
-    if let Outcome::Error(message) = item {
-        hit(Point::ItemsPushError);
-        list.push_error(message);
-    } else {
-        hit(Point::ItemsPushNull);
-        list.push_null();
-    }
-}
-
 /// Reports row `row` of the field that `frame` reports, and nothing else.
 fn answer_field(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
     let spec = frame.cx().args::<Known>();
-    hit(Point::FrameGet);
-    let obj = frame.get::<Obj>(row);
-    if let Some(failed) = check_needs(spec, run, frame, row) {
-        hit(Point::FrameFailForNeed);
-        frame.fail_for_need(failed, row);
-    } else {
-        if !spec.report(run, frame, row, obj) {
-            return;
-        }
+    let obj = frame.row(row).get::<Obj>();
+    if !spec.runs {
+        return spec.waste(run, frame, row, obj);
     }
-    run.reported(spec.field, obj);
+    if spec.report(run, frame, row, obj) {
+        run.reported(spec.field, obj);
+    }
 }
 
-/// Compares what the effect of `frame` reads from the fields it needs with what they are, and
-/// returns the first one that failed and that it cannot do without.
-fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> Option<usize> {
-    let mut missed = None;
-    let node = &frame.get::<Obj>(row).node;
-    for (index, (field, strict)) in spec.needs.iter().enumerate() {
+/// Compares what the effect of `frame` reads from the fields it needs with what they are. Returns
+/// whether none of them failed.
+fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> bool {
+    let mut complete = true;
+    let node = &frame.row(row).get::<Obj>().node;
+    for (index, field) in spec.needs.iter().enumerate() {
         hit(Point::FrameNeed);
         let found = match frame.need(index, row) {
             Needed::Null => Need::Null,
@@ -1105,38 +1107,36 @@ fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> Opt
         if !same {
             run.fault(Class::Needs, format!("{} read {found:?} from field {field} of object #{}, which holds {expected:?}", spec.name(), node.id));
         }
-        if found == Need::Failed && *strict {
-            missed = missed.or(Some(index));
-        }
+        complete &= found != Need::Failed;
     }
-    missed
+    complete
 }
 
-/// Reports row `row` of every field that the effect of `frame` fills and that the request
-/// wants.
+/// Reports row `row` of every field that the effect of `frame` fills. A row for which a needed
+/// field failed is the engine's to fail, and is left alone.
 fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
     let spec = frame.cx().args::<Known>();
     if run.blunder.is_some() {
         blunder(run, frame);
     }
-    let own_first = spec.way.form & 1 == 0;
-    if own_first && frame.wanted() {
-        answer_field(run, frame, row);
+    if !check_needs(spec, run, frame, row) {
+        return;
     }
-    if frame.provided_len() != spec.provides {
-        run.fault(Class::Told, format!("{} provides {} fields and was told {}", spec.name(), spec.provides, frame.provided_len()));
+    let own_first = spec.way.form & 1 == 0;
+    if own_first {
+        answer_field(run, frame, row);
     }
     for index in 0..spec.provides {
         hit(Point::FrameProvided);
-        let Some(mut other) = frame.provided(index) else { continue };
+        let mut other = frame.provided(index);
         let filled = other.cx().args::<Known>();
         filled.check_cx(run, other.cx());
-        if !filled.runs || !other.wanted() {
-            run.fault(Class::Told, format!("{} was asked for {}, which the request does not want", spec.name(), filled.name()));
+        if filled.runs != other.wanted() {
+            run.fault(Class::Told, format!("{} was told that {} is wanted: {}", spec.name(), filled.name(), other.wanted()));
         }
         answer_field(run, &mut other, row);
     }
-    if !own_first && frame.wanted() {
+    if !own_first {
         answer_field(run, frame, row);
     }
 }
@@ -1200,7 +1200,7 @@ pub(crate) fn write(sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
                 write_something(sink)?;
                 write_something(sink)
             }
-            Mistake::Object | Mistake::Objects | Mistake::Unreported => unreachable!("not a mistake in writing"),
+            Mistake::Object | Mistake::Objects | Mistake::Unnamed | Mistake::Unreported => unreachable!("not a mistake in writing"),
         },
         Outcome::Object(_) => unreachable!("a field of leaves yields leaves"),
     }
@@ -1219,25 +1219,24 @@ struct Stranger;
 /// Makes the mistake that the run is there for, if it can be made in this frame.
 fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
     let spec = frame.cx().args::<Known>();
-    let takes_objects = !spec.children.is_empty();
     match run.blunder {
-        Some(Blunder::File) if takes_objects && run.makes(Blunder::File) => {
-            let stranger = frame.keep(Stranger);
-            match (&spec.children[..], spec.way.form & 3) {
-                ([_], 0) => frame.one(0, stranger),
-                ([_], 1) => frame.many(0, std::slice::from_ref(stranger)),
-                ([_], 2) => frame.items(0).push(stranger),
-                ([_], _) => _ = frame.file(stranger),
-                ([(at, _), ..], 0) => _ = frame.file_at(*at, stranger),
-                ([(_, object), ..], 1) => frame.one_of(0, *object, stranger),
-                ([(_, object), ..], 2) => frame.items(0).push_of(*object, stranger),
-                ([(_, object), ..], _) => _ = frame.file_of(*object, stranger),
-                ([], _) => unreachable!("the field takes objects"),
+        Some(Blunder::File) if spec.runs && !spec.children.is_empty() && run.makes(Blunder::File) => {
+            let stranger = Object::from(frame.scope().keep(Stranger));
+            let stranger = if spec.names() { stranger.of(spec.children[0].1) } else { stranger };
+            match spec.way.form & 3 {
+                0 | 1 if spec.ty.depth() == 0 => _ = frame.at(0).one(stranger),
+                0 => _ = frame.at(0).list(|items| items.push(stranger)),
+                1 if spec.children.len() == 1 => {
+                    let strangers = frame.scope().keep([Stranger, Stranger]);
+                    _ = frame.at(0).list(|items| items.extend(strangers));
+                }
+                _ => _ = frame.file(stranger),
             }
         }
-        Some(Blunder::PastTheEnd) if run.makes(Blunder::PastTheEnd) => frame.null(frame.len()),
-        Some(Blunder::Read) if run.makes(Blunder::Read) => _ = frame.get::<Stranger>(0),
-        Some(Blunder::Provided) if run.makes(Blunder::Provided) => _ = frame.provided(spec.provides).is_some(),
+        Some(Blunder::Homeless) if spec.runs && spec.is_homeless() && run.makes(Blunder::Homeless) => _ = spec.settle(frame.row(0).get(), frame.at(0)),
+        Some(Blunder::PastTheEnd) if run.makes(Blunder::PastTheEnd) => _ = frame.at(frame.len()).null(),
+        Some(Blunder::Read) if run.makes(Blunder::Read) => _ = frame.row(0).get::<Stranger>(),
+        Some(Blunder::Provided) if run.makes(Blunder::Provided) => _ = frame.provided(spec.provides).wanted(),
         Some(Blunder::Kept) => {
             let (kept, _) = frame.scope().keep_with_id(run.token());
             if run.makes(Blunder::Kept) {
@@ -1275,12 +1274,14 @@ impl PureKernel for PureField {
         if !self.0.stored && run.blunder == Some(Blunder::Batcher) && run.makes(Blunder::Batcher) {
             cx.batcher(|| Queue::<0>(Mutex::default()));
         }
-        let form = self.0.way.form(obj);
-        if form & 1 == 0 && self.0.outcome(obj) == &Outcome::Mistake(Mistake::Nothing) {
+        if self.0.is_homeless() && run.makes(Blunder::Homeless) {
+            return self.0.settle(obj, out);
+        }
+        if self.0.way.form(obj) & 1 == 0 && self.0.outcome(obj) == &Outcome::Mistake(Mistake::Nothing) {
             hit(Point::Unused);
             return Ok(());
         }
-        self.0.give(run, obj, form, out)
+        self.0.give(run, obj, None, out)
     }
 }
 
@@ -1304,8 +1305,17 @@ impl EffectKernel for EffectField {
         let run = spec.enter(cx);
         let ids = spec.check_frame(run, frame);
         run.started(spec.position, spec.field, &ids);
-        (0..frame.len()).for_each(|row| run.called(spec.field, frame.get(row), true));
-        let Some(&first) = ids.first() else { return };
+        for row in 0..frame.len() {
+            let obj = frame.row(row).get::<Obj>();
+            run.called(spec.field, obj, true);
+            if !check_needs(spec, run, frame, row) {
+                // The engine has failed the row, at every field of the effect.
+                hit(Point::FailedForNeed);
+                run.reported(spec.field, obj);
+                (0..spec.provides).for_each(|index| run.reported(frame.provided(index).cx().args::<Known>().field, obj));
+            }
+        }
+        let first = ids[0];
         match spec.way.mode {
             Mode::Pure | Mode::TypedEach | Mode::TypedBatch | Mode::TypedLoad | Mode::TypedGet => unreachable!("another kernel resolves the field"),
             Mode::Sync => answer_all(run, frame),
@@ -1325,7 +1335,7 @@ impl EffectKernel for EffectField {
                 let target = frame.target();
                 for at in 0..frame.len() {
                     let row = spec.nth(at, frame.len());
-                    let obj = frame.get::<Obj>(row);
+                    let obj = frame.row(row).get::<Obj>();
                     hit(Point::FrameScope);
                     hit(Point::ScopeOnce);
                     frame.scope().once(run.wait(spec.way.wait(obj.node.id)), move |scope, _token| {
@@ -1338,13 +1348,8 @@ impl EffectKernel for EffectField {
                 hit(Point::ScopeKeepWithId);
                 let (kept, _) = frame.scope().keep_with_id(Marker(spec.position, spec.field, run.token()));
                 let task = Box::new(ByHand { spec, run, target: frame.target(), rows: frame.len(), at: 0, waiting: None, waker: None, kept });
-                if spec.way.form & 1 == 0 {
-                    hit(Point::FrameSpawn);
-                    frame.spawn(task);
-                } else {
-                    hit(Point::ScopeSpawn);
-                    frame.scope().spawn(task);
-                }
+                hit(Point::ScopeSpawn);
+                frame.scope().spawn(task);
             }
             Mode::Chain => {
                 hit(Point::FrameOnce);
@@ -1457,7 +1462,7 @@ impl<'s> Task<'s> for ByHand<'s> {
         while self.at < self.rows {
             let row = spec.nth(self.at, self.rows);
             hit(Point::ScopeFrame);
-            let obj = scope.frame(self.target).get::<Obj>(row);
+            let obj = scope.frame(self.target).row(row).get::<Obj>();
             let waiting = self.waiting.get_or_insert_with(|| Box::pin(run.wait_in_task(spec.way.wait(obj.node.id))));
             if waiting.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
@@ -1483,7 +1488,7 @@ impl fmt::Display for Rendering {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let order = if self.reversed { "reversed" } else { "in order" };
         let kernels = if self.typed { "typed" } else { "untyped" };
-        write!(f, "positions {order}, kernels {kernels}, steps {:02x?}", self.steps)?;
+        write!(f, "positions {order}, kernels {kernels}, steps {:02x?}, items {:02x?}", self.steps, self.items.0)?;
         if self.meddles {
             f.write_str(", events in idle batchers")?;
         }
