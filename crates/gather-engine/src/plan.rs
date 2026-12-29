@@ -424,6 +424,10 @@ impl PlanBuilder {
     /// Another occurrence of `field` in the selection, under another condition. The field
     /// still has one result and runs once; it is emitted where its first included occurrence
     /// stands.
+    ///
+    /// A [hidden](FieldRef::hidden) field has no occurrence of its own. Given one here, it is
+    /// emitted there under `when`, and still runs for an effect that needs it when `when`
+    /// does not hold.
     #[track_caller]
     pub fn also(&mut self, field: FieldId, when: When) {
         self.plan.own_field(field);
@@ -635,8 +639,9 @@ impl FieldRef<'_> {
         self
     }
 
-    /// The field is computed but not emitted: the client did not select it, and an effect
-    /// needs it.
+    /// The field has no occurrence in the selection: the client did not select it here, so
+    /// it is not emitted. It runs only when an effect that [needs](PlanBuilder::needs) it
+    /// does; a hidden field that nothing needs never runs.
     pub fn hidden(mut self) -> Self {
         let index = self.id.index;
         self.builder.plan.positions[self.id.pos.index()].occurrences.retain(|(field, _)| *field != index);

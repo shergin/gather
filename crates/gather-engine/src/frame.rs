@@ -372,10 +372,16 @@ impl<'s> Frame<'_, 's> {
         self.core.spawned.push(task);
     }
 
-    /// The frame of the `index`th field this effect provides besides its own, if the request
-    /// wants that field.
+    /// The frame of the `index`th field this effect provides besides its own, or `None` if
+    /// the request does not want that field.
+    ///
+    /// Panics if the effect provides no such field: [`provided_len`](Self::provided_len)
+    /// says how many there are.
+    #[track_caller]
     pub fn provided(&mut self, index: usize) -> Option<Frame<'_, 's>> {
-        let field = self.effect().provides[index];
+        let provides = &self.effect().provides;
+        assert!(index < provides.len(), "field `{}` provides {} fields besides its own: there is no field {index}", self.field().name, provides.len());
+        let field = provides[index];
         let wanted = self.position().fields[usize::from(field)].run.on(self.core.bits);
         wanted.then_some(Frame { core: &mut *self.core, target: Target { field, ..self.target } })
     }
