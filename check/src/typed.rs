@@ -7,8 +7,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gather::engine::{FieldCx, FieldRef, Flow, ObjectId, Sink};
-use gather::{Args, At, Builder, Declared, Json, Load, Loaded, Loader, Loads, Output, OutputRef, Raw, Resource, Typed, any_of};
-use gather::{ListOf, ListOfAny, Object, OneOf};
+use gather::{Args, At, Builder, Declared, Json, Load, Loaded, Loader, Loads, Output, OutputRef, Resource, Typed, any_of};
+use gather::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
@@ -27,12 +27,12 @@ impl Typed for Obj {
 pub fn can_resolve(field: &Field) -> bool {
     let seen = &field.seen;
     // A resolver reports one field, reads no other, and says of an object only what its type
-    // lets it. There is no form for an item that failed,
-    // and none for text with errors inside.
+    // lets it. There is no form for text with errors inside, and none here for more than two lists.
     let linked = field.links.provides || !field.links.needs.is_empty() || field.links.provided_by.is_some();
     // The objects of a shared field may be more than its value has.
     let shared = field.shared && field.ty.depth() > 0;
-    !linked && !shared && !field.special && !seen.object_mistakes && !seen.failing_items && !seen.text_errors && !(seen.unplanned && !field.is_abstract())
+    let deep = field.ty.kind == Kind::Object && field.ty.depth() > 2;
+    !linked && !shared && !deep && !field.special && !seen.irregular && !seen.text_errors && !(seen.unplanned && !field.is_abstract())
 }
 
 /// Whether `field` can be resolved by a load. Nobody but the engine knows when that reports, so
@@ -41,9 +41,10 @@ pub fn can_load(field: &Field) -> bool {
     field.ty.kind == Kind::Object && field.ty.depth() == 0 && !field.links.needed
 }
 
-/// Whether `field` can be resolved by a resolver that awaits loads.
+/// Whether `field` can be resolved by a resolver that awaits loads. One that fails fails the whole
+/// list.
 pub fn can_get(field: &Field) -> bool {
-    field.ty.kind == Kind::Object && !field.links.needed
+    field.ty.kind == Kind::Object && field.ty.depth() < 2 && !field.seen.failing_items && !field.links.needed
 }
 
 // ---- Leaves -----------------------------------------------------------------------------
@@ -98,7 +99,6 @@ impl Output for Answer<'_> {
             }
             Outcome::Text(text) => match text.via {
                 Via::Json => Json(&text.json).emit(sink),
-                Via::Raw => Raw(&text.json).emit(sink),
                 Via::Trusted => write(sink, outcome, 0),
             },
             Outcome::Mistake(_) => write(sink, outcome, 0),
@@ -154,6 +154,58 @@ fn spread<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Option<
         }
         _ => unreachable!("the field yields a list of objects"),
     }
+}
+
+/// What an item of a list of objects is.
+fn item<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Item<'a> {
+    match outcome {
+        Outcome::Null => Ok(None),
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::Object(index) => {
+            let child = &spec.objects(obj)[*index];
+            spec.arrives(run, child);
+            Ok(Some(child))
+        }
+        _ => unreachable!("the list has objects"),
+    }
+}
+
+/// A list of objects, whatever its items are.
+fn row<'a>(spec: &Spec, run: &Run, obj: &'a Obj, outcome: &Outcome) -> Row<'a> {
+    match outcome {
+        Outcome::Null => Ok(None),
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::List(items) => Ok(Some(items.iter().map(|outcome| item(spec, run, obj, outcome)).collect())),
+        _ => unreachable!("the value is a list of objects"),
+    }
+}
+
+/// What a field of a list of lists of objects yields.
+fn grid<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Result<Option<Vec<Row<'a>>>, String> {
+    match spec.outcome(obj) {
+        Outcome::Null => Ok(None),
+        Outcome::Error(message) => Err(message.clone()),
+        Outcome::List(rows) => Ok(Some(rows.iter().map(|outcome| row(spec, run, obj, outcome)).collect())),
+        _ => unreachable!("the field yields a list of lists of objects"),
+    }
+}
+
+/// The same without nulls and failures: the objects of each inner list lie together.
+fn slices<'a>(spec: &Spec, run: &Run, obj: &'a Obj) -> Vec<&'a [Obj]> {
+    let mut rest = spec.objects(obj).as_slice();
+    let mut take = |row: Row<'a>| {
+        let (taken, after) = rest.split_at(sound(row).len());
+        rest = after;
+        taken
+    };
+    sound(grid(spec, run, obj)).into_iter().map(&mut take).collect()
+}
+
+type Item<'a> = Result<Option<&'a Obj>, String>;
+type Row<'a> = Result<Option<Vec<Item<'a>>>, String>;
+
+fn sound<T>(value: Result<Option<T>, String>) -> T {
+    value.ok().flatten().expect(PLAIN)
 }
 
 fn copies(run: &Run, objects: &[Obj]) -> Vec<Obj> {
@@ -249,33 +301,59 @@ resolvers!(any_owned, OneOf<Obj>, Obj, |spec, run, obj| run.copy(one(spec, run, 
 resolvers!(any_owned_or_null, OneOf<Obj>, Option<Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN).map(|child| run.copy(child)));
 resolvers!(any_owned_or_error, OneOf<Obj>, Result<Option<Obj>, String>, |spec, run, obj| Ok(one(spec, run, obj)?.map(|child| run.copy(child))));
 
-resolvers!(slice, ListOf<Obj>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(slice_or_null, ListOf<Obj>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
-resolvers!(slice_or_error, ListOf<Obj>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
-resolvers!(vec, ListOf<Obj>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(vec_or_null, ListOf<Obj>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
-resolvers!(vec_or_error, ListOf<Obj>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
-resolvers!(list, ListOf<Obj>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
-resolvers!(list_or_null, ListOf<Obj>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
-resolvers!(list_or_error, ListOf<Obj>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
-resolvers!(items_or_null, ListOf<Obj>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
-resolvers!(any_items, ListOfAny<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(any_items_or_null, ListOfAny<Obj>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
-resolvers!(any_items_or_error, ListOfAny<Obj>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
-resolvers!(any_refs, ListOfAny<Obj>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
-resolvers!(refs, ListOf<Obj>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
-resolvers!(items, ListOf<Obj>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(items_or_error, ListOf<Obj>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
+resolvers!(slice, List<Object<Obj>>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(slice_or_null, List<Object<Obj>>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
+resolvers!(slice_or_error, List<Object<Obj>>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
+resolvers!(vec, List<Object<Obj>>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(vec_or_null, List<Object<Obj>>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
+resolvers!(vec_or_error, List<Object<Obj>>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
+resolvers!(list, List<Object<Obj>>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(list_or_null, List<Object<Obj>>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
+resolvers!(list_or_error, List<Object<Obj>>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+resolvers!(items_or_null, List<Object<Obj>>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
+resolvers!(any_items, List<OneOf<Obj>>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_items_or_null, List<OneOf<Obj>>, Option<Vec<Option<&'a Obj>>>, |spec, run, obj| spread(spec, run, obj).expect(PLAIN));
+resolvers!(any_items_or_error, List<OneOf<Obj>>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
+resolvers!(any_refs, List<OneOf<Obj>>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
+resolvers!(refs, List<Object<Obj>>, Vec<&'a Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN).iter().collect());
+resolvers!(items, List<Object<Obj>>, Vec<Option<&'a Obj>>, |spec, run, obj| spread(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(items_or_error, List<Object<Obj>>, Result<Option<Vec<Option<&'a Obj>>>, String>, |spec, run, obj| spread(spec, run, obj));
 
-resolvers!(any_slice, ListOfAny<Obj>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(any_slice_or_null, ListOfAny<Obj>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
-resolvers!(any_slice_or_error, ListOfAny<Obj>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
-resolvers!(any_vec, ListOfAny<Obj>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
-resolvers!(any_vec_or_null, ListOfAny<Obj>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
-resolvers!(any_vec_or_error, ListOfAny<Obj>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
-resolvers!(any_list, ListOfAny<Obj>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
-resolvers!(any_list_or_null, ListOfAny<Obj>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
-resolvers!(any_list_or_error, ListOfAny<Obj>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+resolvers!(any_slice, List<OneOf<Obj>>, &'a [Obj], |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_slice_or_null, List<OneOf<Obj>>, Option<&'a [Obj]>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(Vec::as_slice));
+resolvers!(any_slice_or_error, List<OneOf<Obj>>, Result<Option<&'a [Obj]>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(Vec::as_slice)));
+resolvers!(any_vec, List<OneOf<Obj>>, &'a Vec<Obj>, |spec, run, obj| many(spec, run, obj).ok().flatten().expect(PLAIN));
+resolvers!(any_vec_or_null, List<OneOf<Obj>>, Option<&'a Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN));
+resolvers!(any_vec_or_error, List<OneOf<Obj>>, Result<Option<&'a Vec<Obj>>, String>, |spec, run, obj| many(spec, run, obj));
+resolvers!(any_list, List<OneOf<Obj>>, Vec<Obj>, |spec, run, obj| copies(run, many(spec, run, obj).ok().flatten().expect(PLAIN)));
+resolvers!(any_list_or_null, List<OneOf<Obj>>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
+resolvers!(any_list_or_error, List<OneOf<Obj>>, Result<Option<Vec<Obj>>, String>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
+
+resolvers!(tried, List<Object<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
+resolvers!(tried_owned, List<Object<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(tried_or_error, List<Object<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, spec.outcome(obj)));
+
+resolvers!(rows_of_slices, List<List<Object<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
+resolvers!(rows_of_lists, List<List<Object<Obj>>>, Vec<Vec<Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| copies(run, row)).collect());
+resolvers!(rows_of_refs, List<List<Object<Obj>>>, Vec<Vec<&'a Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| row.iter().collect()).collect());
+resolvers!(rows_of_items, List<List<Object<Obj>>>, Option<Vec<Option<Vec<Option<&'a Obj>>>>>, |spec, run, obj| {
+    let rows = grid(spec, run, obj).expect(PLAIN);
+    rows.map(|rows| rows.into_iter().map(|row| row.expect(PLAIN).map(|row| row.into_iter().map(|item| item.expect(PLAIN)).collect())).collect())
+});
+resolvers!(rows_or_error, List<List<Object<Obj>>>, Result<Option<Vec<Row<'a>>>, String>, |spec, run, obj| grid(spec, run, obj));
+
+resolvers!(any_tried, List<OneOf<Obj>>, Vec<Result<&'a Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
+resolvers!(any_tried_owned, List<OneOf<Obj>>, Vec<Result<Obj, String>>, |spec, run, obj| sound(row(spec, run, obj, spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(any_tried_or_error, List<OneOf<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, spec.outcome(obj)));
+
+resolvers!(any_rows_of_slices, List<List<OneOf<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
+resolvers!(any_rows_of_lists, List<List<OneOf<Obj>>>, Vec<Vec<Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| copies(run, row)).collect());
+resolvers!(any_rows_of_refs, List<List<OneOf<Obj>>>, Vec<Vec<&'a Obj>>, |spec, run, obj| slices(spec, run, obj).into_iter().map(|row| row.iter().collect()).collect());
+resolvers!(any_rows_of_items, List<List<OneOf<Obj>>>, Option<Vec<Option<Vec<Option<&'a Obj>>>>>, |spec, run, obj| {
+    let rows = grid(spec, run, obj).expect(PLAIN);
+    rows.map(|rows| rows.into_iter().map(|row| row.expect(PLAIN).map(|row| row.into_iter().map(|item| item.expect(PLAIN)).collect())).collect())
+});
+resolvers!(any_rows_or_error, List<List<OneOf<Obj>>>, Result<Option<Vec<Row<'a>>>, String>, |spec, run, obj| grid(spec, run, obj));
 
 /// Adds `field` with a resolver of the kind that its way names. `children` are the positions of
 /// its objects.
@@ -303,11 +381,28 @@ pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field
                 },
             };
         }
-        let ty = if non_null[0] { object.list().non_null() } else { object.list() };
+        let ty = if non_null[marked - 1] { object.list().non_null() } else { object.list() };
         if spec.way.mode == Mode::TypedGet {
             return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
         }
+        if marked == 2 {
+            hit(Point::TypedRows);
+            let ty = if non_null[0] { ty.list().non_null() } else { ty.list() };
+            return match (field.seen.has_failures(), field.seen.has_nulls(), form & 3) {
+                (true, _, _) | (_, true, 3) => rows_or_error(builder, at, spec, ty),
+                (_, true, _) => rows_of_items(builder, at, spec, ty),
+                (_, _, 0) => rows_of_slices(builder, at, spec, ty),
+                (_, _, 1) => rows_of_lists(builder, at, spec, ty),
+                (_, _, _) => rows_of_refs(builder, at, spec, ty),
+            };
+        }
+        if field.seen.failing_items {
+            hit(Point::TypedTriedItems);
+        }
         return match (told, form & 3) {
+            (0, 0 | 1) if field.seen.failing_items && !field.seen.null_items => tried(builder, at, spec, ty),
+            (0, _) if field.seen.failing_items && !field.seen.null_items => tried_owned(builder, at, spec, ty),
+            (_, _) if field.seen.failing_items => tried_or_error(builder, at, spec, ty),
             (0, _) if field.seen.null_items => items(builder, at, spec, ty),
             (1, _) if field.seen.null_items => items_or_null(builder, at, spec, ty),
             (_, _) if field.seen.null_items => items_or_error(builder, at, spec, ty),
@@ -338,11 +433,28 @@ pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field
             },
         };
     }
-    let ty = if non_null[0] { any.list().non_null() } else { any.list() };
+    let ty = if non_null[marked - 1] { any.list().non_null() } else { any.list() };
     if spec.way.mode == Mode::TypedGet {
         return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
     }
+    if marked == 2 {
+        hit(Point::TypedRows);
+        let ty = if non_null[0] { ty.list().non_null() } else { ty.list() };
+        return match (field.seen.has_failures(), field.seen.has_nulls(), form & 3) {
+            (true, _, _) | (_, true, 3) => any_rows_or_error(builder, at, spec, ty),
+            (_, true, _) => any_rows_of_items(builder, at, spec, ty),
+            (_, _, 0) => any_rows_of_slices(builder, at, spec, ty),
+            (_, _, 1) => any_rows_of_lists(builder, at, spec, ty),
+            (_, _, _) => any_rows_of_refs(builder, at, spec, ty),
+        };
+    }
+    if field.seen.failing_items {
+        hit(Point::TypedTriedItems);
+    }
     match (told, form & 3) {
+        (0, 0 | 1) if field.seen.failing_items && !field.seen.null_items => any_tried(builder, at, spec, ty),
+        (0, _) if field.seen.failing_items && !field.seen.null_items => any_tried_owned(builder, at, spec, ty),
+        (_, _) if field.seen.failing_items => any_tried_or_error(builder, at, spec, ty),
         (0, _) if field.seen.null_items => any_items(builder, at, spec, ty),
         (1, _) if field.seen.null_items => any_items_or_null(builder, at, spec, ty),
         (_, _) if field.seen.null_items => any_items_or_error(builder, at, spec, ty),

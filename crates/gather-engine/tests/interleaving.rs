@@ -75,7 +75,7 @@ fn two_sides() -> Plan2 {
     schema.pure(query, "parents", Ty::OBJECT.list(), list(|r: &Root| &r.0[..])).child(parent);
     schema.effect(parent, "left", Ty::OBJECT, child_after_event(1, Left)).child(left);
     schema.effect(parent, "right", Ty::OBJECT, child_after_event(-1, Right)).child(right);
-    let id = schema.effect(left, "id", Ty::ID, frame_ids(&lefts, |l: &Left| l.0)).id();
+    let id = schema.effect(left, "id", Ty::INT, frame_ids(&lefts, |l: &Left| l.0)).id();
     let twice = effect(|frame, _| {
         for row in 0..frame.len() {
             // The needed value is this row's, wherever the row is.
@@ -87,7 +87,7 @@ fn two_sides() -> Plan2 {
     });
     let twice = schema.effect(left, "twice", Ty::INT, twice).id();
     schema.plan.needs(twice, id);
-    schema.effect(right, "id", Ty::ID, frame_ids(&rights, |r: &Right| r.0));
+    schema.effect(right, "id", Ty::INT, frame_ids(&rights, |r: &Right| r.0));
     Plan2 { ready: schema.finish(), query, left, right, lefts, rights }
 }
 
@@ -151,8 +151,8 @@ fn one_effect_that_files_alternately() {
             let pairs = frame.scope().keep([1, 2].map(|n| (Left(10 * id + n), Right(10 * id + n))));
             let _ = frame.at(row).list(|items| {
                 pairs.iter().try_for_each(|(left, right)| {
-                    items.push(Object::from(left).of(LEFT))?;
-                    items.push(Object::from(right).of(RIGHT))
+                    items.item().one(Object::from(left).of(LEFT))?;
+                    items.item().one(Object::from(right).of(RIGHT))
                 })
             });
             let list = frame.scope().keep(Lists((1..=id).map(|n| Leaf(100 * id + n)).collect()));
@@ -161,9 +161,9 @@ fn one_effect_that_files_alternately() {
     });
     let gateway = schema.effect(parent, "both", Ty::OBJECT.list(), gateway).child(left).child(right).id();
     schema.plan.provided(parent, "leaves", Ty::OBJECT.list(), gateway).child(leaf_at);
-    schema.effect(left, "l", Ty::ID, frame_ids(&lefts, |l: &Left| l.0));
-    schema.effect(right, "r", Ty::ID, frame_ids(&rights, |r: &Right| r.0));
-    schema.effect(leaf_at, "n", Ty::ID, frame_ids(&leaves, |l: &Leaf| l.0));
+    schema.effect(left, "l", Ty::INT, frame_ids(&lefts, |l: &Left| l.0));
+    schema.effect(right, "r", Ty::INT, frame_ids(&rights, |r: &Right| r.0));
+    schema.effect(leaf_at, "n", Ty::INT, frame_ids(&leaves, |l: &Leaf| l.0));
     let (root, _) = root(&[1, 2]);
     let (response, frames) = schema.finish().run_observed(query, &root);
     let expected = concat!(

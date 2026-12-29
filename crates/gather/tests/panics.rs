@@ -30,7 +30,7 @@ impl EffectKernel for YieldsNumbers {
         assert_eq!((frame.len(), frame.row(0).get::<Post>().title.len()), (1, 0));
         let number = frame.scope().keep(1u64);
         if self.item_by_item {
-            let _ = frame.at(0).list(|list| list.push(number));
+            let _ = frame.at(0).list(|list| list.item().one(number));
         } else {
             let _ = frame.at(0).one(number);
         }
@@ -176,7 +176,7 @@ fn an_undeclared_effect_on_the_wrong_position_panics() {
     let mut b = Builder::new();
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, post_title);
-    b.field(post, "id", Ty::ID, ReadsUsers);
+    b.field(post, "id", Ty::INT, ReadsUsers);
     Op::new(b, post).run(&Post { title: String::new() });
 }
 
@@ -233,7 +233,7 @@ impl PureKernel for ListsPosts {
     }
 
     fn resolve<'a>(&self, row: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
-        out.list(|items| items.push(row.get::<Post>()))
+        out.list(|items| items.item().one(row.get::<Post>()))
     }
 }
 
@@ -267,7 +267,7 @@ impl EffectKernel for ReadsTooFar {
 fn a_row_past_the_end_panics() {
     let mut b = Builder::new();
     let post = b.position::<Post>();
-    b.field(post, "id", Ty::ID, ReadsTooFar);
+    b.field(post, "id", Ty::INT, ReadsTooFar);
     Op::new(b, post).run(&Post { title: String::new() });
 }
 

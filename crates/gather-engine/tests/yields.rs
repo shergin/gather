@@ -40,9 +40,9 @@ fn check_everywhere(ty: Ty, types: &[ObjectId], give: Give, data: &str, errors: 
         schema.pure(query, "w", Ty::INT, leaf(|_: &Root, s| s.int(0)));
         for child in children {
             if below {
-                schema.effect(child, "id", Ty::ID, effect_leaf(|item: &Item, s| s.int(item.id)));
+                schema.effect(child, "id", Ty::INT, effect_leaf(|item: &Item, s| s.int(item.id)));
             } else {
-                schema.pure(child, "id", Ty::ID, leaf(|item: &Item, s| s.int(item.id)));
+                schema.pure(child, "id", Ty::INT, leaf(|item: &Item, s| s.int(item.id)));
             }
         }
         let response = schema.finish().run(query, &root());
@@ -57,10 +57,10 @@ fn check_everywhere(ty: Ty, types: &[ObjectId], give: Give, data: &str, errors: 
 /// An object, a null, a failure and another object.
 fn mixed<'a>(root: &'a Root, out: Yield<'_, 'a>) -> Flow {
     out.list(|items| {
-        items.push(Object::from(&root.0[0]).of(ONE))?;
-        items.null()?;
-        items.fail("boom")?;
-        items.push(Object::from(&root.0[1]).of(ONE))
+        items.item().one(Object::from(&root.0[0]).of(ONE))?;
+        items.item().null()?;
+        items.item().fail("boom")?;
+        items.item().one(Object::from(&root.0[1]).of(ONE))
     })
 }
 
@@ -80,11 +80,11 @@ fn a_list_has_objects_nulls_and_failures() {
 fn a_kernel_that_ignores_a_violation_does_not_save_its_list() {
     let deaf: Give = |root, out| {
         out.list(|items| {
-            let _ = items.push(&root.0[0]);
-            let _ = items.fail("first");
-            let _ = items.fail("second");
-            let _ = items.null();
-            let _ = items.push(&root.0[1]);
+            let _ = items.item().one(&root.0[0]);
+            let _ = items.item().fail("first");
+            let _ = items.item().fail("second");
+            let _ = items.item().null();
+            let _ = items.item().one(&root.0[1]);
             Ok(())
         })
     };
@@ -93,13 +93,369 @@ fn a_kernel_that_ignores_a_violation_does_not_save_its_list() {
     check_everywhere(Ty::OBJECT.list(), &[ONE], deaf, r#"{"v":[{"id":1},null,null,null,{"id":2}],"w":0}"#, &all);
 }
 
+// ---- What each type of leaf takes -------------------------------------------------------
+
+/// Every kind of value for every type of leaf, as a field and as an item of a list: what it is
+/// written as, or that it is refused.
+#[test]
+fn a_leaf_takes_the_values_of_its_type() {
+    let types = [Ty::STRING, Ty::ID, Ty::INT, Ty::FLOAT, Ty::BOOLEAN, Ty::SCALAR];
+    // What is yielded, alone and as the one item of a list, and what becomes of it for each type.
+    let table: [(&str, Give, Give, [Option<&str>; 6]); 5] = [
+        ("a string", |_, out| out.leaf(|s| s.str("7")), |_, out| out.leaf(|s| s.list([()], |s, ()| s.str("7"))), [Some(r#""7""#), Some(r#""7""#), None, None, None, Some(r#""7""#)]),
+        ("an integer", |_, out| out.leaf(|s| s.int(-7)), |_, out| out.leaf(|s| s.list([()], |s, ()| s.int(-7))), [None, Some(r#""-7""#), Some("-7"), Some("-7"), None, Some("-7")]),
+        ("a float", |_, out| out.leaf(|s| s.float(1.5)), |_, out| out.leaf(|s| s.list([()], |s, ()| s.float(1.5))), [None, None, None, Some("1.5"), None, Some("1.5")]),
+        ("a boolean", |_, out| out.leaf(|s| s.bool(true)), |_, out| out.leaf(|s| s.list([()], |s, ()| s.bool(true))), [None, None, None, None, Some("true"), Some("true")]),
+        // A float that has no fraction is written like an integer, and is a float all the same.
+        ("a float", |_, out| out.leaf(|s| s.float(2.0)), |_, out| out.leaf(|s| s.list([()], |s, ()| s.float(2.0))), [None, None, None, Some("2"), None, Some("2")]),
+    ];
+    for (what, field, item, taken) in table {
+        for (ty, taken) in types.into_iter().zip(taken) {
+            for (ty, lost) in [(ty, r#"{"v":null,"w":0}"#), (ty.non_null(), "null")] {
+                match taken {
+                    Some(value) => check_everywhere(ty, &[], field, &format!(r#"{{"v":{value},"w":0}}"#), &[]),
+                    None => check_everywhere(ty, &[], field, lost, &[&format!(r#"the resolver returned {what} where the field is declared as `{ty}` @ ["v"]"#)]),
+                }
+            }
+            for (ty, lost) in [(ty, r#"{"v":[null],"w":0}"#), (ty.non_null(), r#"{"v":null,"w":0}"#)] {
+                match taken {
+                    Some(value) => check_everywhere(ty.list(), &[], item, &format!(r#"{{"v":[{value}],"w":0}}"#), &[]),
+                    None => check_everywhere(ty.list(), &[], item, lost, &[&format!(r#"the resolver returned {what} where the field is declared as `{ty}` @ ["v",0]"#)]),
+                }
+            }
+        }
+    }
+}
+
+/// Only an `Int` has 32 bits. An integer of any size is an `ID`, and is written as a string.
+#[test]
+fn an_integer_of_64_bits() {
+    let give: Give = |_, out| out.leaf(|s| s.int(i64::MIN));
+    let wide = "-9223372036854775808";
+    check_everywhere(Ty::INT, &[], give, r#"{"v":null,"w":0}"#, &[&format!(r#"Int cannot represent the value {wide} @ ["v"]"#)]);
+    for ty in [Ty::FLOAT, Ty::SCALAR] {
+        check_everywhere(ty, &[], give, &format!(r#"{{"v":{wide},"w":0}}"#), &[]);
+    }
+    check_everywhere(Ty::ID, &[], give, &format!(r#"{{"v":"{wide}","w":0}}"#), &[]);
+}
+
+/// A second value is what is wrong, whatever its kind.
+#[test]
+fn a_second_value_of_a_kind_that_does_not_fit() {
+    let give: Give = |_, out| {
+        out.leaf(|s| {
+            s.int(1)?;
+            s.str("x")
+        })
+    };
+    check_everywhere(Ty::ID, &[], give, r#"{"v":null,"w":0}"#, &[r#"the resolver wrote more than one value @ ["v"]"#]);
+}
+
+// ---- Lists of lists ---------------------------------------------------------------------
+
+const NULL_ITEM: &str = "a non-null list item resolved to null";
+
+/// The four ways in which `item` and the list of it may be null, in a nullable list.
+fn lists_of_lists(item: Ty) -> [Ty; 4] {
+    [item.list().list(), item.non_null().list().list(), item.list().non_null().list(), item.non_null().list().non_null().list()]
+}
+
+/// What `[[1, null, "a" failed], null, "b" failed, [], [2]]` comes to for each of the four, where
+/// 1 and 2 are written as `one` and `two`.
+#[track_caller]
+fn check_lists_of_lists(item: Ty, types: &[ObjectId], give: Give, one: &str, two: &str) {
+    let null = |steps: &str| format!(r#"{NULL_ITEM} @ ["v",{steps}]"#);
+    let (a, b) = (r#"a @ ["v",0,2]"#.to_owned(), r#"b @ ["v",2]"#.to_owned());
+    let results = [
+        (format!("[[{one},null,null],null,null,[],[{two}]]"), vec![a.clone(), b.clone()]),
+        (format!("[null,null,null,[],[{two}]]"), vec![null("0,1"), b]),
+        ("null".to_owned(), vec![a, null("1")]),
+        ("null".to_owned(), vec![null("0,1")]),
+    ];
+    for (ty, (value, errors)) in lists_of_lists(item).into_iter().zip(results) {
+        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
+        check_everywhere(ty, types, give, &format!(r#"{{"v":{value},"w":0}}"#), &errors);
+        let non_null = if value == "null" { "null".to_owned() } else { format!(r#"{{"v":{value},"w":0}}"#) };
+        check_everywhere(ty.non_null(), types, give, &non_null, &errors);
+    }
+}
+
+#[test]
+fn lists_of_lists_of_objects() {
+    let give: Give = |root, out| {
+        out.list(|items| {
+            items.item().list(|inner| {
+                inner.item().one(Object::from(&root.0[0]).of(ONE))?;
+                inner.item().null()?;
+                inner.item().fail("a")
+            })?;
+            items.item().null()?;
+            items.item().fail("b")?;
+            items.item().list(|_| Ok(()))?;
+            items.item().list(|inner| inner.item().one(Object::from(&root.0[1]).of(ONE)))
+        })
+    };
+    for types in [&[ONE][..], &[OTHER, ONE]] {
+        check_lists_of_lists(Ty::OBJECT, types, give, r#"{"id":1}"#, r#"{"id":2}"#);
+    }
+}
+
+/// Item by item at both levels, at the outer one, at the inner one, and all in one leaf.
+#[test]
+fn lists_of_lists_of_leaves() {
+    const ITEMS: [Result<Option<i64>, &str>; 3] = [Ok(Some(1)), Ok(None), Err("a")];
+    fn int(sink: &mut Sink, item: Result<Option<i64>, &str>) -> Flow {
+        match item {
+            Ok(Some(value)) => sink.int(value),
+            Ok(None) => sink.null(),
+            Err(error) => sink.error(error),
+        }
+    }
+    let ways: [Give; 3] = [
+        |_, out| {
+            out.list(|items| {
+                items.item().list(|inner| ITEMS.into_iter().try_for_each(|item| inner.item().leaf(|s| int(s, item))))?;
+                items.item().null()?;
+                items.item().fail("b")?;
+                items.item().list(|_| Ok(()))?;
+                items.item().list(|inner| inner.item().leaf(|s| s.int(2)))
+            })
+        },
+        |_, out| {
+            out.list(|items| {
+                items.item().leaf(|s| s.list(ITEMS, int))?;
+                items.item().leaf(Sink::null)?;
+                items.item().leaf(|s| s.error("b"))?;
+                items.item().leaf(|s| s.list([(); 0], |_, ()| Ok(())))?;
+                items.item().leaf(|s| s.list([2], |s, v| s.int(v)))
+            })
+        },
+        |_, out| {
+            out.leaf(|s| {
+                s.list(0..5, |s, at| match at {
+                    0 => s.list(ITEMS, int),
+                    1 => s.null(),
+                    2 => s.error("b"),
+                    3 => s.list([(); 0], |_, ()| Ok(())),
+                    _ => s.list([2], |s, v| s.int(v)),
+                })
+            })
+        },
+    ];
+    for give in ways {
+        check_lists_of_lists(Ty::INT, &[], give, "1", "2");
+    }
+}
+
+/// An inner list whose item fails is lost with it, and so on outwards as far as nothing may be
+/// null.
+#[test]
+fn a_failed_item_of_an_inner_list() {
+    let give: Give = |root, out| {
+        out.list(|items| {
+            items.item().list(|inner| inner.extend(&root.0[..1]))?;
+            items.item().list(|inner| {
+                inner.item().one(&root.0[1])?;
+                inner.item().fail("boom")?;
+                inner.extend(&root.0[2..])
+            })?;
+            items.item().list(|inner| inner.extend(&root.0[2..]))
+        })
+    };
+    let boom = &[r#"boom @ ["v",1,1]"#][..];
+    let results = [r#"[[{"id":1}],[{"id":2},null,{"id":3}],[{"id":3}]]"#, r#"[[{"id":1}],null,[{"id":3}]]"#, r#"[[{"id":1}],[{"id":2},null,{"id":3}],[{"id":3}]]"#, "null"];
+    for (ty, value) in lists_of_lists(Ty::OBJECT).into_iter().zip(results) {
+        check_everywhere(ty, &[ONE], give, &format!(r#"{{"v":{value},"w":0}}"#), boom);
+    }
+}
+
+/// Every level the declared type can have.
+#[test]
+fn a_list_of_seven_levels() {
+    fn nest<'a>(root: &'a Root, levels: u8, out: Yield<'_, 'a>) -> Flow {
+        if levels == 0 {
+            return out.one(&root.0[0]);
+        }
+        out.list(|items| {
+            nest(root, levels - 1, items.item())?;
+            items.item().null()
+        })
+    }
+    let ty = (0..7).fold(Ty::OBJECT, |ty, _| ty.list());
+    let value = (0..7).fold(r#"{"id":1}"#.to_owned(), |value, _| format!("[{value},null]"));
+    check_everywhere(ty, &[ONE], |root, out| nest(root, 7, out), &format!(r#"{{"v":{value},"w":0}}"#), &[]);
+}
+
+/// An item of another shape than its level has is refused where it stands.
+#[test]
+fn an_item_of_another_shape() {
+    let list: Give = |root, out| {
+        out.list(|items| {
+            items.item().one(&root.0[0])?;
+            items.item().list(|inner| inner.item().one(&root.0[1]))
+        })
+    };
+    let instead = |what: &str, ty: Ty, steps: &str| format!(r#"the resolver returned {what} where the field is declared as `{ty}` @ ["v",{steps}]"#);
+    check_everywhere(Ty::OBJECT.list(), &[ONE], list, r#"{"v":[{"id":1},null],"w":0}"#, &[&instead("a list", Ty::OBJECT, "1")]);
+    check_everywhere(Ty::OBJECT.list().list(), &[ONE], list, r#"{"v":[null,[{"id":2}]],"w":0}"#, &[&instead("an object", Ty::OBJECT.list(), "0")]);
+    let leaf: Give = |root, out| {
+        out.list(|items| {
+            items.item().leaf(|s| s.int(1))?;
+            items.item().one(&root.0[0])
+        })
+    };
+    check_everywhere(Ty::OBJECT.list(), &[ONE], leaf, r#"{"v":[null,{"id":1}],"w":0}"#, &[&instead("an integer", Ty::OBJECT, "0")]);
+    check_everywhere(Ty::INT.list(), &[], leaf, r#"{"v":[1,null],"w":0}"#, &[&instead("an object", Ty::INT, "1")]);
+}
+
+// ---- Other forms of an item -------------------------------------------------------------
+
+#[test]
+fn an_item_is_raw_text_or_a_kept_object() {
+    let give: Give = |root, out| {
+        out.list(|items| {
+            items.item().raw(Raw::new(r#" {"id":9} "#).error("inside", vec![PathStep::Key("id".into())]))?;
+            items.item().one(&root.0[0])?;
+            items.item().keep(Item { id: 7 }, |kept, out| out.one(kept))?;
+            items.item().raw("null")?;
+            items.item().raw("{")?;
+            items.item().raw(Raw::new("null").error("reason", vec![]))
+        })
+    };
+    let inside = r#"inside @ ["v",0,"id"]"#;
+    let errors = [inside, r#"the resolver delivered text that is not JSON @ ["v",4]"#, r#"reason @ ["v",5]"#];
+    check_everywhere(Ty::OBJECT.list(), &[ONE], give, r#"{"v":[{"id":9},{"id":1},{"id":7},null,null,null],"w":0}"#, &errors);
+    check_everywhere(Ty::OBJECT.non_null().list(), &[ONE], give, r#"{"v":null,"w":0}"#, &[inside, &format!(r#"{NULL_ITEM} @ ["v",3]"#)]);
+}
+
+/// A list may be kept for one item, and lend its objects to a list there.
+#[test]
+fn an_item_is_a_kept_list() {
+    let give: Give = |_, out| out.list(|items| items.item().keep(root().0, |kept, out| out.list(|inner| inner.extend(kept))));
+    check_everywhere(Ty::OBJECT.list().list(), &[ONE], give, r#"{"v":[[{"id":1},{"id":2},{"id":3}]],"w":0}"#, &[]);
+}
+
+/// An item that is asked for and not given is no item, wherever it is.
+#[test]
+fn an_item_that_is_not_given_is_no_item() {
+    let ways: [Give; 5] = [
+        |root, out| {
+            out.list(|items| {
+                items.item();
+                items.item();
+                items.extend(&root.0)
+            })
+        },
+        |root, out| {
+            out.list(|items| {
+                items.item().one(&root.0[0])?;
+                items.item();
+                items.item().one(&root.0[1])?;
+                items.item();
+                items.extend(&root.0[2..])
+            })
+        },
+        |root, out| {
+            out.list(|items| {
+                items.extend(&root.0)?;
+                items.item();
+                Ok(())
+            })
+        },
+        |root, out| {
+            out.list(|items| {
+                items.extend(&root.0[..1])?;
+                items.item();
+                items.extend(&root.0[..0])?;
+                items.item();
+                items.extend(&root.0[1..])
+            })
+        },
+        // What is kept for it does not make it one.
+        |root, out| {
+            out.list(|items| {
+                items.item().keep(Item { id: 7 }, |_, _| Ok(()))?;
+                items.extend(&root.0)
+            })
+        },
+    ];
+    for give in ways {
+        check_everywhere(Ty::OBJECT.non_null().list(), &[ONE], give, r#"{"v":[{"id":1},{"id":2},{"id":3}],"w":0}"#, &[]);
+    }
+    // The items after it have the numbers they would have had without it.
+    let numbered: Give = |root, out| {
+        out.list(|items| {
+            items.item();
+            items.item().one(&root.0[0])?;
+            items.item();
+            items.item().fail("boom")?;
+            items.item();
+            Ok(())
+        })
+    };
+    check_everywhere(Ty::OBJECT.list(), &[ONE], numbered, r#"{"v":[{"id":1},null],"w":0}"#, &[r#"boom @ ["v",1]"#]);
+    let nothing: Give = |_, out| {
+        out.list(|items| {
+            items.item();
+            items.item();
+            Ok(())
+        })
+    };
+    check_everywhere(Ty::OBJECT.non_null().list(), &[ONE], nothing, r#"{"v":[],"w":0}"#, &[]);
+    let inner: Give = |_, out| {
+        out.list(|items| {
+            items.item();
+            items.item().list(|inner| {
+                inner.item().leaf(|s| s.int(1))?;
+                inner.item();
+                Ok(())
+            })?;
+            items.item().list(|inner| {
+                inner.item();
+                Ok(())
+            })
+        })
+    };
+    check_everywhere(Ty::INT.list().list(), &[], inner, r#"{"v":[[1],[]],"w":0}"#, &[]);
+}
+
+/// A leaf that is asked for and not written is another matter: its kernel said that it gives one.
+#[test]
+fn an_item_whose_leaf_writes_nothing() {
+    let give: Give = |_, out| {
+        out.list(|items| {
+            items.item().leaf(|_| Ok(()))?;
+            items.item().leaf(|s| s.int(1))
+        })
+    };
+    let error = &[r#"the resolver wrote no value @ ["v",0]"#][..];
+    check_everywhere(Ty::INT.list(), &[], give, r#"{"v":[null,1],"w":0}"#, error);
+    check_everywhere(Ty::INT.non_null().list(), &[], give, r#"{"v":null,"w":0}"#, error);
+}
+
+/// No objects are no items: nothing is asked of their type or of the field.
+#[test]
+fn a_list_extended_by_nothing() {
+    let give: Give = |_, out| {
+        out.list(|items| {
+            items.extend::<Root>(&[])?;
+            items.extend::<Item>(&[])
+        })
+    };
+    for ty in [Ty::OBJECT.list(), Ty::OBJECT.non_null().list(), Ty::OBJECT.list().list(), Ty::INT.list()] {
+        for types in [&[][..], &[ONE], &[ONE, OTHER]] {
+            check_everywhere(ty, types, give, r#"{"v":[],"w":0}"#, &[]);
+        }
+    }
+}
+
 // ---- Lists of objects that lie together ----------------------------------------------------
 
 /// Many at a time, one at a time and any mix of the two make the same list.
 #[test]
 fn a_run_of_objects_is_the_same_however_it_is_cut() {
     let cuts: [Give; 7] = [
-        |root, out| out.list(|items| root.0.iter().try_for_each(|item| items.push(item))),
+        |root, out| out.list(|items| root.0.iter().try_for_each(|item| items.item().one(item))),
         |root, out| out.list(|items| items.extend(&root.0)),
         |root, out| out.list(|items| root.0.chunks(1).try_for_each(|item| items.extend(item))),
         |root, out| {
@@ -110,14 +466,14 @@ fn a_run_of_objects_is_the_same_however_it_is_cut() {
         },
         |root, out| {
             out.list(|items| {
-                items.push(&root.0[0])?;
+                items.item().one(&root.0[0])?;
                 items.extend(&root.0[1..])
             })
         },
         |root, out| {
             out.list(|items| {
                 items.extend(&root.0[..2])?;
-                items.push(&root.0[2])
+                items.item().one(&root.0[2])
             })
         },
         |root, out| {
@@ -145,7 +501,7 @@ fn a_run_of_objects_is_the_same_however_it_is_cut() {
 fn a_run_of_objects_is_broken_by_a_null_or_a_failure_anywhere() {
     let first: Give = |root, out| {
         out.list(|items| {
-            items.null()?;
+            items.item().null()?;
             items.extend(&root.0)
         })
     };
@@ -153,7 +509,7 @@ fn a_run_of_objects_is_broken_by_a_null_or_a_failure_anywhere() {
     let middle: Give = |root, out| {
         out.list(|items| {
             items.extend(&root.0[..2])?;
-            items.fail("boom")?;
+            items.item().fail("boom")?;
             items.extend(&root.0[2..])
         })
     };
@@ -161,17 +517,17 @@ fn a_run_of_objects_is_broken_by_a_null_or_a_failure_anywhere() {
     let last: Give = |root, out| {
         out.list(|items| {
             items.extend(&root.0)?;
-            items.null()
+            items.item().null()
         })
     };
     check_everywhere(Ty::OBJECT.list(), &[ONE], last, r#"{"v":[{"id":1},{"id":2},{"id":3},null],"w":0}"#, &[]);
     let everywhere: Give = |root, out| {
         out.list(|items| {
-            items.fail("a")?;
-            items.push(&root.0[0])?;
-            items.null()?;
+            items.item().fail("a")?;
+            items.item().one(&root.0[0])?;
+            items.item().null()?;
             items.extend(&root.0[1..])?;
-            items.fail("b")
+            items.item().fail("b")
         })
     };
     let errors = [r#"a @ ["v",0]"#, r#"b @ ["v",5]"#];
@@ -186,7 +542,7 @@ fn a_run_of_objects_is_broken_by_a_null_or_a_failure_anywhere() {
 fn objects_given_together_have_no_type_of_their_own() {
     let give: Give = |root, out| {
         out.list(|items| {
-            items.push(Object::from(&root.0[0]).of(OTHER))?;
+            items.item().one(Object::from(&root.0[0]).of(OTHER))?;
             items.extend(&root.0[..0])?;
             items.extend(&root.0[1..])
         })
@@ -205,31 +561,31 @@ fn a_filed_row_goes_anywhere_among_new_ones() {
     let ways: [(Fill, &str); 4] = [
         (
             |root, filed, items| {
-                items.push(filed)?;
+                items.item().one(filed)?;
                 items.extend(&root.0[1..])
             },
             "1,2,3",
         ),
         (
             |root, filed, items| {
-                items.push(&root.0[1])?;
-                items.push(filed)?;
-                items.push(&root.0[2])
+                items.item().one(&root.0[1])?;
+                items.item().one(filed)?;
+                items.item().one(&root.0[2])
             },
             "2,1,3",
         ),
         (
             |root, filed, items| {
                 items.extend(&root.0[1..])?;
-                items.push(filed)
+                items.item().one(filed)
             },
             "2,3,1",
         ),
         (
             |root, filed, items| {
-                items.push(filed)?;
+                items.item().one(filed)?;
                 items.extend(&root.0[1..])?;
-                items.push(filed)
+                items.item().one(filed)
             },
             "1,2,3,1",
         ),
@@ -249,7 +605,7 @@ fn a_filed_row_goes_anywhere_among_new_ones() {
             ran.push(item.id);
             s.int(item.id)
         });
-        schema.effect(item, "id", Ty::ID, id);
+        schema.effect(item, "id", Ty::INT, id);
         let (ready, root, frames) = (schema.finish(), root(), Frames::default());
         let response = ready.run_with(query, &root, Request::default().observer(&frames));
         let expected: Vec<String> = ids.split(',').map(|id| format!(r#"{{"id":{id}}}"#)).collect();
@@ -269,8 +625,8 @@ fn a_kept_value_lends_its_objects() {
         out.keep(root.0.len() as i64, |count, out| {
             out.keep(Item { id: *count }, |kept, out| {
                 out.list(|items| {
-                    items.push(kept)?;
-                    items.null()
+                    items.item().one(kept)?;
+                    items.item().null()
                 })
             })
         })
@@ -301,10 +657,10 @@ fn an_object_says_its_type_where_there_are_several() {
 fn each_item_says_its_type() {
     let give: Give = |root, out| {
         out.list(|items| {
-            items.push(Object::from(&root.0[0]).of(ONE))?;
-            items.push(&root.0[1])?;
-            items.push(Object::from(&root.0[1]).of(UNPLANNED))?;
-            items.push(Object::from(&root.0[2]).of(OTHER))
+            items.item().one(Object::from(&root.0[0]).of(ONE))?;
+            items.item().one(&root.0[1])?;
+            items.item().one(Object::from(&root.0[1]).of(UNPLANNED))?;
+            items.item().one(Object::from(&root.0[2]).of(OTHER))
         })
     };
     let errors = [
@@ -354,7 +710,7 @@ fn run_provided(conditions: &[u32], fill: impl for<'d, 's> Fn(&mut Frame<'d, 's>
         ran.push(item.id);
         s.int(item.id)
     });
-    schema.effect(item, "id", Ty::ID, id);
+    schema.effect(item, "id", Ty::INT, id);
     let (ready, root, frames) = (schema.finish(), root(), Frames::default());
     let request = conditions.iter().fold(Request::default().observer(&frames), |request, bit| request.condition(*bit));
     let response = ready.run_with(query, &root, request);
@@ -381,7 +737,7 @@ fn what_is_yielded_for_an_unwanted_field_goes_nowhere() {
         });
         let _ = other.at(0).list(|items| {
             called("list");
-            items.push(&root.0[0])
+            items.item().one(&root.0[0])
         });
         for result in [other.at(0).fail("no"), other.at(0).raw("}"), other.at(0).null()] {
             assert!(result.is_ok());
@@ -406,7 +762,7 @@ fn an_object_filed_for_an_unwanted_field_starts_nothing() {
         let _ = frame.at(0).leaf(|s| s.int(1));
         let mut other = frame.provided(0);
         if let Some(filed) = other.file(&root.0[0]) {
-            let _ = other.at(0).list(|items| items.push(filed));
+            let _ = other.at(0).list(|items| items.item().one(filed));
         }
     });
     check(&response, r#"{"own":1}"#, &[]);
@@ -433,7 +789,7 @@ fn an_object_is_not_filed_for_a_field_of_leaves() {
 #[test]
 fn objects_at_a_needed_leaf_are_a_failure() {
     let ways: [Give; 3] = [|root, out| out.one(&root.0[0]), |root, out| all(out, &root.0), |_, out| out.list(|_| Ok(()))];
-    for (give, what) in ways.into_iter().zip(["an object", "a list of objects", "a list of objects"]) {
+    for (give, what) in ways.into_iter().zip(["an object", "a list", "a list"]) {
         let mut schema = Schema::new();
         let query = schema.position::<Root>();
         let needed = schema.effect(query, "needed", Ty::INT, effect(move |frame, _| _ = give(frame.row(0).get(), frame.at(0)))).id();
@@ -448,6 +804,58 @@ fn objects_at_a_needed_leaf_are_a_failure() {
         ];
         check(&schema.finish().run(query, &root()), r#"{"needed":null,"reader":null}"#, &errors.each_ref().map(String::as_str));
     }
+}
+
+/// A list of leaves is a value to the effect that needs it, and failed if a violation reached it,
+/// whether it was written as one leaf or given item by item.
+#[test]
+fn a_needed_list_of_leaves_is_a_value() {
+    let whole: Give = |_, out| out.leaf(|s| s.list([Some(1), None], |s, item| if item.is_some() { s.int(1) } else { s.null() }));
+    let by_item: Give = |_, out| {
+        out.list(|items| {
+            items.item().leaf(|s| s.int(1))?;
+            items.item().null()
+        })
+    };
+    for give in [whole, by_item] {
+        for (ty, value) in [(Ty::INT.list(), Some("[1,null]")), (Ty::INT.non_null().list(), None)] {
+            let mut schema = Schema::new();
+            let query = schema.position::<Root>();
+            let needed = schema.effect(query, "needed", ty, effect(move |frame, _| _ = give(frame.row(0).get(), frame.at(0)))).id();
+            let reader = effect(move |frame, _| {
+                match (frame.need(0, 0), value) {
+                    (Needed::Value(json), Some(value)) => assert_eq!(json.as_bytes(), value.as_bytes()),
+                    (Needed::Failed, None) => return,
+                    (Needed::Object, _) => panic!("a list of leaves is not an object"),
+                    _ => panic!("the needed field reads as something else"),
+                }
+                let _ = frame.at(0).leaf(|s| s.int(1));
+            });
+            let reader = schema.effect(query, "reader", Ty::INT, reader).id();
+            schema.plan.needs(reader, needed);
+            let response = schema.finish().run(query, &root());
+            match value {
+                Some(value) => check(&response, &format!(r#"{{"needed":{value},"reader":1}}"#), &[]),
+                None => check(
+                    &response,
+                    r#"{"needed":null,"reader":null}"#,
+                    &[&format!(r#"{NULL_ITEM} @ ["needed",1]"#), r#"`reader` could not be resolved because `needed` failed @ ["reader"]"#],
+                ),
+            }
+        }
+    }
+}
+
+/// Text for an item of a list of leaves keeps the errors that came with it, keys and all.
+#[test]
+fn an_item_of_a_list_of_leaves_is_raw_text() {
+    let give: Give = |_, out| {
+        out.list(|items| {
+            items.item().leaf(|s| s.int(1))?;
+            items.item().raw(Raw::new(r#"{"a":[null]}"#).error("inside", vec![PathStep::Key("a".into()), PathStep::Index(0)]))
+        })
+    };
+    check_everywhere(Ty::SCALAR.list(), &[], give, r#"{"v":[1,{"a":[null]}],"w":0}"#, &[r#"inside @ ["v",1,"a",0]"#]);
 }
 
 /// The engine fails the row for the effect and for everything it provides, and names the first

@@ -27,7 +27,7 @@ fn both_ways(ty: Ty, write: Write) -> [Response; 2] {
         let mut schema = Schema::new();
         let (query, item) = (schema.position::<Root>(), schema.position::<Item>());
         schema.pure(query, "items", Ty::OBJECT.list(), list(|r: &Root| &r.0[..])).child(item);
-        schema.pure(item, "id", Ty::ID, leaf(|i: &Item, s| s.int(i.id)));
+        schema.pure(item, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
         if stored {
             schema.effect(item, "v", ty, effect_leaf(move |_: &Item, s| write(s)));
         } else {
@@ -80,12 +80,11 @@ fn a_leaf_where_a_list_is_declared() {
 /// Every kind of leaf, where an object is declared and where a list is.
 #[test]
 fn every_leaf_says_what_it_is() {
-    let leaves: [(Write, &str); 5] = [
+    let leaves: [(Write, &str); 4] = [
         (|s| s.str("x"), "a string"),
         (|s| s.int(1), "an integer"),
         (|s| s.float(1.5), "a float"),
         (|s| s.bool(true), "a boolean"),
-        (|s| s.raw("{}"), "a scalar"),
     ];
     for (write, what) in leaves {
         for ty in [Ty::OBJECT, Ty::SCALAR.list()] {
@@ -104,14 +103,14 @@ fn a_leaf_that_writes_nothing() {
 /// JSON text that is empty, or nothing but white space, whatever the field is declared as.
 #[test]
 fn raw_text_that_is_blank() {
-    let blanks: [Write; 4] = [|s| s.raw(""), |s| s.raw(" "), |s| s.raw("\n\t \r\n"), |s| s.leaf(|s| s.raw("  "))];
+    let blanks: [Write; 4] = [|s| s.json_trusted(""), |s| s.json_trusted(" "), |s| s.json_trusted("\n\t \r\n"), |s| s.leaf(|s| s.json_trusted("  "))];
     for write in blanks {
         for ty in [Ty::SCALAR, Ty::INT, Ty::SCALAR.list(), Ty::OBJECT] {
             check_refused(ty, write, "the resolver wrote no value");
         }
     }
     // In a list it is the item that fails.
-    let item: Write = |s| s.list(["1", " ", "{}"], |s, json| s.raw(json));
+    let item: Write = |s| s.list(["1", " ", "{}"], |s, json| s.json_trusted(json));
     check_list(Ty::SCALAR.list(), item, "[1,null,{}]", &[("the resolver wrote no value", "1")]);
     check_list(Ty::SCALAR.non_null().list(), item, "null", &[("the resolver wrote no value", "1")]);
 }
@@ -119,8 +118,8 @@ fn raw_text_that_is_blank() {
 /// White space around a value is not part of it.
 #[test]
 fn raw_text_with_white_space_around_it() {
-    check_list(Ty::SCALAR, |s| s.raw(" {\"a\": 1}\n"), r#"{"a": 1}"#, &[]);
-    check_list(Ty::SCALAR, |s| s.raw("\tnull "), "null", &[]);
+    check_list(Ty::SCALAR, |s| s.json(" {\"a\": 1}\n"), r#"{"a": 1}"#, &[]);
+    check_list(Ty::SCALAR, |s| s.json("\tnull "), "null", &[]);
 }
 
 #[test]
@@ -207,7 +206,7 @@ fn an_item_written_through_leaf() {
 fn an_item_that_writes_nothing() {
     let nothing: Write = |s| s.list([1, 2], |s, v| if v == 1 { Ok(()) } else { s.int(v) });
     check_list(Ty::INT.list(), nothing, "[null,2]", &[("the resolver wrote no value", "0")]);
-    let empty: Write = |s| s.list([1, 2], |s, _| s.raw(""));
+    let empty: Write = |s| s.list([1, 2], |s, _| s.json_trusted(""));
     let error = "the resolver wrote no value";
     check_list(Ty::SCALAR.list(), empty, "[null,null]", &[(error, "0"), (error, "1")]);
 }
@@ -283,9 +282,9 @@ fn a_pure_kernel_that_yields_nothing_is_told_the_same_when_it_is_gathered() {
             });
             schema.pure(item, "v", ty, odd).child(child);
             if below {
-                schema.effect(child, "id", Ty::ID, effect_leaf(|i: &Item, s| s.int(i.id)));
+                schema.effect(child, "id", Ty::INT, effect_leaf(|i: &Item, s| s.int(i.id)));
             } else {
-                schema.pure(child, "id", Ty::ID, leaf(|i: &Item, s| s.int(i.id)));
+                schema.pure(child, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
             }
             let ready = schema.finish();
             assert_eq!(ready.plan.to_string().contains("gathered"), below);
@@ -312,7 +311,7 @@ fn a_violation_that_a_pure_kernel_swallows() {
         let strict = Ty::OBJECT.non_null();
         let ty = if in_list { strict.list().non_null() } else { strict };
         schema.pure(outer, "v", ty, swallow).child(item);
-        schema.pure(item, "id", Ty::ID, leaf(|i: &Item, s| s.int(i.id)));
+        schema.pure(item, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
         schema.pure(item, "strict", Ty::INT.non_null(), leaf(|_: &Item, s| s.null()));
         let response = schema.finish().run(query, &Item { id: 1 });
         let steps = if in_list { r#""v",0"# } else { r#""v""# };
@@ -359,7 +358,7 @@ fn run_objects(ty: Ty, objects: Objects) -> Response {
         }
     };
     schema.pure(row, "w", Ty::INT, leaf(|_: &Root, s| s.int(1)));
-    schema.pure(child, "id", Ty::ID, leaf(|i: &Item, s| s.int(i.id)));
+    schema.pure(child, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
     if let Objects::InPlace(_) = objects {
         schema.pure(child, "x", Ty::INT, leaf(|_: &Item, s| s.int(0)));
     } else {
@@ -380,6 +379,18 @@ fn check_objects_refused(ty: Ty, objects: Objects, what: &str) {
     for (ty, expected) in cases {
         let errors = [0, 1].map(|row| format!(r#"the resolver returned {what} where the field is declared as `{ty}` @ ["rows",{row},"v"]"#));
         check(&run_objects(ty, objects), expected, &errors.each_ref().map(String::as_str));
+    }
+}
+
+/// `v` is declared as a list of `item`, and objects are refused as the items `refused`: `v` is
+/// `value` if an item may be null, and null with the first of the errors if not.
+#[track_caller]
+fn check_items_refused(item: Ty, objects: Objects, value: &str, refused: &[usize]) {
+    for (item, value, refused) in [(item, value, refused), (item.non_null(), "null", &refused[..1])] {
+        let expected = format!(r#"{{"rows":[{{"v":{value},"w":1}},{{"v":{value},"w":1}}]}}"#);
+        let error = |row, at| format!(r#"the resolver returned an object where the field is declared as `{item}` @ ["rows",{row},"v",{at}]"#);
+        let errors: Vec<String> = (0..2).flat_map(|row| refused.iter().map(move |at| error(row, at))).collect();
+        check(&run_objects(item.list(), objects), &expected, &errors.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }
 
@@ -424,14 +435,14 @@ const REPORT_ONE: [FrameObjects; 4] = [
 const REPORT_MANY: [FrameObjects; 4] = [
     |frame, row, r| drop(all(frame.at(row), &r.0)),
     |frame, row, r| {
-        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.push(Row::of(item))));
+        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.item().one(Row::of(item))));
     },
     |frame, row, r| {
-        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.push(Object::from(item).of(CHILD))));
+        let _ = frame.at(row).list(|items| r.0.iter().try_for_each(|item| items.item().one(Object::from(item).of(CHILD))));
     },
     |frame, row, r| {
         let children = [0, 1].map(|index| frame.file(&r.0[index]).expect("the field has one position"));
-        let _ = frame.at(row).list(|items| children.into_iter().try_for_each(|child| items.push(child)));
+        let _ = frame.at(row).list(|items| children.into_iter().try_for_each(|child| items.item().one(child)));
     },
 ];
 
@@ -466,11 +477,25 @@ fn an_object_where_a_list_of_objects_is_declared() {
 
 /// An empty list is a list of objects like any other.
 #[test]
-fn a_list_of_objects_where_another_shape_is_declared() {
+fn a_list_of_objects_where_no_list_is_declared() {
     let empty = every_way(&YIELD_NONE, &REPORT_NONE);
     for objects in every_way(&YIELD_MANY, &REPORT_MANY).into_iter().chain(empty) {
-        for ty in [Ty::INT, Ty::STRING, Ty::INT.list(), Ty::OBJECT, Ty::OBJECT.list().list(), Ty::OBJECT.non_null().list().non_null().list()] {
-            check_objects_refused(ty, objects, "a list of objects");
+        for ty in [Ty::INT, Ty::STRING, Ty::OBJECT] {
+            check_objects_refused(ty, objects, "a list");
+        }
+    }
+}
+
+/// The list is as it should be, and each of its items is refused. An empty list has none that
+/// could be.
+#[test]
+fn a_list_of_objects_where_a_list_of_something_else_is_declared() {
+    for item in [Ty::INT, Ty::INT.list(), Ty::OBJECT.list(), Ty::OBJECT.non_null().list()] {
+        for objects in every_way(&YIELD_MANY, &REPORT_MANY) {
+            check_items_refused(item, objects, "[null,null]", &[0, 1]);
+        }
+        for objects in every_way(&YIELD_NONE, &REPORT_NONE) {
+            check_objects_written(item.list(), objects, "[]");
         }
     }
 }
@@ -480,13 +505,13 @@ fn a_list_of_objects_where_another_shape_is_declared() {
 fn a_misplaced_list_with_null_and_failed_items() {
     let objects = Objects::Effect(|frame, row, r| {
         let _ = frame.at(row).list(|items| {
-            items.push(&r.0[0])?;
-            items.null()?;
-            items.fail("failed")
+            items.item().one(&r.0[0])?;
+            items.item().null()?;
+            items.item().fail("failed")
         });
     });
-    for ty in [Ty::INT, Ty::OBJECT, Ty::OBJECT.non_null().list().list()] {
-        check_objects_refused(ty, objects, "a list of objects");
+    for ty in [Ty::INT, Ty::OBJECT] {
+        check_objects_refused(ty, objects, "a list");
     }
 }
 

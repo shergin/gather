@@ -11,7 +11,7 @@ use std::future::Future;
 
 use gather_engine::{AnyRow, FieldId, FieldRef, Kernels, ObjectId, Plan, PlanBuilder, Pos, Request, Response, RowType, Ty, When};
 
-use crate::resolve::{Leaf, ListOf, ListOfAny, Object, OneOf, Resolver};
+use crate::resolve::{Leaf, List, Object, OneOf, Resolver};
 
 /// A position together with the Rust type of its rows. It belongs to the builder that made
 /// it; using it with another panics.
@@ -47,7 +47,7 @@ impl<P> At<P> {
 
     /// The declared type of a field that yields a list of objects of this position:
     /// nullable, with nullable items.
-    pub fn list(self) -> ListTy<P> {
+    pub fn list(self) -> ListTy<ObjectTy<P>> {
         self.object().list()
     }
 }
@@ -55,7 +55,7 @@ impl<P> At<P> {
 /// A field's declared type as [`Builder::field`] takes it: a leaf type, or the position of
 /// the field's objects, under list and non-null wrappers.
 pub trait Declared {
-    /// [`Leaf`], [`Object`] or [`ListOf`].
+    /// [`Leaf`], [`Object`], [`OneOf`] or a [`List`].
     type Kind;
 
     fn ty(&self) -> Ty;
@@ -84,12 +84,6 @@ pub struct ObjectTy<C> {
     at: At<C>,
 }
 
-/// The declared type of a field that yields a list of objects. Made by [`At::list`].
-pub struct ListTy<C> {
-    ty: Ty,
-    at: At<C>,
-}
-
 impl<C> Clone for ObjectTy<C> {
     fn clone(&self) -> Self {
         *self
@@ -98,14 +92,6 @@ impl<C> Clone for ObjectTy<C> {
 
 impl<C> Copy for ObjectTy<C> {}
 
-impl<C> Clone for ListTy<C> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<C> Copy for ListTy<C> {}
-
 impl<C> ObjectTy<C> {
     /// The same type, non-null.
     pub fn non_null(self) -> Self {
@@ -113,15 +99,8 @@ impl<C> ObjectTy<C> {
     }
 
     /// A nullable list of this type.
-    pub fn list(self) -> ListTy<C> {
-        ListTy { ty: self.ty.list(), at: self.at }
-    }
-}
-
-impl<C> ListTy<C> {
-    /// The same list, non-null.
-    pub fn non_null(self) -> Self {
-        ListTy { ty: self.ty.non_null(), at: self.at }
+    pub fn list(self) -> ListTy<Self> {
+        ListTy { ty: self.ty.list(), of: self }
     }
 }
 
@@ -137,15 +116,35 @@ impl<C> Declared for ObjectTy<C> {
     }
 }
 
-impl<C> Declared for ListTy<C> {
-    type Kind = ListOf<C>;
+/// The declared type of a field that yields a list whose items are of the type `D`: objects
+/// ([`At::list`], [`ObjectTy::list`], [`AnyTy::list`]) or lists again.
+#[derive(Clone, Copy)]
+pub struct ListTy<D> {
+    ty: Ty,
+    of: D,
+}
+
+impl<D> ListTy<D> {
+    /// The same list, non-null.
+    pub fn non_null(self) -> Self {
+        ListTy { ty: self.ty.non_null(), of: self.of }
+    }
+
+    /// A nullable list of this type.
+    pub fn list(self) -> ListTy<Self> {
+        ListTy { ty: self.ty.list(), of: self }
+    }
+}
+
+impl<D: Declared> Declared for ListTy<D> {
+    type Kind = List<D::Kind>;
 
     fn ty(&self) -> Ty {
         self.ty
     }
 
     fn children(&self) -> Vec<Pos> {
-        vec![self.at.pos]
+        self.of.children()
     }
 }
 
@@ -153,14 +152,6 @@ impl<C> Declared for ListTy<C> {
 /// its objects may go to, one per object type. Made by [`any_of`].
 #[derive(Clone)]
 pub struct AnyTy<C> {
-    ty: Ty,
-    at: Vec<At<C>>,
-}
-
-/// The declared type of a field of an abstract type that yields a list of objects. Made by
-/// [`AnyTy::list`].
-#[derive(Clone)]
-pub struct AnyListTy<C> {
     ty: Ty,
     at: Vec<At<C>>,
 }
@@ -180,32 +171,13 @@ impl<C> AnyTy<C> {
     }
 
     /// A nullable list of this type.
-    pub fn list(self) -> AnyListTy<C> {
-        AnyListTy { ty: self.ty.list(), at: self.at }
-    }
-}
-
-impl<C> AnyListTy<C> {
-    /// The same list, non-null.
-    pub fn non_null(self) -> Self {
-        AnyListTy { ty: self.ty.non_null(), at: self.at }
+    pub fn list(self) -> ListTy<Self> {
+        ListTy { ty: self.ty.list(), of: self }
     }
 }
 
 impl<C> Declared for AnyTy<C> {
     type Kind = OneOf<C>;
-
-    fn ty(&self) -> Ty {
-        self.ty
-    }
-
-    fn children(&self) -> Vec<Pos> {
-        self.at.iter().map(|at| at.pos).collect()
-    }
-}
-
-impl<C> Declared for AnyListTy<C> {
-    type Kind = ListOfAny<C>;
 
     fn ty(&self) -> Ty {
         self.ty

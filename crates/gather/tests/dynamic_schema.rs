@@ -407,9 +407,9 @@ impl Schema {
 enum Shape {
     Leaf(Ty),
     One(ObjectTy<Dynamic>),
-    Many(ListTy<Dynamic>),
+    Many(ListTy<ObjectTy<Dynamic>>),
     OneAny(AnyTy<Dynamic>),
-    ManyAny(AnyListTy<Dynamic>),
+    ManyAny(ListTy<AnyTy<Dynamic>>),
 }
 
 impl Shape {
@@ -497,7 +497,7 @@ impl Yielded<AnyKind> for Held<'_> {
         match self {
             Held::Leaf(value) => out.leaf(|sink| value.emit_ref(sink)),
             Held::One(Ok(Some(object))) => out.one(engine::Object::from(object).of(object.object)),
-            Held::Many(Ok(Some(objects))) => out.list(|items| objects.iter().try_for_each(|object| items.push(engine::Object::from(object).of(object.object)))),
+            Held::Many(Ok(Some(objects))) => out.list(|items| objects.iter().try_for_each(|object| items.item().one(engine::Object::from(object).of(object.object)))),
             Held::One(Ok(None)) | Held::Many(Ok(None)) => out.null(),
             Held::One(Err(error)) | Held::Many(Err(error)) => out.fail(error),
         }
@@ -808,9 +808,9 @@ fn expect(schema: &Schema, selection: &str, root: &Dynamic, data: &str, errors: 
 
 const MEDIA: &str = "
     type Query { title: String!  hero: Item  feed: [Item!]!  users: [User]  best: User }
-    type User { id: ID!  name: String  score: Float  admin: Boolean  tags: [String!]  grid: [[Int]]  friends: [User!]! }
-    type Photo { id: ID!  url: String!  owner: User }
-    type Post { id: ID!  text: String  owner: User }
+    type User { id: Int!  name: String  score: Float  admin: Boolean  tags: [String!]  grid: [[Int]]  friends: [User!]! }
+    type Photo { id: Int!  url: String!  owner: User }
+    type Post { id: Int!  text: String  owner: User }
     interface Item = Photo | Post
 ";
 
@@ -834,7 +834,7 @@ fn plain_objects_with_every_leaf() {
     let ada = s.object(
         "User",
         [
-            ("id", "u1".into()),
+            ("id", 1.into()),
             ("name", "Ada \"A\"".into()),
             ("score", 1.5.into()),
             ("admin", true.into()),
@@ -847,7 +847,7 @@ fn plain_objects_with_every_leaf() {
         &s,
         "{ title best { __typename id handle: name score admin tags grid } }",
         &root,
-        r#"{"title":"Home","best":{"__typename":"User","id":"u1","handle":"Ada \"A\"","score":1.5,"admin":true,"tags":["x","y"],"grid":[[1,null],null,[]]}}"#,
+        r#"{"title":"Home","best":{"__typename":"User","id":1,"handle":"Ada \"A\"","score":1.5,"admin":true,"tags":["x","y"],"grid":[[1,null],null,[]]}}"#,
         &[],
     );
 }
@@ -999,13 +999,13 @@ fn a_union_over_two_rust_types_takes_a_kernel() {
                 let Value::List(values) = frame.row(row).get::<Dynamic>().get("mixed") else { return drop(frame.at(row).null()) };
                 let _ = frame.at(row).list(|items| {
                     values.iter().try_for_each(|value| match value {
-                        Value::Object(object) => items.push(engine::Object::from(object).of(object.object)),
+                        Value::Object(object) => items.item().one(engine::Object::from(object).of(object.object)),
                         Value::Native(native) => match native.downcast_ref::<Stats>() {
-                            Some(stats) => items.push(engine::Object::from(stats).of(STATS)),
-                            None => items.fail("another native type"),
+                            Some(stats) => items.item().one(engine::Object::from(stats).of(STATS)),
+                            None => items.item().fail("another native type"),
                         },
-                        Value::Null => items.null(),
-                        other => items.fail(other.what()),
+                        Value::Null => items.item().null(),
+                        other => items.item().fail(other.what()),
                     })
                 });
             }
@@ -1030,9 +1030,9 @@ fn a_union_over_two_rust_types_takes_a_kernel() {
 
 const EFFECTS: &str = "
     type Query { feed: [Item] @async  hero: Item  target: Node @load(targetId)  other: Node @load(otherId) }
-    type User { id: ID!  name: String  karma: Int @async  rank: Int @batch  photos: [Photo!] @first }
-    type Photo { id: ID!  url: String @hosted  size: Int @scaled  likes: Int @batch  slow: String @borrow  owner: User @load(ownerId) }
-    type Post { id: ID!  likes: Int @batch  owner: User @load(ownerId) }
+    type User { id: Int!  name: String  karma: Int @async  rank: Int @batch  photos: [Photo!] @first }
+    type Photo { id: Int!  url: String @hosted  size: Int @scaled  likes: Int @batch  slow: String @borrow  owner: User @load(ownerId) }
+    type Post { id: Int!  likes: Int @batch  owner: User @load(ownerId) }
     union Item = Photo | Post
     union Node = User | Photo
 ";
@@ -1360,8 +1360,8 @@ fn a_value_of_the_wrong_shape() {
     let s = Schema::parse(MEDIA);
     let cases = [
         // Declared, selected, held, and the error.
-        ("name", "name", Value::List(vec!["a".into()]), "the resolver returned a list where the field is declared as `Scalar`"),
-        ("tags", "tags", "a".into(), "the resolver returned a string where the field is declared as `[Scalar!]`"),
+        ("name", "name", Value::List(vec!["a".into()]), "the resolver returned a list where the field is declared as `String`"),
+        ("tags", "tags", "a".into(), "the resolver returned a string where the field is declared as `[String!]`"),
         ("score", "score", Value::Float(f64::NAN), "Float cannot represent the value NaN"),
         ("admin", "admin", user(&s, 1, "x").into(), "an object is not a leaf"),
         ("name", "name", vec![user(&s, 1, "x")].into(), "a list of objects is not a leaf"),
@@ -1405,11 +1405,16 @@ fn a_value_of_the_wrong_shape_from_effects() {
     check(&response, r#"{"a":null,"b":null,"c":"ok","d":null}"#, &errors);
 }
 
-/// Which leaf type is declared is not checked, beyond the range of an `Int`: a schema built
-/// at run time has to coerce leaves itself.
+/// A leaf is held to its declared type, which a schema built at run time gives it like any other.
+/// An `ID` takes an integer, and is a string all the same.
 #[test]
-fn the_kind_of_a_leaf_is_not_checked() {
-    let s = Schema::parse("type Query { int: Int  text: String  flag: Boolean }");
-    let root = s.object("Query", [("int", "seven".into()), ("text", 1.5.into()), ("flag", "no".into())]);
-    expect(&s, "{ int text flag }", &root, r#"{"int":"seven","text":1.5,"flag":"no"}"#, &[]);
+fn the_kind_of_a_leaf_is_checked() {
+    let s = Schema::parse("type Query { int: Int  text: String  flag: Boolean  id: ID  other: ID }");
+    let root = s.object("Query", [("int", "seven".into()), ("text", 1.5.into()), ("flag", "no".into()), ("id", 7.into()), ("other", "x".into())]);
+    let errors = [
+        r#"the resolver returned a string where the field is declared as `Int` @ ["int"]"#,
+        r#"the resolver returned a float where the field is declared as `String` @ ["text"]"#,
+        r#"the resolver returned a string where the field is declared as `Boolean` @ ["flag"]"#,
+    ];
+    expect(&s, "{ int text flag id other }", &root, r#"{"int":null,"text":null,"flag":null,"id":"7","other":"x"}"#, &errors);
 }

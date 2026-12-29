@@ -143,7 +143,7 @@ fn many_kept_values_stay_where_they_are_and_are_dropped_once() {
         let count = frame.row(0).get::<Many>().0;
         let copies: Vec<&Copy> = (0..count).map(|id| frame.scope().keep(Copy { id, address: Mutex::default(), _token: made.token() })).collect();
         copies.iter().for_each(|copy| *copy.address.lock().unwrap() = std::ptr::from_ref(*copy).addr());
-        let _ = frame.at(0).list(|items| copies.into_iter().try_for_each(|copy| items.push(copy)));
+        let _ = frame.at(0).list(|items| copies.into_iter().try_for_each(|copy| items.item().one(copy)));
     });
     schema.effect(query, "copies", Ty::OBJECT.list(), copies).child(copy);
     let id = effect(|frame, _| {
@@ -159,7 +159,7 @@ fn many_kept_values_stay_where_they_are_and_are_dropped_once() {
             |frame, row, id| drop(frame.at(row).leaf(|s| s.int(id as i64))),
         );
     });
-    schema.effect(copy, "id", Ty::ID, id);
+    schema.effect(copy, "id", Ty::INT, id);
     let wait = effect(|frame, _| {
         let gate = &frame.row(0).get::<Many>().1;
         frame.once(gate.wait(1), |frame, ()| drop(frame.at(0).null()));

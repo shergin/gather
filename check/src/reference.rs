@@ -19,9 +19,10 @@
 //!   object whatever becomes of the fields and items below it.
 //! * A field that its effect did not report for a row reads as failed for that row. A field that is
 //!   reported late is not one that is not reported.
-//! * Objects read as an object also where the declared type wants another shape of them, which is
-//!   an error when they are written. At a field declared a leaf they are an error at once, and read
-//!   as failed.
+//! * An object where a list or a leaf is declared is an error at once, and reads as failed. So does
+//!   a list where none is declared. Below a list of the declared shape it is an item that failed.
+//! * A list of leaves reads as a value, whether its kernel wrote it as one leaf or gave its items one
+//!   by one.
 //! * A row for which a needed field failed is failed at the effect's own field and at every field it
 //!   provides, whatever the kernel would have yielded, with the engine's message for it: at each
 //!   field's place, naming that field and the first needed one that failed. Needs belong to the
@@ -35,6 +36,23 @@
 //! type that the field was not planned for is an error at the object's place, which names the type
 //! and the field. So is one that does not say its type where the field has several positions.
 //!
+//! Leaves. What a kernel writes is held to the declared type:
+//!
+//! | Written | Taken for |
+//! |---|---|
+//! | a string | `String`, `ID`, custom scalar |
+//! | an integer | `Int` in its 32-bit range, `Float`, `ID` as a string, custom scalar |
+//! | a float | `Float`, custom scalar; finite |
+//! | a boolean | `Boolean`, custom scalar |
+//!
+//! Anything else is an error that names the value's kind and the type declared there, as is a leaf
+//! where a list or an object is declared.
+//!
+//! Lists. An item is what a field may be: an object, a null, a failure, a leaf, text, or a list if the
+//! type has one there. Which way an item is handed over changes nothing, and an item that a kernel
+//! asks for and does not give is no item. A list where none is declared is an error in its place, and
+//! its items are not looked at.
+//!
 //! Text:
 //!
 //! * JSON text stands for the value it is, whatever type is declared: it only has to respect
@@ -43,8 +61,8 @@
 //! * Text that is checked has to be one JSON value, nested no deeper than `MAX_DEPTH`; anything
 //!   else is an error. Text that is not checked and is blank is an error too: it is no value.
 //! * Text that comes with errors of its own has them recorded in the order they were given, their
-//!   paths going on from the field's. A null among such text is a failure that has its reason: at
-//!   a non-null field it is a violation without another error. Text that is not JSON is an error
+//!   paths going on from the value's. A null among such text is a failure that has its reason: at
+//!   a non-null place it is a violation without another error. Text that is not JSON is an error
 //!   before those that came with it.
 //!
 //! Mistakes of a kernel are errors at the value's place, and the message names the type declared
@@ -113,12 +131,14 @@ pub fn part(model: &Model, node: &Node, field: usize) -> (Option<Value>, Vec<Fai
 pub fn need(model: &Model, node: &Node, field: usize, whole: bool) -> Need {
     let declared = &model.positions[node.position].fields[field];
     let outcome = outcome(model, node, field);
-    match &*outcome {
-        _ if whole => {}
-        Outcome::Object(index) if declared.children.contains(&node.children[field][*index].node.position) => return Need::Object,
-        Outcome::Mistake(Mistake::Object | Mistake::Objects) if declared.ty.kind == Kind::Object => return Need::Object,
-        Outcome::List(_) if declared.ty.kind == Kind::Object => return Need::Object,
-        _ => {}
+    let lists = declared.ty.depth() > 0;
+    let objects = match &*outcome {
+        Outcome::Object(index) => !lists && declared.children.contains(&node.children[field][*index].node.position),
+        Outcome::List(_) => lists,
+        _ => false,
+    };
+    if objects && declared.ty.kind == Kind::Object && !whole {
+        return Need::Object;
     }
     match part(model, node, field) {
         (None, _) => Need::Failed,
@@ -161,7 +181,10 @@ fn type_name(ty: &Type, level: usize) -> String {
     let named = match ty.kind {
         Kind::Int => "Int",
         Kind::Float => "Float",
-        Kind::Str | Kind::Bool | Kind::Long | Kind::Any => "Scalar",
+        Kind::Str => "String",
+        Kind::Bool => "Boolean",
+        Kind::Id => "ID",
+        Kind::Custom | Kind::Any => "Scalar",
         Kind::Object | Kind::Whole => "Object",
     };
     format!("{named}{}", mark(level))
@@ -220,16 +243,16 @@ impl<'m> Walk<'m> {
     /// The value at one level of a declared type.
     fn value(&mut self, at: &At<'m>, level: usize, outcome: &Outcome, is_item: bool) -> Result<Value, Violation> {
         let nullable = !at.ty.non_null[level];
+        let instead = |what: &str| format!("the resolver returned {what} where the field is declared as `{}`", type_name(at.ty, level));
+        let takes = level == at.ty.depth() && at.ty.kind.takes(outcome);
         let produced = match outcome {
             Outcome::Null if nullable => return Ok(Value::Null),
             Outcome::Null => self.value_is_null(is_item),
             Outcome::Error(message) => self.fail(message.clone()),
-            Outcome::List(items) => {
-                assert!(level < at.ty.depth(), "the model has a list where none is declared");
-                self.list(at, level + 1, items)
-            }
+            Outcome::List(items) if level < at.ty.depth() => self.list(at, level + 1, items),
+            Outcome::List(_) => self.fail(instead("a list")),
+            Outcome::Object(_) if level < at.ty.depth() => self.fail(instead("an object")),
             Outcome::Object(index) => {
-                assert!(level == at.ty.depth(), "the model has an object where a list is declared");
                 let node = &at.objects[*index].node;
                 if at.positions.contains(&node.position) {
                     self.object(node)
@@ -237,8 +260,13 @@ impl<'m> Walk<'m> {
                     self.fail(format!("an object of type {} is not a possible type of field `{}`", node.position, at.key))
                 }
             }
+            Outcome::Str(_) if !takes => self.fail(instead("a string")),
+            Outcome::Int(_) if !takes => self.fail(instead("an integer")),
+            Outcome::Float(_) if !takes => self.fail(instead("a float")),
+            Outcome::Bool(_) if !takes => self.fail(instead("a boolean")),
             Outcome::Int(value) => match (at.ty.kind, i32::try_from(*value)) {
                 (Kind::Int, Err(_)) => self.fail(format!("Int cannot represent the value {value}")),
+                (Kind::Id, _) => Ok(Value::Str(value.to_string())),
                 _ => Ok(Value::Int(*value)),
             },
             Outcome::Float(value) if value.is_finite() => Ok(Value::Float(*value)),
@@ -246,19 +274,14 @@ impl<'m> Walk<'m> {
             Outcome::Str(value) => Ok(Value::Str(value.clone())),
             Outcome::Bool(value) => Ok(Value::Bool(*value)),
             Outcome::Text(text) => return self.text(text, nullable, is_item),
-            Outcome::Mistake(mistake) => {
-                let instead = |what: &str| format!("the resolver returned {what} where the field is declared as `{}`", type_name(at.ty, level));
-                self.fail(match mistake {
-                    Mistake::Leaf => instead("an integer"),
-                    Mistake::List => instead("a list"),
-                    Mistake::Object => instead("an object"),
-                    Mistake::Objects => instead("a list of objects"),
-                    Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
-                    Mistake::Nothing => "the resolver wrote no value".to_owned(),
-                    Mistake::Two => "the resolver wrote more than one value".to_owned(),
-                    Mistake::Unreported => format!("field `{}` was not resolved", at.key),
-                })
-            }
+            Outcome::Mistake(mistake) => self.fail(match mistake {
+                Mistake::List | Mistake::Objects => instead("a list"),
+                Mistake::Object => instead("an object"),
+                Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
+                Mistake::Nothing => "the resolver wrote no value".to_owned(),
+                Mistake::Two => "the resolver wrote more than one value".to_owned(),
+                Mistake::Unreported => format!("field `{}` was not resolved", at.key),
+            }),
         };
         match produced {
             Err(Violation) if nullable => Ok(Value::Null),

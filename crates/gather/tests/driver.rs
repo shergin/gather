@@ -322,7 +322,7 @@ fn a_slow_row_does_not_delay_the_children_of_a_fast_row() {
     let op = rows_plan(|b, row| {
         let pos = *child.insert(b.position::<Child>());
         b.field(row, "child", pos.object(), child_of);
-        b.field(pos, "id", Ty::ID, start_child);
+        b.field(pos, "id", Ty::INT, start_child);
     });
     let (gate, ran) = (Arc::<Gate>::default(), Ran::default());
     let data = Context::new().with(ran.clone());
@@ -353,7 +353,7 @@ fn list_children_that_arrive_in_waves_are_written_in_order() {
     let op = rows_plan(|b, row| {
         let pos = *child.insert(b.position::<Child>());
         b.field(row, "children", pos.list(), children);
-        b.field(pos, "id", Ty::ID, start_child);
+        b.field(pos, "id", Ty::INT, start_child);
     });
     // Each inner list is one wave. Row 0 has no children and so opens no frame.
     for (waves, frames, order) in [
@@ -405,9 +405,9 @@ fn batch_refs_over_the_children_of_several_parents() {
             b.field(row, "c", child.list(), children);
             b.field(child, "g", grandchild.list(), grandchildren);
             if below {
-                b.field(grandchild, "id", Ty::ID, start_child);
+                b.field(grandchild, "id", Ty::INT, start_child);
             } else {
-                b.field(grandchild, "id", Ty::ID, |c: &Child| c.id);
+                b.field(grandchild, "id", Ty::INT, |c: &Child| c.id);
             }
         });
         let data = Context::new().with(Ran::default());
@@ -461,7 +461,7 @@ async fn catalog_users(_: &Row, cx: FieldCx<'_>) -> Vec<User> {
 fn arguments_and_context_data_reach_pure_and_effect_kernels() {
     let op = rows_plan(|b, row| {
         let user = b.position();
-        b.field(user, "id", Ty::ID, user_id);
+        b.field(user, "id", Ty::INT, user_id);
         b.field(row, "x2", Ty::INT, times).args(Times(2));
         b.field(row, "x3", Ty::INT, times).args(Times(3));
         b.field(row, "e4", Ty::INT, times_effect).args(Times(4));

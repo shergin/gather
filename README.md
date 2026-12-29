@@ -171,10 +171,10 @@ parent. The field's arguments are one of them, as `Args<A>`.
 - **The request future is `Send`.** An `async` resolver whose future is not `Send` does not compile.
 - **The response is valid JSON of the declared shape, or the field has an error with a path.**
   Lists, objects, leaves and nullability are enforced as values are written, and a null in a
-  non-null place moves up to the nearest nullable level. There are three limits. The text in a `Raw`
-  scalar is not checked. A `Json` value, which delivers a whole object or list as text, is checked
-  to be JSON but not to have the declared shape. Among leaf types only the range of an `Int` is
-  checked, so a string returned for an `Int` field is written as a string.
+  non-null place moves up to the nearest nullable level. A leaf is held to its declared type, so a
+  string returned for an `Int` field is an error. There is one limit: a `Json` value, which
+  delivers a scalar or a whole object or list as text, is checked to be JSON but not to be of the
+  declared type.
 - **A resolver that does not fit its field does not compile.** This covers a resolver for another
   parent type, objects sent to a position of another type, a list where one object is declared, and
   objects where a leaf is declared. Which leaf type is declared is not part of this check. Kernels

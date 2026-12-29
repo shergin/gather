@@ -8,7 +8,7 @@ use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
 use crate::row::{AnyRow, Row};
 use crate::scope::Env;
 use crate::sink::{Bubble, Cur, Flow, Seg, Sink};
-use crate::store::{Item, Store, Value};
+use crate::store::{Slot, Store, Value};
 use crate::ty::Ty;
 
 /// What the write phase reads. Nothing here changes while a response is written; what
@@ -21,14 +21,6 @@ pub(crate) struct Walk<'w> {
     pub(crate) store: Option<&'w Store<'w>>,
     /// The request's true conditions.
     pub(crate) bits: u64,
-}
-
-/// Objects where the declared type has none, or a list of them where it has one object or a
-/// leaf: a mistake of the resolver, reported like any other failure of the field.
-#[cold]
-#[inline(never)]
-fn misplaced(sink: &mut Sink, field: &Field, what: &str) -> Flow {
-    sink.error(format_args!("the resolver returned {what} where the field is declared as `{}`", field.ty))
 }
 
 /// An object that is being written: where it starts, and what was known before it.
@@ -153,34 +145,6 @@ impl Walk<'_> {
         flow
     }
 
-    /// A list of objects that was stored: a mark for the list, and a mark and a path step
-    /// for each item. The list's own step is added to the errors of its items afterwards.
-    #[inline]
-    fn items(&self, sink: &mut Sink, ty: Ty, len: usize, mut item: impl FnMut(&mut Sink, usize) -> Flow) -> Flow {
-        let item_nullable = ty.nullable(1);
-        self.level(sink, ty.nullable(0), |sink| {
-            let (key, errors) = (sink.cur.seg, sink.errors.len());
-            sink.out.push(b'[');
-            let mut flow = Ok(());
-            for index in 0..len {
-                if index > 0 {
-                    sink.out.push(b',');
-                }
-                sink.cur.seg = Seg::index(index);
-                flow = self.level(sink, item_nullable, |sink| item(sink, index));
-                if flow.is_err() {
-                    break;
-                }
-            }
-            if sink.errors.len() != errors {
-                sink.locate(errors, key);
-            }
-            flow?;
-            sink.out.push(b']');
-            Ok(())
-        })
-    }
-
     /// The fields of `object`, at the position `field` has for it. An object that is lent
     /// is written from where it is, and its type is checked by each pure kernel that reads
     /// it. A row is written as the store has it.
@@ -197,38 +161,51 @@ impl Walk<'_> {
         }
     }
 
-    /// One object from a pure field, written in place.
+    /// One object from a pure kernel, written in place, where the sink stands.
     #[inline]
     pub(crate) fn one(&self, sink: &mut Sink, field: &Field, object: Object<'_>) -> Flow {
-        if !field.ty.is_object() || field.ty.depth() != 0 {
-            return misplaced(sink, field, "an object");
+        let ty = sink.cur.ty;
+        if !ty.is_object() || ty.depth() != 0 {
+            return sink.misplaced("an object");
         }
-        self.level(sink, field.ty.nullable(0), |sink| self.object(sink, field, object))
+        self.level(sink, ty.nullable(0), |sink| self.object(sink, field, object))
     }
 
-    /// A list of objects from a pure field, written in place as `fill` gives its items.
+    /// A list from a pure kernel, written in place as `fill` gives its items. The sink
+    /// stands at the list; each item is one level deeper in the declared type, with its own
+    /// mark and its own path step.
     #[inline]
     pub(crate) fn list<'a>(&self, sink: &mut Sink, field: &Field, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
-        if !field.ty.is_object() || field.ty.depth() != 1 {
-            return misplaced(sink, field, "a list of objects");
+        let (list, mark, errors) = (sink.cur, sink.mark, sink.errors.len());
+        if list.ty.depth() == 0 || sink.out.len() != mark {
+            return sink.misplaced("a list");
         }
-        self.level(sink, field.ty.nullable(0), |sink| {
-            let (key, errors) = (sink.cur.seg, sink.errors.len());
-            sink.out.push(b'[');
-            let mut items = Items::write(Listing { sink: &mut *sink, walk: self, field, count: 0, broken: false });
-            let flow = fill(&mut items);
-            // An item that started a violation has lost the list, whatever its kernel made
-            // of that.
-            let broken = items.written().broken;
-            if sink.errors.len() != errors {
-                sink.locate(errors, key);
-            }
-            if broken || flow.is_err() {
-                return Err(Bubble::new());
-            }
-            sink.out.push(b']');
-            Ok(())
-        })
+        sink.out.push(b'[');
+        let mut items = Items::write(Listing { sink: &mut *sink, walk: self, field, item: list.ty.item(), count: 0, open: None, broken: false });
+        // What `fill` returns is not looked at. An item that started a violation has lost
+        // the list, whatever its kernel made of that, and nothing else has.
+        let _ = fill(&mut items);
+        let mut listing = items.written();
+        listing.settle();
+        let lost = listing.broken;
+        self.close(sink, list, mark, errors, lost)
+    }
+
+    /// Ends a list: the sink stands at the list again, the errors of its items get the
+    /// list's own step, and a list that is lost becomes `null` or travels on.
+    #[inline]
+    fn close(&self, sink: &mut Sink, list: Cur, mark: usize, errors: usize, lost: bool) -> Flow {
+        sink.cur = list;
+        sink.mark = mark;
+        if sink.errors.len() != errors {
+            sink.locate(errors, list.seg);
+        }
+        if lost {
+            // The error that started the violation is recorded.
+            return sink.null_after_error();
+        }
+        sink.out.push(b']');
+        Ok(())
     }
 
     /// The object that is row `row` of the store, at the position it arrived at.
@@ -238,48 +215,41 @@ impl Walk<'_> {
         self.fields(sink, pos, object, Some(row))
     }
 
-    /// One item of a list that was stored item by item. A null or failed item is reported
-    /// as a violation, which the caller turns into `null` if items are nullable.
-    fn item(&self, sink: &mut Sink, store: &Store<'_>, ty: Ty, item: Item) -> Flow {
-        match item {
-            Item::Row(row) => self.row(sink, store, row),
-            Item::Failed(error) => {
-                sink.record_at(&store.error(error).message, &[]);
-                Err(Bubble::new())
-            }
-            Item::Null => {
-                if !ty.nullable(1) {
-                    sink.record("a non-null list item resolved to null".to_owned());
-                }
-                Err(Bubble::new())
-            }
-        }
-    }
-
     /// A field whose result the resolve phase stored. Kept out of line: inlined, it crowds the
     /// loop in `fields` that every object's pure fields go through.
     #[inline(never)]
     fn stored(&self, sink: &mut Sink, field: &Field, row: Option<u32>) -> Flow {
         let row = row.unwrap_or_else(|| panic!("stored field `{}` on an object that is not a row of the store", field.name));
         let store = self.store.expect("a stored field implies a store");
-        let slot = store.slot(row, field.col);
+        self.value(sink, store, field, store.slot(row, field.col))
+    }
+
+    /// A stored value, where the sink stands: a field's, or an item's of a list.
+    fn value(&self, sink: &mut Sink, store: &Store<'_>, field: &Field, slot: Slot) -> Flow {
         if slot.errors != 0 {
             for error in store.errors_of(slot) {
                 sink.record_at(&error.message, &error.relative);
             }
         }
+        let ty = sink.cur.ty;
         match slot.value {
             Value::Bytes { start, len } => {
                 sink.out.extend_from_slice(store.bytes(start, len));
                 Ok(())
             }
-            Value::One(_) if !field.ty.is_object() || field.ty.depth() != 0 => misplaced(sink, field, "an object"),
-            Value::Run { .. } | Value::Items { .. } if !field.ty.is_object() || field.ty.depth() != 1 => misplaced(sink, field, "a list of objects"),
-            Value::One(row) => self.level(sink, field.ty.nullable(0), |sink| self.row(sink, store, row)),
-            Value::Run { start, len } => self.items(sink, field.ty, len as usize, |sink, index| self.row(sink, store, start + index as u32)),
+            Value::One(_) if !ty.is_object() || ty.depth() != 0 => sink.misplaced("an object"),
+            Value::One(row) => self.level(sink, ty.nullable(0), |sink| self.row(sink, store, row)),
+            Value::Run { .. } | Value::Items { .. } if ty.depth() == 0 => sink.misplaced("a list"),
+            Value::Run { start, len } => {
+                let item = ty.item();
+                if !item.is_object() || item.depth() != 0 {
+                    return self.items(sink, len as usize, |sink, _| sink.misplaced("an object"));
+                }
+                self.items(sink, len as usize, |sink, index| self.level(sink, item.nullable(0), |sink| self.row(sink, store, start + index as u32)))
+            }
             Value::Items { start, len } => {
                 let items = store.items(start, len);
-                self.items(sink, field.ty, items.len(), |sink, index| self.item(sink, store, field.ty, items[index]))
+                self.items(sink, items.len(), |sink, index| self.value(sink, store, field, items[index]))
             }
             Value::Violation => Err(Bubble::new()),
             Value::Null if slot.errors != 0 => sink.null_after_error(),
@@ -290,68 +260,99 @@ impl Walk<'_> {
             }
         }
     }
+
+    /// A stored list of `len` items, where the sink stands: `item` writes each, with the
+    /// sink standing at it.
+    #[inline]
+    fn items(&self, sink: &mut Sink, len: usize, mut item: impl FnMut(&mut Sink, usize) -> Flow) -> Flow {
+        let (list, mark, errors) = (sink.cur, sink.mark, sink.errors.len());
+        let ty = list.ty.item();
+        sink.out.push(b'[');
+        let mut lost = false;
+        for index in 0..len {
+            if index > 0 {
+                sink.out.push(b',');
+            }
+            sink.cur = Cur { ty, seg: Seg::index(index) };
+            sink.mark = sink.out.len();
+            if item(sink, index).is_err() {
+                lost = true;
+                break;
+            }
+        }
+        self.close(sink, list, mark, errors, lost)
+    }
 }
 
-/// A list of objects that is being written: the sink, and how far the list has got.
+/// A list that is being written: the sink, and how far the list has got.
 pub(crate) struct Listing<'i> {
     sink: &'i mut Sink,
     walk: &'i Walk<'i>,
     field: &'i Field,
+    /// The declared type of the items.
+    item: Ty,
     count: usize,
+    /// Where the item that was last asked for starts, until it is known to have been given.
+    open: Option<usize>,
     /// Whether an item has started a violation. The list is lost then, and the rest of its
     /// items go nowhere.
     broken: bool,
 }
 
-impl Listing<'_> {
-    /// The next item: a comma, its path step, and its own level of the declared type.
+impl<'i> Listing<'i> {
+    /// Accounts for the item that was last asked for. One that was not given is no item.
     #[inline]
-    fn item(&mut self, body: impl FnOnce(&Walk<'_>, &mut Sink) -> Flow) -> Flow {
-        if self.broken {
-            return Err(Bubble::new());
+    fn settle(&mut self) {
+        if let Some(start) = self.open.take() {
+            if !self.broken && self.sink.out.len() == start {
+                self.count -= 1;
+                if self.count > 0 {
+                    self.sink.out.pop();
+                }
+            }
         }
+    }
+
+    /// The sink stands at the next item: a comma, its path step, its type and its mark.
+    #[inline]
+    fn begin(&mut self) {
+        self.settle();
         if self.count > 0 {
             self.sink.out.push(b',');
         }
-        self.sink.cur.seg = Seg::index(self.count);
+        self.sink.cur = Cur { ty: self.item, seg: Seg::index(self.count) };
+        self.sink.mark = self.sink.out.len();
         self.count += 1;
-        let walk = self.walk;
-        let flow = walk.level(self.sink, self.field.ty.nullable(1), |sink| body(walk, sink));
-        self.broken = flow.is_err();
-        flow
+        self.open = Some(self.sink.mark);
     }
 
+    /// Where the next item goes.
     #[inline]
-    pub(crate) fn object(&mut self, object: Object<'_>) -> Flow {
-        let field = self.field;
-        self.item(|walk, sink| walk.object(sink, field, object))
+    pub(crate) fn item<'a>(&mut self) -> Yield<'_, 'a> {
+        if self.broken {
+            return Yield::nowhere();
+        }
+        self.begin();
+        Yield::write_item(&mut *self.sink, self.walk, self.field, &mut self.broken)
     }
 
-    /// Objects of one type that lie together: one position for them all.
+    /// Objects of one type that lie together, each an item: one position for them all.
     #[inline]
     pub(crate) fn objects<C: AnyRow>(&mut self, objects: &[C]) -> Flow {
-        let (walk, field) = (self.walk, self.field);
-        match walk.plan.child_for(field, None) {
-            Ok(pos) => objects.iter().try_for_each(|object| self.item(|walk, sink| walk.fields(sink, pos, Row::of(object), None))),
-            // Each of them is told why.
-            Err(_) => objects.iter().try_for_each(|object| self.object(object.into())),
-        }
-    }
-
-    pub(crate) fn null(&mut self) -> Flow {
-        let nullable = self.field.ty.nullable(1);
-        self.item(|_, sink| {
-            if !nullable {
-                sink.record("a non-null list item resolved to null".to_owned());
+        let (walk, field, item) = (self.walk, self.field, self.item);
+        let child = if item.is_object() && item.depth() == 0 { walk.plan.child_for(field, None).ok() } else { None };
+        for object in objects {
+            if self.broken {
+                break;
             }
-            Err(Bubble::new())
-        })
-    }
-
-    pub(crate) fn fail(&mut self, error: String) -> Flow {
-        self.item(|_, sink| {
-            sink.record(error);
-            Err(Bubble::new())
-        })
+            self.begin();
+            let flow = match child {
+                Some(pos) => walk.level(self.sink, item.nullable(0), |sink| walk.fields(sink, pos, Row::of(object), None)),
+                // Each of them is told why it does not fit.
+                None => walk.one(self.sink, field, object.into()),
+            };
+            self.broken = flow.is_err();
+        }
+        if self.broken { Err(Bubble::new()) } else { Ok(()) }
     }
 }

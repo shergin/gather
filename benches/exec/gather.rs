@@ -10,7 +10,7 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use gather::{At, Builder, Context, EffectKernel, FieldCx, Frame, ListOf, Loaded, Loader, Loads, Object, ObjectId, Prepared, Request, Resolver, RowType, Ty, by_ref};
+use gather::{At, Builder, Context, EffectKernel, FieldCx, Frame, List, Loaded, Loader, Loads, Object, ObjectId, Prepared, Request, Resolver, RowType, Ty, by_ref};
 
 use crate::data::*;
 use crate::driver_scenarios::{Comment, Entry, EventEntry, FeedRoot, PhotoEntry, PostEntry, Timed, TimedRoot, TwoRoot, timed_score};
@@ -69,7 +69,7 @@ fn post_fields(b: &mut Builder, post: At<Post>) {
 }
 
 /// `users` is pure, `posts` is the given resolver over `User` rows.
-fn posts_plan<Form>(posts: impl Resolver<User, ListOf<Post>, Form>) -> Plan<Root> {
+fn posts_plan<Form>(posts: impl Resolver<User, List<Object<Post>>, Form>) -> Plan<Root> {
     let mut b = Builder::new();
     let (query, user, post) = (b.position(), b.position(), b.position());
     b.field(query, "users", user.list(), |r: &Root| r.users);
@@ -250,9 +250,9 @@ impl EffectKernel for Feed {
             let root = frame.row(row).get::<FeedRoot>();
             let _ = frame.at(row).list(|list| {
                 root.feed.iter().try_for_each(|entry| match entry {
-                    Entry::Post(e) => list.push(gather_engine::Object::from(e).of(POST)),
-                    Entry::Photo(e) => list.push(gather_engine::Object::from(e).of(PHOTO)),
-                    Entry::Event(e) => list.push(gather_engine::Object::from(e).of(EVENT)),
+                    Entry::Post(e) => list.item().one(gather_engine::Object::from(e).of(POST)),
+                    Entry::Photo(e) => list.item().one(gather_engine::Object::from(e).of(PHOTO)),
+                    Entry::Event(e) => list.item().one(gather_engine::Object::from(e).of(EVENT)),
                 })
             });
         }

@@ -35,7 +35,7 @@ fn a_plan_prints_one_line_per_position_and_field() {
         "P1 object 1 rows plan_display::User",
         "weight: Float effect E0 if c0|c1|c2",
         "est: Int! effect E1 needs weight if c1",
-        "tags: [Scalar] provided if never",
+        "tags: [String] provided if never",
         "P2 object 2 rows plan_display::User",
     ];
     assert_eq!(found, expected);

@@ -8,7 +8,7 @@
 use std::fmt::Display;
 
 use crate::json::{is_json, trim, write_float, write_int, write_json_str};
-use crate::ty::Ty;
+use crate::ty::{Kinds, Ty};
 
 /// A non-null violation travelling up to the nearest nullable level.
 ///
@@ -134,10 +134,11 @@ impl Sink {
         self.cur.ty
     }
 
-    /// Whether a leaf may be written here: the declared type is a leaf, and nothing has been written for this value yet.
+    /// Whether a leaf of one of `kinds` may be written here: the declared type is such a
+    /// leaf, and nothing has been written for this value yet.
     #[inline]
-    fn at_leaf(&self) -> bool {
-        self.cur.ty.is_leaf() && self.out.len() == self.mark
+    fn takes(&self, kinds: Kinds) -> bool {
+        self.cur.ty.is_leaf_of(kinds) && self.out.len() == self.mark
     }
 
     /// Writes one leaf value, or a list of leaves, with `write`, and holds it to having
@@ -152,12 +153,12 @@ impl Sink {
         Ok(())
     }
 
-    /// A value of another shape than the declared type: a leaf where a list or an object is
-    /// declared, or a list where none is. This is a mistake in the resolver, not in the
-    /// data, and it is reported like any other failure of the field.
+    /// A value that does not fit the declared type: a string where an `Int` is declared, a
+    /// leaf where a list or an object is, a list where none is. This is a mistake in the
+    /// resolver, not in the data, and it is reported like any other failure of the field.
     #[cold]
     #[inline(never)]
-    fn misplaced(&mut self, what: &str) -> Flow {
+    pub(crate) fn misplaced(&mut self, what: &str) -> Flow {
         if self.out.len() != self.mark {
             return self.error("the resolver wrote more than one value");
         }
@@ -165,26 +166,42 @@ impl Sink {
         self.error(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
+    /// Writes a string, for a `String`, an `ID` or a custom scalar.
     #[inline]
     pub fn str(&mut self, s: &str) -> Flow {
-        if !self.at_leaf() {
+        if !self.takes(Kinds::OF_STRINGS) {
             return self.misplaced("a string");
         }
         write_json_str(&mut self.out, s);
         Ok(())
     }
 
-    /// Writes an integer. A value outside the 32-bit range is an execution error where the
-    /// declared type is `Int`.
+    /// Writes an integer, for an `Int`, a `Float`, an `ID` or a custom scalar. For an `Int`
+    /// a value outside the 32-bit range is an execution error. For an `ID` it is written as
+    /// a string.
     #[inline]
     pub fn int(&mut self, v: i64) -> Flow {
-        if !self.at_leaf() {
+        if !self.takes(Kinds::OF_INTEGERS) {
             return self.misplaced("an integer");
         }
-        if self.cur.ty.is_int() && i64::from(v as i32) != v {
-            return self.int_out_of_range(v);
+        if self.cur.ty.is_int() {
+            if i64::from(v as i32) != v {
+                return self.int_out_of_range(v);
+            }
+        } else if self.cur.ty.is_id() {
+            return self.id(v);
         }
         write_int(&mut self.out, v);
+        Ok(())
+    }
+
+    /// An `ID` that is an integer: written as a string. Kept out of line, off the path of
+    /// every other integer.
+    #[inline(never)]
+    fn id(&mut self, v: i64) -> Flow {
+        self.out.push(b'"');
+        write_int(&mut self.out, v);
+        self.out.push(b'"');
         Ok(())
     }
 
@@ -194,10 +211,11 @@ impl Sink {
         self.error(format_args!("Int cannot represent the value {v}"))
     }
 
-    /// Writes a float. A value that is not finite is an execution error.
+    /// Writes a float, for a `Float` or a custom scalar. A value that is not finite is an
+    /// execution error.
     #[inline]
     pub fn float(&mut self, v: f64) -> Flow {
-        if !self.at_leaf() {
+        if !self.takes(Kinds::OF_FLOATS) {
             return self.misplaced("a float");
         }
         if !v.is_finite() {
@@ -207,39 +225,23 @@ impl Sink {
         Ok(())
     }
 
+    /// Writes a boolean, for a `Boolean` or a custom scalar.
     #[inline]
     pub fn bool(&mut self, v: bool) -> Flow {
-        if !self.at_leaf() {
+        if !self.takes(Kinds::OF_BOOLEANS) {
             return self.misplaced("a boolean");
         }
         self.out.extend_from_slice(if v { b"true" } else { b"false" });
         Ok(())
     }
 
-    /// Writes a leaf that is already JSON text, such as a custom scalar. The literal `null`
-    /// is a null, and is checked like one; blank text is no value. That the text is one
-    /// well-formed JSON value is the caller's to ensure: it is not checked.
-    #[inline]
-    pub fn raw(&mut self, json: &str) -> Flow {
-        let json = trim(json);
-        if json == "null" {
-            return self.null();
-        }
-        if json.is_empty() {
-            return self.error("the resolver wrote no value");
-        }
-        if !self.at_leaf() {
-            return self.misplaced("a scalar");
-        }
-        self.out.extend_from_slice(json.as_bytes());
-        Ok(())
-    }
-
-    /// Writes a whole value that is JSON text already, whatever the declared type: an object
-    /// or a list that a kernel delivers itself, keys and all. `null` is a null and is checked
-    /// like one. The text is checked for being one well-formed JSON value. That it has the
-    /// declared shape, with the keys, the order and the nullability the selection asks for,
-    /// is the kernel's to ensure.
+    /// Writes a value that is JSON text already, whatever the declared type: a custom scalar
+    /// that arrives encoded, or an object or a list that a kernel delivers itself, keys and
+    /// all. `null` is a null and is checked like one. The text is checked for being one
+    /// well-formed JSON value. That it is of the declared type, with the keys, the order and
+    /// the nullability the selection asks for, is the kernel's to ensure: what the engine
+    /// encodes it checks against the declared type, and what arrives encoded it checks for
+    /// being JSON.
     pub fn json(&mut self, json: &str) -> Flow {
         self.splice(json, false)
     }

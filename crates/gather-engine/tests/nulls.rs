@@ -104,7 +104,7 @@ fn a_null_or_failed_object_follows_the_same_rules() {
                 let v = pure_fn(move |_: &Me, _, out| if fails { out.fail("boom") } else { out.null() });
                 schema.pure(me, "v", ty, v).child(friend);
                 if gathered {
-                    schema.effect(friend, "id", Ty::ID, effect_leaf(|f: &Friend, s| s.int(f.id)));
+                    schema.effect(friend, "id", Ty::INT, effect_leaf(|f: &Friend, s| s.int(f.id)));
                 }
             });
             check(&response, expected, errors);
@@ -179,9 +179,9 @@ fn a_failing_item_nulls_the_nearest_nullable_level() {
                     if f.id < 0 { s.error("boom") } else { s.int(f.id) }
                 }
                 if effect_id {
-                    schema.effect(friend, "id", Ty::ID.non_null(), effect_leaf(id));
+                    schema.effect(friend, "id", Ty::INT.non_null(), effect_leaf(id));
                 } else {
-                    schema.pure(friend, "id", Ty::ID.non_null(), leaf(id));
+                    schema.pure(friend, "id", Ty::INT.non_null(), leaf(id));
                 }
             });
             check(&response, expected, &[r#"boom @ ["me","friends",1,"id"]"#]);
@@ -272,8 +272,8 @@ fn an_integer_out_of_range_is_an_error_for_int_only() {
 
 #[test]
 fn a_raw_null_is_checked_like_a_null() {
-    check_leaf(Ty::SCALAR, |_, s| s.raw(" null "), V_NULL, &[]);
-    check_leaf(Ty::SCALAR.non_null(), |_, s| s.raw("null"), ME_NULL, &[r#"a non-null field resolved to null @ ["me","v"]"#]);
+    check_leaf(Ty::SCALAR, |_, s| s.json(" null "), V_NULL, &[]);
+    check_leaf(Ty::SCALAR.non_null(), |_, s| s.json("null"), ME_NULL, &[r#"a non-null field resolved to null @ ["me","v"]"#]);
 }
 
 #[test]

@@ -286,7 +286,7 @@ fn each_root_field_has_a_scope_of_its_own() {
 #[test]
 fn a_frame_of_the_root_is_opened_per_stored_field() {
     let mut mutation = Mutation::new();
-    mutation.schema.effect(mutation.payload, "id", Ty::ID, effect_leaf(|p: &Payload, s| s.int(p.0)));
+    mutation.schema.effect(mutation.payload, "id", Ty::INT, effect_leaf(|p: &Payload, s| s.int(p.0)));
     mutation.add("a", Ty::OBJECT, 1);
     mutation.schema.pure(mutation.query, "pure", Ty::INT, leaf(|_: &Root, s| s.int(5)));
     mutation.add("b", Ty::OBJECT, 2);

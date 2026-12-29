@@ -123,23 +123,11 @@ impl OutputRef for bool {
     }
 }
 
-/// A leaf that is already encoded as JSON text: the form a custom scalar arrives in.
-pub struct Raw<'a>(pub &'a str);
-
-impl Output for Raw<'_> {
-    #[inline]
-    fn emit(self, sink: &mut Sink) -> Flow {
-        sink.raw(self.0)
-    }
-}
-
-/// A whole value that is JSON text already, at a field whose subtree the resolver delivers
-/// itself: an object or a list, keys and all. To the engine such a field is a leaf: it has
-/// no position below it. The text is checked for being one well-formed JSON value; that it
-/// has the shape the selection asks for is the resolver's to ensure.
-///
-/// [`Raw`] is for a scalar, and is held to the field being a leaf type; this is for a field
-/// declared as an object or a list of objects.
+/// A value that is JSON text already: a custom scalar that arrives encoded, or a whole
+/// value at a field whose subtree the resolver delivers itself, an object or a list, keys
+/// and all. To the engine such a field is a leaf: it has no position below it. The text is
+/// checked for being one well-formed JSON value; that it is of the declared type, with the
+/// shape the selection asks for, is the resolver's to ensure.
 pub struct Json<T>(pub T);
 
 impl<T: AsRef<str>> Output for Json<T> {

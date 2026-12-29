@@ -48,11 +48,11 @@ mod output;
 pub mod param;
 pub mod resolve;
 
-pub use build::{AnyListTy, AnyTy, At, Builder, Declared, ListTy, ObjectTy, Prepared, any_of};
+pub use build::{AnyTy, At, Builder, Declared, ListTy, ObjectTy, Prepared, any_of};
 pub use load::{Get, Load, LoadError, Loaded, Loader, Loads};
-pub use output::{Json, Output, OutputRef, Raw};
+pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
-pub use resolve::{Leaf, ListOf, ListOfAny, Object, OneOf, Resolver, Typed, Yielded, by_ref};
+pub use resolve::{Leaf, List, Object, OneOf, Resolver, Typed, Yielded, by_ref};
 
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use gather_engine as engine;

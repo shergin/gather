@@ -154,7 +154,7 @@ fn users_plan(fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root
 }
 
 /// The same with `users` a pure list, declared as `users` makes it from the object type.
-fn pure_users_plan(users: fn(ObjectTy<User>) -> ListTy<User>, fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root>) {
+fn pure_users_plan(users: fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root>) {
     let mut b = Builder::new();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", users(user.object()), by_ref(|r: &Root| &r.users[..]));
@@ -493,7 +493,7 @@ fn non_null_error_bubbles_to_the_nullable_item() {
 #[test]
 fn non_null_error_bubbles_past_non_null_levels() {
     let error = r#"name missing @ ["users",1,"name"]"#;
-    let cases: [(fn(ObjectTy<User>) -> ListTy<User>, &str); 3] = [
+    let cases: [(fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, &str); 3] = [
         (|user| user.non_null().list(), r#"{"users":null}"#),
         (|user| user.non_null().list().non_null(), "null"),
         (|user| user.list().non_null(), r#"{"users":[{"name":"Ada"},null]}"#),

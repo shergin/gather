@@ -465,11 +465,11 @@ fn a_chain_of_loads() {
     let op = posts_plan(|b, post| {
         let (author_pos, boss_pos, top_pos) = (b.position::<User>(), b.position::<User>(), b.position::<User>());
         b.field(post, "author", author_pos.object(), author::<UserById>);
-        b.field(author_pos, "id", Ty::ID, user_id);
+        b.field(author_pos, "id", Ty::INT, user_id);
         b.field(author_pos, "boss", boss_pos.object(), boss);
-        b.field(boss_pos, "id", Ty::ID, user_id);
+        b.field(boss_pos, "id", Ty::INT, user_id);
         b.field(boss_pos, "boss", top_pos.object(), boss);
-        b.field(top_pos, "id", Ty::ID, user_id);
+        b.field(top_pos, "id", Ty::INT, user_id);
     });
     let (data, calls, _) = users_and_calls();
     let expected = concat!(

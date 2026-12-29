@@ -25,7 +25,8 @@ pub(crate) enum Value {
     One(u32),
     /// A list of objects that are rows one after another: the first, and how many.
     Run { start: u32, len: u32 },
-    /// A list of objects item by item: where its items are in the store's items.
+    /// A list item by item: where its items are in the store's items. An item is a value
+    /// like a field's: null, failed, encoded, an object, or a list again.
     Items { start: u32, len: u32 },
 }
 
@@ -37,15 +38,6 @@ pub(crate) struct Slot {
 }
 
 const UNSET: Slot = Slot { value: Value::Unset, errors: 0 };
-
-/// One item of a list that is stored item by item.
-#[derive(Clone, Copy)]
-pub(crate) enum Item {
-    Null,
-    /// The item failed: the index of its error.
-    Failed(u32),
-    Row(u32),
-}
 
 /// An error raised while a field was resolved, kept until the writer reaches the field and
 /// knows the path that leads to it.
@@ -81,7 +73,11 @@ pub(crate) struct Store<'s> {
     waiting: Vec<(u32, u32)>,
     /// Encodes the leaf values of stored fields. Its buffer holds them all.
     pub(crate) encoder: Sink,
-    items: Vec<Item>,
+    /// The items of the lists that are stored item by item. A list's items are consecutive.
+    items: Vec<Slot>,
+    /// The items of the lists that are being filled, innermost last: a list's items move to
+    /// `items` together when it is complete, so that lists inside it do not come between.
+    pending: Vec<Slot>,
     errors: Vec<StoredError>,
 }
 
@@ -98,6 +94,7 @@ impl<'s> Store<'s> {
             waiting: vec![(NONE, NONE); positions],
             encoder: Sink::new(0),
             items: Vec::new(),
+            pending: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -183,38 +180,35 @@ impl<'s> Store<'s> {
         &mut self.slots[self.rows[row as usize].slots as usize + col]
     }
 
-    /// Stores `value` for one row of one field, without errors.
+    /// Stores what one field holds for one row.
     #[inline]
-    pub(crate) fn put(&mut self, row: u32, col: usize, value: Value) {
-        *self.slot_mut(row, col) = Slot { value, errors: 0 };
+    pub(crate) fn set(&mut self, row: u32, col: usize, slot: Slot) {
+        *self.slot_mut(row, col) = slot;
     }
 
-    /// Stores `value` with the errors that were raised while it was resolved.
-    pub(crate) fn put_failed(&mut self, row: u32, col: usize, value: Value, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
-        let first = self.errors.len();
-        self.errors.extend(errors.map(|(message, relative)| StoredError { message, relative, more: true }));
-        let stored = if self.errors.len() > first {
-            self.errors.last_mut().expect("an error was just stored").more = false;
-            u32::try_from(first + 1).expect("too many errors")
-        } else {
-            0
-        };
-        *self.slot_mut(row, col) = Slot { value, errors: stored };
-    }
-
-    /// Adds errors to what is stored for one row of one field. They follow the errors it
-    /// has, so this is for the caller that has just stored the value.
-    pub(crate) fn add_errors(&mut self, row: u32, col: usize, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
+    /// Stores the errors that were raised while one value was resolved, in order. Returns
+    /// what the value's slot says of them.
+    pub(crate) fn errors(&mut self, errors: impl Iterator<Item = (String, Vec<Rel>)>) -> u32 {
         let first = self.errors.len();
         self.errors.extend(errors.map(|(message, relative)| StoredError { message, relative, more: true }));
         if self.errors.len() == first {
-            return;
+            return 0;
         }
         self.errors.last_mut().expect("an error was just stored").more = false;
-        if self.slot(row, col).errors == 0 {
-            self.slot_mut(row, col).errors = u32::try_from(first + 1).expect("too many errors");
+        u32::try_from(first + 1).expect("too many errors")
+    }
+
+    /// Adds errors to a value that was just made. They follow the errors it has, which are
+    /// the last ones stored.
+    pub(crate) fn more_errors(&mut self, slot: &mut Slot, errors: impl Iterator<Item = (String, Vec<Rel>)>) {
+        let first = self.errors.len();
+        let added = self.errors(errors);
+        if added == 0 {
+            return;
+        }
+        if slot.errors == 0 {
+            slot.errors = added;
         } else {
-            // The slot's own errors are the ones stored just before these.
             self.errors[first - 1].more = true;
         }
     }
@@ -226,36 +220,37 @@ impl<'s> Store<'s> {
         self.errors[first.unwrap_or(self.errors.len())..].iter().take_while(move |error| std::mem::replace(&mut more, error.more))
     }
 
-    /// Stores the error of a failed list item. Returns its index.
-    pub(crate) fn item_error(&mut self, message: String) -> u32 {
-        self.errors.push(StoredError { message, relative: Vec::new(), more: false });
-        u32::try_from(self.errors.len() - 1).expect("too many errors")
-    }
-
-    pub(crate) fn error(&self, index: u32) -> &StoredError {
-        &self.errors[index as usize]
-    }
-
     /// The encoded value at `start`.
     #[inline]
     pub(crate) fn bytes(&self, start: u32, len: u32) -> &[u8] {
         &self.encoder.out[start as usize..][..len as usize]
     }
 
-    pub(crate) fn items_len(&self) -> usize {
-        self.items.len()
+    /// How many items are pending: where the items of a list that starts now begin.
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.len()
     }
 
-    pub(crate) fn push_item(&mut self, item: Item) {
-        self.items.push(item);
+    /// The next item of the list that is being filled.
+    pub(crate) fn pend(&mut self, item: Slot) {
+        self.pending.push(item);
     }
 
-    /// `count` rows as items, from row `first` on.
-    pub(crate) fn push_rows(&mut self, first: u32, count: usize) {
-        self.items.extend((first..first + count as u32).map(Item::Row));
+    /// `count` rows from `first` on, as the next items of the list that is being filled.
+    pub(crate) fn pend_rows(&mut self, first: u32, count: usize) {
+        self.pending.extend((first..first + count as u32).map(|row| Slot { value: Value::One(row), errors: 0 }));
     }
 
-    pub(crate) fn items(&self, start: u32, len: u32) -> &[Item] {
+    /// The list whose pending items start at `base` is complete: its items are stored.
+    /// Returns the list as a value.
+    pub(crate) fn settle(&mut self, base: usize) -> Value {
+        let start = u32::try_from(self.items.len()).expect("too many list items");
+        let len = u32::try_from(self.pending.len() - base).expect("too many list items");
+        self.items.extend(self.pending.drain(base..));
+        Value::Items { start, len }
+    }
+
+    pub(crate) fn items(&self, start: u32, len: u32) -> &[Slot] {
         &self.items[start as usize..][..len as usize]
     }
 }

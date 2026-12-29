@@ -526,7 +526,7 @@ fn users(how: How, first: First, fields: impl IntoIterator<Item = Selected>) -> 
 }
 
 /// `{ people { <fields> } }`, `people` pure.
-fn people(ty: impl FnOnce(At<Person>) -> ListTy<Person>, fields: impl FnOnce(&mut Builder, At<Person>)) -> Op<Team> {
+fn people(ty: impl FnOnce(At<Person>) -> ListTy<ObjectTy<Person>>, fields: impl FnOnce(&mut Builder, At<Person>)) -> Op<Team> {
     let mut b = Builder::new();
     let (query, person) = (b.position::<Team>(), b.position::<Person>());
     b.field(query, "people", ty(person), by_ref(|team: &Team| &team.people));
@@ -535,7 +535,7 @@ fn people(ty: impl FnOnce(At<Person>) -> ListTy<Person>, fields: impl FnOnce(&mu
 }
 
 /// `{ people { posts { title } } }`, `posts` claimed and declared as `ty`.
-fn people_with_posts(list: impl FnOnce(At<Person>) -> ListTy<Person>, ty: Ty) -> Op<Team> {
+fn people_with_posts(list: impl FnOnce(At<Person>) -> ListTy<ObjectTy<Person>>, ty: Ty) -> Op<Team> {
     people(list, |b, person| {
         b.field(person, "posts", ty, source(How::AtOnce, person_key)).artifact(Statement::related("users", "posts", [f("title")]).unwrap());
     })
@@ -862,7 +862,7 @@ fn errors_inside_values_stand_among_the_others() {
 
 /// `{ people { id author { name } } }` with a nameless user 4, so that the whole value of
 /// their field is null. The person's id is the key.
-fn authors(list: impl FnOnce(At<Person>) -> ListTy<Person>, ty: Ty) -> Response {
+fn authors(list: impl FnOnce(At<Person>) -> ListTy<ObjectTy<Person>>, ty: Ty) -> Response {
     let mut database = database();
     database.rows[0].push(vec![Int(4), Cell::Null, Cell::Null]);
     let op = people(list, |b, person| {
@@ -1090,13 +1090,13 @@ fn json_for_a_list_whole_or_by_item() {
     check(&op.run(&team([1])), r#"{"people":[{"whole":[{},null],"items":[{},null,null],"later":[{},null]}]}"#, &errors);
 }
 
-/// `Raw` is a scalar, and stays one.
+/// Text that is not said to be JSON is a string, whatever it holds.
 #[test]
-fn raw_is_refused_where_objects_are_declared() {
+fn a_string_is_refused_where_objects_are_declared() {
     let op = people(At::list, |b, person| {
-        b.field(person, "v", LIST, |_: &Person| Raw("[]"));
+        b.field(person, "v", LIST, |_: &Person| "[]");
     });
-    let error = [r#"the resolver returned a scalar where the field is declared as `[Object]` @ ["people",0,"v"]"#];
+    let error = [r#"the resolver returned a string where the field is declared as `[Object]` @ ["people",0,"v"]"#];
     check(&op.run(&team([1])), r#"{"people":[{"v":null}]}"#, &error);
 }
 
@@ -1277,7 +1277,7 @@ impl EffectKernel for PostRows {
         let keys = (0..frame.len()).map(|row| person_key(frame.row(row).get())).collect();
         frame.once(cx.context::<Database>().post_rows(keys), |frame, lists| {
             for (row, posts) in frame.scope().keep(lists).iter().enumerate() {
-                let _ = frame.at(row).list(|items| posts.iter().try_for_each(|post| items.push(post)));
+                let _ = frame.at(row).list(|items| posts.iter().try_for_each(|post| items.item().one(post)));
             }
         });
     }

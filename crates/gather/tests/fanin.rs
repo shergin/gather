@@ -43,17 +43,17 @@ impl EffectKernel for Feed {
             let photos = frame.scope().keep([Photo { url: "p", owner: 8 }, Photo { url: "q", owner: 9 }]);
             let event = frame.scope().keep(Event { owner: 7 });
             let _ = frame.at(row).list(|list| {
-                list.push(Object::from(post).of(POST))?;
-                list.push(Object::from(&photos[0]).of(PHOTO))?;
-                list.push(Object::from(event).of(EVENT))?;
-                list.null()?;
+                list.item().one(Object::from(post).of(POST))?;
+                list.item().one(Object::from(&photos[0]).of(PHOTO))?;
+                list.item().one(Object::from(event).of(EVENT))?;
+                list.item().null()?;
                 if let Some(post) = &root.borrowed {
-                    list.push(Object::from(post).of(POST))?;
+                    list.item().one(Object::from(post).of(POST))?;
                 }
                 if self.unplanned {
-                    list.push(Object::from(&Unplanned).of(UNPLANNED))?;
+                    list.item().one(Object::from(&Unplanned).of(UNPLANNED))?;
                 }
-                list.push(Object::from(&photos[1]).of(PHOTO))
+                list.item().one(Object::from(&photos[1]).of(PHOTO))
             });
         }
     }
@@ -78,7 +78,7 @@ fn mixed(items: Ty, unplanned: bool) -> Mixed {
     let (post, photo, event) = (b.position_of::<Post>(POST), b.position_of::<Photo>(PHOTO), b.position_of::<Event>(EVENT));
     let user = b.position::<User>();
     b.field(query, "feed", items, Feed { unplanned }).child(post.pos()).child(photo.pos()).child(event.pos());
-    b.field(post, "id", Ty::ID, |p: &Post| p.id);
+    b.field(post, "id", Ty::INT, |p: &Post| p.id);
     b.field(post, "owner", user.object(), |p: &Post, users: Loads<UserById>| users.one(p.owner));
     b.field(photo, "url", Ty::STRING, |p: &Photo| p.url.to_owned());
     b.field(photo, "owner", user.object(), |p: &Photo, users: Loads<UserById>| users.one(p.owner));
@@ -126,9 +126,9 @@ fn a_mixed_list_without_effects_below_is_filed_in_frames() {
     let mut b = Builder::new();
     let (query, post, photo, event) = (b.position::<Root>(), b.position_of::<Post>(POST), b.position_of::<Photo>(PHOTO), b.position_of::<Event>(EVENT));
     b.field(query, "feed", Ty::OBJECT.list(), Feed { unplanned: false }).child(post.pos()).child(photo.pos()).child(event.pos());
-    b.field(post, "id", Ty::ID, |p: &Post| p.id);
+    b.field(post, "id", Ty::INT, |p: &Post| p.id);
     b.field(photo, "url", Ty::STRING, |p: &Photo| p.url.to_owned());
-    b.field(event, "owner", Ty::ID, |e: &Event| e.owner);
+    b.field(event, "owner", Ty::INT, |e: &Event| e.owner);
     let built = b.finish();
     let (response, frames) = run_counted(&built, query, &Root::default(), &Context::new(), 0);
     check(&response, r#"{"feed":[{"id":1},{"url":"p"},{"owner":7},null,{"url":"q"}]}"#, &[]);

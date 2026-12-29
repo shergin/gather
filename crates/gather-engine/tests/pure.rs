@@ -29,7 +29,7 @@ fn user() -> User {
 
 fn post_position(schema: &mut Schema) -> Pos {
     let at = schema.position::<Post>();
-    schema.pure(at, "id", Ty::ID.non_null(), leaf(|p: &Post, s| s.int(p.id)));
+    schema.pure(at, "id", Ty::INT.non_null(), leaf(|p: &Post, s| s.int(p.id)));
     schema.pure(at, "title", Ty::STRING, leaf(|p: &Post, s| s.str(p.title)));
     at
 }
@@ -49,7 +49,7 @@ fn check_written(schema: Schema, at: Pos, root: &User, expected: &str) {
 fn a_flat_object_is_written_in_place() {
     let mut schema = Schema::new();
     let at = schema.position::<User>();
-    schema.pure(at, "id", Ty::ID, leaf(|u: &User, s| s.int(u.id)));
+    schema.pure(at, "id", Ty::INT, leaf(|u: &User, s| s.int(u.id)));
     schema.pure(at, "name", Ty::STRING, leaf(|u: &User, s| s.str(u.name)));
     check_written(schema, at, &user(), r#"{"id":7,"name":"Ann"}"#);
 }
@@ -61,7 +61,7 @@ fn a_nested_object_is_written_in_place() {
         let at = schema.position::<User>();
         let posts = post_position(&mut schema);
         schema.pure(at, "best", Ty::OBJECT, maybe(|u: &User| u.best.as_ref())).child(posts);
-        schema.pure(at, "id", Ty::ID, leaf(|u: &User, s| s.int(u.id)));
+        schema.pure(at, "id", Ty::INT, leaf(|u: &User, s| s.int(u.id)));
         let mut root = user();
         root.best = root.best.filter(|_| best);
         check_written(schema, at, &root, expected);
@@ -112,7 +112,7 @@ fn leaves_are_encoded_as_json() {
     schema.pure(at, "zero", Ty::INT, leaf(|_: &User, s| s.int(0)));
     schema.pure(at, "half", Ty::FLOAT, leaf(|_: &User, s| s.float(-0.5)));
     schema.pure(at, "yes", Ty::BOOLEAN, leaf(|_: &User, s| s.bool(true)));
-    schema.pure(at, "raw", Ty::SCALAR, leaf(|_: &User, s| s.raw(r#"{"k":[null]}"#)));
+    schema.pure(at, "raw", Ty::SCALAR, leaf(|_: &User, s| s.json(r#"{"k":[null]}"#)));
     let expected = concat!(
         r#"{"text":"a\"\\\n\r\t\u0001\u001fé😀","min":-9223372036854775808,"zero":0,"#,
         r#""half":-0.5,"yes":true,"raw":{"k":[null]}}"#

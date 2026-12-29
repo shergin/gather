@@ -28,7 +28,7 @@ fn users_position() -> (Schema, Pos) {
 #[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::User`, the rows are `mistakes::Post`")]
 fn a_root_of_the_wrong_type_panics_when_execute_is_called() {
     let (mut schema, at) = users_position();
-    schema.pure(at, "id", Ty::ID, user_id());
+    schema.pure(at, "id", Ty::INT, user_id());
     let ready = schema.finish();
     drop(ready.execute(at, &Post, Request::default()));
 }
@@ -38,7 +38,7 @@ fn a_root_of_the_wrong_type_panics_when_execute_is_called() {
 fn a_pure_kernel_on_a_position_of_another_type_panics() {
     let mut schema = Schema::new();
     let at = schema.position::<Post>();
-    schema.pure(at, "id", Ty::ID, user_id());
+    schema.pure(at, "id", Ty::INT, user_id());
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn a_pure_kernel_on_a_position_of_another_type_panics() {
 fn an_effect_on_a_position_of_another_type_panics() {
     let mut schema = Schema::new();
     let at = schema.position::<Post>();
-    schema.effect(at, "id", Ty::ID, effect_leaf(|u: &User, s| s.int(u.id)));
+    schema.effect(at, "id", Ty::INT, effect_leaf(|u: &User, s| s.int(u.id)));
 }
 
 #[test]
@@ -59,50 +59,51 @@ fn a_child_position_of_another_type_than_the_kernel_yields_panics() {
 
 const WRONG_ROWS: &str = "rows do not match the position's type";
 
-/// An effect that declares no child type, at a field whose child position holds `Post`s.
-fn yields_users(yield_users: impl EffectKernel + 'static) {
+/// An effect that declares no child type, at a field of type `ty` whose child position holds
+/// `Post`s.
+fn yields_users(ty: Ty, yield_users: impl EffectKernel + 'static) {
     let (mut schema, at) = users_position();
     let posts = schema.position::<Post>();
-    schema.effect(at, "posts", Ty::OBJECT.list(), yield_users).child(posts);
+    schema.effect(at, "posts", ty, yield_users).child(posts);
     schema.finish().run(at, &User { id: 1 });
 }
 
 #[test]
 #[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::Post`, the rows are `mistakes::User`")]
 fn rows_of_the_wrong_type_from_an_effect_panic() {
-    yields_users(effect(|frame, _| {
+    yields_users(Ty::OBJECT.list(), effect(|frame, _| {
         let user = frame.row(0).get::<User>();
         let _ = all(frame.at(0), std::slice::from_ref(user));
     }));
 }
 
-/// `file`, `one` and `push` check the type, whether or not the object names its object type.
+/// `file`, `one` and an item of a list check the type, whether or not the object names its object type.
 #[test]
 fn every_way_to_yield_an_object_checks_its_type() {
     type Start = for<'d, 's> fn(&mut Frame<'d, 's>, FieldCx<'s>);
-    let ways: [Start; 5] = [
-        |frame, _| {
+    let ways: [(Ty, Start); 5] = [
+        (Ty::OBJECT, |frame, _| {
             frame.file(frame.row(0).get::<User>());
-        },
-        |frame, _| {
+        }),
+        (Ty::OBJECT, |frame, _| {
             let user = frame.row(0).get::<User>();
             let _ = frame.at(0).one(user);
-        },
-        |frame, _| {
+        }),
+        (Ty::OBJECT, |frame, _| {
             let user = frame.row(0).get::<User>();
             let _ = frame.at(0).one(Object::from(user).of(ObjectId(1)));
-        },
-        |frame, _| {
+        }),
+        (Ty::OBJECT.list(), |frame, _| {
             let user = frame.row(0).get::<User>();
-            let _ = frame.at(0).list(|items| items.push(user));
-        },
-        |frame, _| {
+            let _ = frame.at(0).list(|items| items.item().one(user));
+        }),
+        (Ty::OBJECT.list(), |frame, _| {
             let user = frame.row(0).get::<User>();
-            let _ = frame.at(0).list(|items| items.push(Object::from(user).of(ObjectId(1))));
-        },
+            let _ = frame.at(0).list(|items| items.item().one(Object::from(user).of(ObjectId(1))));
+        }),
     ];
-    for (index, way) in ways.into_iter().enumerate() {
-        let panic = std::panic::catch_unwind(|| yields_users(effect(way))).expect_err("the types differ");
+    for (index, (ty, way)) in ways.into_iter().enumerate() {
+        let panic = std::panic::catch_unwind(|| yields_users(ty, effect(way))).expect_err("the types differ");
         let message = panic.downcast_ref::<String>().expect("a formatted message");
         assert!(message.contains(WRONG_ROWS), "way {index}: {message}");
     }
@@ -149,7 +150,7 @@ fn a_wrong_object_written_in_place_panics() {
     let (mut schema, at) = users_position();
     let child = schema.position::<User>();
     schema.pure(at, "x", Ty::OBJECT, pure_fn(|_: &User, _, out| owned(out, Post))).child(child);
-    schema.pure(child, "id", Ty::ID, user_id());
+    schema.pure(child, "id", Ty::INT, user_id());
     schema.finish().run(at, &User { id: 1 });
 }
 
@@ -289,8 +290,8 @@ fn a_cycle_through_an_effect_panics_at_finish() {
 #[should_panic(expected = "a pure field is read from the row, not needed")]
 fn needing_a_pure_field_panics() {
     let (mut schema, at) = users_position();
-    let id = schema.pure(at, "id", Ty::ID, user_id()).id();
-    let x = schema.effect(at, "x", Ty::ID, effect(|frame, _| drop(frame.at(0).null()))).id();
+    let id = schema.pure(at, "id", Ty::INT, user_id()).id();
+    let x = schema.effect(at, "x", Ty::INT, effect(|frame, _| drop(frame.at(0).null()))).id();
     schema.plan.needs(x, id);
 }
 
@@ -299,14 +300,14 @@ fn needing_a_pure_field_panics() {
 fn a_kernel_of_another_table_panics() {
     let kernel = Kernels::new().pure(user_id());
     let (mut schema, at) = users_position();
-    schema.plan.field(&schema.kernels, at, "id", Ty::ID, kernel);
+    schema.plan.field(&schema.kernels, at, "id", Ty::INT, kernel);
 }
 
 #[test]
 #[should_panic(expected = "the plan was built against another kernel table")]
 fn a_plan_run_with_another_table_panics() {
     let (mut schema, at) = users_position();
-    schema.pure(at, "id", Ty::ID, user_id());
+    schema.pure(at, "id", Ty::INT, user_id());
     let ready = schema.finish();
     drop(execute(&Kernels::new(), &ready.plan, at, &User { id: 1 }, Request::default()));
 }
@@ -342,7 +343,7 @@ fn a_position_or_field_of_another_plan_panics_wherever_it_is_used() {
     let field = "this field belongs to another plan";
     let uses: [(&str, &str, Use); 9] = [
         ("field", position, |mut here, other| {
-            here.schema.pure(other.at, "id", Ty::ID, user_id()).id();
+            here.schema.pure(other.at, "id", Ty::INT, user_id()).id();
         }),
         ("child", position, |mut here, other| {
             here.schema.pure(here.at, "self", Ty::OBJECT, object(|u: &User| u)).child(other.at).id();

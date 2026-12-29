@@ -30,10 +30,10 @@ fn feed(ty: Ty, below: bool, kernel: impl EffectKernel + 'static) -> (Response, 
     let photo = schema.plan.position(PHOTO, RowType::of::<Photo>());
     schema.effect(query, "feed", ty, kernel).child(post).child(photo);
     if below {
-        schema.effect(post, "id", Ty::ID, effect_leaf(|p: &Post, s| s.int(p.id)));
+        schema.effect(post, "id", Ty::INT, effect_leaf(|p: &Post, s| s.int(p.id)));
         schema.effect(photo, "url", Ty::STRING, effect_leaf(|p: &Photo, s| s.str(p.url)));
     } else {
-        schema.pure(post, "id", Ty::ID, leaf(|p: &Post, s| s.int(p.id)));
+        schema.pure(post, "id", Ty::INT, leaf(|p: &Post, s| s.int(p.id)));
         schema.pure(photo, "url", Ty::STRING, leaf(|p: &Photo, s| s.str(p.url)));
     }
     let (response, frames) = schema.finish().run_observed(query, &Root);
@@ -47,10 +47,10 @@ fn a_mixed_list_routes_each_item_to_its_position() {
             let (one, two) = frame.scope().keep((Post { id: 1 }, Post { id: 2 }));
             let photo = frame.scope().keep(Photo { url: "p" });
             let _ = frame.at(0).list(|items| {
-                items.push(Object::from(one).of(POST))?;
-                items.push(Object::from(photo).of(PHOTO))?;
-                items.null()?;
-                items.push(Object::from(two).of(POST))
+                items.item().one(Object::from(one).of(POST))?;
+                items.item().one(Object::from(photo).of(PHOTO))?;
+                items.item().null()?;
+                items.item().one(Object::from(two).of(POST))
             });
         });
         let (response, frames) = feed(Ty::OBJECT.list(), below, items);
@@ -80,13 +80,13 @@ fn failed_null_and_unplanned_items_follow_the_item_level() {
         ] {
             let items = effect(move |frame, _| {
                 let _ = frame.at(0).list(|items| {
-                    items.push(Object::from(&Post { id: 1 }).of(POST))?;
+                    items.item().one(Object::from(&Post { id: 1 }).of(POST))?;
                     match second {
-                        Second::Null => items.null(),
-                        Second::Failed => items.fail("boom"),
-                        Second::Unplanned => items.push(Object::from(&Other).of(OTHER)),
+                        Second::Null => items.item().null(),
+                        Second::Failed => items.item().fail("boom"),
+                        Second::Unplanned => items.item().one(Object::from(&Other).of(OTHER)),
                     }?;
-                    items.push(Object::from(&Photo { url: "p" }).of(PHOTO))
+                    items.item().one(Object::from(&Photo { url: "p" }).of(PHOTO))
                 });
             });
             let strict = ty != object.list();
@@ -116,13 +116,13 @@ fn items_of_several_rows_do_not_mix() {
         for index in (0..frame.len()).rev() {
             let post = frame.row(index).get::<Post>();
             let _ = frame.at(index).list(|items| {
-                (0..post.id).try_for_each(|_| items.push(post))?;
-                items.fail(format_args!("end of {}", post.id))
+                (0..post.id).try_for_each(|_| items.item().one(post))?;
+                items.item().fail(format_args!("end of {}", post.id))
             });
         }
     });
     schema.effect(row, "items", Ty::OBJECT.list(), items).child(item);
-    schema.effect(item, "id", Ty::ID, effect_leaf(|p: &Post, s| s.int(p.id)));
+    schema.effect(item, "id", Ty::INT, effect_leaf(|p: &Post, s| s.int(p.id)));
     let response = schema.finish().run(query, &Rows([1, 2].map(|id| Post { id }).into()));
     let errors = [r#"end of 1 @ ["rows",0,"items",1]"#, r#"end of 2 @ ["rows",1,"items",2]"#];
     check(&response, r#"{"rows":[{"items":[{"id":1},null]},{"items":[{"id":2},{"id":2},null]}]}"#, &errors);

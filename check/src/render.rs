@@ -80,21 +80,21 @@ impl Way {
     }
 }
 
-/// How kernels hand over the items of lists of objects: eight decisions, which every list goes
-/// through from a place of its own. All zeros is one [`Items::push`] of a lent object after
-/// another.
+/// How kernels hand over the items of lists: eight decisions, which every list goes through from a
+/// place of its own. All zeros is one [`Items::item`] with a lent object after another, and lists of
+/// leaves written as one leaf.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Handing(pub [u8; 8]);
+pub struct Handing(pub [u16; 8]);
 
 impl Handing {
     pub fn read(choices: &mut Choices<'_>) -> Handing {
         let mut items = [0; 8];
-        items.fill_with(|| choices.byte());
+        items.fill_with(|| u16::from(choices.byte()) | u16::from(choices.byte()) << 8);
         Handing(items)
     }
 
     /// The decision about item `index` of the list that starts at place `start`.
-    fn at(&self, start: usize, index: usize) -> u8 {
+    fn at(&self, start: usize, index: usize) -> u16 {
         self.0[(start + index) % 8]
     }
 
@@ -117,6 +117,22 @@ impl Handing {
     fn adds_none(&self, start: usize, index: usize) -> bool {
         self.at(start, index) >> 4 & 3 == 3
     }
+
+    /// Whether the item's object is one that the kernel made and has kept, or, before an item that
+    /// is not given, whether something is kept for that one.
+    fn keeps(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) >> 6 & 3 == 3
+    }
+
+    /// Whether an item is asked for and not given before the item, or after the last one.
+    fn leaves_unused(&self, start: usize, index: usize) -> bool {
+        self.at(start, index) >> 8 & 3 == 3
+    }
+
+    /// Whether a list of leaves is given item by item.
+    fn itemizes(&self, start: usize) -> bool {
+        self.at(start, 0) >> 10 & 1 == 1
+    }
 }
 
 /// An object of a field, as a kernel hands it over.
@@ -128,6 +144,19 @@ enum Handed<'a> {
     Made(&'a Obj),
     /// The row that it was filed as.
     Filed(RowId),
+}
+
+/// Where a kernel takes a field's value for one object from.
+struct Source<'r, 'a> {
+    run: &'r Run,
+    /// The objects of the field, which its outcome names by number.
+    objects: &'a [Obj],
+    /// How each of them is handed over, if not as it is.
+    given: Option<&'r [Handed<'a>]>,
+    /// An object for where any will do: where none is declared, or where it does not say its type.
+    any: Option<&'a Obj>,
+    form: u8,
+    stored: bool,
 }
 
 /// How one model is run.
@@ -147,7 +176,7 @@ pub struct Rendering {
     pub loads: [Wait; 2],
     /// What happens when the request waits, step after step, over and over.
     pub steps: [u8; 8],
-    /// How the items of lists of objects are handed over.
+    /// How the items of lists are handed over.
     pub items: Handing,
 }
 
@@ -667,15 +696,15 @@ impl Spec {
     /// Whether the field has objects of a declared type and no position for them, so that its
     /// kernel has to deliver text.
     fn is_homeless(&self) -> bool {
-        self.children.is_empty() && self.ty.is_object() && self.ty.depth() < 2
+        self.children.is_empty() && self.ty.is_object()
     }
 
     /// Yields `obj` at such a field.
     fn settle<'a>(&self, obj: &'a Obj, out: Yield<'_, 'a>) -> Flow {
         match self.ty.depth() {
             0 => out.one(obj),
-            _ if self.way.form & 1 == 0 => out.list(|items| items.push(obj)),
-            _ => out.list(|items| items.extend(std::slice::from_ref(obj))),
+            depth if self.way.form & 1 == 0 => nest(depth, Object::from(obj), out),
+            depth => below(depth - 1, out, |out| out.list(|items| items.extend(std::slice::from_ref(obj)))),
         }
     }
 
@@ -704,51 +733,88 @@ impl Spec {
             let errors = errors.into_iter().map(|error| (error.message, error.path)).collect();
             return give_text(out, &Text { json: value.to_json(style & 7), via, errors }, style & 16 == 0);
         }
-        if let Outcome::Text(text) = outcome {
-            return give_text(out, text, form & 1 == 0);
-        }
         if given.is_none() {
-            children.iter().for_each(|child| self.arrives(run, child));
+            self.landing(outcome).into_iter().for_each(|index| self.arrives(run, &children[index]));
         }
-        let given = given.as_deref();
-        let lend = |index: usize| self.lend(children, given, index);
+        if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) {
+            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), form, stored: self.stored };
+            return self.give_value(&source, outcome, 0, self.start(obj.node.id), out);
+        }
+        // The kernel made every object itself.
+        let keep = |out: Yield<'_, 'a>| {
+            hit(Point::YieldKeep);
+            let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
+            out.keep(copies, |kept, out| {
+                let source = Source { run, objects: kept, given: None, any: None, form, stored: self.stored };
+                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
+            })
+        };
+        match outcome {
+            Outcome::Object(_) | Outcome::List(_) => keep(out),
+            _ => {
+                let source = Source { run, objects: children, given: None, any: Some(obj), form, stored: self.stored };
+                self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
+            }
+        }
+    }
+
+    /// The numbers of the objects in `outcome` that go to a position, in order: all but those that
+    /// are where no object is declared, or in a list where none is.
+    fn landing(&self, outcome: &Outcome) -> Vec<usize> {
+        fn add(outcome: &Outcome, lists: u8, found: &mut Vec<usize>) {
+            match outcome {
+                Outcome::Object(index) if lists == 0 => found.push(*index),
+                Outcome::List(items) if lists > 0 => items.iter().for_each(|item| add(item, lists - 1, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        if !self.leaf {
+            add(outcome, self.ty.depth(), &mut found);
+        }
+        found
+    }
+
+    /// Yields `outcome`, which is under `level` lists of the field's value. `start` is where the
+    /// decisions about it start.
+    fn give_value<'a>(&self, source: &Source<'_, 'a>, outcome: &Outcome, level: u8, start: usize, out: Yield<'_, 'a>) -> Flow {
+        let form = source.form;
+        let any = || source.any.expect("the kernel lends the parent of what it yields");
         match outcome {
             Outcome::Null if !self.leaf || form == 1 => {
-                hit(Point::YieldNull);
+                hit(if level == 0 { Point::YieldNull } else { Point::ItemNull });
                 out.null()
             }
             Outcome::Error(message) if !self.leaf || form == 1 => {
-                hit(Point::YieldFail);
+                hit(if level == 0 { Point::YieldFail } else { Point::ItemFail });
                 out.fail(message)
             }
-            Outcome::Object(index) if form == 1 && given.is_none() => {
-                hit(Point::YieldKeep);
-                out.keep(run.copy(&children[*index]), |kept, out| out.one(self.object(kept)))
-            }
             Outcome::Object(index) => {
-                hit(Point::YieldOne);
-                out.one(lend(*index))
+                hit(if level == 0 { Point::YieldOne } else { Point::ItemObject });
+                out.one(self.lend(source.objects, source.given, *index))
             }
-            Outcome::Mistake(Mistake::Unnamed) => out.one(obj),
-            Outcome::List(items) if !self.leaf && form == 1 && given.is_none() && !items.contains(&Outcome::Mistake(Mistake::Unnamed)) => {
-                hit(Point::YieldKeep);
-                let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
-                out.keep(copies, |kept, out| self.give_list(out, items, kept, None, None, obj.node.id))
+            Outcome::Text(text) => {
+                if level > 0 {
+                    hit(if text.errors.is_empty() { Point::ItemText } else { Point::ItemTextErrors });
+                }
+                give_text(out, text, form & 1 == 0)
             }
-            Outcome::List(items) if !self.leaf => self.give_list(out, items, children, given, Some(obj), obj.node.id),
-            // The objects of a field of leaves are any at all: nobody will look at them.
-            Outcome::Mistake(Mistake::Object) if self.leaf => out.one(obj),
-            Outcome::Mistake(Mistake::Objects) if self.leaf => {
-                hit(Point::YieldList);
-                out.list(|items| items.push(obj))
+            Outcome::List(items) if !self.leaf || self.items.itemizes(start) || is_itemized(outcome) => {
+                if self.leaf {
+                    hit(Point::LeavesByItem);
+                }
+                if level > 0 {
+                    hit(Point::ItemList);
+                }
+                self.give_list(source, items, level, start, out)
             }
-            Outcome::Mistake(Mistake::Object) => out.one(lend(0)),
+            Outcome::Mistake(Mistake::Object | Mistake::Unnamed) => out.one(any()),
             Outcome::Mistake(Mistake::Objects) => {
                 hit(Point::YieldList);
-                out.list(|items| (0..children.len()).try_for_each(|index| items.push(lend(index))))
+                out.list(|items| items.item().one(any()))
             }
             _ => {
-                hit(Point::YieldLeaf);
+                hit(if level == 0 { Point::YieldLeaf } else { Point::ItemLeaf });
                 out.leaf(|sink| write(sink, outcome, form))
             }
         }
@@ -772,21 +838,21 @@ impl Spec {
         id + self.field
     }
 
-    /// Yields a list of objects, which are items of `objects`, in the mix of ways that the
-    /// rendering has for it. `unnamed` is an object for an item that does not say its type.
-    fn give_list<'a>(&self, out: Yield<'_, 'a>, items: &[Outcome], objects: &'a [Obj], given: Option<&[Handed<'a>]>, unnamed: Option<&'a Obj>, id: usize) -> Flow {
+    /// Yields a list item by item, in the mix of ways that the rendering has for it. The list is
+    /// under `level` others.
+    fn give_list<'a>(&self, source: &Source<'_, 'a>, items: &[Outcome], level: u8, start: usize, out: Yield<'_, 'a>) -> Flow {
         hit(Point::YieldList);
+        let Source { run, objects, given, any, form, stored } = *source;
         // Now and then the kernel does not look at what becomes of each item, and says that all
         // is well.
-        let deaf = unnamed.is_some() && self.way.form >> (2 * (id % 4)) & 3 == 2;
-        let start = self.start(id);
+        let deaf = any.is_some() && form == 2;
         let handed = |index: usize| given.map_or(Handed::Lent, |given| given[index]);
         // Objects that do not name their type, where they need not, can be given many at a time.
         let plain = |object: &Obj| self.children.len() == 1 && self.plans(object);
         // Whether item `at` is the object with number `index`, lent from where it lies.
         let lies = |at: usize, index: usize| items.get(at) == Some(&Outcome::Object(index)) && matches!(handed(index), Handed::Lent) && plain(&objects[index]);
-        if self.stored {
-            self.count_items(items, |index| matches!(handed(index), Handed::Filed(_)) || !self.plans(&objects[index]));
+        if stored && !self.leaf && level < self.ty.depth() {
+            self.count_items(items, |index| level + 1 < self.ty.depth() || matches!(handed(index), Handed::Filed(_)) || !self.plans(&objects[index]));
         }
         out.list(|list| {
             let mut at = 0;
@@ -796,6 +862,21 @@ impl Spec {
                     let flow = list.extend(&objects[..0]);
                     if !deaf {
                         flow?;
+                    }
+                }
+                if self.items.leaves_unused(start, at) {
+                    hit(match at {
+                        _ if at == items.len() => Point::UnusedLast,
+                        0 => Point::UnusedFirst,
+                        _ => Point::UnusedMiddle,
+                    });
+                    let item = list.item();
+                    if self.items.keeps(start, at) {
+                        // Nothing comes of what is kept for it.
+                        let flow = item.keep(run.token(), |_, _| Ok(()));
+                        if !deaf {
+                            flow?;
+                        }
                     }
                 }
                 let Some(item) = items.get(at) else { break };
@@ -814,32 +895,22 @@ impl Spec {
                             hit(Point::ExtendOne);
                             list.extend(std::slice::from_ref(kept))
                         }
-                        _ => {
-                            hit(Point::ItemsPush);
-                            list.push(self.lend(objects, given, *index))
+                        Handed::Lent if self.items.keeps(start, at) => {
+                            hit(Point::ItemKept);
+                            list.item().keep(run.copy(&objects[*index]), |kept, out| out.one(self.object(kept)))
                         }
+                        _ => self.give_value(source, item, level + 1, start, list.item()),
                     },
-                    Outcome::Error(message) => {
-                        hit(Point::ItemsFail);
-                        list.fail(message)
-                    }
-                    Outcome::Mistake(Mistake::Unnamed) => {
-                        let object = unnamed.expect("a list with an item that does not say its type is given with one");
+                    Outcome::Mistake(Mistake::Unnamed) if extends => {
+                        let object = any.expect("a list with an item that does not say its type is given with one");
                         // Which objects these are does not matter: none of them gets anywhere.
-                        while extends && count < objects.len() && self.items.joins(start, at + count - 1) && items.get(at + count) == Some(item) {
+                        while count < objects.len() && self.items.joins(start, at + count - 1) && items.get(at + count) == Some(item) {
                             count += 1;
                         }
-                        if extends {
-                            hit(Point::ExtendUnnamed);
-                            list.extend(if count == 1 { std::slice::from_ref(object) } else { &objects[..count] })
-                        } else {
-                            list.push(object)
-                        }
+                        hit(Point::ExtendUnnamed);
+                        list.extend(if count == 1 { std::slice::from_ref(object) } else { &objects[..count] })
                     }
-                    _ => {
-                        hit(Point::ItemsNull);
-                        list.null()
-                    }
+                    item => self.give_value(source, item, level + 1, start + at + 1, list.item()),
                 };
                 if deaf {
                     hit(Point::Deaf);
@@ -894,7 +965,7 @@ impl Spec {
             // Objects that no result refers to are filed all the same.
             Some(children.iter().map(|child| self.file(run, frame, child).map_or(Handed::Lent, Handed::Filed)).collect())
         } else if self.way.form(obj) == 3 {
-            children.iter().for_each(|child| self.arrives(run, child));
+            self.landing(self.outcome(obj)).into_iter().for_each(|index| self.arrives(run, &children[index]));
             // Every other object is one that the kernel made, and has kept.
             let kept = |(index, child): (usize, &'s Obj)| {
                 if index % 2 == 0 {
@@ -929,7 +1000,7 @@ impl Spec {
             filed.map_or(Handed::Lent, Handed::Filed)
         };
         let given: Vec<Handed<'s>> = children.iter().enumerate().map(&mut file).collect();
-        children.iter().zip(&given).filter(|(_, handed)| matches!(handed, Handed::Lent)).for_each(|(child, _)| self.arrives(run, child));
+        self.landing(self.outcome(obj)).into_iter().filter(|index| matches!(given[*index], Handed::Lent)).for_each(|index| self.arrives(run, &children[index]));
         Some(given)
     }
 
@@ -1016,6 +1087,37 @@ impl Spec {
     }
 }
 
+/// Hands `give` the place of a value that is under `lists` lists of one item each.
+fn below<'a>(lists: u8, out: Yield<'_, 'a>, give: impl FnOnce(Yield<'_, 'a>) -> Flow) -> Flow {
+    // Boxed, or the closures would have no end of types.
+    fn go<'a>(lists: u8, out: Yield<'_, 'a>, give: Box<dyn FnOnce(Yield<'_, 'a>) -> Flow + '_>) -> Flow {
+        if lists == 0 { give(out) } else { out.list(|items| go(lists - 1, items.item(), give)) }
+    }
+    go(lists, out, Box::new(give))
+}
+
+/// Yields `object` under `lists` lists of one item each.
+fn nest<'a>(lists: u8, object: Object<'a>, out: Yield<'_, 'a>) -> Flow {
+    below(lists, out, |out| out.one(object))
+}
+
+/// Whether an object somewhere in `outcome` does not say its type.
+fn is_unnamed(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::List(items) => items.iter().any(is_unnamed),
+        outcome => *outcome == Outcome::Mistake(Mistake::Unnamed),
+    }
+}
+
+/// Whether something in `outcome`, a list, can be given as an item and not be written in a leaf.
+fn is_itemized(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::List(items) => items.iter().any(is_itemized),
+        Outcome::Text(text) => !text.errors.is_empty(),
+        outcome => matches!(outcome, Outcome::Mistake(Mistake::Object | Mistake::Objects)),
+    }
+}
+
 /// Whether text of `value` would be refused if it were checked.
 fn too_deep(value: &Value) -> bool {
     value.depth() > gather_engine::json::MAX_DEPTH
@@ -1023,7 +1125,7 @@ fn too_deep(value: &Value) -> bool {
 
 /// Yields text: with [`Yield::raw`], or through the sink if it comes without errors.
 fn give_text(out: Yield<'_, '_>, text: &Text, direct: bool) -> Flow {
-    if text.via == Via::Raw || !(direct || !text.errors.is_empty()) {
+    if !direct && text.errors.is_empty() {
         return out.leaf(|sink| write_text(sink, &text.json, text.via));
     }
     hit(Point::YieldRaw);
@@ -1054,10 +1156,6 @@ fn write_text(sink: &mut Sink, json: &str, via: Via) -> Flow {
         Via::Trusted => {
             hit(Point::SinkJsonTrusted);
             sink.json_trusted(json)
-        }
-        Via::Raw => {
-            hit(Point::SinkRaw);
-            sink.raw(json)
         }
     }
 }
@@ -1192,23 +1290,28 @@ pub(crate) fn write(sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
         }
         Outcome::Text(Text { json, via, .. }) => write_text(sink, json, *via),
         Outcome::Mistake(mistake) => match mistake {
-            Mistake::Leaf => sink.int(1),
             Mistake::List if form == 0 => sink.list([(); 0], |_, ()| Ok(())),
             Mistake::List => sink.list([1], |sink, item| sink.int(item)),
             Mistake::Nothing => Ok(()),
             Mistake::Two => {
                 write_something(sink)?;
-                write_something(sink)
+                // It is one too many whatever it is.
+                match form {
+                    0 => write_something(sink),
+                    1 => sink.int(1),
+                    2 => sink.str("other half"),
+                    _ => sink.list([()], |sink, ()| write_something(sink)),
+                }
             }
             Mistake::Object | Mistake::Objects | Mistake::Unnamed | Mistake::Unreported => unreachable!("not a mistake in writing"),
         },
-        Outcome::Object(_) => unreachable!("a field of leaves yields leaves"),
+        Outcome::Object(_) => unreachable!("an object is not written by its kernel"),
     }
 }
 
-/// Writes a value of the declared shape.
+/// Writes a value that goes anywhere.
 fn write_something(sink: &mut Sink) -> Flow {
-    if sink.ty().depth() == 0 { sink.str("half") } else { sink.list([()], |sink, ()| write_something(sink)) }
+    sink.json(r#""half""#)
 }
 
 // ---- Mistakes that panic ----------------------------------------------------------------
@@ -1224,12 +1327,12 @@ fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
             let stranger = Object::from(frame.scope().keep(Stranger));
             let stranger = if spec.names() { stranger.of(spec.children[0].1) } else { stranger };
             match spec.way.form & 3 {
-                0 | 1 if spec.ty.depth() == 0 => _ = frame.at(0).one(stranger),
-                0 => _ = frame.at(0).list(|items| items.push(stranger)),
-                1 if spec.children.len() == 1 => {
+                0 => _ = nest(spec.ty.depth(), stranger, frame.at(0)),
+                1 if spec.ty.depth() > 0 && spec.children.len() == 1 => {
                     let strangers = frame.scope().keep([Stranger, Stranger]);
-                    _ = frame.at(0).list(|items| items.extend(strangers));
+                    _ = below(spec.ty.depth() - 1, frame.at(0), |out| out.list(|items| items.extend(strangers)));
                 }
+                1 if spec.ty.depth() == 0 => _ = frame.at(0).one(stranger),
                 _ => _ = frame.file(stranger),
             }
         }
@@ -1488,7 +1591,7 @@ impl fmt::Display for Rendering {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let order = if self.reversed { "reversed" } else { "in order" };
         let kernels = if self.typed { "typed" } else { "untyped" };
-        write!(f, "positions {order}, kernels {kernels}, steps {:02x?}, items {:02x?}", self.steps, self.items.0)?;
+        write!(f, "positions {order}, kernels {kernels}, steps {:02x?}, items {:04x?}", self.steps, self.items.0)?;
         if self.meddles {
             f.write_str(", events in idle batchers")?;
         }

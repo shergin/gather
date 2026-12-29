@@ -20,7 +20,7 @@ use crate::owners::KeptId;
 use crate::plan::{Field, NoChild, ObjectId, Pos, Position};
 use crate::row::{AnyRow, Row};
 use crate::sink::{Flow, RawError, Rel, Seg, Sink, Step};
-use crate::store::{Item, Value};
+use crate::store::{Slot, Value};
 use crate::tasks::Task;
 use crate::writer::{Listing, Walk};
 
@@ -210,12 +210,6 @@ impl<'s> Frame<'_, 's> {
         self.core.store.framed(self.target.first + index as u32)
     }
 
-    #[inline]
-    fn put(&mut self, index: usize, value: Value) {
-        let row = self.number(index);
-        self.core.store.put(row, self.field().col, value);
-    }
-
     /// What names this frame and field, for a task that reports later.
     pub fn target(&self) -> Target {
         self.target
@@ -261,7 +255,7 @@ impl<'s> Frame<'_, 's> {
         if !self.wanted() {
             return Yield(To::Nowhere);
         }
-        Yield(To::File { frame: Frame { core: &mut *self.core, target: self.target }, row: index })
+        Yield(To::File { frame: Frame { core: &mut *self.core, target: self.target }, dest: Dest::Row(index) })
     }
 
     /// The same rows, seen from the `index`th field this effect provides besides its own.
@@ -344,16 +338,34 @@ impl<'s> Frame<'_, 's> {
         self.core.store.slot(self.number(index), self.field().col).value == Value::Unset
     }
 
-    /// A leaf value, or a list of leaves, for row `index`: `write` encodes it. It is encoded
-    /// now, against the declared type. What cannot be decided before the writer knows the
-    /// path that leads here, an error or a non-null violation, is stored with the value and
-    /// raised when it is written.
-    #[inline(never)]
-    fn leaf(&mut self, index: usize, write: impl FnOnce(&mut Sink) -> Flow) {
-        let (row, field) = (self.number(index), self.field());
+    /// Puts `slot` where `dest` says. `fresh` is the row the slot is, if it is a row that
+    /// has just arrived.
+    #[inline]
+    fn store(&mut self, dest: Dest<'_>, slot: Slot, fresh: Option<u32>) {
+        match dest {
+            Dest::Row(index) => {
+                let row = self.number(index);
+                self.core.store.set(row, self.field().col, slot);
+            }
+            Dest::Item { filing, .. } => match fresh {
+                Some(row) => filing.rows(self.core, row, 1),
+                None => filing.item(self.core, slot),
+            },
+        }
+    }
+
+    /// A leaf value, or a list of leaves, at `level` of the declared type: `write` encodes
+    /// it. It is encoded now, against the declared type. What cannot be decided before the
+    /// writer knows the path that leads here, an error or a non-null violation, is stored
+    /// with the value and raised when it is written.
+    #[inline]
+    fn leaf(&mut self, level: u8, write: impl FnOnce(&mut Sink) -> Flow) -> Slot {
+        let ty = self.field().ty.at(level);
+        // Only whether the value is an item matters of its own step: messages say so.
+        let own = if level == 0 { Seg::NONE } else { Seg::index(0) };
         let encoder = &mut self.core.store.encoder;
         let errors = encoder.errors.len();
-        let start = encoder.begin(field.ty, Seg::NONE);
+        let start = encoder.begin(ty, own);
         let value = match encoder.leaf(write) {
             // A null is stored as a null, whatever wrote it, so that an effect that needs
             // this field can tell it from a value.
@@ -370,51 +382,52 @@ impl<'s> Frame<'_, 's> {
                 Value::Violation
             }
         };
-        if encoder.errors.len() == errors {
-            self.core.store.put(row, field.col, value);
-        } else {
-            self.put_failed(row, field.col, value, errors);
-        }
+        let errors = if encoder.errors.len() == errors { 0 } else { self.raised(errors) };
+        Slot { value, errors }
     }
 
+    /// Stores the errors the encoder raised from number `from` on.
     #[cold]
     #[inline(never)]
-    fn put_failed(&mut self, row: u32, col: usize, value: Value, from: usize) {
-        let raised: Vec<RawError> = self.core.store.encoder.errors.drain(from..).collect();
-        // What the encoder raises below a field is in a list of leaves: its steps are indices.
+    fn raised(&mut self, from: usize) -> u32 {
+        let encoder = &mut self.core.store.encoder;
+        let raised: Vec<RawError> = encoder.errors.drain(from..).collect();
+        // What the encoder raises below a value is in a list, or came with raw text. The
+        // outermost step is the value's own, which the writer knows.
+        let foreign = &encoder.foreign;
         let step = |seg: Seg| match seg.get() {
             Step::Index(index) => Some(Rel::Index(index)),
-            Step::Key(_) | Step::Foreign(_) => None,
+            Step::Foreign(key) => Some(Rel::Key(foreign[key as usize].clone())),
+            Step::Key(_) => None,
         };
-        let relative = |error: RawError| (error.message, error.path.into_iter().rev().filter(|seg| !seg.is_none()).filter_map(step).collect());
-        self.core.store.put_failed(row, col, value, raised.into_iter().map(relative));
+        let relative = |error: RawError| (error.message, error.path.into_iter().rev().skip(1).filter_map(step).collect());
+        let raised: Vec<_> = raised.into_iter().map(relative).collect();
+        self.core.store.errors(raised.into_iter())
     }
 
-    fn raw(&mut self, index: usize, raw: Raw<'_>) {
-        let (row, col) = (self.number(index), self.field().col);
+    fn raw(&mut self, level: u8, raw: Raw<'_>) -> Slot {
         let mut errors = raw.errors.into_iter().map(|(message, path)| (message, relative(path))).peekable();
         // A null that comes with its own errors is stored as a failure is: where it may not
         // be null it travels on, and the errors it came with are the ones reported.
         if errors.peek().is_some() && trim(raw.text) == "null" {
-            return self.core.store.put_failed(row, col, Value::Null, errors);
+            return Slot { value: Value::Null, errors: self.core.store.errors(errors) };
         }
-        self.leaf(index, |sink| sink.splice(raw.text, raw.trusted));
-        self.core.store.add_errors(row, col, errors);
+        let mut slot = self.leaf(level, |sink| sink.splice(raw.text, raw.trusted));
+        self.core.store.more_errors(&mut slot, errors);
+        slot
     }
 
-    fn fail(&mut self, index: usize, error: impl Display) {
-        let row = self.number(index);
-        let raised = std::iter::once((error.to_string(), Vec::new()));
-        self.core.store.put_failed(row, self.field().col, Value::Null, raised);
+    fn failed(&mut self, error: impl Display) -> Slot {
+        Slot { value: Value::Null, errors: self.core.store.errors(std::iter::once((error.to_string(), Vec::new()))) }
     }
 
-    /// Objects where the field is declared a leaf: a mistake of the resolver, reported like
-    /// any other failure of the field.
+    /// A value of another shape than the declared type at `level`: a mistake of the
+    /// resolver, reported like any other failure.
     #[cold]
     #[inline(never)]
-    fn misplaced(&mut self, index: usize, what: &str) {
-        let ty = self.field().ty;
-        self.fail(index, format_args!("the resolver returned {what} where the field is declared as `{ty}`"));
+    fn misplaced(&mut self, level: u8, what: &str) -> Slot {
+        let ty = self.field().ty.at(level);
+        self.failed(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
     /// The row that `object` is: the one it was filed as, or a new one at the position for
@@ -431,33 +444,48 @@ impl<'s> Frame<'_, 's> {
         }
     }
 
+    /// Whether an object fits the declared type at `level`.
+    #[inline]
+    fn takes_object(&self, level: u8) -> bool {
+        let ty = self.field().ty;
+        ty.is_object() && ty.depth() == level
+    }
+
+    /// One object, at `level` of the declared type. Returns it as a value, and its row if
+    /// that is a new one.
+    #[inline]
     #[track_caller]
-    fn one(&mut self, index: usize, object: Object<'s>) {
-        if !self.field().ty.is_object() {
-            return self.misplaced(index, "an object");
+    fn one(&mut self, level: u8, object: Object<'s>) -> (Slot, Option<u32>) {
+        if !self.takes_object(level) {
+            return (self.misplaced(level, "an object"), None);
         }
-        match self.arrive(object) {
-            Ok(row) => self.put(index, Value::One(row)),
-            Err(error) => self.fail(index, error.at(self.field())),
+        match (object.what, self.arrive(object)) {
+            (What::Lent(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, Some(row)),
+            (What::Filed(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, None),
+            (_, Err(error)) => (self.failed(error.at(self.field())), None),
         }
     }
 
-    fn list(&mut self, index: usize, fill: impl FnOnce(&mut Items<'_, 's>) -> Flow) {
-        if !self.field().ty.is_object() {
-            return self.misplaced(index, "a list of objects");
+    /// A list at a field without a position, so that no item of it can be a row: leaves, or
+    /// text. Such a field stores what it holds as text, however its kernel gave it: the list
+    /// is encoded here, by the code that writes a list in place, and an effect that needs
+    /// the field reads it as it reads any encoded value.
+    fn text_list(&mut self, level: u8, fill: impl FnOnce(&mut Items<'_, 's>) -> Flow) -> Slot {
+        let (field, core) = (self.field(), &*self.core);
+        let walk = Walk { plan: core.plan, kernels: core.kernels, env: core.env, store: None, bits: core.bits };
+        self.leaf(level, |sink| walk.list(sink, field, fill))
+    }
+
+    /// A list, at `level` of the declared type: `fill` gives its items.
+    fn list(&mut self, level: u8, fill: impl FnOnce(&mut Items<'_, 's>) -> Flow) -> Slot {
+        if self.field().ty.depth() <= level {
+            return self.misplaced(level, "a list");
         }
-        let mut items = Items(Listed::File { frame: Frame { core: &mut *self.core, target: self.target }, filing: Filing::Rows { first: 0, len: 0 } });
+        let mut items = Items(Listed::File { frame: Frame { core: &mut *self.core, target: self.target }, filing: Filing::Rows { first: 0, len: 0 }, level: level + 1 });
         // In a frame nothing travels up: what goes wrong with an item is stored with it.
         let _ = fill(&mut items);
-        let value = match items.0 {
-            Listed::File { filing: Filing::Rows { first, len }, .. } => Value::Run { start: first, len },
-            Listed::File { filing: Filing::Items { start }, frame } => {
-                let len = frame.core.store.items_len() - start as usize;
-                Value::Items { start, len: u32::try_from(len).expect("too many list items") }
-            }
-            Listed::Write(_) => unreachable!("a list that is stored was made by a frame"),
-        };
-        self.put(index, value);
+        let Listed::File { filing, .. } = items.0 else { unreachable!("a list that is stored was made by a frame") };
+        Slot { value: filing.finish(self.core), errors: 0 }
     }
 }
 
@@ -483,20 +511,172 @@ impl Encoded<'_> {
     }
 }
 
-/// Where the result of one field for one object goes.
+/// Where a result goes: the result of one field for one object, or one item of a list.
 ///
 /// The writer hands one out when it computes a field in place, and the result is written
 /// straight into the response. The driver hands one out when the result has to be stored,
 /// and the result is filed in a frame. The kernel does the same thing either way, once.
 ///
+/// A result is a leaf, null, a failure, an object, a list, or JSON text. A list is its
+/// items, and each item is a result again, with a `Yield` of its own.
+///
 /// `'a` is how long the objects it is given must live: as long as the row the kernel read.
 pub struct Yield<'y, 'a>(To<'y, 'a>);
 
 enum To<'y, 'a> {
+    /// Into the response, as a field's value. The sink stands at the value and knows its
+    /// declared type.
     Write { sink: &'y mut Sink, walk: &'y Walk<'y>, field: &'y Field },
-    File { frame: Frame<'y, 'a>, row: usize },
-    /// The request does not want the field: what is yielded goes nowhere.
+    /// Into the response, as an item of a list. `broken` is where the list hears of a
+    /// violation.
+    Item { sink: &'y mut Sink, walk: &'y Walk<'y>, field: &'y Field, broken: &'y mut bool },
+    /// Into the store.
+    File { frame: Frame<'y, 'a>, dest: Dest<'y> },
+    /// The request does not want the field, or the list is lost: what is yielded goes
+    /// nowhere.
     Nowhere,
+}
+
+/// Where a result that is stored goes.
+enum Dest<'y> {
+    /// The frame's row `index`, at the field the frame reports.
+    Row(usize),
+    /// The next item of a list that is being filled. Its items are at `level` of the
+    /// declared type.
+    Item { filing: &'y mut Filing, level: u8 },
+}
+
+impl Dest<'_> {
+    /// How many list wrappers of the declared type the value is under.
+    #[inline]
+    fn level(&self) -> u8 {
+        match self {
+            Dest::Row(_) => 0,
+            Dest::Item { level, .. } => *level,
+        }
+    }
+}
+
+/// Tells the list an item belongs to how the item went.
+#[inline]
+fn told(flow: Flow, broken: &mut bool) -> Flow {
+    *broken = flow.is_err();
+    flow
+}
+
+/// Raw text, where the sink stands.
+fn splice(sink: &mut Sink, raw: Raw<'_>) -> Flow {
+    // A null that comes with its own errors is a failure: no other error is due.
+    let failed = !raw.errors.is_empty() && trim(raw.text) == "null";
+    // Text that is refused says so before the errors that came with it, as it does when the
+    // value is stored.
+    let flow = if failed { Ok(()) } else { sink.splice(raw.text, raw.trusted) };
+    for (message, path) in raw.errors {
+        sink.record_at(&message, &relative(path));
+    }
+    if failed { sink.null_after_error() } else { flow }
+}
+
+/// A result anywhere but at a field that is written in place: an item of a written list, a
+/// stored value, or nowhere. These are kept out of line, so that the code of a resolver is
+/// the one path that every plain field of every object takes.
+impl<'y, 'a> To<'y, 'a> {
+    #[inline(never)]
+    fn leaf(self, write: impl FnOnce(&mut Sink) -> Flow) -> Flow {
+        match self {
+            To::Write { sink, .. } => write(sink),
+            // The writer holds a field to having written something; an item is held here.
+            To::Item { sink, broken, .. } => told(sink.leaf(write), broken),
+            To::File { mut frame, dest } => {
+                let slot = frame.leaf(dest.level(), write);
+                frame.store(dest, slot, None);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn null(self) -> Flow {
+        match self {
+            To::Write { sink, .. } => sink.null(),
+            To::Item { sink, broken, .. } => told(sink.null(), broken),
+            To::File { mut frame, dest } => {
+                frame.store(dest, Slot { value: Value::Null, errors: 0 }, None);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn fail(self, error: &dyn Display) -> Flow {
+        match self {
+            To::Write { sink, .. } => sink.error(error),
+            To::Item { sink, broken, .. } => told(sink.error(error), broken),
+            To::File { mut frame, dest } => {
+                let slot = frame.failed(error);
+                frame.store(dest, slot, None);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    #[track_caller]
+    fn one(self, object: Object<'a>) -> Flow {
+        match self {
+            To::Write { sink, walk, field } => walk.one(sink, field, object),
+            To::Item { sink, walk, field, broken } => told(walk.one(sink, field, object), broken),
+            To::File { mut frame, dest } => {
+                let (slot, fresh) = frame.one(dest.level(), object);
+                frame.store(dest, slot, fresh);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn list(self, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
+        match self {
+            To::Write { sink, walk, field } => walk.list(sink, field, fill),
+            To::Item { sink, walk, field, broken } => told(walk.list(sink, field, fill), broken),
+            To::File { mut frame, dest } => {
+                let slot = if frame.field().children.is_empty() { frame.text_list(dest.level(), fill) } else { frame.list(dest.level(), fill) };
+                frame.store(dest, slot, None);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    fn raw(self, raw: Raw<'_>) -> Flow {
+        match self {
+            To::Write { sink, .. } => splice(sink, raw),
+            To::Item { sink, broken, .. } => told(splice(sink, raw), broken),
+            To::File { mut frame, dest } => {
+                let slot = frame.raw(dest.level(), raw);
+                frame.store(dest, slot, None);
+                Ok(())
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn keep<V: Any + Send + Sync>(self, value: V, then: impl for<'v> FnOnce(&'v V, Yield<'_, 'v>) -> Flow) -> Flow {
+        match self {
+            To::Write { sink, walk, field } => then(&value, Yield(To::Write { sink, walk, field })),
+            To::Item { sink, walk, field, broken } => then(&value, Yield(To::Item { sink, walk, field, broken })),
+            To::File { frame, dest } => {
+                let kept: &'a V = frame.core.owners.keep(value);
+                then(kept, Yield(To::File { frame, dest }))
+            }
+            To::Nowhere => Ok(()),
+        }
+    }
 }
 
 impl<'y, 'a> Yield<'y, 'a> {
@@ -504,8 +684,17 @@ impl<'y, 'a> Yield<'y, 'a> {
         Yield(To::Write { sink, walk, field })
     }
 
+    /// For an item of a list that is being written.
+    pub(crate) fn write_item(sink: &'y mut Sink, walk: &'y Walk<'y>, field: &'y Field, broken: &'y mut bool) -> Self {
+        Yield(To::Item { sink, walk, field, broken })
+    }
+
+    pub(crate) fn nowhere() -> Self {
+        Yield(To::Nowhere)
+    }
+
     pub(crate) fn file(frame: Frame<'y, 'a>, row: usize) -> Self {
-        Yield(To::File { frame, row })
+        Yield(To::File { frame, dest: Dest::Row(row) })
     }
 
     /// A leaf value, or a list of leaves: `write` encodes it.
@@ -513,11 +702,7 @@ impl<'y, 'a> Yield<'y, 'a> {
     pub fn leaf(self, write: impl FnOnce(&mut Sink) -> Flow) -> Flow {
         match self.0 {
             To::Write { sink, .. } => write(sink),
-            To::File { mut frame, row } => {
-                frame.leaf(row, write);
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
+            to => to.leaf(write),
         }
     }
 
@@ -526,25 +711,14 @@ impl<'y, 'a> Yield<'y, 'a> {
     pub fn null(self) -> Flow {
         match self.0 {
             To::Write { sink, .. } => sink.null(),
-            To::File { mut frame, row } => {
-                frame.put(row, Value::Null);
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
+            to => to.null(),
         }
     }
 
-    /// The field failed for this object.
+    /// The value failed: the error is reported at its place.
     #[inline]
     pub fn fail(self, error: impl Display) -> Flow {
-        match self.0 {
-            To::Write { sink, .. } => sink.error(error),
-            To::File { mut frame, row } => {
-                frame.fail(row, error);
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
-        }
+        self.0.fail(&error)
     }
 
     /// One object.
@@ -553,48 +727,23 @@ impl<'y, 'a> Yield<'y, 'a> {
     pub fn one(self, object: impl Into<Object<'a>>) -> Flow {
         match self.0 {
             To::Write { sink, walk, field } => walk.one(sink, field, object.into()),
-            To::File { mut frame, row } => {
-                frame.one(row, object.into());
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
+            to => to.one(object.into()),
         }
     }
 
-    /// A list of objects: `fill` gives its items, one after another.
+    /// A list: `fill` gives its items, one after another. What `fill` returns is not
+    /// looked at: the items alone say whether the list stands.
     #[inline]
     pub fn list(self, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
         match self.0 {
             To::Write { sink, walk, field } => walk.list(sink, field, fill),
-            To::File { mut frame, row } => {
-                frame.list(row, fill);
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
+            to => to.list(fill),
         }
     }
 
     /// A whole value that is JSON text already. See [`Raw`].
     pub fn raw<'t>(self, raw: impl Into<Raw<'t>>) -> Flow {
-        let raw = raw.into();
-        match self.0 {
-            To::Write { sink, .. } => {
-                // A null that comes with its own errors is a failure: no other error is due.
-                let failed = !raw.errors.is_empty() && trim(raw.text) == "null";
-                // Text that is refused says so before the errors that came with it, as it
-                // does when the value is stored.
-                let flow = if failed { Ok(()) } else { sink.splice(raw.text, raw.trusted) };
-                for (message, path) in raw.errors {
-                    sink.record_at(&message, &relative(path));
-                }
-                if failed { sink.null_after_error() } else { flow }
-            }
-            To::File { mut frame, row } => {
-                frame.raw(row, raw);
-                Ok(())
-            }
-            To::Nowhere => Ok(()),
-        }
+        self.0.raw(raw.into())
     }
 
     /// Has the engine hold `value` for as long as the result needs it, and goes on with
@@ -605,31 +754,27 @@ impl<'y, 'a> Yield<'y, 'a> {
     pub fn keep<V: Any + Send + Sync>(self, value: V, then: impl for<'v> FnOnce(&'v V, Yield<'_, 'v>) -> Flow) -> Flow {
         match self.0 {
             To::Write { sink, walk, field } => then(&value, Yield(To::Write { sink, walk, field })),
-            To::File { frame, row } => {
-                let kept: &'a V = frame.core.owners.keep(value);
-                then(kept, Yield(To::File { frame, row }))
-            }
-            To::Nowhere => Ok(()),
+            to => to.keep(value, then),
         }
     }
 }
 
-/// The items of a list of objects, as its kernel gives them: in order, each an object, a
-/// null or a failure.
+/// The items of a list, as its kernel gives them, in order.
 pub struct Items<'i, 'a>(Listed<'i, 'a>);
 
 enum Listed<'i, 'a> {
     Write(Listing<'i>),
-    File { frame: Frame<'i, 'a>, filing: Filing },
+    /// Into the store. The items are at `level` of the declared type.
+    File { frame: Frame<'i, 'a>, filing: Filing, level: u8 },
 }
 
 /// How the items of a list that is being stored have come so far.
 enum Filing {
-    /// Nothing but new rows. They follow one another in the store, since nothing else
-    /// arrives while a list is filled: `len` of them from `first`. No list of items is kept.
+    /// Nothing but new rows, one after another in the store: `len` of them from `first`.
+    /// No list of items is kept for such a list.
     Rows { first: u32, len: u32 },
-    /// Item by item, in the store's items from `start`.
-    Items { start: u32 },
+    /// Item by item: the store's pending items from `base` on.
+    Items { base: usize },
 }
 
 impl Filing {
@@ -638,19 +783,35 @@ impl Filing {
     fn rows(&mut self, core: &mut Core<'_>, first: u32, count: usize) {
         match self {
             Filing::Rows { len: 0, .. } => *self = Filing::Rows { first, len: count as u32 },
-            Filing::Rows { len, .. } => *len += count as u32,
-            Filing::Items { .. } => core.store.push_rows(first, count),
+            Filing::Rows { first: start, len } if *start + *len == first => *len += count as u32,
+            _ => {
+                self.spill(core);
+                core.store.pend_rows(first, count);
+            }
         }
     }
 
-    /// The next item is something else than a new row.
-    fn item(&mut self, core: &mut Core<'_>, item: Item) {
+    /// The next item is `item`.
+    fn item(&mut self, core: &mut Core<'_>, item: Slot) {
+        self.spill(core);
+        core.store.pend(item);
+    }
+
+    /// From here on the list is kept item by item.
+    fn spill(&mut self, core: &mut Core<'_>) {
         if let Filing::Rows { first, len } = *self {
-            let start = u32::try_from(core.store.items_len()).expect("too many list items");
-            core.store.push_rows(first, len as usize);
-            *self = Filing::Items { start };
+            let base = core.store.pending();
+            core.store.pend_rows(first, len as usize);
+            *self = Filing::Items { base };
         }
-        core.store.push_item(item);
+    }
+
+    /// The list is complete: what it is, as a value.
+    fn finish(self, core: &mut Core<'_>) -> Value {
+        match self {
+            Filing::Rows { first, len } => Value::Run { start: first, len },
+            Filing::Items { base } => core.store.settle(base),
+        }
     }
 }
 
@@ -667,29 +828,19 @@ impl<'i, 'a> Items<'i, 'a> {
         }
     }
 
-    /// An object. One of a type the field was not planned for is an error at this item.
+    /// Where the next item goes. An item is a result like any other: an object, a null, a
+    /// failure, a leaf, a list of its own. An item that is asked for and then not given is
+    /// no item.
     #[inline]
-    #[track_caller]
-    pub fn push(&mut self, object: impl Into<Object<'a>>) -> Flow {
+    pub fn item(&mut self) -> Yield<'_, 'a> {
         match &mut self.0 {
-            Listed::Write(listing) => listing.object(object.into()),
-            Listed::File { frame, filing } => {
-                let object = object.into();
-                match (object.what, frame.arrive(object)) {
-                    (What::Lent(_), Ok(row)) => filing.rows(frame.core, row, 1),
-                    (What::Filed(_), Ok(row)) => filing.item(frame.core, Item::Row(row)),
-                    (_, Err(error)) => {
-                        let failed = frame.core.store.item_error(error.at(frame.field()));
-                        filing.item(frame.core, Item::Failed(failed));
-                    }
-                }
-                Ok(())
-            }
+            Listed::Write(listing) => listing.item(),
+            Listed::File { frame, filing, level } => Yield(To::File { frame: Frame { core: &mut *frame.core, target: frame.target }, dest: Dest::Item { filing, level: *level } }),
         }
     }
 
-    /// Every object of `objects`, in order: what pushing each of them does, at less cost.
-    /// For objects that lie together and name no object type.
+    /// Every object of `objects` as an item, in order: what `item().one(..)` does for each
+    /// of them, at less cost. For objects that lie together and name no object type.
     #[inline]
     #[track_caller]
     pub fn extend<C: AnyRow>(&mut self, objects: &'a [C]) -> Flow {
@@ -699,8 +850,15 @@ impl<'i, 'a> Items<'i, 'a> {
         }
         match &mut self.0 {
             Listed::Write(listing) => listing.objects(objects),
-            Listed::File { frame, filing } => {
+            Listed::File { frame, filing, level } => {
                 let field = frame.field();
+                if !frame.takes_object(*level) {
+                    for _ in objects {
+                        let slot = frame.misplaced(*level, "an object");
+                        filing.item(frame.core, slot);
+                    }
+                    return Ok(());
+                }
                 match frame.core.plan.child_for(field, None) {
                     Ok(pos) => {
                         let first = frame.core.arrive_all(pos, objects);
@@ -708,34 +866,11 @@ impl<'i, 'a> Items<'i, 'a> {
                     }
                     Err(error) => {
                         for _ in objects {
-                            let failed = frame.core.store.item_error(error.at(field));
-                            filing.item(frame.core, Item::Failed(failed));
+                            let slot = frame.failed(error.at(field));
+                            filing.item(frame.core, slot);
                         }
                     }
                 }
-                Ok(())
-            }
-        }
-    }
-
-    /// A null item.
-    pub fn null(&mut self) -> Flow {
-        match &mut self.0 {
-            Listed::Write(listing) => listing.null(),
-            Listed::File { frame, filing } => {
-                filing.item(frame.core, Item::Null);
-                Ok(())
-            }
-        }
-    }
-
-    /// A failed item: the error is reported at the item's own place.
-    pub fn fail(&mut self, error: impl Display) -> Flow {
-        match &mut self.0 {
-            Listed::Write(listing) => listing.fail(error.to_string()),
-            Listed::File { frame, filing } => {
-                let failed = frame.core.store.item_error(error.to_string());
-                filing.item(frame.core, Item::Failed(failed));
                 Ok(())
             }
         }

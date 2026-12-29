@@ -143,9 +143,9 @@ fn a_root_is_given_by_reference_or_erased() {
         let mut schema = Schema::new();
         let query = schema.position::<Thing>();
         if stored {
-            schema.effect(query, "id", Ty::ID, effect_leaf(|thing: &Thing, s| s.int(thing.id)));
+            schema.effect(query, "id", Ty::INT, effect_leaf(|thing: &Thing, s| s.int(thing.id)));
         } else {
-            schema.pure(query, "id", Ty::ID, id());
+            schema.pure(query, "id", Ty::INT, id());
         }
         let Ready { kernels, plan } = schema.finish();
         let (thing, boxed): (Thing, Box<dyn AnyRow>) = (Thing { id: 1 }, Box::new(Thing { id: 2 }));
@@ -175,7 +175,7 @@ fn a_row_knows_its_type() {
 fn run_erased_root_of_another_type(serial: bool) {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
-    schema.pure(query, "id", Ty::ID, id());
+    schema.pure(query, "id", Ty::INT, id());
     let Ready { kernels, plan } = schema.finish();
     let other: Box<dyn AnyRow> = Box::new(root(&[]));
     if serial {
@@ -402,8 +402,8 @@ fn a_batcher_reads_what_each_field_was_planned_with() {
     let (ready, context) = (schema.finish(), Context::new().with(Viewer("ada")));
     for (bit, holds) in [(4, true), (5, false)] {
         let response = ready.run_with(query, &root(&[1, 2]), Request::new(&context).condition(bit));
-        let thing = format!(r#"{{"b":"b Scalar! 2 y ada {holds}","p":"p Scalar 3 z ada {holds}"}}"#);
-        check(&response, &format!(r#"{{"things":[{thing},{thing}],"a":"a Scalar 1 x ada {holds}"}}"#), &[]);
+        let thing = format!(r#"{{"b":"b String! 2 y ada {holds}","p":"p ID 3 z ada {holds}"}}"#);
+        check(&response, &format!(r#"{{"things":[{thing},{thing}],"a":"a String 1 x ada {holds}"}}"#), &[]);
     }
 }
 
@@ -474,8 +474,8 @@ fn each(ty: Ty, by_effect: bool, below: bool, ids: &[i64]) -> (Response, Vec<usi
     fn optional<'a>(out: Yield<'_, 'a>, mut children: impl Iterator<Item = Option<&'a Thing>>) -> Flow {
         out.list(|items| {
             children.try_for_each(|child| match child {
-                Some(child) => items.push(child),
-                None => items.null(),
+                Some(child) => items.item().one(child),
+                None => items.item().null(),
             })
         })
     }
@@ -494,9 +494,9 @@ fn each(ty: Ty, by_effect: bool, below: bool, ids: &[i64]) -> (Response, Vec<usi
         schema.pure(query, "things", ty, pure_fn(|root: &Root, _, out| optional(out, items(root)))).child(thing);
     }
     if below {
-        schema.effect(thing, "id", Ty::ID, effect_leaf(|thing: &Thing, s| s.int(thing.id)));
+        schema.effect(thing, "id", Ty::INT, effect_leaf(|thing: &Thing, s| s.int(thing.id)));
     } else {
-        schema.pure(thing, "id", Ty::ID, id());
+        schema.pure(thing, "id", Ty::INT, id());
     }
     let (response, frames) = schema.finish().run_observed(query, &root(ids));
     (response, frames.at(thing))
@@ -518,11 +518,13 @@ fn a_list_of_references() {
         check(&run(Ty::OBJECT.non_null().list(), &[1, 0, 2]).0, r#"{"things":null}"#, &[error]);
         check(&run(Ty::OBJECT.non_null().list().non_null(), &[1, 0, 2]).0, "null", &[error]);
         check(&run(Ty::OBJECT.non_null().list().non_null(), &[1, 2]).0, r#"{"things":[{"id":2},{"id":1}]}"#, &[]);
-        // Not a list of objects.
-        for (ty, name) in [(Ty::INT, "Int"), (Ty::OBJECT, "Object"), (Ty::OBJECT.list().list(), "[[Object]]")] {
-            let error = format!(r#"the resolver returned a list of objects where the field is declared as `{name}` @ ["things"]"#);
+        // Not a list, or a list of something else.
+        for (ty, name) in [(Ty::INT, "Int"), (Ty::OBJECT, "Object")] {
+            let error = format!(r#"the resolver returned a list where the field is declared as `{name}` @ ["things"]"#);
             check(&run(ty, &[1, 0, 2]).0, r#"{"things":null}"#, &[&error]);
         }
+        let errors = [0, 2].map(|item| format!(r#"the resolver returned an object where the field is declared as `[Object]` @ ["things",{item}]"#));
+        check(&run(Ty::OBJECT.list().list(), &[1, 0, 2]).0, r#"{"things":[null,null,null]}"#, &errors.each_ref().map(String::as_str));
     }
 }
 

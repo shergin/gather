@@ -50,7 +50,7 @@ async fn friends_effect(me: &Me) -> Vec<Friend> {
 }
 
 /// Makes the declared type of a list from the type of its items.
-type MakeList = fn(ObjectTy<Friend>) -> ListTy<Friend>;
+type MakeList = fn(ObjectTy<Friend>) -> ListTy<ObjectTy<Friend>>;
 
 /// Every way a list of friends reaches the writer: walked in place, gathered into a frame,
 /// yielded by an effect into a frame without columns, and into one with a column. `friends`
@@ -67,9 +67,9 @@ fn friends_plans(friends: MakeList) -> Vec<(Prepared, At<Root>)> {
                     b.field(me, "friends", friends(friend.object()), by_ref(|me: &Me| &me.friends[..]));
                 }
                 if stored_id {
-                    b.field(friend, "id", Ty::ID.non_null(), friend_id_effect);
+                    b.field(friend, "id", Ty::INT.non_null(), friend_id_effect);
                 } else {
-                    b.field(friend, "id", Ty::ID.non_null(), friend_id);
+                    b.field(friend, "id", Ty::INT.non_null(), friend_id);
                 }
             }));
         }
@@ -150,9 +150,9 @@ impl EffectKernel for FriendItems {
             let me = frame.row(row).get::<Me>();
             let first = frame.scope().keep(Friend { id: 1 });
             let _ = frame.at(row).list(|list| {
-                list.push(first)?;
-                if self.null { list.null() } else { list.fail("x") }?;
-                list.push(&me.friends[2])
+                list.item().one(first)?;
+                if self.null { list.item().null() } else { list.item().fail("x") }?;
+                list.item().one(&me.friends[2])
             });
         }
     }
@@ -180,9 +180,9 @@ fn a_failed_or_null_item_in_an_effect_object_list_keeps_its_index() {
                 let friend = b.position::<Friend>();
                 b.field(me, "items", items(friend.object()), FriendItems { null });
                 if stored {
-                    b.field(friend, "id", Ty::ID, friend_id_effect);
+                    b.field(friend, "id", Ty::INT, friend_id_effect);
                 } else {
-                    b.field(friend, "id", Ty::ID, friend_id);
+                    b.field(friend, "id", Ty::INT, friend_id);
                 }
             });
             check(&run(&built, query, &root()), expected, errors);
@@ -261,11 +261,11 @@ fn an_int_out_of_range_is_an_execution_error() {
 }
 
 #[test]
-fn a_raw_null_for_a_non_null_scalar_is_an_execution_error() {
+fn a_json_null_for_a_non_null_scalar_is_an_execution_error() {
     let error: &[&str] = &[r#"a non-null field resolved to null @ ["me","v"]"#];
-    coercion!(Ty::SCALAR, Raw<'static>, Raw("null"), (V_NULL, NO_ERRORS), (ME_NULL, error));
+    coercion!(Ty::SCALAR, Json<&'static str>, Json("null"), (V_NULL, NO_ERRORS), (ME_NULL, error));
     let fine = (r#"{"me":{"name":"A","v":{"k":[null]}}}"#, NO_ERRORS);
-    coercion!(Ty::SCALAR, Raw<'static>, Raw(r#"{"k":[null]}"#), fine, fine);
+    coercion!(Ty::SCALAR, Json<&'static str>, Json(r#"{"k":[null]}"#), fine, fine);
 }
 
 /// Coercion inside a list is judged at the item's level, with the item's path.

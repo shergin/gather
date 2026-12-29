@@ -80,7 +80,7 @@ fn give<'a>(value: Option<&'a Value>, out: Yield<'_, 'a>) -> Flow {
         Some(Value::Int(value)) => out.leaf(|sink| sink.int(*value)),
         Some(Value::Text(value)) => out.leaf(|sink| sink.str(value)),
         Some(Value::One(child)) => out.one(engine::Object::from(child).of(child.object())),
-        Some(Value::Many(children)) => out.list(|items| children.iter().try_for_each(|child| items.push(engine::Object::from(child).of(child.object())))),
+        Some(Value::Many(children)) => out.list(|items| children.iter().try_for_each(|child| items.item().one(engine::Object::from(child).of(child.object())))),
         Some(Value::Failed(message)) => out.fail(message),
     }
 }
@@ -1143,7 +1143,7 @@ impl Batcher for Pages {
                 for row in 0..frame.len() {
                     let index = asked.iter().position(|asked| *asked == upc(&frame, row)).unwrap();
                     match answer.as_ref().map(|found| found[index].as_ref().and_then(|found| found.at("reviews"))) {
-                        Ok(Some(Value::Many(reviews))) => drop(frame.at(row).list(|items| reviews.iter().take(first).try_for_each(|review| items.push(review)))),
+                        Ok(Some(Value::Many(reviews))) => drop(frame.at(row).list(|items| reviews.iter().take(first).try_for_each(|review| items.item().one(review)))),
                         Ok(_) => drop(frame.at(row).null()),
                         Err(message) => drop(frame.at(row).fail(message)),
                     }

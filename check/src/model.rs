@@ -21,8 +21,10 @@ pub enum Kind {
     Float,
     Str,
     Bool,
-    /// A custom scalar whose values are integers of any size.
-    Long,
+    /// Strings, and integers of any size, which are written as strings.
+    Id,
+    /// A custom scalar whose values are leaves of every kind.
+    Custom,
     /// A custom scalar whose values are any JSON.
     Any,
     /// Objects that a kernel delivers as JSON text, at a field without a position for them.
@@ -38,6 +40,20 @@ pub struct Type {
     pub non_null: Vec<bool>,
 }
 
+impl Kind {
+    /// Whether a leaf like `outcome` may be written where the kind is declared.
+    pub fn takes(self, outcome: &Outcome) -> bool {
+        use Kind::*;
+        match outcome {
+            Outcome::Str(_) => matches!(self, Str | Id | Custom | Any),
+            Outcome::Int(_) => matches!(self, Int | Float | Id | Custom | Any),
+            Outcome::Float(_) => matches!(self, Float | Custom | Any),
+            Outcome::Bool(_) => matches!(self, Bool | Custom | Any),
+            _ => false,
+        }
+    }
+}
+
 impl Type {
     /// The number of list wrappers.
     pub fn depth(&self) -> usize {
@@ -51,7 +67,8 @@ impl Type {
             Kind::Float => Ty::FLOAT,
             Kind::Str => Ty::STRING,
             Kind::Bool => Ty::BOOLEAN,
-            Kind::Long | Kind::Any => Ty::SCALAR,
+            Kind::Id => Ty::ID,
+            Kind::Custom | Kind::Any => Ty::SCALAR,
             Kind::Object | Kind::Whole => Ty::OBJECT,
         };
         let marked = |ty: Ty, non_null: bool| if non_null { ty.non_null() } else { ty };
@@ -123,30 +140,49 @@ pub struct Seen {
     pub nulls: bool,
     /// The field fails.
     pub fails: bool,
-    /// An item of its list is an error.
+    /// An item of a list is an error, at some level.
     pub failing_items: bool,
-    /// An item of its list is null.
+    /// An item of a list is null, at some level.
     pub null_items: bool,
-    /// Its text comes with errors inside.
+    /// Text comes with errors inside.
     pub text_errors: bool,
     /// An object is of a type that the field was not planned for.
     pub unplanned: bool,
-    /// Objects are where they should not be.
-    pub object_mistakes: bool,
+    /// Something is not of the declared shape, and one of the two is an object; or an object is
+    /// given as text.
+    pub irregular: bool,
 }
 
 impl Seen {
-    fn see(&mut self, outcome: &Outcome, kind: Kind) {
+    /// Whether there is a null, at whatever level.
+    pub fn has_nulls(&self) -> bool {
+        self.nulls || self.null_items
+    }
+
+    /// Whether something fails, at whatever level.
+    pub fn has_failures(&self) -> bool {
+        self.fails || self.failing_items
+    }
+
+    /// Takes note of `outcome`, for a value under `level` lists of a field of type `ty`.
+    fn see(&mut self, outcome: &Outcome, ty: &Type, level: usize) {
+        let objects = ty.kind == Kind::Object;
         match outcome {
-            Outcome::Null => self.nulls = true,
-            Outcome::Error(_) => self.fails = true,
-            Outcome::Text(text) => self.text_errors |= !text.errors.is_empty(),
-            Outcome::List(items) => {
-                self.null_items |= items.contains(&Outcome::Null);
-                self.failing_items |= kind == Kind::Object && items.iter().any(|item| matches!(item, Outcome::Error(_) | Outcome::Mistake(_)));
+            Outcome::Null if level == 0 => self.nulls = true,
+            Outcome::Null => self.null_items = true,
+            Outcome::Error(_) if level == 0 => self.fails = true,
+            Outcome::Error(_) => self.failing_items = true,
+            Outcome::Text(text) => {
+                self.text_errors |= !text.errors.is_empty();
+                self.irregular |= objects;
             }
-            Outcome::Mistake(mistake) => self.object_mistakes |= kind == Kind::Object || matches!(mistake, Mistake::Object | Mistake::Objects),
-            _ => {}
+            Outcome::List(items) => {
+                self.irregular |= objects && level == ty.depth();
+                items.iter().for_each(|item| self.see(item, ty, level + 1));
+            }
+            Outcome::Object(_) => self.irregular |= level < ty.depth(),
+            Outcome::Mistake(mistake) => self.irregular |= objects || matches!(mistake, Mistake::Object | Mistake::Objects),
+            Outcome::Int(_) | Outcome::Float(_) | Outcome::Str(_) | Outcome::Bool(_) => self.irregular |= objects,
         }
     }
 }
@@ -221,7 +257,9 @@ impl Position {
     }
 }
 
-/// What a field yields for one object.
+/// What a field yields for one object, or a list for one item. Any of them may be found where
+/// another kind of value or another shape is declared: that is an error, and nothing below it is
+/// looked at.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Null,
@@ -244,7 +282,7 @@ pub enum Outcome {
 pub struct Text {
     pub json: String,
     pub via: Via,
-    /// What failed inside it, for a field and not for an item.
+    /// What failed inside it.
     pub errors: Vec<(String, Vec<PathStep>)>,
 }
 
@@ -254,15 +292,12 @@ pub enum Via {
     /// Checked to be JSON.
     Json,
     Trusted,
-    /// As a scalar, not checked.
-    Raw,
 }
 
-/// Something that a kernel should not do, and that the engine makes an error of.
+/// Something that a kernel should not do, that the engine makes an error of, and that is no value
+/// in the wrong place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mistake {
-    /// A leaf where a list or an object is declared.
-    Leaf,
     /// A list of leaves where none is declared.
     List,
     /// A leaf or a list that is not written.
@@ -273,9 +308,9 @@ pub enum Mistake {
     Unreported,
     /// An object that does not say which of several object types it is.
     Unnamed,
-    /// One object where a leaf or a list is declared.
+    /// One object at a field that has none.
     Object,
-    /// A list of objects where a leaf or one object is declared.
+    /// A list of objects where a leaf is declared.
     Objects,
 }
 
@@ -532,12 +567,13 @@ impl Reader<'_, '_> {
 
     fn field(&mut self, depth: usize, index: usize) -> Field {
         let key = if self.choices.odds(6) { format!("{}{index}", self.text()) } else { format!("f{index}") };
-        let kind = match self.choices.byte() % 13 {
+        let kind = match self.choices.byte() % 14 {
             0 | 1 => Kind::Int,
             2 => Kind::Float,
             3 => Kind::Str,
             4 => Kind::Bool,
-            5 => Kind::Long,
+            5 => Kind::Custom,
+            13 => Kind::Id,
             12 => {
                 hit(Point::Text);
                 if self.choices.byte() % 3 == 2 { Kind::Whole } else { Kind::Any }
@@ -546,8 +582,8 @@ impl Reader<'_, '_> {
             _ => Kind::Object,
         };
         let lists = match (kind, self.choices.byte()) {
-            // The engine has no lists of lists of objects.
-            (Kind::Object, byte) => usize::from(byte % 2),
+            (Kind::Object, byte) if byte < 200 => usize::from(byte % 2),
+            (Kind::Object, byte) => 2 + usize::from(byte % 4 == 3),
             (_, byte) if byte < 150 => 0,
             (_, byte) if byte < 220 => 1,
             (_, byte) if byte < 250 => 2 + usize::from(byte % 2),
@@ -561,7 +597,11 @@ impl Reader<'_, '_> {
         let mut shared = false;
         let mut children = Vec::new();
         if kind == Kind::Object {
-            hit(if lists == 0 { Point::NestedObject } else { Point::ObjectList });
+            hit(match lists {
+                0 => Point::NestedObject,
+                1 => Point::ObjectList,
+                _ => Point::ObjectLists,
+            });
             let more = if self.choices.odds(self.rates.any) { 1 + self.choices.below(3) } else { 0 };
             for _ in 0..=more {
                 let child = self.child(depth);
@@ -571,7 +611,7 @@ impl Reader<'_, '_> {
             }
             let is_abstract = children.len() > 1;
             if is_abstract {
-                hit(Point::Abstract);
+                hit(if lists < 2 { Point::Abstract } else { Point::AbstractLists });
             }
             shared = self.choices.odds(self.rates.share);
         } else {
@@ -611,7 +651,6 @@ impl Reader<'_, '_> {
                 children: field.children.clone(),
                 special: field.special,
                 needed: field.links.needed,
-                effect_only: field.effect_only() || field.links.provided_by.is_some(),
                 shared: field.shared,
                 is_abstract: field.is_abstract(),
             };
@@ -622,7 +661,7 @@ impl Reader<'_, '_> {
             };
             outcomes.push(outcome);
             let field = &mut self.positions[position].fields[index];
-            field.seen.see(&outcomes[index], field.ty.kind);
+            field.seen.see(&outcomes[index], &field.ty, 0);
             field.seen.unplanned |= objects.iter().any(|object| object.node.position >= UNPLANNED);
             weight += outcomes[index].size() + objects.iter().map(|object| object.node.weight).sum::<usize>();
             if shape.shared && self.choices.odds(self.rates.share / 8) {
@@ -675,19 +714,22 @@ impl Reader<'_, '_> {
         }
         // A needed field with mistakes makes them often: a frame is complete if none does.
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
-        if self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
+        if self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, id, is_item, objects) {
             hit(Point::Mistake);
-            return Outcome::Mistake(mistake);
+            return mistake;
+        }
+        if is_item && shape.kind == Kind::Object && self.choices.odds(12) {
+            hit(Point::TextItem);
+            return Outcome::Text(self.json());
         }
         if lists > 0 {
             if matches!(shape.kind, Kind::Any | Kind::Whole) && self.choices.byte() % 4 == 3 {
-                return Outcome::Text(self.json(false, is_item));
+                return Outcome::Text(self.json());
             }
             return Outcome::List(self.items(shape, lists - 1, id, objects));
         }
         match shape.kind {
-            Kind::Any => Outcome::Text(self.json(true, is_item)),
-            Kind::Whole => Outcome::Text(self.json(false, is_item)),
+            Kind::Any | Kind::Whole => Outcome::Text(self.json()),
             Kind::Object => {
                 if self.nodes >= 3 * ENOUGH_NODES {
                     return Outcome::Null;
@@ -699,73 +741,102 @@ impl Reader<'_, '_> {
                 Outcome::Int(self.choices.pick(&LONGS))
             }
             Kind::Int => Outcome::Int(self.int(id)),
-            Kind::Long => Outcome::Int(match self.choices.byte() % 4 {
-                0 | 1 => self.int(id),
-                2 => self.choices.pick(&LONGS),
-                _ => self.choices.word() as i64,
-            }),
+            Kind::Custom => self.leaf(id),
+            Kind::Id if self.choices.byte() % 2 == 1 => {
+                hit(Point::IdInteger);
+                Outcome::Int(self.long(id))
+            }
             Kind::Float if self.choices.odds(self.rates.error) => {
                 hit(Point::NotFinite);
                 Outcome::Float(self.choices.pick(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]))
             }
+            Kind::Float if self.choices.byte() % 8 == 1 => {
+                hit(Point::FloatInteger);
+                Outcome::Int(self.long(id))
+            }
             Kind::Float => Outcome::Float(self.float()),
-            Kind::Str => Outcome::Str(if self.choices.byte() % 4 == 1 { format!("n{id}") } else { self.text() }),
+            Kind::Str | Kind::Id => Outcome::Str(if self.choices.byte() % 4 == 1 { format!("n{id}") } else { self.text() }),
             Kind::Bool => Outcome::Bool(self.choices.byte() % 2 == 1),
         }
     }
 
+    /// A leaf of any kind.
+    fn leaf(&mut self, id: usize) -> Outcome {
+        match self.choices.byte() % 5 {
+            0 | 1 => Outcome::Int(self.long(id)),
+            2 => Outcome::Str(self.text()),
+            3 => Outcome::Float(self.float()),
+            _ => Outcome::Bool(self.choices.byte() % 2 == 1),
+        }
+    }
+
     /// A mistake that can be made at a level with `lists` list wrappers left.
-    fn mistake(&mut self, shape: &Shape, lists: usize, is_item: bool, objects: &mut Vec<Obj>) -> Option<Mistake> {
+    fn mistake(&mut self, shape: &Shape, lists: usize, id: usize, is_item: bool, objects: &mut Vec<Obj>) -> Option<Outcome> {
         let leaf = shape.kind != Kind::Object;
         // An object says nothing of its type where there are several.
         if lists == 0 && shape.is_abstract && !self.choices.byte().is_multiple_of(3) {
             hit(Point::Unnamed);
-            return Some(Mistake::Unnamed);
-        }
-        // Otherwise the items of a list of objects are objects, nulls and errors.
-        if is_item && !leaf {
-            return None;
+            return Some(Outcome::Mistake(Mistake::Unnamed));
         }
         let mistake = match self.choices.byte() % 7 {
             // What becomes of an effect that needs the field is of more interest than the rest.
             0..=4 if shape.needed && shape.special && !is_item => Mistake::Unreported,
             0 => Mistake::Unreported,
             1 => Mistake::Two,
-            2 => Mistake::Leaf,
+            2 => {
+                let value = self.leaf(id);
+                if lists == 0 && shape.kind.takes(&value) {
+                    return None;
+                }
+                hit(match (lists, &value) {
+                    (0, _) if !leaf || shape.kind == Kind::Whole => Point::LeafForObject,
+                    (0, Outcome::Str(_)) => Point::MisfitString,
+                    (0, Outcome::Int(_)) => Point::MisfitInteger,
+                    (0, Outcome::Float(_)) => Point::MisfitFloat,
+                    (0, _) => Point::MisfitBoolean,
+                    _ => Point::LeafForList,
+                });
+                return Some(value);
+            }
+            // An object where a list is declared, and the reverse.
+            5 if !leaf => {
+                return (lists > 0).then(|| {
+                    hit(Point::ObjectForList);
+                    self.planned(shape, objects)
+                });
+            }
+            3 | 6 if !leaf => {
+                return (lists == 0).then(|| {
+                    hit(Point::ListForObject);
+                    Outcome::List((0..self.choices.below(3)).map(|_| self.planned(shape, objects)).collect())
+                });
+            }
             3 => Mistake::List,
             4 => Mistake::Nothing,
             5 => Mistake::Object,
             _ => Mistake::Objects,
         };
-        let object = !leaf || shape.kind == Kind::Whole;
         let fits = match mistake {
-            // Of objects, a pure kernel that does not use its yield.
-            Mistake::Nothing => leaf || !shape.effect_only,
-            Mistake::Two => leaf && !object,
-            Mistake::Leaf => lists > 0 || object,
-            Mistake::List => lists == 0,
+            Mistake::Nothing | Mistake::Two => true,
+            Mistake::List | Mistake::Objects => lists == 0,
             Mistake::Unnamed => false,
             Mistake::Unreported => !is_item && shape.special,
-            // At a field without a position an object is a mistake of the plan.
-            Mistake::Object => !is_item && !shape.shared && (leaf && !object || !leaf && lists > 0),
-            Mistake::Objects => !is_item && !shape.shared && (leaf && !object || !leaf && lists == 0),
+            // At a field without a position an object is a mistake of the plan, where one is
+            // declared.
+            Mistake::Object => lists > 0 || shape.kind != Kind::Whole,
         };
-        if fits && !leaf && matches!(mistake, Mistake::Object | Mistake::Objects) {
-            for _ in 0..if mistake == Mistake::Object { 1 } else { self.choices.below(3) } {
-                self.planned(shape, objects);
-            }
-        }
-        fits.then_some(mistake)
+        fits.then_some(Outcome::Mistake(mistake))
     }
 
     /// Adds an object of a type that the field was planned for.
-    fn planned(&mut self, shape: &Shape, objects: &mut Vec<Obj>) {
+    fn planned(&mut self, shape: &Shape, objects: &mut Vec<Obj>) -> Outcome {
         let node = self.node(shape.children[0]);
         objects.push(Obj { node, token: None });
+        Outcome::Object(objects.len() - 1)
     }
 
     /// Text at one level of a field: JSON, or now and then something that is not.
-    fn json(&mut self, leaf: bool, is_item: bool) -> Text {
+    fn json(&mut self) -> Text {
         let value = if self.choices.odds(12) {
             // Around the limit to which checked text may be nested.
             let depth = gather_engine::json::MAX_DEPTH - 2 + self.choices.below(5);
@@ -780,7 +851,6 @@ impl Reader<'_, '_> {
         }
         let via = match self.choices.byte() % 4 {
             2 => Via::Trusted,
-            3 if leaf => Via::Raw,
             _ => Via::Json,
         };
         if self.choices.odds(self.rates.error) {
@@ -802,7 +872,7 @@ impl Reader<'_, '_> {
             };
         }
         let mut errors = Vec::new();
-        if !is_item && self.choices.byte() % 3 == 2 {
+        if self.choices.byte() % 3 == 2 {
             hit(Point::TextErrors);
             for _ in 0..self.choices.below(4) {
                 let steps = self.choices.below(4);
@@ -810,8 +880,6 @@ impl Reader<'_, '_> {
                 errors.push((self.message(), path));
             }
         }
-        // The sink takes no errors along.
-        let via = if !errors.is_empty() && via == Via::Raw { Via::Trusted } else { via };
         // Two numbers side by side may be another number.
         debug_assert!(via == Via::Json || json::parse(json.as_bytes()).is_ok() || json.trim().is_empty());
         Text { json, via, errors }
@@ -868,6 +936,15 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// An integer that may be larger than an `Int`.
+    fn long(&mut self, id: usize) -> i64 {
+        match self.choices.byte() % 4 {
+            0 | 1 => self.int(id),
+            2 => self.choices.pick(&LONGS),
+            _ => self.choices.word() as i64,
+        }
+    }
+
     fn float(&mut self) -> f64 {
         match self.choices.byte() % 5 {
             0 => 0.0,
@@ -914,7 +991,6 @@ struct Shape {
     children: Vec<usize>,
     special: bool,
     needed: bool,
-    effect_only: bool,
     shared: bool,
     is_abstract: bool,
 }

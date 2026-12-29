@@ -247,7 +247,7 @@ where
 
 /// Yields a list of the objects of a slice.
 pub fn all<'a, C: AnyRow>(out: Yield<'_, 'a>, objects: &'a [C]) -> Flow {
-    out.list(|items| objects.iter().try_for_each(|object| items.push(object)))
+    out.list(|items| objects.iter().try_for_each(|object| items.item().one(object)))
 }
 
 /// Yields one object by value.

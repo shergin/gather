@@ -21,18 +21,21 @@
 //!   | Declared as | May return |
 //!   |---|---|
 //!   | a leaf | `T: Output` |
-//!   | an object | `&C`, `Option<&C>`, `C`, `Option<C>` |
-//!   | a list of objects | `&[C]`, `&Vec<C>`, `Option` of either, `Vec<C>`, `Option<Vec<C>>`; `Vec<&C>` and `Vec<Option<&C>>` for objects that do not lie together, or with null items |
+//!   | an object | `&C`, or `C` by value |
+//!   | a list of objects that lie together | `&[C]`, `&Vec<C>`, or `Vec<C>` by value |
+//!   | a list, item by item | a `Vec` whose items are `&C`, `Option` or `Result` of an item, or lists again: `Vec<&C>`, `Vec<Option<&C>>`, `Vec<Result<&C, E>>`, `Vec<Vec<C>>`, `Vec<&[C]>` |
+//!   | any of the object forms, where there may be none | `Option` of it |
 //!   | a whole subtree as JSON text (a leaf, to the engine) | [`Json`](crate::Json) |
 //!
-//!   A field of an abstract type takes the same forms. Its objects are of several object
-//!   types that share one Rust type, and each says which it is ([`Typed`]).
+//!   A list of lists is declared as one and returned as one, to any depth. A field of an
+//!   abstract type takes the same forms. Its objects are of several object types that share
+//!   one Rust type, and each says which it is ([`Typed`]).
 //!
 //!   A resolver called once per frame returns a `Vec` of these, one per parent and in order.
 //!
 //! * **`Result` says it can fail.** For a leaf, `Output` covers it. For objects, the field
-//!   becomes `null` for that object, with an error at its path. Around a batch's `Vec`, the
-//!   error fails every row of the frame.
+//!   becomes `null` for that object, with an error at its path; for an item of a list, the
+//!   item does. Around a batch's `Vec`, the error fails every row of the frame.
 //!
 //! A value that is an `EffectKernel` or a `PureKernel`, written by hand, is taken as it is,
 //! whatever the field is declared as.
@@ -147,15 +150,13 @@ pub struct Leaf;
 /// The kind of a field declared to yield one object whose row is `C`.
 pub struct Object<C>(PhantomData<fn() -> C>);
 
-/// The kind of a field declared to yield a list of objects whose rows are `C`.
-pub struct ListOf<C>(PhantomData<fn() -> C>);
-
 /// The kind of a field of an abstract type that yields one object: any of several object
 /// types, all with rows of the Rust type `C`, each object naming its own ([`Typed`]).
 pub struct OneOf<C>(PhantomData<fn() -> C>);
 
-/// The kind of a field of an abstract type that yields a list of objects.
-pub struct ListOfAny<C>(PhantomData<fn() -> C>);
+/// The kind of a field declared to yield a list whose items are of kind `K`: objects, or
+/// lists again.
+pub struct List<K>(PhantomData<fn() -> K>);
 
 /// A row that knows which object type it is. This is what a field of an abstract type
 /// yields: an interface or a union whose object types share one Rust type, as the objects of
@@ -164,7 +165,7 @@ pub trait Typed: AnyRow {
     fn object(&self) -> ObjectId;
 }
 
-/// A kind of field: [`Leaf`], [`Object`], [`ListOf`], [`OneOf`] or [`ListOfAny`].
+/// A kind of field: [`Leaf`], [`Object`], [`OneOf`] or a [`List`] of one of the last two.
 pub trait Kind {
     /// The row type of the field's objects, if it yields objects.
     fn child() -> Option<RowType>;
@@ -182,21 +183,15 @@ impl<C: 'static> Kind for Object<C> {
     }
 }
 
-impl<C: 'static> Kind for ListOf<C> {
-    fn child() -> Option<RowType> {
-        Some(RowType::of::<C>())
-    }
-}
-
 impl<C: 'static> Kind for OneOf<C> {
     fn child() -> Option<RowType> {
         Some(RowType::of::<C>())
     }
 }
 
-impl<C: 'static> Kind for ListOfAny<C> {
+impl<K: Kind> Kind for List<K> {
     fn child() -> Option<RowType> {
-        Some(RowType::of::<C>())
+        K::child()
     }
 }
 
@@ -205,11 +200,9 @@ pub trait Objects: Kind {}
 
 impl<C: 'static> Objects for Object<C> {}
 
-impl<C: 'static> Objects for ListOf<C> {}
-
 impl<C: 'static> Objects for OneOf<C> {}
 
-impl<C: 'static> Objects for ListOfAny<C> {}
+impl<K: Objects> Objects for List<K> {}
 
 // ---------------------------------------------------------------------------------------
 // What a resolver may return.
@@ -224,6 +217,8 @@ pub mod how {
     pub struct Plain;
     /// Objects by reference.
     pub struct Lent;
+    /// A list item by item, each item read as `How`.
+    pub struct Each<How>(PhantomData<fn() -> How>);
     /// `Option<T>`: `T` read as `How`, or no value.
     pub struct Maybe<How = Plain>(PhantomData<fn() -> How>);
     /// `Result<T, E>`: `T` read as `How`, or an error at the field.
@@ -236,10 +231,12 @@ pub mod how {
 ///
 /// * A leaf: any [`Output`], which covers `Option` and `Result` by itself.
 /// * An object: `&C`, or `C` by value.
-/// * A list of objects: `&[C]`, `&Vec<C>`, or `Vec<C>` by value; or `Vec<&C>` and
-///   `Vec<Option<&C>>` for objects that do not lie together.
+/// * A list of objects that lie together: `&[C]`, `&Vec<C>`, or `Vec<C>` by value.
+/// * A list item by item: a `Vec` whose items are `&C`, `Option` or `Result` of an item, or
+///   lists again: `Vec<&C>`, `Vec<Option<&C>>`, `Vec<Result<&C, E>>`, `Vec<Vec<C>>`,
+///   `Vec<&[C]>`.
 /// * `Option` of any of the object forms: `None` is no value.
-/// * `Result` of any of them: an error fails the field for that object.
+/// * `Result` of any of them: an error fails the value.
 ///
 /// The same result serves a pure resolver and an effect. Where it ends up, in the response
 /// or in a frame, is the engine's business.
@@ -259,106 +256,85 @@ impl<T: Output> Yielded<Leaf> for T {
     }
 }
 
-/// How an object of type `C` is handed to the engine at a field of kind `Self`: as it is,
-/// or saying which object type it is.
-pub trait Hands<C>: Objects {
-    fn hand(child: &C) -> engine::Object<'_>;
+// One object.
 
-    /// Hands over objects that lie together, as the items of a list.
+impl<C: AnyRow> Yielded<Object<C>, how::Lent> for &C {
     #[inline]
-    fn hand_all<'a>(items: &mut engine::Items<'_, 'a>, children: &'a [C]) -> Flow {
-        children.iter().try_for_each(|child| items.push(Self::hand(child)))
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.one(self)
     }
 }
 
-impl<C: AnyRow> Hands<C> for Object<C> {
+impl<C: AnyRow> Yielded<Object<C>> for C {
     #[inline]
-    fn hand(child: &C) -> engine::Object<'_> {
-        child.into()
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.keep(self, |kept, out| out.one(kept))
     }
 }
 
-impl<C: AnyRow> Hands<C> for ListOf<C> {
+impl<C: Typed> Yielded<OneOf<C>, how::Lent> for &C {
     #[inline]
-    fn hand(child: &C) -> engine::Object<'_> {
-        child.into()
-    }
-
-    #[inline]
-    fn hand_all<'a>(items: &mut engine::Items<'_, 'a>, children: &'a [C]) -> Flow {
-        items.extend(children)
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.one(engine::Object::from(self).of(self.object()))
     }
 }
 
-impl<C: Typed> Hands<C> for OneOf<C> {
+impl<C: Typed> Yielded<OneOf<C>> for C {
     #[inline]
-    fn hand(child: &C) -> engine::Object<'_> {
-        engine::Object::from(child).of(child.object())
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.keep(self, |kept, out| <&C as Yielded<OneOf<C>, how::Lent>>::yielded(kept, out))
     }
 }
 
-impl<C: Typed> Hands<C> for ListOfAny<C> {
+// A list of objects that lie together.
+
+impl<C: AnyRow> Yielded<List<Object<C>>, how::Lent> for &[C] {
     #[inline]
-    fn hand(child: &C) -> engine::Object<'_> {
-        engine::Object::from(child).of(child.object())
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| items.extend(self))
     }
 }
 
-/// A list of objects that lie together.
-#[inline]
-fn list<'a, C, K: Hands<C>>(out: Yield<'_, 'a>, children: &'a [C]) -> Flow {
-    out.list(|items| K::hand_all(items, children))
+impl<C: Typed> Yielded<List<OneOf<C>>, how::Lent> for &[C] {
+    #[inline]
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| self.iter().try_for_each(|child| <&C as Yielded<OneOf<C>, how::Lent>>::yielded(child, items.item())))
+    }
 }
 
-/// The forms of one object, for a kind of field and the rows it takes.
-macro_rules! one_object {
+/// The forms of a list of objects that lie together in a `Vec`, for a kind of object and the
+/// rows it takes: by reference, and by value, kept as one.
+macro_rules! vec_of_objects {
     ($kind:ident, $rows:ident) => {
-        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &C {
+        impl<C: $rows> Yielded<List<$kind<C>>, how::Lent> for &Vec<C> {
             #[inline]
             fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
             where
                 Self: 'a,
             {
-                out.one(<$kind<C>>::hand(self))
+                <&[C] as Yielded<List<$kind<C>>, how::Lent>>::yielded(self, out)
             }
         }
 
-        impl<C: $rows> Yielded<$kind<C>> for C {
-            #[inline]
-            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-            where
-                Self: 'a,
-            {
-                out.keep(self, |kept, out| out.one(<$kind<C>>::hand(kept)))
-            }
-        }
-    };
-}
-
-/// The forms of a list of objects, for a kind of field and the rows it takes.
-macro_rules! list_of_objects {
-    ($kind:ident, $rows:ident) => {
-        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &[C] {
-            #[inline]
-            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-            where
-                Self: 'a,
-            {
-                list::<C, $kind<C>>(out, self)
-            }
-        }
-
-        impl<C: $rows> Yielded<$kind<C>, how::Lent> for &Vec<C> {
-            #[inline]
-            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-            where
-                Self: 'a,
-            {
-                list::<C, $kind<C>>(out, self)
-            }
-        }
-
-        impl<C: $rows> Yielded<$kind<C>> for Vec<C> {
+        impl<C: $rows> Yielded<List<$kind<C>>> for Vec<C> {
             #[inline]
             fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
             where
@@ -368,41 +344,73 @@ macro_rules! list_of_objects {
                 if self.is_empty() {
                     return out.list(|_| Ok(()));
                 }
-                out.keep(self, |kept, out| list::<C, $kind<C>>(out, kept))
+                out.keep(self, |kept, out| <&[C] as Yielded<List<$kind<C>>, how::Lent>>::yielded(kept, out))
             }
         }
 
-        impl<C: $rows> Yielded<$kind<C>, how::Lent> for Vec<&C> {
+        // Objects that do not lie together.
+        impl<C: $rows> Yielded<List<$kind<C>>, how::Each<how::Lent>> for Vec<&C> {
             #[inline]
             fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
             where
                 Self: 'a,
             {
-                out.list(|items| self.into_iter().try_for_each(|child| items.push(<$kind<C>>::hand(child))))
-            }
-        }
-
-        impl<C: $rows> Yielded<$kind<C>, how::Lent> for Vec<Option<&C>> {
-            #[inline]
-            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
-            where
-                Self: 'a,
-            {
-                out.list(|items| {
-                    self.into_iter().try_for_each(|child| match child {
-                        Some(child) => items.push(<$kind<C>>::hand(child)),
-                        None => items.null(),
-                    })
-                })
+                out.list(|items| self.into_iter().try_for_each(|child| <&C as Yielded<$kind<C>, how::Lent>>::yielded(child, items.item())))
             }
         }
     };
 }
 
-one_object!(Object, AnyRow);
-one_object!(OneOf, Typed);
-list_of_objects!(ListOf, AnyRow);
-list_of_objects!(ListOfAny, Typed);
+vec_of_objects!(Object, AnyRow);
+vec_of_objects!(OneOf, Typed);
+
+// A list item by item: items that may be absent, items that may fail, and lists as items.
+
+impl<K: Objects, How, T: Yielded<K, How>> Yielded<List<K>, how::Each<how::Maybe<How>>> for Vec<Option<T>> {
+    #[inline]
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| self.into_iter().try_for_each(|item| item.yielded(items.item())))
+    }
+}
+
+impl<K: Objects, How, T: Yielded<K, How>, E: Display> Yielded<List<K>, how::Each<how::Tried<How>>> for Vec<Result<T, E>> {
+    #[inline]
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| self.into_iter().try_for_each(|item| item.yielded(items.item())))
+    }
+}
+
+impl<K: Objects, How, T> Yielded<List<List<K>>, how::Each<How>> for Vec<Vec<T>>
+where
+    Vec<T>: Yielded<List<K>, How>,
+{
+    #[inline]
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| self.into_iter().try_for_each(|item| item.yielded(items.item())))
+    }
+}
+
+impl<K: Objects, C> Yielded<List<List<K>>, how::Each<how::Lent>> for Vec<&[C]>
+where
+    for<'c> &'c [C]: Yielded<List<K>, how::Lent>,
+{
+    #[inline]
+    fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a,
+    {
+        out.list(|items| self.into_iter().try_for_each(|item| item.yielded(items.item())))
+    }
+}
 
 // What may be absent, and what may fail.
 
@@ -481,12 +489,12 @@ impl<K, How, R: Yielded<K, How>, E: Display> Batched<K, how::Tried<how::Rows<How
 /// fits a given signature.
 ///
 /// A function that takes any resolver of one field names the trait and leaves the form
-/// open: `fn with_posts<Form>(posts: impl Resolver<User, ListOf<Post>, Form>)`.
+/// open: `fn with_posts<Form>(posts: impl Resolver<User, List<Object<Post>>, Form>)`.
 #[diagnostic::on_unimplemented(
     message = "this does not resolve a field of `{P}` declared as `{Kind}`",
     label = "not a resolver for this field",
     note = "a leaf takes `fn(&{P}) -> T` or `async fn(&{P}) -> T` with `T: Output`",
-    note = "an object takes a function of `&{P}` that returns `&C`, `Option<&C>`, `C` or `Option<C>`; a list takes one that returns `&[C]` or `Vec<C>` likewise; `Result` of these is accepted; a batch `async fn(Vec<&{P}>)` returns a `Vec` of them",
+    note = "an object takes a function of `&{P}` that returns `&C` or `C`; a list takes one that returns `&[C]` or `Vec<C>`, or a `Vec` of items: `&C`, `Option` or `Result` of an item, or lists again; `Option` and `Result` of these are accepted; a batch `async fn(Vec<&{P}>)` returns a `Vec` of them",
     note = "an `async` resolver's future must be `Send`; a resolver takes at most four parameters after its parent; a batch takes its parents as `Vec<&{P}>`",
     note = "a closure needs its parameter types written out, and `by_ref(..)` if it returns a borrow of its argument; the module `resolve` lists every form"
 )]

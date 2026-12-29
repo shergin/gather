@@ -53,7 +53,7 @@ fn rows_that_refer_to_one_filed_child_share_its_effect() {
         }
     });
     schema.effect(post, "owner", Ty::OBJECT, owner.on::<Post>().yields::<User>()).child(user);
-    schema.effect(user, "id", Ty::ID, logged_id(&log));
+    schema.effect(user, "id", Ty::INT, logged_id(&log));
     let (response, frames) = schema.finish().run_observed(query, &root());
     check(&response, r#"{"posts":[{"owner":{"id":7}},{"owner":{"id":8}},{"owner":{"id":7}}]}"#, &[]);
     assert_eq!(log.get(), [7, 8]);
@@ -89,7 +89,7 @@ fn two_parent_positions_feed_one_frame() {
             });
             schema.effect(at, "owner", Ty::OBJECT, owner).child(user);
         }
-        schema.effect(user, "id", Ty::ID, logged_id(&log));
+        schema.effect(user, "id", Ty::INT, logged_id(&log));
         let (response, frames) = schema.finish().run_observed(query, &root());
         let expected = r#"{"posts":[{"owner":{"id":7}},{"owner":{"id":8}},{"owner":{"id":7}}],"photo":{"owner":{"id":9}}}"#;
         check(&response, expected, &[]);
@@ -122,15 +122,15 @@ fn lists_that_share_an_item_file_it_once() {
             let id = frame.row(row).get::<Post>().owner;
             let owner = frame.scope().keep(User { id });
             let _ = frame.at(row).list(|items| {
-                items.push(shared)?;
-                items.push(owner)?;
-                items.null()?;
-                if row == 2 { items.push(shared) } else { Ok(()) }
+                items.item().one(shared)?;
+                items.item().one(owner)?;
+                items.item().null()?;
+                if row == 2 { items.item().one(shared) } else { Ok(()) }
             });
         }
     });
     schema.effect(post, "readers", Ty::OBJECT.list(), readers.on::<Post>().yields::<User>()).child(user);
-    schema.effect(user, "id", Ty::ID, logged_id(&log));
+    schema.effect(user, "id", Ty::INT, logged_id(&log));
     let (response, frames) = schema.finish().run_observed(query, &root());
     let expected = concat!(
         r#"{"posts":[{"readers":[{"id":50},{"id":7},null]},{"readers":[{"id":50},{"id":8},null]},"#,
@@ -151,11 +151,11 @@ fn an_error_below_a_shared_item_is_reported_at_every_place() {
         let shared = frame.scope().keep(User { id: 50 });
         let shared = frame.file(shared).expect("the field has one position");
         for row in 0..frame.len() {
-            let _ = frame.at(row).list(|items| items.push(shared));
+            let _ = frame.at(row).list(|items| items.item().one(shared));
         }
     });
     schema.effect(post, "readers", Ty::OBJECT.list(), readers).child(user);
-    schema.effect(user, "id", Ty::ID.non_null(), effect_leaf(|_: &User, s| s.error("boom")));
+    schema.effect(user, "id", Ty::INT.non_null(), effect_leaf(|_: &User, s| s.error("boom")));
     let errors = [0, 1, 2].map(|post| format!(r#"boom @ ["posts",{post},"readers",0,"id"]"#));
     let response = schema.finish().run(query, &root());
     check(&response, r#"{"posts":[{"readers":[null]},{"readers":[null]},{"readers":[null]}]}"#, &errors.each_ref().map(String::as_str));
@@ -172,13 +172,13 @@ fn run_abstract(ty: Ty, v: impl EffectKernel + 'static) -> (Response, [Vec<i64>;
     let tag = schema.plan.position(TAG, RowType::of::<Tag>());
     schema.pure(query, "posts", Ty::OBJECT.list(), list(|r: &Root| &r.posts[..])).child(post);
     schema.effect(post, "v", ty, v).child(user).child(tag);
-    schema.effect(user, "id", Ty::ID, logged_id(&users));
+    schema.effect(user, "id", Ty::INT, logged_id(&users));
     let log = tags.clone();
     let tag_id = effect_leaf(move |t: &Tag, s| {
         log.push(t.id);
         s.int(t.id)
     });
-    schema.effect(tag, "tag", Ty::ID, tag_id);
+    schema.effect(tag, "tag", Ty::INT, tag_id);
     let (response, frames) = schema.finish().run_observed(query, &root());
     (response, [users.get(), tags.get()], [frames.at(user), frames.at(tag)])
 }
@@ -207,9 +207,9 @@ fn objects_of_two_types_are_shared_at_an_abstract_field() {
         for row in 0..frame.len() {
             let own = frame.scope().keep(Tag { id: 10 + row as i64 });
             let _ = frame.at(row).list(|items| {
-                items.push(tag)?;
-                items.push(Object::from(own).of(TAG))?;
-                items.push(user)
+                items.item().one(tag)?;
+                items.item().one(Object::from(own).of(TAG))?;
+                items.item().one(user)
             });
         }
     });

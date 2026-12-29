@@ -187,10 +187,36 @@ fn leaves_are_coerced() {
     check_reference(&leaf(Kind::Int, "?", Outcome::Int(-(1 << 31))), r#"{"f0":-2147483648}"#, &[]);
     check_reference(&leaf(Kind::Int, "?", Outcome::Int(1 << 31)), r#"{"f0":null}"#, &[("Int cannot represent the value 2147483648", &[key("f0")])]);
     check_reference(&leaf(Kind::Int, "!", Outcome::Int(1 << 31)), "null", &[("Int cannot represent the value 2147483648", &[key("f0")])]);
-    check_reference(&leaf(Kind::Long, "?", Outcome::Int(1 << 31)), r#"{"f0":2147483648}"#, &[]);
+    check_reference(&leaf(Kind::Custom, "?", Outcome::Int(1 << 31)), r#"{"f0":2147483648}"#, &[]);
     check_reference(&leaf(Kind::Float, "?", Outcome::Float(f64::NEG_INFINITY)), r#"{"f0":null}"#, &[("Float cannot represent the value -inf", &[key("f0")])]);
+    check_reference(&leaf(Kind::Id, "?", Outcome::Int(i64::MAX)), r#"{"f0":"9223372036854775807"}"#, &[]);
     check_reference(&leaf(Kind::Bool, "?", Outcome::Null), r#"{"f0":null}"#, &[]);
     check_reference(&leaf(Kind::Str, "!", Outcome::Null), "null", &[(NULL_FIELD, &[key("f0")])]);
+}
+
+/// What each kind of leaf takes, and what is said of the rest.
+#[test]
+fn leaves_are_of_their_kind() {
+    let values = [(Outcome::Str("7".into()), "a string", r#""7""#), (Outcome::Int(7), "an integer", "7"), (Outcome::Float(1.5), "a float", "1.5"), (Outcome::Bool(true), "a boolean", "true")];
+    for (kind, name, taken) in [
+        (Kind::Str, "String", [true, false, false, false]),
+        (Kind::Id, "ID", [true, true, false, false]),
+        (Kind::Int, "Int", [false, true, false, false]),
+        (Kind::Float, "Float", [false, true, true, false]),
+        (Kind::Bool, "Boolean", [false, false, false, true]),
+        (Kind::Custom, "Scalar", [true, true, true, true]),
+    ] {
+        for ((value, what, json), taken) in values.iter().zip(taken) {
+            let model = model(vec![position(&[(ty(kind, "?"), None)])], 0, object(0, vec![(value.clone(), vec![])]));
+            let json = if kind == Kind::Id { r#""7""# } else { json };
+            let error = format!("the resolver returned {what} where the field is declared as `{name}`");
+            if taken {
+                check_reference(&model, &format!(r#"{{"f0":{json}}}"#), &[]);
+            } else {
+                check_reference(&model, r#"{"f0":null}"#, &[(&error, &[key("f0")])]);
+            }
+        }
+    }
 }
 
 /// `{ f0 { f0 f1 } f1 }`, where the first inner field violates and the second one fails.
@@ -231,6 +257,29 @@ fn items_of_a_list_of_objects_are_judged_one_by_one() {
         let paths: Vec<(&str, Vec<PathStep>)> = errors.iter().map(|(message, index)| (*message, vec![key("f0"), Index(*index)])).collect();
         let errors: Vec<(&str, &[PathStep])> = paths.iter().map(|(message, path)| (*message, &**path)).collect();
         check_reference(&model(positions, 0, object(0, vec![(items, children.into())])), data, &errors);
+    }
+}
+
+/// `[[1, null], null, "x" failed, [2, "y" failed]]`, of objects.
+#[test]
+fn lists_of_lists_of_objects_are_judged_level_by_level() {
+    let (x, y): (&[PathStep], &[PathStep]) = (&[key("f0"), Index(2)], &[key("f0"), Index(3), Index(1)]);
+    let (inner, outer): (&[PathStep], &[PathStep]) = (&[key("f0"), Index(0), Index(1)], &[key("f0"), Index(1)]);
+    for (marks, data, errors) in [
+        ("???", r#"{"f0":[[{"f0":1},null],null,null,[{"f0":2},null]]}"#, &[("x", x), ("y", y)][..]),
+        ("??!", r#"{"f0":[null,null,null,null]}"#, &[(NULL_ITEM, inner), ("x", x), ("y", y)]),
+        ("?!?", r#"{"f0":null}"#, &[(NULL_ITEM, outer)]),
+        ("!!!", "null", &[(NULL_ITEM, inner)]),
+    ] {
+        let positions = vec![position(&[(ty(Kind::Object, marks), Some(1))]), position(&[(ty(Kind::Int, "?"), None)])];
+        let children = [1, 2].map(|value| object(1, vec![(Outcome::Int(value), vec![])]));
+        let lists = Outcome::List(vec![
+            Outcome::List(vec![Outcome::Object(0), Outcome::Null]),
+            Outcome::Null,
+            error("x"),
+            Outcome::List(vec![Outcome::Object(1), error("y")]),
+        ]);
+        check_reference(&model(positions, 0, object(0, vec![(lists, children.into())])), data, errors);
     }
 }
 
@@ -337,7 +386,7 @@ fn text_is_the_value_it_stands_for() {
         ("?", Via::Json, "", &[], value("null"), &[not_json]),
         ("?", Via::Json, r#""\ud83d""#, &[], value("null"), &[not_json]),
         ("?", Via::Json, r#""\ud83d\ude00""#, &[], value(r#""😀""#), &[]),
-        ("?", Via::Raw, " ", &[], value("null"), &["the resolver wrote no value"]),
+        ("?", Via::Trusted, " ", &[], value("null"), &["the resolver wrote no value"]),
         ("?", Via::Json, &deep(128), &[], value(&deep(128)), &[]),
         ("?", Via::Json, &deep(129), &[], value("null"), &[not_json]),
         ("?", Via::Trusted, &deep(129), &[], value(&deep(129)), &[]),
@@ -349,22 +398,26 @@ fn text_is_the_value_it_stands_for() {
     assert_eq!(run("?", Via::Json, "0", below).errors[0].path, [key("f0"), Index(3), key("k")]);
 }
 
-/// The message names the declared type from the level of the mistake on.
+/// The message names the declared type from the level of the mistake on. Nothing is looked at below
+/// it.
 #[test]
 fn mistakes_are_errors_that_name_what_was_declared() {
     let instead = |what: &str, ty: &str| format!("the resolver returned {what} where the field is declared as `{ty}`");
     for (marks, kind, outcome, message, at) in [
-        ("!?!", Kind::Int, Mistake::Leaf, instead("an integer", "[[Int!]]!"), None),
-        ("??!", Kind::Float, Mistake::Leaf, instead("an integer", "[Float!]"), Some(0)),
-        ("?", Kind::Str, Mistake::List, instead("a list", "Scalar"), None),
-        ("?!", Kind::Object, Mistake::Object, instead("an object", "[Object!]"), None),
-        ("?", Kind::Object, Mistake::Objects, instead("a list of objects", "Object"), None),
-        ("?", Kind::Int, Mistake::Two, "the resolver wrote more than one value".to_owned(), None),
-        ("?", Kind::Int, Mistake::Nothing, "the resolver wrote no value".to_owned(), None),
-        ("?", Kind::Int, Mistake::Unreported, "field `f0` was not resolved".to_owned(), None),
+        ("!?!", Kind::Int, Outcome::Int(1), instead("an integer", "[[Int!]]!"), None),
+        ("??!", Kind::Float, Outcome::Int(1), instead("an integer", "[Float!]"), Some(0)),
+        ("?", Kind::Str, Outcome::Mistake(Mistake::List), instead("a list", "String"), None),
+        ("?!", Kind::Object, Outcome::Object(0), instead("an object", "[Object!]"), None),
+        ("?", Kind::Object, Outcome::List(vec![Outcome::Object(0)]), instead("a list", "Object"), None),
+        ("??", Kind::Object, Outcome::List(vec![Outcome::Object(0)]), instead("a list", "Object"), Some(0)),
+        ("???", Kind::Object, Outcome::Object(0), instead("an object", "[Object]"), Some(0)),
+        ("??", Kind::Object, Outcome::Bool(true), instead("a boolean", "Object"), Some(0)),
+        ("??", Kind::Int, Outcome::Mistake(Mistake::Object), instead("an object", "Int"), Some(0)),
+        ("?", Kind::Int, Outcome::Mistake(Mistake::Two), "the resolver wrote more than one value".to_owned(), None),
+        ("?", Kind::Int, Outcome::Mistake(Mistake::Nothing), "the resolver wrote no value".to_owned(), None),
+        ("?", Kind::Int, Outcome::Mistake(Mistake::Unreported), "field `f0` was not resolved".to_owned(), None),
     ] {
-        let mistake = Outcome::Mistake(outcome);
-        let outcome = if at.is_some() { Outcome::List(vec![mistake]) } else { mistake };
+        let outcome = if at.is_some() { Outcome::List(vec![outcome]) } else { outcome };
         let child = (kind == Kind::Object).then_some(1);
         let found = execute(&model(vec![position(&[(ty(kind, marks), child)]), position(&[])], 0, object(0, vec![(outcome, vec![])])));
         assert_eq!(found.errors, [Failed { message, path: [key("f0")].into_iter().chain(at.map(Index)).collect() }]);
