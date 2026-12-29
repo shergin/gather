@@ -17,14 +17,8 @@ use crate::cover::{Point, hit};
 use crate::json::Value;
 use crate::model::{Condition, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
-use crate::rig::{Blunder, Class, Run, Shared, Wait, Waiting};
+use crate::rig::{Blunder, Class, Run, Shared, Starts, Wait, Waiting};
 use crate::typed;
-
-/// Hides a disagreement: a null that `Frame::null` or `Yield::null` stores at a non-null field is
-/// read as null by an effect that needs the field, and one that is written through `leaf` as
-/// failed. While this is set, a needed non-null field reports its nulls through `leaf`,
-/// and is not resolved by the typed crate if it has any.
-pub(crate) const AVOID_NULL_AT_NEEDED_FIELDS: bool = true;
 
 /// When an effect reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +241,16 @@ impl Rendering {
             }
         }
         opaque
+    }
+
+    /// How the starts of the effect of each field are seen, by position.
+    pub fn starts(&self) -> Vec<Vec<Starts>> {
+        let seen = |way: &Way| match way.mode {
+            Mode::Pure => Starts::Unseen,
+            Mode::TypedEach | Mode::TypedLoad | Mode::TypedGet => Starts::Rows,
+            _ => Starts::Frames,
+        };
+        self.ways.iter().map(|ways| ways.iter().map(seen).collect()).collect()
     }
 
     /// The kernels and the plan, with the plan's positions by their numbers in the model.
@@ -618,6 +622,9 @@ impl Spec {
                     (Mistake::Object, false, _) => out.own(run.copy(&objects[0])),
                     (Mistake::Object, true, 0) => out.one_of(objects[0].object(), &objects[0]),
                     (Mistake::Object, true, _) => out.own_of(objects[0].object(), run.copy(&objects[0])),
+                    // To an effect that needs a field of leaves, objects given one by one are
+                    // objects, and given together a failure. The way would show.
+                    (_, false, _) if self.leaf && self.needed => out.many(objects),
                     (_, false, 0) => out.many(objects),
                     (_, false, _) => out.each(objects.iter().map(Some)),
                     (_, true, 0) => out.many_of(objects, Obj::object),
@@ -750,16 +757,13 @@ impl Spec {
     }
 
     /// Reports the result for `row`, which is `obj`, through its frame.
-    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) {
+    /// Returns whether anything was reported.
+    fn report<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, row: usize, obj: &'s Obj) -> bool {
         let form = self.way.form(obj);
         let outcome = &obj.node.outcomes[self.field];
         let children = &obj.node.children[self.field][..];
-        if AVOID_NULL_AT_NEEDED_FIELDS && self.needed && !self.ty.nullable(0) && *outcome == Outcome::Null {
-            frame.leaf(row, |sink| sink.null());
-            return;
-        }
         if self.whole(run, obj).is_none() && self.style(run, obj).is_some_and(|style| self.report_whole_with_errors(run, frame, row, obj, style)) {
-            return;
+            return true;
         }
         if let Some((style, json)) = self.whole(run, obj).filter(|(style, _)| style & 24 != 24) {
             hit(Point::Whole);
@@ -771,7 +775,7 @@ impl Spec {
                 hit(Point::FrameRawTrusted);
                 frame.raw_trusted(row, &json);
             }
-            return;
+            return true;
         }
         match outcome {
             // A list that is not finished is not reported.
@@ -779,12 +783,12 @@ impl Spec {
                 if !self.leaf && self.ty.depth() == 1 && form & 1 == 1 {
                     frame.items(row).push_null();
                 }
-                return;
+                return false;
             }
             Outcome::Text(text) if !text.errors.is_empty() => {
                 hit(Point::FrameRawWithErrors);
                 frame.raw_with_errors(row, &text.json, text.errors.iter().cloned());
-                return;
+                return true;
             }
             Outcome::Text(text) if form < 2 => {
                 match text.via {
@@ -798,7 +802,7 @@ impl Spec {
                     }
                     Via::Raw => frame.leaf(row, |sink| write(sink, outcome, form)),
                 }
-                return;
+                return true;
             }
             Outcome::Mistake(mistake @ (Mistake::Object | Mistake::Objects)) if form < 2 => {
                 let objects = if self.leaf { std::slice::from_ref(obj) } else { children };
@@ -813,11 +817,11 @@ impl Spec {
                     }
                     _ => frame.many(row, objects),
                 }
-                return;
+                return true;
             }
             Outcome::Mistake(_) | Outcome::Text(_) => {
                 let _ = self.give(run, obj, form, frame.yield_at(row));
-                return;
+                return true;
             }
             _ => {}
         }
@@ -825,7 +829,7 @@ impl Spec {
             hit(Point::FrameYieldAt);
             // A violation is stored with the result, and there is nobody to hand it to.
             let _ = self.give(run, obj, form - 2, frame.yield_at(row));
-            return;
+            return true;
         }
         match outcome {
             Outcome::Null if !self.leaf || form == 1 => {
@@ -864,7 +868,8 @@ impl Spec {
             }
             Outcome::List(items) => {
                 if self.shared {
-                    return self.report_filed(run, frame, row, items, children, form);
+                    self.report_filed(run, frame, row, items, children, form);
+                    return true;
                 }
                 children.iter().for_each(|child| self.arrives(run, child));
                 // Every other list of plain objects goes item by item as well.
@@ -877,7 +882,7 @@ impl Spec {
                         let kept: &'s Vec<Obj> = frame.keep(children.iter().map(|child| run.copy(child)).collect());
                         frame.many(row, kept);
                     }
-                    return;
+                    return true;
                 }
                 hit(Point::FrameItems);
                 let mut list = frame.items(row);
@@ -903,6 +908,7 @@ impl Spec {
         if self.shared {
             children.iter().for_each(|child| _ = self.file(run, frame, child, form));
         }
+        true
     }
 
     fn push<'s>(&self, list: &mut Items<'_, 's>, child: &'s Obj) {
@@ -1059,7 +1065,9 @@ fn answer_field(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
         hit(Point::FrameFailForNeed);
         frame.fail_for_need(failed, row);
     } else {
-        spec.report(run, frame, row, obj);
+        if !spec.report(run, frame, row, obj) {
+            return;
+        }
     }
     run.reported(spec.field, obj);
 }
@@ -1267,7 +1275,12 @@ impl PureKernel for PureField {
         if !self.0.stored && run.blunder == Some(Blunder::Batcher) && run.makes(Blunder::Batcher) {
             cx.batcher(|| Queue::<0>(Mutex::default()));
         }
-        self.0.give(run, obj, self.0.way.form(obj), out)
+        let form = self.0.way.form(obj);
+        if form & 1 == 0 && self.0.outcome(obj) == &Outcome::Mistake(Mistake::Nothing) {
+            hit(Point::Unused);
+            return Ok(());
+        }
+        self.0.give(run, obj, form, out)
     }
 }
 

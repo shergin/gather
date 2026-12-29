@@ -12,7 +12,7 @@ use gather::{ListOf, ListOfAny, Object, OneOf};
 
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
-use crate::render::{AVOID_NULL_AT_NEEDED_FIELDS, Known, Mode, Spec, write};
+use crate::render::{Known, Mode, Spec, write};
 use crate::rig::{Blunder, Key, Run, Shared, Wait};
 
 impl Resource for Shared {}
@@ -33,8 +33,7 @@ pub fn can_resolve(field: &Field) -> bool {
     let list = !seen.null_items || !(seen.nulls || field.is_abstract());
     // The objects of a shared field may be more than its value has.
     let shared = field.shared && field.ty.depth() > 0;
-    let null = AVOID_NULL_AT_NEEDED_FIELDS && field.links.needed && field.ty.kind == Kind::Object && field.ty.non_null[0] && seen.nulls;
-    !linked && !shared && !null && !field.special && !seen.object_mistakes && list
+    !linked && !shared && !field.special && !seen.object_mistakes && list
 }
 
 /// Whether `field` can be resolved by a load. Nobody but the engine knows when that reports, so

@@ -261,6 +261,8 @@ fn a_failed_need_fails_every_field_of_its_effect() {
         ("?", Outcome::Int(7), true, r#"{"f0":7,"f1":1,"f2":2,"f3":3}"#, vec![]),
         ("?", Outcome::Null, true, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![]),
         ("?", error("x"), true, nulls, failed(Some("x"))),
+        // What nobody reports is a failure like any other to those that need it.
+        ("?", Outcome::Mistake(Mistake::Unreported), true, nulls, failed(Some("field `f0` was not resolved"))),
         ("?", error("x"), false, r#"{"f0":null,"f1":1,"f2":2,"f3":3}"#, vec![("x".to_owned(), vec![key("f0")])]),
         ("!", Outcome::Null, true, "null", failed(None)),
     ] {
@@ -330,6 +332,8 @@ fn text_is_the_value_it_stands_for() {
         ("!", Via::Json, "[2]", below, value("[2]"), &["in"]),
         ("?", Via::Json, "[2", below, value("null"), &[not_json, "in"]),
         ("?", Via::Json, "", &[], value("null"), &[not_json]),
+        ("?", Via::Json, r#""\ud83d""#, &[], value("null"), &[not_json]),
+        ("?", Via::Json, r#""\ud83d\ude00""#, &[], value(r#""😀""#), &[]),
         ("?", Via::Raw, " ", &[], value("null"), &["the resolver wrote no value"]),
         ("?", Via::Json, &deep(128), &[], value(&deep(128)), &[]),
         ("?", Via::Json, &deep(129), &[], value("null"), &[not_json]),

@@ -43,6 +43,7 @@ points! {
     Text = "model: a field whose values are JSON text",
     DeepText = "model: text nested about as deep as may be",
     BadText = "model: text that is blank or not JSON",
+    HalfPair = "model: text with half of a surrogate pair",
     TextErrors = "model: text that may come with errors inside",
     Mistake = "model: a mistake of a kernel",
     // What came of them.
@@ -68,6 +69,8 @@ points! {
     WayPure = "way: pure",
     WaySync = "way: an effect that reports at once",
     WayOnce = "way: one future per frame",
+    Unused = "way: a pure kernel that does not use its yield",
+    StartedAnyway = "run: an effect started without all that it needs",
     WayEach = "way: one future per row",
     WayPerRow = "way: a future per row in tasks of their own",
     WayTask = "way: a task written by hand",

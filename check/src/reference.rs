@@ -17,6 +17,11 @@
 //!   that reached it, as *null* if it is null without one, and otherwise as a value or as an
 //!   object. A null at a non-null field is a violation. An object or a list of objects reads as an
 //!   object whatever becomes of the fields and items below it.
+//! * A field that its effect did not report for a row reads as failed for that row, and an effect
+//!   that needs it runs all the same: the fields it fills are what they are without the need, or
+//!   fail for it. A field that is reported late is not one that is not reported.
+//! * Objects read as an object also where the declared type wants another shape of them, which is
+//!   an error when they are written.
 //! * An effect that cannot do without a failed field fails its own field, and every field it
 //!   provides, with the engine's message for it: at each field's place, naming that field and the
 //!   first needed one that failed. Needs belong to the effect, in the order they were declared.
@@ -42,8 +47,9 @@
 //!   before those that came with it.
 //!
 //! Mistakes of a kernel are errors at the value's place, and the message names the type declared
-//! there: for an item of a list, the type of the item. A field that no effect reported is an error
-//! that names the field.
+//! there: for an item of a list, the type of the item. A pure kernel that yields nothing is told
+//! that it wrote no value, wherever its result was to go. Only a field that an effect did not
+//! report is an error that names the field.
 //!
 //! `execute_serial` gives the same response as `execute`.
 
@@ -109,6 +115,7 @@ pub fn need(model: &Model, node: &Node, field: usize, whole: bool) -> Need {
     match &*outcome {
         _ if whole => {}
         Outcome::Object(index) if declared.children.contains(&node.children[field][*index].node.position) => return Need::Object,
+        Outcome::Mistake(Mistake::Object | Mistake::Objects) if declared.ty.kind == Kind::Object => return Need::Object,
         Outcome::List(_) if declared.ty.kind == Kind::Object => return Need::Object,
         _ => {}
     }
@@ -118,6 +125,11 @@ pub fn need(model: &Model, node: &Node, field: usize, whole: bool) -> Need {
         (Some(Value::Null), _) => Need::Failed,
         (Some(value), _) => Need::Value(value),
     }
+}
+
+/// Whether nothing is reported for `field` of `node`, however long one waits.
+pub fn is_unreported(model: &Model, node: &Node, field: usize) -> bool {
+    *outcome(model, node, field) == Outcome::Mistake(Mistake::Unreported)
 }
 
 /// What `field` of `node` yields: what the data says, or an error if the effect that reports it

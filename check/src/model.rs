@@ -507,6 +507,8 @@ impl Reader<'_, '_> {
                 hit(Point::Needs);
                 position.fields[effect].links.needs.push(Need { field, strict });
                 position.fields[field].links.needed = true;
+                // More of them that are not reported.
+                position.fields[field].special |= self.choices.odds(self.rates.mistake.saturating_mul(4));
                 // A provided field is reported by an effect. Any other needed field is one.
                 position.fields[other].links.needed = true;
             }
@@ -606,6 +608,7 @@ impl Reader<'_, '_> {
                 children: field.children.clone(),
                 special: field.special,
                 needed: field.links.needed,
+                effect_only: field.effect_only() || field.links.provided_by.is_some(),
                 shared: field.shared,
                 is_abstract: field.is_abstract(),
             };
@@ -668,7 +671,9 @@ impl Reader<'_, '_> {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
             return Outcome::Error(self.message());
         }
-        if special && self.choices.odds(self.rates.mistake) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
+        // A needed field with mistakes makes them often: a frame is complete if none does.
+        let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
+        if special && self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, is_item, objects) {
             hit(Point::Mistake);
             return Outcome::Mistake(mistake);
         }
@@ -715,26 +720,27 @@ impl Reader<'_, '_> {
             return None;
         }
         let mistake = match self.choices.byte() % 7 {
-            0 => Mistake::Nothing,
+            // What becomes of an effect that needs the field is of more interest than the rest.
+            0..=4 if shape.needed && shape.special && !is_item => Mistake::Unreported,
+            0 => Mistake::Unreported,
             1 => Mistake::Two,
             2 => Mistake::Leaf,
             3 => Mistake::List,
-            4 => Mistake::Unreported,
+            4 => Mistake::Nothing,
             5 => Mistake::Object,
             _ => Mistake::Objects,
         };
-        // What an effect reads from a needed field that was not reported, or that holds objects
-        // of another shape than declared, is not documented.
         let object = !leaf || shape.kind == Kind::Whole;
         let fits = match mistake {
-            Mistake::Nothing => leaf,
+            // Of objects, a pure kernel that does not use its yield.
+            Mistake::Nothing => leaf || !shape.effect_only,
             Mistake::Two => leaf && !object,
             Mistake::Leaf => lists > 0 || object,
             Mistake::List => lists == 0,
-            Mistake::Unreported => !is_item && shape.special && !shape.needed,
+            Mistake::Unreported => !is_item && shape.special,
             // At a field without a position an object is a mistake of the plan.
-            Mistake::Object => !is_item && !shape.needed && !shape.shared && (leaf && !object || !leaf && lists > 0),
-            Mistake::Objects => !is_item && !shape.needed && !shape.shared && (leaf && !object || !leaf && lists == 0),
+            Mistake::Object => !is_item && !shape.shared && (leaf && !object || !leaf && lists > 0),
+            Mistake::Objects => !is_item && !shape.shared && (leaf && !object || !leaf && lists == 0),
         };
         if fits && !leaf && matches!(mistake, Mistake::Object | Mistake::Objects) {
             for _ in 0..if mistake == Mistake::Object { 1 } else { self.choices.below(3) } {
@@ -771,7 +777,7 @@ impl Reader<'_, '_> {
         };
         if self.choices.odds(self.rates.error) {
             hit(Point::BadText);
-            json = match self.choices.byte() % 6 {
+            json = match self.choices.byte() % 8 {
                 0 => String::new(),
                 1 => " \n".into(),
                 // What is not checked must be JSON, or the response is none.
@@ -779,7 +785,12 @@ impl Reader<'_, '_> {
                 2 => json[..json.len() - json.chars().last().map_or(0, char::len_utf8)].into(),
                 3 => format!("{json},"),
                 4 => format!("{json}{json}"),
-                _ => "[1,]".into(),
+                5 => "[1,]".into(),
+                // Half of a surrogate pair where the other half is not.
+                _ => {
+                    hit(Point::HalfPair);
+                    self.choices.pick(&[r#""\ud800""#, r#""a\uDE00b""#, r#"["\ud83d\n"]"#, r#"{"\uD83Dx":1}"#, r#""\ud83d\u0041""#, r#""\ude00\ud83d""#, r#""\ud83d\ude00\udbff""#]).into()
+                }
             };
         }
         let mut errors = Vec::new();
@@ -895,6 +906,7 @@ struct Shape {
     children: Vec<usize>,
     special: bool,
     needed: bool,
+    effect_only: bool,
     shared: bool,
     is_abstract: bool,
 }

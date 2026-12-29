@@ -236,7 +236,7 @@ fn run_in(
     made: &mut bool,
     overrides: &mut HashMap<(usize, usize), String>,
 ) -> Result<Option<Response>, Fault> {
-    let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), manner));
+    let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     if rendering.builder {
         let [one, other] = rendering.loads;
@@ -262,6 +262,9 @@ fn run_in(
         Err(fault) if *made => return Err(run.check_drops().err().unwrap_or(fault)),
         response => response?,
     };
+    if response.is_some() {
+        run.check_starts();
+    }
     if let Some(fault) = run.first_fault() {
         return Err(fault);
     }
@@ -480,6 +483,13 @@ pub fn shrink_case(bytes: &[u8], mode: Mode, class: Class) -> Vec<u8> {
             return join(&first, &second);
         }
     }
+}
+
+/// The case that `bytes` describe, without running it.
+pub fn outline(bytes: &[u8]) -> String {
+    let case = Case::read(bytes);
+    let renderings: Vec<String> = case.renderings.iter().enumerate().map(|(index, rendering)| format!("rendering {index}: {rendering}")).collect();
+    format!("bytes {}\n\n{}\nthe request has the conditions {:#x}\n\n{}", to_hex(bytes), case.model, case.model.conditions, renderings.join("\n"))
 }
 
 /// The case that `bytes` describe, what was expected and what came of it, for people.

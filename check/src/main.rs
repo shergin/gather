@@ -1,6 +1,11 @@
 //! Long campaigns: `gather-check --cases N --seed S --threads T --mode M`, or `--bytes HEX` for one case.
+//!
+//! The cases run in a process of their own. A case that ends that process, as one does that
+//! uses up the stack, leaves behind a note of what each thread was working on, and the cases of
+//! those notes are then run one by one until the one that does it is found.
 
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,9 +13,10 @@ use std::time::{Duration, Instant};
 use gather_check::choices::{bytes_for, from_hex, to_hex};
 use gather_check::cover::{Cover, NAMES, counted};
 use gather_check::rig::Fault;
-use gather_check::runner::{Mode, check, check_in, describe, shrink_case};
+use gather_check::runner::{Mode, check, check_in, describe, outline, shrink_case};
 
 struct Options {
+    from: u64,
     cases: u64,
     seed: u64,
     threads: usize,
@@ -18,15 +24,16 @@ struct Options {
     bytes: Option<Vec<u8>>,
 }
 
-const USAGE: &str = "gather-check [--cases N] [--seed S] [--threads T] [--mode plain|threaded] | --bytes HEX";
+const USAGE: &str = "gather-check [--cases N] [--from N] [--seed S] [--threads T] [--mode plain|threaded] | --bytes HEX";
 
 fn options() -> Option<Options> {
-    let mut options = Options { cases: 100_000, seed: 1, threads: std::thread::available_parallelism().map_or(1, usize::from), mode: Mode::Plain, bytes: None };
+    let mut options = Options { from: 0, cases: 100_000, seed: 1, threads: std::thread::available_parallelism().map_or(1, usize::from), mode: Mode::Plain, bytes: None };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next()?;
         match name.as_str() {
             "--cases" => options.cases = value.parse().ok()?,
+            "--from" => options.from = value.parse().ok()?,
             "--seed" => options.seed = value.parse().ok()?,
             "--threads" => options.threads = value.parse().ok().filter(|threads| *threads > 0)?,
             "--mode" => {
@@ -48,17 +55,92 @@ const BATCH: u64 = 64;
 /// A case that runs for this long never ends.
 const TOO_LONG: Duration = Duration::from_secs(30);
 
+/// Where a process that runs cases leaves its notes. It is set for that process only.
+const NOTES: &str = "GATHER_CHECK_NOTES";
+
 fn main() -> ExitCode {
     let Some(options) = options() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if let Some(bytes) = options.bytes {
-        println!("{}", describe(&bytes));
-        return if check(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match std::env::var_os(NOTES) {
+        Some(notes) => work(&options, Path::new(&notes)),
+        None => supervise(&options),
     }
+}
+
+// ---- The process that looks after the other one -----------------------------------------
+
+/// Runs this program again with `args` and somewhere to leave notes.
+fn run_again(args: &[String], notes: &Path, quiet: bool) -> ExitStatus {
+    let mut command = Command::new(std::env::current_exe().expect("the program has a path"));
+    command.args(args).env(NOTES, notes);
+    if quiet {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    command.status().expect("the program can be run again")
+}
+
+/// Whether a process ended in a way that [`work`] does not end.
+fn crashed(status: ExitStatus) -> bool {
+    !matches!(status.code(), Some(0..=2))
+}
+
+/// How often a case is run alone before it is taken not to be the one. Threads may meet in
+/// another way each time.
+fn attempts(mode: Mode) -> usize {
+    if mode == Mode::Threaded { 20 } else { 1 }
+}
+
+fn supervise(options: &Options) -> ExitCode {
+    let notes: PathBuf = std::env::temp_dir().join(format!("gather-check-{}", std::process::id()));
+    std::fs::create_dir_all(&notes).expect("notes can be left in the directory for temporary files");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let status = run_again(&args, &notes, false);
+    let code = match status.code() {
+        Some(code @ 0..=2) => ExitCode::from(code as u8),
+        _ => {
+            println!("the process that ran the cases ended with {status}");
+            match &options.bytes {
+                Some(bytes) => println!("{}", outline(bytes)),
+                None => find_crash(options, &notes),
+            }
+            ExitCode::FAILURE
+        }
+    };
+    // What is left behind there is of no use to anyone, and it does no harm.
+    let _ = std::fs::remove_dir_all(&notes);
+    code
+}
+
+/// Runs the cases that threads were working on, each in a process of its own.
+fn find_crash(options: &Options, notes: &Path) {
+    let read = |entry: std::io::Result<std::fs::DirEntry>| std::fs::read_to_string(entry.ok()?.path()).ok()?.parse().ok();
+    let mut batches: Vec<u64> = std::fs::read_dir(notes).into_iter().flatten().filter_map(read).collect();
+    batches.sort_unstable();
+    let mode = if options.mode == Mode::Threaded { "threaded" } else { "plain" };
+    println!("looking for the case among the {BATCH} from each of {batches:?} on");
+    let end = options.from.saturating_add(options.cases);
+    for index in batches.iter().flat_map(|from| *from..(from + BATCH).min(end)) {
+        let args = ["--from", &index.to_string(), "--cases", "1", "--threads", "1", "--seed", &options.seed.to_string(), "--mode", mode].map(str::to_owned);
+        if (0..attempts(options.mode)).any(|_| crashed(run_again(&args, notes, true))) {
+            println!("seed {} case {index} ends the process\n{}", options.seed, outline(&bytes_for(options.seed, index)));
+            return;
+        }
+    }
+    println!("none of them does it alone");
+}
+
+// ---- The process that runs the cases ----------------------------------------------------
+
+fn work(options: &Options, notes: &Path) -> ExitCode {
+    if let Some(bytes) = &options.bytes {
+        println!("{}", describe(bytes));
+        return if check(bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    let end = options.from.saturating_add(options.cases);
     let begun = Instant::now();
-    let next = AtomicU64::new(0);
+    let next = AtomicU64::new(options.from);
     let failed: Mutex<Option<(u64, Fault)>> = Mutex::new(None);
     let total = Mutex::new(Cover::default());
     // The case that each thread works on.
@@ -69,14 +151,17 @@ fn main() -> ExitCode {
         move || watch(&working, &over, seed)
     });
     std::thread::scope(|scope| {
-        for working in &working {
-            scope.spawn(|| {
+        for (thread, working) in working.iter().enumerate() {
+            let (note, next, failed, total) = (notes.join(thread.to_string()), &next, &failed, &total);
+            scope.spawn(move || {
                 loop {
                     let from = next.fetch_add(BATCH, Relaxed);
-                    if from >= options.cases || failed.lock().unwrap().is_some() {
+                    if from >= end || failed.lock().unwrap().is_some() {
                         break;
                     }
-                    for index in from..(from + BATCH).min(options.cases) {
+                    // Without the note a crash is still a failure, only not one with a case.
+                    let _ = std::fs::write(&note, from.to_string());
+                    for index in from..(from + BATCH).min(end) {
                         working.store(index, Relaxed);
                         if let Err(fault) = check_in(&bytes_for(options.seed, index), options.mode) {
                             let mut failed = failed.lock().unwrap();

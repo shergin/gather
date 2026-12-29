@@ -13,6 +13,7 @@ use gather_engine::RowId;
 
 use crate::cover::{Point, hit};
 use crate::model::{Model, Obj, Work};
+use crate::reference;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -50,6 +51,8 @@ pub enum Class {
     Early,
     /// An effect started before what it needs was there, or read something else.
     Needs,
+    /// An effect did not start exactly once on each frame of its position.
+    Starts,
     /// A future was polled though nothing woke it.
     IdlePoll,
     /// A kernel was told something about its field that is not so.
@@ -407,6 +410,17 @@ struct Calls {
     overrides: HashMap<(usize, usize), String>,
 }
 
+/// How the rig sees that the effect of a field starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starts {
+    /// The field has no effect, or a pure one.
+    Unseen,
+    /// Once per frame.
+    Frames,
+    /// Row by row: a resolver is called for one object at a time.
+    Rows,
+}
+
 /// What happened at one position.
 #[derive(Default, Clone)]
 struct Place {
@@ -420,6 +434,8 @@ struct Place {
     started: Vec<Vec<usize>>,
     /// By field: how many objects a resolver of one object at a time was called for.
     called: Vec<usize>,
+    /// How many rows its frames have together.
+    framed: usize,
 }
 
 pub struct Run {
@@ -443,6 +459,7 @@ pub struct Run {
     miscount: AtomicBool,
     /// The positions where what arrives, and when, is not known here.
     opaque: Vec<bool>,
+    starts: Vec<Vec<Starts>>,
 }
 
 /// How a request runs, besides what its rendering says.
@@ -461,7 +478,7 @@ pub struct Manner {
 pub struct Shared(pub Arc<Run>);
 
 impl Run {
-    pub fn new(model: &Arc<Model>, meddles: bool, opaque: Vec<bool>, manner: Manner) -> Run {
+    pub fn new(model: &Arc<Model>, meddles: bool, opaque: Vec<bool>, starts: Vec<Vec<Starts>>, manner: Manner) -> Run {
         let cells = model.nodes * Model::MOST_FIELDS;
         let calls = Calls { ran: vec![0; cells], rows: vec![0; model.nodes], reported: vec![0; cells], places: vec![Place::default(); model.positions.len()], ..Calls::default() };
         let run = Run {
@@ -478,6 +495,7 @@ impl Run {
             made: AtomicBool::new(false),
             miscount: AtomicBool::new(manner.miscount),
             opaque,
+            starts,
         };
         run.arrived(&model.data);
         run
@@ -821,7 +839,11 @@ impl Run {
     pub fn started(&self, position: usize, field: usize, rows: &[usize]) {
         let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
-        let complete = rows.iter().all(|row| needs.iter().all(|need| calls.reported[row * Model::MOST_FIELDS + need.field] != 0));
+        let missing: Vec<(usize, usize)> =
+            rows.iter().flat_map(|row| needs.iter().map(|need| (*row, need.field))).filter(|(row, field)| calls.reported[row * Model::MOST_FIELDS + field] == 0).collect();
+        // What will still be reported is waited for.
+        let early = missing.iter().find(|(row, field)| !reference::is_unreported(&self.model, &self.model.catalog[*row], *field)).copied();
+        let busy = !calls.runnable.is_empty() || calls.places.iter().any(|place| place.waiting_since.is_some());
         let place = &mut calls.places[position];
         if place.started.is_empty() {
             place.started = vec![Vec::new(); self.model.positions[position].fields.len()];
@@ -841,8 +863,13 @@ impl Run {
         if let Some(text) = text {
             self.fault(Class::Frames, text);
         }
-        if !complete {
-            self.fault(Class::Needs, format!("field {field} of position {position} started before what it needs was there"));
+        if let Some((row, needed)) = early {
+            self.fault(Class::Needs, format!("field {field} of position {position} started before field {needed} of object #{row}, which it needs, was reported"));
+        } else if !missing.is_empty() {
+            hit(Point::StartedAnyway);
+            if busy || self.waiting() > 0 {
+                self.fault(Class::Early, format!("field {field} of position {position} started without all that it needs, and something else could run or was waited for"));
+            }
         }
     }
 }
@@ -890,6 +917,7 @@ impl Run {
         let before = place.frames.last().map_or(0, |(from, len)| from + len);
         place.frames.push((before.min(arrived), rows.min(arrived - before.min(arrived))));
         // Then it is not known either how long this one waited.
+        place.framed += rows;
         let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
         let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
         let overtaken = calls.overtaken(&self.model, &self.work, &self.opaque, since.unwrap_or(0));
@@ -907,6 +935,7 @@ impl Run {
 
     /// The next root field of a serial operation starts. Nothing of the one before is left.
     fn next_scope(&self) {
+        self.check_starts();
         let kept = lock(&self.drops.0).iter().filter(|times| **times == 0).count();
         if kept > 0 {
             self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));
@@ -925,6 +954,38 @@ impl Run {
         let place = &mut calls.places[self.model.root];
         place.arrived.push(root);
         place.waiting_since = Some(0);
+    }
+
+    /// Checks that every effect that the request wants was started once on every frame of its
+    /// position: when a request has its response, or the scope of a root field ends.
+    pub fn check_starts(&self) {
+        let calls = lock(&self.calls);
+        let mut wrong = None;
+        for (index, place) in calls.places.iter().enumerate() {
+            // A root field of a serial operation has the frame of the root to itself.
+            let alone = self.serial && index == self.model.root;
+            let mut total = 0;
+            for (field, seen) in self.starts[index].iter().enumerate() {
+                let count = |by_field: &[usize]| by_field.get(field).copied().unwrap_or(0);
+                let (found, expected) = match seen {
+                    Starts::Unseen => continue,
+                    Starts::Frames => (place.started.get(field).map_or(0, Vec::len), place.frames.len()),
+                    Starts::Rows => (count(&place.called), place.framed),
+                };
+                let expected = if self.work[index].starts[field] { expected } else { 0 };
+                total += found;
+                if if alone { found > expected } else { found != expected } {
+                    wrong = Some(format!("the effect of field {field} at position {index} started {found} times ({seen:?}), where {expected} was right"));
+                }
+            }
+            if alone && total > 1 {
+                wrong = Some(format!("{total} root fields started in one scope"));
+            }
+        }
+        drop(calls);
+        if let Some(text) = wrong {
+            self.fault(Class::Starts, text);
+        }
     }
 
     /// A batcher starts what it was asked for, the last time at `asked`.
