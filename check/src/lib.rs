@@ -1,0 +1,32 @@
+//! A reference executor and a differential checker for the Gather engine.
+//!
+//! The checker makes up plans, data and schedules, runs each case through the engine's public
+//! interface and through a naive executor that builds a value tree, and compares the two.
+//!
+//! A case is a string of bytes and nothing else. The first part of it makes a
+//! [`Model`](model::Model): positions, fields, data and conditions. The second part makes
+//! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. The model
+//! alone decides the response, so every rendering must give the same one, and it must be the one
+//! that [`reference`] gives.
+//!
+//! | Module | What it is |
+//! |---|---|
+//! | `choices` | the bytes of a case, read as decisions |
+//! | `model` | what a case asks for and what its data is |
+//! | `json` | value trees and a strict parser |
+//! | `reference` | the naive executor |
+//! | `render` | one way to compute a model with the engine: kernels, a plan, a schedule |
+//! | `rig` | what kernels report to while a request runs: events, drops, calls |
+//! | `runner` | a case run and judged |
+//! | `shrink` | a failing case made smaller |
+//! | `cover` | counters of what the cases exercised |
+
+pub mod choices;
+pub mod cover;
+pub mod json;
+pub mod model;
+pub mod reference;
+pub mod render;
+pub mod rig;
+pub mod runner;
+pub mod shrink;

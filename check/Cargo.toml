@@ -1,0 +1,12 @@
+[package]
+name = "gather-check"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "A reference executor and a differential checker for the Gather engine."
+
+[dependencies]
+gather-engine = { path = "../crates/gather-engine" }
+
+[lints]
+workspace = true
