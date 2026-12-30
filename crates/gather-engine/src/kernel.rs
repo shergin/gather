@@ -180,6 +180,21 @@ impl Requirement {
     pub fn of<T: Any>(what: &'static str) -> Self {
         Requirement { id: TypeId::of::<T>(), name: type_name::<T>, what }
     }
+
+    /// Whether the type that is asked for is `T`.
+    pub fn is<T: Any>(&self) -> bool {
+        self.id == TypeId::of::<T>()
+    }
+
+    /// Whether this asks for the type that `other` asks for.
+    pub fn same_type(&self, other: &Requirement) -> bool {
+        self.id == other.id
+    }
+
+    /// The name of the type that is asked for, for messages.
+    pub fn type_name(&self) -> &'static str {
+        (self.name)()
+    }
 }
 
 /// What one kernel needs from a request, recorded when a plan is built.
@@ -212,6 +227,12 @@ impl Manifest {
         if let Some(other) = self.args.replace(asked) {
             assert!(other.id == asked.id, "a resolver takes arguments of one type, not `{}` and `{}`", (other.name)(), (asked.name)());
         }
+    }
+
+    /// The type of the arguments that were asked for, if any were: what whoever gives a
+    /// field its arguments checks them against before a plan is built.
+    pub fn args_type(&self) -> Option<Requirement> {
+        self.args
     }
 }
 

@@ -314,7 +314,7 @@ fn everything_that_is_wrong_is_said_together() {
         &[
             "rows are given for something that is not an object type of the schema",
             "a kernel is given for something that is not a field of an object type of the schema",
-            "a cost is given for a field that has no kernel yet",
+            "a cost is given for field `Query.count`, which has no kernel yet",
             "field `Query.count` is given no kernel",
             "type `Dog` is given no rows",
             &format!("the kernel of field `Cat.name` reads rows of type `{dog}`, and `Cat` has rows of type `{cat}`"),
@@ -334,7 +334,7 @@ fn a_cost_is_for_a_field_that_has_an_effect() {
     let owner = field_id(&schema, "Dog.owner");
     let mut map = builder(&schema, &["Dog.owner"]);
     map.cost(owner, 3).effect(owner, reads::<Dog>());
-    refused(map, &["a cost is given for a field that has no kernel yet"]);
+    refused(map, &["a cost is given for field `Dog.owner`, which has no kernel yet"]);
 
     let mut map = builder(&schema, &[]);
     map.cost(owner, 3).cost(field_id(&schema, "Pet.name"), 3).cost(schema.meta_field(MetaField::Typename).id(), 3);
@@ -342,8 +342,8 @@ fn a_cost_is_for_a_field_that_has_an_effect() {
         map,
         &[
             "field `Dog.owner` is not resolved by an effect, and only an effect has a cost",
-            "a cost is given for a field that has no kernel yet",
-            "a cost is given for a field that has no kernel yet",
+            "a cost is given for field `Pet.name`, which is not a field of an object type of the schema's own: a field costs where a kernel resolves it",
+            "a cost is given for something that is not a field of the schema: a field costs where a kernel resolves it",
         ],
     );
 }
