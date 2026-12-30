@@ -1760,7 +1760,7 @@ impl<const N: usize> Batcher for Queue<N> {
         run.unqueued(asked.len());
         run.released(last.at);
         hit(Point::ScopeBatcher);
-        if !std::ptr::eq(self, &*scope.batcher::<Self>(|| Queue(Mutex::default()))) {
+        if !std::ptr::eq(self, scope.batcher::<Self>(|| Queue(Mutex::default()))) {
             run.fault(Class::Told, "a scope has two batchers of one type".to_owned());
         }
         let spec = given(run, scope.frame(first.target).cx());

@@ -202,7 +202,7 @@ fn a_scope_finds_the_batcher_a_kernel_made() {
     let ask = effect(|frame, cx| {
         let made = cx.batcher(Loader::default);
         let found = frame.scope().batcher::<Loader>(|| panic!("it exists"));
-        assert!(Arc::ptr_eq(&made, &found));
+        assert!(std::ptr::eq(made, found));
         found.ask(1, frame.target(), 0);
     });
     let (ready, query) = two_positions(ask, ask_now());

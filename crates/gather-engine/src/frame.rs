@@ -10,7 +10,6 @@
 
 use std::any::{Any, type_name};
 use std::fmt::Display;
-use std::sync::Arc;
 
 use crate::driver::Core;
 use crate::exec::PathStep;
@@ -89,8 +88,9 @@ impl<'s> Scope<'_, 's> {
         self.core.env.context.get().unwrap_or_else(|| panic!("no context value of type `{}`", type_name::<T>()))
     }
 
-    /// The scope's batcher of type `B`, made by `make` on first use.
-    pub fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> Arc<B> {
+    /// The scope's batcher of type `B`, made by `make` on first use and lent until the scope
+    /// ends.
+    pub fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> &'s B {
         self.core.env.shared().batcher(make)
     }
 }

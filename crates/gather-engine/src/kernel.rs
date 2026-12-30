@@ -19,7 +19,6 @@
 //! plain data.
 
 use std::any::{Any, TypeId, type_name};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::frame::{Frame, Scope, Yield};
@@ -80,8 +79,9 @@ pub trait EffectKernel: Send + Sync {
 /// starts it together when the request has nothing else to run.
 ///
 /// A scope has at most one batcher of each type, made on first use
-/// ([`FieldCx::batcher`]). It is shared between the driver and resolver futures, which may
-/// be polled on any thread, so it guards its own state.
+/// ([`FieldCx::batcher`]) by a function that must not ask for a batcher itself. It is shared
+/// between the driver and resolver futures, which may be polled on any thread, so it guards
+/// its own state. A scope's batchers are dropped when it ends, the last one made first.
 ///
 /// What must not be mixed in one call is the batcher's to keep apart. A batcher that serves
 /// several things of one kind, the subgraphs of a gateway or one lookup under different
@@ -281,10 +281,11 @@ impl<'r> FieldCx<'r> {
         &self.field.name
     }
 
-    /// The scope's batcher of type `B`, made by `make` on first use. Panics outside the
-    /// resolve phase: a field the writer computes has nothing to wait for.
+    /// The scope's batcher of type `B`, made by `make` on first use and lent until the scope
+    /// ends. Panics outside the resolve phase: a field the writer computes has nothing to
+    /// wait for.
     #[track_caller]
-    pub fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> Arc<B> {
+    pub fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> &'r B {
         self.env.shared().batcher(make)
     }
 

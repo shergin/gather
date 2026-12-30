@@ -445,15 +445,13 @@ impl<'s> Driver<'s> {
     /// Lets every batcher start what it holds. Returns whether any did.
     fn release(&mut self) -> bool {
         let mut started = false;
-        let mut index = 0;
-        while let Some(batcher) = self.shared.batcher_at(index) {
+        for batcher in self.shared.batchers() {
             // What one batcher started may have cut the request short: the rest keep what
             // they hold.
             if self.core.cut.is_some() {
                 break;
             }
             started |= batcher.release(&mut Scope { core: &mut self.core });
-            index += 1;
         }
         self.admit();
         started

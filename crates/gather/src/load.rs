@@ -11,7 +11,7 @@
 //! The queue is a [`Batcher`]: nothing in the engine knows about loaders.
 
 use std::any::type_name;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 use std::future::Future;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -142,13 +142,18 @@ enum Entry {
     Open,
     /// In a call that has not returned.
     Sent,
-    /// Value `at` of what its call found, which the scope keeps under `values`. `values` is
-    /// absent only while the call's results are being recorded.
-    Found { values: Option<KeptId>, at: u32 },
-    Missing,
-    /// The index of the message in `State::failures`.
-    Failed(u32),
+    /// Result `at` of a call: found, missing or failed. The scope keeps the call's results
+    /// under `call`, as the loader returned them. `row` is the object as a row of the
+    /// position the loader's objects go to, once it has arrived there.
+    Got { call: KeptId, at: u32, row: Option<RowId> },
+    /// The loader returned another number of results than it was given keys: the index of
+    /// the failure in `State::failures`.
+    Mistake(u32),
 }
+
+/// What a loader returned in one call. The scope keeps it as it is, and everything that was
+/// loaded is read from there.
+type Results<V> = Vec<Loaded<V>>;
 
 /// One field of one frame that waits for entries.
 struct Waiting<V> {
@@ -159,7 +164,7 @@ struct Waiting<V> {
     rows: Vec<(usize, u32)>,
 }
 
-/// A position that receives objects from this loader.
+/// A second or later position that receives objects from this loader.
 struct Client {
     child: Pos,
     /// By entry: the entry's object as a row of `child`, once it has arrived there.
@@ -173,12 +178,16 @@ struct Ticket {
     answer: Option<Answer>,
 }
 
-/// An answer on its way to a `get` future. A value that was found is named by where it is
-/// kept: the values of one call, and the index among them.
-type Answer = Result<Option<(KeptId, u32)>, Failure>;
+/// An answer on its way to a `get` future: where the result is kept, a call and the index
+/// among its results, or the loader's mistake.
+type Answer = Result<(KeptId, u32), Failure>;
 
 /// Up to this many distinct keys are found by comparing; beyond it, by hashing.
 const SCAN: usize = 16;
+
+/// Room is made ahead for at most this many keys of a frame. A frame's rows say how many
+/// keys there may be, not how many there are: a large frame may ask for few.
+const AHEAD: usize = 1024;
 
 struct State<L: Loader> {
     /// One per distinct key (per key, if the loader is not shared), in arrival order.
@@ -188,7 +197,11 @@ struct State<L: Loader> {
     index: Option<HashMap<L::Key, u32>>,
     /// Entries from here on are waiting for the next call.
     open: usize,
-    clients: Vec<Client>,
+    /// The position that receives this loader's objects. Nearly every loader has one, and
+    /// an entry holds its object's row there itself.
+    child: Option<Pos>,
+    /// The other positions, for a loader whose objects go to several.
+    others: Vec<Client>,
     waiting: Vec<Waiting<L::Value>>,
     tickets: Vec<Ticket>,
     /// Tickets that have no answer yet.
@@ -211,7 +224,8 @@ impl<L: Loader> Queue<L> {
             keys: Vec::new(),
             index: None,
             open: 0,
-            clients: Vec::new(),
+            child: None,
+            others: Vec::new(),
             waiting: Vec::new(),
             tickets: Vec::new(),
             asked: Vec::new(),
@@ -227,6 +241,29 @@ impl<L: Loader> Queue<L> {
 }
 
 impl<L: Loader> State<L> {
+    /// Makes room for the keys of a frame of `rows` rows before they are taken in, so that
+    /// up to [`AHEAD`] of them are neither moved nor hashed a second time as the queue
+    /// grows.
+    fn expect(&mut self, rows: usize) {
+        let more = rows.min(AHEAD);
+        self.entries.reserve(more);
+        self.keys.reserve(more);
+        if !L::SHARED {
+            return;
+        }
+        let known = self.keys.len();
+        match &mut self.index {
+            Some(index) => index.reserve(more),
+            // More keys than are worth comparing one by one.
+            None if known + rows > SCAN => {
+                let mut index = HashMap::with_capacity(known + more);
+                index.extend(self.keys.iter().cloned().zip(0..));
+                self.index = Some(index);
+            }
+            None => {}
+        }
+    }
+
     /// The entry for `key`: an existing one if the loader is shared and the key is known.
     fn intern(&mut self, key: L::Key) -> u32 {
         let next = u32::try_from(self.entries.len()).expect("too many keys for one loader");
@@ -235,9 +272,15 @@ impl<L: Loader> State<L> {
                 self.index = Some(self.keys.iter().cloned().zip(0..).collect());
             }
             match &mut self.index {
-                Some(index) => match index.get(&key) {
-                    Some(known) => return *known,
-                    None => drop(index.insert(key.clone(), next)),
+                // The key is hashed once, whether it is known or new.
+                Some(index) => match index.entry(key) {
+                    hash_map::Entry::Occupied(known) => return *known.get(),
+                    hash_map::Entry::Vacant(new) => {
+                        self.keys.push(new.key().clone());
+                        new.insert(next);
+                        self.entries.push(Entry::Open);
+                        return next;
+                    }
                 },
                 None => {
                     if let Some(known) = self.keys.iter().position(|known| *known == key) {
@@ -251,21 +294,33 @@ impl<L: Loader> State<L> {
         next
     }
 
-    fn client(&mut self, child: Pos) -> usize {
-        if let Some(known) = self.clients.iter().position(|client| client.child == child) {
-            return known;
+    /// Where the row is noted that the object of `entry` has become at position `child`.
+    /// The entry has a result.
+    fn row(&mut self, child: Pos, entry: u32) -> &mut Option<RowId> {
+        if *self.child.get_or_insert(child) == child {
+            let Entry::Got { row, .. } = &mut self.entries[entry as usize] else { unreachable!("an object comes from a result") };
+            return row;
         }
-        self.clients.push(Client { child, rows: Vec::new() });
-        self.clients.len() - 1
+        let at = match self.others.iter().position(|client| client.child == child) {
+            Some(at) => at,
+            None => {
+                self.others.push(Client { child, rows: Vec::new() });
+                self.others.len() - 1
+            }
+        };
+        let rows = &mut self.others[at].rows;
+        if rows.len() <= entry as usize {
+            rows.resize(entry as usize + 1, None);
+        }
+        &mut rows[entry as usize]
     }
 
     /// What a `get` is told about `entry`, once it is known.
     fn answer(&self, entry: u32) -> Option<Answer> {
         match self.entries[entry as usize] {
             Entry::Open | Entry::Sent => None,
-            Entry::Found { values, at } => Some(Ok(Some((values.expect("a found value is kept before it is answered"), at)))),
-            Entry::Missing => Some(Ok(None)),
-            Entry::Failed(failure) => Some(Err(self.failures[failure as usize].clone())),
+            Entry::Got { call, at, .. } => Some(Ok((call, at))),
+            Entry::Mistake(failure) => Some(Err(self.failures[failure as usize].clone())),
         }
     }
 
@@ -276,31 +331,30 @@ impl<L: Loader> State<L> {
         waiting.rows.retain(|&(row, entry)| {
             match self.entries[entry as usize] {
                 Entry::Open | Entry::Sent => return true,
-                Entry::Found { values, at } => {
-                    let kept = values.expect("a found value is kept before it is reported");
-                    let values: &'s Vec<L::Value> = frame.scope().kept(kept);
-                    let value = &values[at as usize];
-                    // At a field of an abstract type the value says which object type it is.
-                    let named = object.map(|object| object(value));
-                    let found = named.into_iter().fold(Object::from(value), Object::of);
-                    // The first reference makes the value a row at the position it goes to;
-                    // later ones, from any frame, share that row. Where the field has no
-                    // position for it, handing the value over says why.
-                    let filed = frame.child(named).and_then(|child| {
-                        let client = self.client(child);
-                        let rows = &mut self.clients[client].rows;
-                        if rows.len() <= entry as usize {
-                            rows.resize(entry as usize + 1, None);
+                Entry::Got { call, at, .. } => {
+                    let results: &'s Results<L::Value> = frame.scope().kept(call);
+                    match &results[at as usize] {
+                        Loaded::Found(value) => {
+                            // At a field of an abstract type the value says which object type it is.
+                            let named = object.map(|object| object(value));
+                            let found = named.into_iter().fold(Object::from(value), Object::of);
+                            // The first reference makes the value a row at the position it goes
+                            // to; later ones, from any frame, share that row. Where the field has
+                            // no position for it, handing the value over says why.
+                            let filed = frame.child(named).and_then(|child| {
+                                let row = self.row(child, entry);
+                                if row.is_none() {
+                                    *row = frame.file(found);
+                                }
+                                *row
+                            });
+                            let _ = frame.at(row).one(filed.map_or(found, Object::from));
                         }
-                        if rows[entry as usize].is_none() {
-                            rows[entry as usize] = frame.file(found);
-                        }
-                        rows[entry as usize]
-                    });
-                    let _ = frame.at(row).one(filed.map_or(found, Object::from));
+                        Loaded::Missing => drop(frame.at(row).null()),
+                        Loaded::Failed(failure) => drop(frame.at(row).fail(failure.clone())),
+                    }
                 }
-                Entry::Missing => drop(frame.at(row).null()),
-                Entry::Failed(failure) => drop(frame.at(row).fail(self.failures[failure as usize].clone())),
+                Entry::Mistake(failure) => drop(frame.at(row).fail(self.failures[failure as usize].clone())),
             }
             false
         });
@@ -327,6 +381,7 @@ impl<L: Loader> Queue<L> {
     /// already answered are reported at once; the others wait for the loader's next call.
     fn load(&self, frame: &mut Frame<'_, '_>, keys: Vec<Asked<L::Key>>, object: Option<fn(&L::Value) -> ObjectId>) {
         let mut state = self.lock();
+        state.expect(keys.len());
         let mut rows = Vec::with_capacity(keys.len());
         for (row, key) in keys.into_iter().enumerate() {
             match key {
@@ -343,36 +398,20 @@ impl<L: Loader> Queue<L> {
     }
 
     /// A call returned: record its results and report everything that waited for them.
-    fn arrived<'s>(&self, first: usize, sent: usize, loaded: Vec<Loaded<L::Value>>, scope: &mut Scope<'_, 's>) {
+    fn arrived<'s>(&self, first: usize, sent: usize, loaded: Results<L::Value>, scope: &mut Scope<'_, 's>) {
         let mut state = self.lock();
         if loaded.len() == sent {
-            let mut values = Vec::with_capacity(sent);
-            for (index, loaded) in loaded.into_iter().enumerate() {
-                state.entries[first + index] = match loaded {
-                    Loaded::Found(value) => {
-                        values.push(value);
-                        Entry::Found { values: None, at: values.len() as u32 - 1 }
-                    }
-                    Loaded::Missing => Entry::Missing,
-                    Loaded::Failed(failure) => {
-                        state.failures.push(failure);
-                        Entry::Failed(state.failures.len() as u32 - 1)
-                    }
-                };
-            }
-            // The values stay where they are until the scope ends.
-            let kept = scope.keep_with_id(values).0;
-            for entry in &mut state.entries[first..first + sent] {
-                if let Entry::Found { values, .. } = entry {
-                    *values = Some(kept);
-                }
+            // The results stay as the loader returned them, where the scope keeps them.
+            let call = scope.keep_with_id(loaded).0;
+            for (at, entry) in state.entries[first..first + sent].iter_mut().enumerate() {
+                *entry = Entry::Got { call, at: at as u32, row: None };
             }
         } else {
             // The loader's mistake, and not a failure of any key: nobody can be told which
             // result was theirs.
             let mistake = format!("loader `{}` returned {} results for {sent} keys", type_name::<L>(), loaded.len());
             state.failures.push(Failure::from(mistake).kind(ErrorKind::Mistake));
-            let failure = Entry::Failed(state.failures.len() as u32 - 1);
+            let failure = Entry::Mistake(state.failures.len() as u32 - 1);
             state.entries[first..first + sent].fill(failure);
         }
         let mut waiting = std::mem::take(&mut state.waiting);
@@ -415,10 +454,12 @@ impl<L: Loader> Batcher for Queue<L> {
             (first, state.keys[first..].to_vec())
         };
         let loader: &'s L = scope.context();
-        let keys: &'s Vec<L::Key> = scope.keep(keys);
-        scope.once(loader.load(keys), move |scope: &mut Scope<'_, 's>, loaded| {
-            scope.batcher(Queue::<L>::new).arrived(first, keys.len(), loaded, scope);
-        });
+        // The keys live in the future that sends them, for as long as the call takes.
+        let call = async move {
+            let loaded = loader.load(&keys).await;
+            (keys.len(), loaded)
+        };
+        scope.once(call, move |scope: &mut Scope<'_, 's>, (sent, loaded)| scope.batcher(Queue::<L>::new).arrived(first, sent, loaded, scope));
         true
     }
 }
@@ -440,7 +481,12 @@ impl<L: Loader> Unpin for Get<'_, L> {}
 
 impl<'a, L: Loader> Get<'a, L> {
     fn value(&self, answer: Answer) -> Result<Option<&'a L::Value>, Failure> {
-        Ok(answer?.map(|(kept, at)| &self.cx.kept::<Vec<L::Value>>(kept)[at as usize]))
+        let (call, at) = answer?;
+        match &self.cx.kept::<Results<L::Value>>(call)[at as usize] {
+            Loaded::Found(value) => Ok(Some(value)),
+            Loaded::Missing => Ok(None),
+            Loaded::Failed(failure) => Err(failure.clone()),
+        }
     }
 }
 

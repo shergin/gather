@@ -2,7 +2,7 @@
 //! things resolver futures and the driver leave for each other.
 
 use std::any::{Any, TypeId, type_name};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::kernel::Batcher;
 use crate::owners::{KeptId, OwnerSet};
@@ -45,11 +45,11 @@ impl Context {
     }
 }
 
-struct Registered {
+/// One batcher of a scope, and the one that was made after it.
+struct Link<B: ?Sized> {
     ty: TypeId,
-    /// The batcher as itself, to be found again by type.
-    any: Arc<dyn Any + Send + Sync>,
-    batcher: Arc<dyn Batcher>,
+    next: OnceLock<Box<Link<dyn Batcher>>>,
+    batcher: B,
 }
 
 /// What resolver futures and the driver share. A resolver future may be polled on any
@@ -57,8 +57,9 @@ struct Registered {
 pub(crate) struct Shared {
     /// Made when the first task is kept waiting.
     signal: OnceLock<Arc<Signal>>,
-    /// Made with the first batcher: most scopes have none, and a lock is not free to make.
-    batchers: OnceLock<Mutex<Vec<Registered>>>,
+    /// The scope's batchers, in the order they were made: a chain that only grows. So a
+    /// batcher is lent for as long as the scope lives, and is found without a lock.
+    batchers: OnceLock<Box<Link<dyn Batcher>>>,
 }
 
 impl Shared {
@@ -75,27 +76,36 @@ impl Shared {
         self.signal.get()
     }
 
-    pub(crate) fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> Arc<B> {
+    /// The scope's batcher of type `B`, made by `make` if this is the first time it is asked
+    /// for.
+    pub(crate) fn batcher<B: Batcher>(&self, make: impl FnOnce() -> B) -> &B {
         let ty = TypeId::of::<B>();
-        let mut batchers = self.batchers.get_or_init(Mutex::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(known) = batchers.iter().find(|known| known.ty == ty) {
-            return Arc::clone(&known.any).downcast().unwrap_or_else(|_| unreachable!("a batcher is registered under its own type"));
+        let mut make = Some(make);
+        let mut at = &self.batchers;
+        loop {
+            // The end of the chain takes a new link. If another thread put one there first,
+            // nothing is made here, and the look goes on from that link.
+            let link = at.get_or_init(|| {
+                let make = make.take().expect("a batcher is made at most once");
+                Box::new(Link { ty, next: OnceLock::new(), batcher: make() })
+            });
+            if link.ty == ty {
+                let batcher: &dyn Any = &link.batcher;
+                return batcher.downcast_ref().unwrap_or_else(|| unreachable!("a batcher is kept under its own type"));
+            }
+            at = &link.next;
         }
-        let made = Arc::new(make());
-        batchers.push(Registered { ty, any: made.clone(), batcher: made.clone() });
-        made
+    }
+
+    /// The scope's batchers, in the order they were made. One that is made while the others
+    /// are gone through is reached too.
+    pub(crate) fn batchers(&self) -> impl Iterator<Item = &dyn Batcher> {
+        std::iter::successors(self.batchers.get(), |link| link.next.get()).map(|link| &link.batcher)
     }
 
     /// Whether any batcher of the scope holds work that waits to be started.
     pub(crate) fn waiting(&self) -> bool {
-        // A batcher is asked outside the lock: it takes its own.
-        (0..).map_while(|index| self.batcher_at(index)).any(|batcher| batcher.waiting())
-    }
-
-    /// The `index`th batcher of the scope, in the order they were made.
-    pub(crate) fn batcher_at(&self, index: usize) -> Option<Arc<dyn Batcher>> {
-        let batchers = self.batchers.get()?.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        batchers.get(index).map(|known| Arc::clone(&known.batcher))
+        self.batchers().any(|batcher| batcher.waiting())
     }
 }
 
