@@ -1,0 +1,534 @@
+//! `#[resolvers]`: the methods of an `impl` block as fields of an object type.
+
+use proc_macro::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
+
+use crate::parse::{Attributes, Cursor, Error, ErrorList, camel, closed, peel, splice, without_self};
+
+/// What a parameter of a method is to the field.
+enum Role {
+    /// Something the engine hands a resolver by its type: a context value by reference,
+    /// a `Lookup<L>`, the `FieldCx`. It is passed on as it is.
+    Given,
+    /// All the arguments of the field as one value: `Args<A>`, with the tokens of `A`. It is
+    /// passed on as it is too, and the field is told what its arguments are read as.
+    Whole(TokenStream),
+    /// An argument of the field, read as the parameter's type.
+    Argument,
+    /// An argument that is a string, taken as `&str`.
+    Text,
+    /// An argument that is a string or null, taken as `Option<&str>`.
+    MaybeText,
+    /// An argument that is a list, taken as a slice of what is in these tokens.
+    Slice(TokenStream),
+}
+
+fn is_punct(token: Option<&TokenTree>, punct: char) -> bool {
+    matches!(token, Some(TokenTree::Punct(found)) if found.as_char() == punct)
+}
+
+fn is_word(token: Option<&TokenTree>, word: &str) -> bool {
+    matches!(token, Some(TokenTree::Ident(found)) if found.to_string() == word)
+}
+
+/// What a reference is to, past its lifetime and `mut`, if `ty` is written as a reference.
+fn referent(ty: &[TokenTree]) -> Option<Vec<TokenTree>> {
+    let ty: Vec<TokenTree> = peel(ty.iter().cloned().collect()).into_iter().collect();
+    if !is_punct(ty.first(), '&') {
+        return None;
+    }
+    let mut rest = &ty[1..];
+    if is_punct(rest.first(), '\'') {
+        rest = rest.get(2..).unwrap_or(&[]);
+    }
+    if is_word(rest.first(), "mut") {
+        rest = &rest[1..];
+    }
+    Some(peel(rest.iter().cloned().collect()).into_iter().collect())
+}
+
+/// The name of a type that is written as a path, and what it has in its angle brackets.
+fn named(ty: &[TokenTree]) -> (Option<String>, &[TokenTree]) {
+    let open = ty.iter().position(|token| is_punct(Some(token), '<'));
+    let (path, inside) = match open {
+        Some(open) if is_punct(ty.last(), '>') => (&ty[..open], &ty[open + 1..ty.len() - 1]),
+        _ => (ty, &ty[..0]),
+    };
+    match path.last() {
+        Some(TokenTree::Ident(last)) => (Some(last.to_string()), inside),
+        _ => (None, inside),
+    }
+}
+
+/// Says what a parameter is from how its type is written.
+fn role(ty: &[TokenTree]) -> Role {
+    // A type that a `macro_rules!` passed on is read as what it is.
+    let ty: Vec<TokenTree> = peel(ty.iter().cloned().collect()).into_iter().collect();
+    if let Some(to) = referent(&ty) {
+        return match &to[..] {
+            [TokenTree::Ident(word)] if word.to_string() == "str" => Role::Text,
+            [TokenTree::Group(group)] if group.delimiter() == Delimiter::Bracket => Role::Slice(group.stream()),
+            _ => Role::Given,
+        };
+    }
+    match named(&ty) {
+        (Some(name), inside) if name == "Args" => {
+            // The last of what it has in its brackets, after a lifetime if it names one.
+            let mut inside = Cursor::new(inside.iter().cloned().collect(), Span::call_site());
+            let mut value = inside.until_comma();
+            while !inside.is_empty() {
+                value = inside.until_comma();
+            }
+            Role::Whole(value.into_iter().collect())
+        }
+        (Some(name), _) if name == "Lookup" || name == "FieldCx" => Role::Given,
+        (Some(name), inside) if name == "Option" && referent(inside).is_some_and(|to| matches!(&to[..], [TokenTree::Ident(word)] if word.to_string() == "str")) => Role::MaybeText,
+        _ => Role::Argument,
+    }
+}
+
+/// The same type with every lifetime that is left out, or written `'_`, said to be `name`,
+/// and every other lifetime too if `all`.
+fn with_lifetime(ty: TokenStream, name: &str, all: bool) -> TokenStream {
+    let lifetime = |span: Span| [TokenTree::Punct(Punct::new('\'', Spacing::Joint)), TokenTree::Ident(Ident::new(name, span))];
+    let mut out = Vec::new();
+    let mut tokens = ty.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Punct(punct) if punct.as_char() == '&' => {
+                let span = punct.span();
+                out.push(TokenTree::Punct(punct));
+                if !matches!(tokens.peek(), Some(TokenTree::Punct(next)) if next.as_char() == '\'') {
+                    out.extend(lifetime(span));
+                }
+            }
+            TokenTree::Punct(punct) if punct.as_char() == '\'' => match tokens.next() {
+                Some(TokenTree::Ident(written)) if all || written.to_string() == "_" => out.extend(lifetime(written.span())),
+                Some(other) => out.extend([TokenTree::Punct(punct), other]),
+                None => out.push(TokenTree::Punct(punct)),
+            },
+            TokenTree::Group(group) => {
+                let mut inner = Group::new(group.delimiter(), with_lifetime(group.stream(), name, all));
+                inner.set_span(group.span());
+                out.push(inner.into());
+            }
+            other => out.push(other),
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// A parameter of a method, after its receiver.
+struct Parameter {
+    attributes: Attributes,
+    /// How it is written before its colon.
+    pattern: Vec<TokenTree>,
+    ty: Vec<TokenTree>,
+}
+
+impl Parameter {
+    /// Where it is written.
+    fn span(&self, otherwise: Span) -> Span {
+        self.pattern.first().or(self.ty.first()).map_or(otherwise, TokenTree::span)
+    }
+}
+
+/// Reads the parameters of a method. Returns whether it takes `&self`, and what it takes
+/// after that. A method that takes itself in another way is not a field.
+fn parameters(group: &Group) -> Result<(bool, Vec<Parameter>), Error> {
+    let mut list = Cursor::new(group.stream(), group.span());
+    // The receiver, if there is one: `&self`, with or without a lifetime.
+    let first = list.until_comma();
+    let by_reference = match &first[..] {
+        [TokenTree::Punct(and), TokenTree::Ident(this)] => and.as_char() == '&' && this.to_string() == "self",
+        [TokenTree::Punct(and), TokenTree::Punct(tick), TokenTree::Ident(_), TokenTree::Ident(this)] => and.as_char() == '&' && tick.as_char() == '\'' && this.to_string() == "self",
+        _ => false,
+    };
+    if !by_reference {
+        return Ok((false, Vec::new()));
+    }
+    let mut found = Vec::new();
+    while !list.is_empty() {
+        let attributes = list.attributes();
+        // The pattern ends at a colon that is no half of a path's `::`.
+        let mut pattern = Vec::new();
+        while let Some(token) = list.peek() {
+            if is_punct(Some(token), ':') {
+                let path = matches!(token, TokenTree::Punct(colon) if colon.spacing() == Spacing::Joint) && list.then_punct(':');
+                if !path {
+                    break;
+                }
+                pattern.extend(list.bump());
+            }
+            pattern.extend(list.bump());
+        }
+        if !list.eat_punct(':') {
+            return Err(Error::new(list.span(), "a parameter is written with its type"));
+        }
+        found.push(Parameter { attributes, pattern, ty: closed(list.until_comma(), false) });
+    }
+    Ok((true, found))
+}
+
+/// A method of the block, as far as a field is made of it.
+struct Method {
+    attributes: Attributes,
+    name: Ident,
+    is_async: bool,
+    /// Whether it has parameters of its own in angle brackets.
+    generic: bool,
+    takes_self: bool,
+    taken: Vec<Parameter>,
+    returns: Vec<TokenTree>,
+}
+
+/// Writes what adds the field that `method` resolves to a schema, or nothing if the method
+/// is no field. `number` is the method's own, for the names of what is written for it.
+fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<(String, TokenStream)>, errors: &mut Vec<Error>) -> Result<Option<String>, Error> {
+    let before = errors.len();
+    errors.append(&mut method.attributes.wrong);
+    let not_known = |attributes: &Attributes, known| attributes.only(known).err();
+    errors.extend(not_known(&method.attributes, &["name", "skip", "deprecated", "cost"]));
+    // A method that takes arguments by name is called from a function written for it, with
+    // every parameter it has: one that is there under a condition would not fit. Nor can
+    // the parameter that takes all the arguments be: the field is told of it either way.
+    // (A method that is no field is left as it is.)
+    let named = |parameter: &Parameter| !matches!(role(&parameter.ty), Role::Given | Role::Whole(_));
+    let is_field = method.takes_self && !method.attributes.has("skip");
+    let by_name = method.taken.iter().any(named);
+    for parameter in &mut method.taken {
+        errors.append(&mut parameter.attributes.wrong);
+        if is_field && !parameter.attributes.conditions().is_empty() {
+            if by_name {
+                errors.push(Error::new(parameter.span(method.name.span()), "a parameter of a method that takes arguments by name cannot be under a `cfg`: say the condition of the method"));
+            } else if matches!(role(&parameter.ty), Role::Whole(_)) {
+                errors.push(Error::new(parameter.span(method.name.span()), "the parameter that takes a field's arguments cannot be under a `cfg`: say the condition of the method"));
+            }
+        }
+        if named(parameter) {
+            errors.extend(not_known(&parameter.attributes, &["name", "default"]));
+        }
+    }
+    if errors.len() > before {
+        return Ok(None);
+    }
+    let Method { attributes, name, is_async, generic, takes_self, taken, returns } = &*method;
+    let skipped = attributes.flag("skip")?;
+    if !takes_self {
+        // What does not take `&self` is no field, and may say that it is none.
+        return match attributes.options.iter().find(|option| option.name.to_string() != "skip") {
+            Some(option) => Err(Error::new(option.name.span(), format!("`{}` is said of a field, and a function that does not take `&self` is none", option.name))),
+            None => Ok(None),
+        };
+    }
+    if skipped {
+        return Ok(None);
+    }
+    if returns.is_empty() {
+        return Err(Error::new(name.span(), "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`"));
+    }
+    let field = attributes.text("name")?.unwrap_or_else(|| camel(&name.to_string()));
+    let returned: TokenStream = without_self(returns.iter().cloned().collect(), row);
+    parts.push((format!("__Method{number}"), TokenStream::from(TokenTree::Ident(name.clone()))));
+    parts.push((format!("__Returns{number}"), with_lifetime(returned.clone(), "_", true)));
+
+    let roles: Vec<Role> = taken.iter().map(|parameter| role(&parameter.ty)).collect();
+    let by_name = roles.iter().any(|role| matches!(role, Role::Argument | Role::Text | Role::MaybeText | Role::Slice(_)));
+    let mut said = String::new();
+    for (at, (parameter, role)) in taken.iter().zip(&roles).enumerate() {
+        if let (Role::Given | Role::Whole(_), Some(option)) = (role, parameter.attributes.options.first()) {
+            let message = format!("`{}` is said of an argument, and this parameter is none: the engine hands it over by its type", option.name);
+            return Err(Error::new(option.name.span(), message));
+        }
+        // The field is told what a method reads all its arguments as.
+        if let Role::Whole(value) = role {
+            if by_name {
+                return Err(Error::new(parameter.span(name.span()), "a method takes its arguments by name, each as a parameter, or all of them as one value, `Args<A>`: not both"));
+            }
+            parts.push((format!("__Whole{number}_{at}"), without_self(value.clone(), row)));
+            said.push_str(&format!(".args::<__Whole{number}_{at}>()"));
+        }
+    }
+
+    // The parameters that are arguments of the field are read from the request into one
+    // value, and the method is called with them from a function that takes that value.
+    let (mut resolver, mut arguments) = (format!("__Row::__Method{number}"), String::new());
+    if by_name {
+        if *generic {
+            return Err(Error::new(name.span(), "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`"));
+        }
+        parts.push((format!("__Lent{number}"), with_lifetime(returned, "__row", false)));
+        let (mut members_of, mut declared, mut read, mut taken_as, mut passed) = (String::new(), String::new(), String::new(), String::new(), String::new());
+        for (at, (parameter, role)) in taken.iter().zip(&roles).enumerate() {
+            let part = format!("__P{number}_{at}");
+            let ty: TokenStream = without_self(parameter.ty.iter().cloned().collect(), row);
+            let argument = match role {
+                Role::Given | Role::Whole(_) => {
+                    parts.push((part.clone(), ty));
+                    taken_as.push_str(&format!("__p{at}: {part}, "));
+                    passed.push_str(&format!("__p{at}, "));
+                    continue;
+                }
+                Role::Argument => {
+                    parts.push((part.clone(), ty));
+                    passed.push_str(&format!("::core::clone::Clone::clone(&__arguments.a{at}), "));
+                    part.clone()
+                }
+                Role::Text => {
+                    passed.push_str(&format!("__arguments.a{at}.as_str(), "));
+                    "::std::string::String".to_owned()
+                }
+                Role::MaybeText => {
+                    passed.push_str(&format!("__arguments.a{at}.as_deref(), "));
+                    "::core::option::Option<::std::string::String>".to_owned()
+                }
+                Role::Slice(of) => {
+                    parts.push((part.clone(), without_self(of.clone(), row)));
+                    passed.push_str(&format!("__arguments.a{at}.as_slice(), "));
+                    format!("::std::vec::Vec<{part}>")
+                }
+            };
+            let argument_name = match parameter.attributes.text("name")? {
+                Some(name) => name,
+                None => match parameter.pattern.last() {
+                    Some(TokenTree::Ident(written)) if written.to_string() != "_" => camel(&written.to_string()),
+                    _ => return Err(Error::new(parameter.span(name.span()), "an argument is a parameter with a name, or one that `#[graphql(name = \"..\")]` names")),
+                },
+            };
+            let declare = match parameter.attributes.option("default") {
+                Some(option) => match &option.value {
+                    Some(value) => {
+                        parts.push((format!("__D{number}_{at}"), without_self(closed(value.clone(), true).into_iter().collect(), row)));
+                        format!("__list.argument_or({argument_name:?}, __ty, ::gather::Value::from(__D{number}_{at}));")
+                    }
+                    None => return Err(Error::new(option.name.span(), "`default` is given the value that stands where a request gives none: `default = 1`")),
+                },
+                None => format!("__list.argument({argument_name:?}, __ty);"),
+            };
+            let described = match parameter.attributes.description() {
+                Some(description) => format!("__list.describe({argument_name:?}, {description:?});"),
+                None => String::new(),
+            };
+            members_of.push_str(&format!("a{at}: {argument}, "));
+            declared.push_str(&format!("let __ty = <{argument} as ::gather::InputType>::ty(__schema); {declare} {described}\n"));
+            read.push_str(&format!(
+                "a{at}: <{argument} as ::gather::InputType>::read(__set.get({argument_name:?})).map_err(|__wrong| ::std::format!(\"argument `{{}}`: {{}}\", {argument_name:?}, __wrong))?, "
+            ));
+        }
+        let (asyncness, awaited) = if *is_async { ("async ", ".await") } else { ("", "") };
+        arguments = format!(
+            "struct __Arguments {{ {members_of} }}
+
+            impl ::gather::Arguments for __Arguments {{
+                fn declare(__schema: &mut ::gather::SchemaBuilder, __list: &mut ::gather::ArgumentList) {{
+                    let _ = &*__schema;
+                    {declared}
+                }}
+
+                fn read(__set: &::gather::ArgumentSet) -> ::core::result::Result<Self, ::std::string::String> {{
+                    ::core::result::Result::Ok(__Arguments {{ {read} }})
+                }}
+            }}
+
+            {asyncness}fn __resolve<'__row>(__row: &'__row __Row, {taken_as} ::gather::Args(__arguments): ::gather::Args<'__row, __Arguments>) -> __Lent{number} {{
+                __Row::__Method{number}(__row, {passed}){awaited}
+            }}\n"
+        );
+        resolver = "__resolve".to_owned();
+        said.push_str(".args::<__Arguments>()");
+    }
+    if let Some(description) = attributes.description() {
+        said.push_str(&format!(".description({description:?})"));
+    }
+    if let Some(reason) = attributes.deprecation()? {
+        said.push_str(&format!(".deprecated({reason:?})"));
+    }
+    if let Some(cost) = attributes.number("cost")? {
+        said.push_str(&format!(".cost({cost})"));
+    }
+    // The field is there under the conditions its method is there under.
+    parts.push((format!("__Cfg{number}"), attributes.conditions()));
+    Ok(Some(format!(
+        "__Cfg{number} {{
+            {arguments}
+            let __ty = <__Returns{number} as ::gather::OutputType>::ty(__schema);
+            let _ = __schema.field(__this, {field:?}, __ty, {resolver}){said};
+        }}\n"
+    )))
+}
+
+/// Reads the block, and writes it back with what adds its fields to a schema. What is wrong
+/// with one method does not keep the others from being read: every mistake comes back.
+pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<TokenStream, ErrorList> {
+    if let Some(token) = arguments.into_iter().next() {
+        return Err(Error::new(token.span(), "`resolvers` takes nothing: what a method is to the schema is said on the method").into());
+    }
+    let mut item = Cursor::new(peel(input), Span::call_site());
+    let mut attributes = item.attributes();
+    attributes.check()?;
+    if let Some(option) = attributes.options.first() {
+        return Err(Error::new(option.name.span(), "`graphql` says nothing of a block: what a method is to the schema is said on the method").into());
+    }
+    let mut out: Vec<TokenTree> = attributes.rest;
+    let no_block = "`resolvers` is for an `impl` block of a type: `impl User { .. }`";
+    if !item.is_ident("impl") {
+        return Err(Error::new(item.span(), no_block).into());
+    }
+    out.extend(item.bump());
+    if item.is_punct('<') {
+        return Err(Error::new(item.span(), "`resolvers` is not for an `impl` block with parameters: an object type is one Rust type").into());
+    }
+    // The type, by its name or by a path to it.
+    let mut row = Vec::new();
+    while !item.is_empty() && !item.is_group(Delimiter::Brace) {
+        if item.is_ident("for") {
+            return Err(Error::new(item.span(), "`resolvers` is for an `impl` block of a type itself, not of a trait for it").into());
+        }
+        if item.is_ident("where") || item.is_punct('<') {
+            return Err(Error::new(item.span(), no_block).into());
+        }
+        row.extend(item.bump());
+    }
+    let (Some(body), false) = (item.group(Delimiter::Brace), row.is_empty()) else {
+        return Err(Error::new(item.span(), no_block).into());
+    };
+    out.extend(row.iter().cloned());
+    let row: TokenStream = row.into_iter().collect();
+
+    let mut parts = vec![("__Row".to_owned(), row.clone())];
+    let mut fields = String::new();
+    let mut errors = Vec::new();
+    // The block as it is given back: itself, less what was written for this macro.
+    let mut kept: Vec<TokenTree> = Vec::new();
+    let mut members = Cursor::new(body.stream(), body.span());
+    let mut number = 0;
+    while !members.is_empty() {
+        // An attribute of the block itself, written inside it.
+        if members.is_punct('#') && members.then_punct('!') {
+            kept.extend([members.bump(), members.bump(), members.bump()].into_iter().flatten());
+            continue;
+        }
+        members.open();
+        let attributes = members.attributes();
+        kept.extend(attributes.rest.iter().cloned());
+        // What stands before `fn`: `pub`, `async`, `const`, `unsafe`. Anything in the block
+        // that is no function is passed on as it is: a constant or a type to its `;`, which
+        // may have an `fn` and braces on the way, anything else to its `;` or its braces.
+        let from = kept.len();
+        let (mut is_async, mut other) = (false, false);
+        while !members.is_empty() && (other || !members.is_ident("fn")) {
+            let names = members.then_ident().is_some_and(|next| !["fn", "async", "unsafe", "extern"].contains(&&*next));
+            other |= members.is_ident("type") || members.is_ident("const") && names;
+            is_async |= members.is_ident("async");
+            let ends = members.is_punct(';') || !other && members.is_group(Delimiter::Brace);
+            kept.extend(members.bump());
+            if ends {
+                break;
+            }
+        }
+        if other || !members.is_ident("fn") {
+            // A constant is a type up to its `=`, and an expression after it.
+            let mut ty = kept.split_off(from);
+            let value = ty.iter().position(|token| is_punct(Some(token), '=')).map_or(Vec::new(), |at| ty.split_off(at + 1));
+            kept.extend(closed(ty, false));
+            kept.extend(closed(value, true));
+            errors.extend(attributes.wrong);
+            if let Some(option) = attributes.options.first() {
+                errors.push(Error::new(option.name.span(), format!("`{}` is said of a method, and this is none", option.name)));
+            }
+            continue;
+        }
+        kept.extend(members.bump());
+        let name = members.ident("the name of the method")?;
+        kept.push(name.clone().into());
+        // Parameters of the method's own, in angle brackets.
+        let mut generic = false;
+        if members.is_punct('<') {
+            generic = true;
+            let (mut depth, mut arrow) = (0usize, false);
+            while let Some(token) = members.bump() {
+                match &token {
+                    TokenTree::Punct(punct) => {
+                        match punct.as_char() {
+                            '<' => depth += 1,
+                            // The arrow of a function's type is no bracket.
+                            '>' if !arrow => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        arrow = punct.as_char() == '-' && punct.spacing() == Spacing::Joint;
+                    }
+                    _ => arrow = false,
+                }
+                kept.push(token);
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        let Some(list) = members.group(Delimiter::Parenthesis) else {
+            return Err(Error::new(members.span(), "the parameters of the method are expected here").into());
+        };
+        let (takes_self, taken) = parameters(&list)?;
+        // The parameters go back without what was said of them for this macro, and without
+        // their documentation, which Rust does not let a parameter have.
+        let mut written = Cursor::new(list.stream(), list.span());
+        let mut back: Vec<TokenTree> = written.until_comma();
+        for parameter in &taken {
+            back.push(Punct::new(',', Spacing::Alone).into());
+            back.extend(parameter.attributes.rest_without_docs());
+            back.extend(parameter.pattern.iter().cloned());
+            back.push(Punct::new(':', Spacing::Alone).into());
+            back.extend(parameter.ty.iter().cloned());
+        }
+        let back: TokenStream = if takes_self { back.into_iter().collect() } else { list.stream() };
+        let mut group = Group::new(Delimiter::Parenthesis, back);
+        group.set_span(list.span());
+        kept.push(group.into());
+        // What it returns, and the rest up to its body.
+        let mut returns = Vec::new();
+        if members.is_punct('-') {
+            kept.extend(members.bump());
+            kept.extend(members.bump());
+            while !members.is_empty() && !members.is_ident("where") && !members.is_group(Delimiter::Brace) {
+                returns.extend(members.bump());
+            }
+            returns = closed(returns, false);
+            kept.extend(returns.iter().cloned());
+        }
+        while let Some(token) = members.bump() {
+            let ends = matches!(&token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace) || matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ';');
+            kept.push(token);
+            if ends {
+                break;
+            }
+        }
+
+        let mut method = Method { attributes, name, is_async, generic, takes_self, taken, returns };
+        match field(&mut method, number, &row, &mut parts, &mut errors) {
+            Ok(Some(written)) => {
+                fields.push_str(&written);
+                number += 1;
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(error),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(ErrorList { errors, of: Some(row) });
+    }
+    let mut block = Group::new(Delimiter::Brace, kept.into_iter().collect());
+    block.set_span(body.span());
+    out.push(block.into());
+
+    let text = format!(
+        "#[automatically_derived]
+        #[allow(deprecated, clippy::all)]
+        impl ::gather::Resolvers for __Row {{
+            fn resolvers(__schema: &mut ::gather::SchemaBuilder, __this: ::gather::Type<::gather::Object<Self>>) {{
+                let _ = (&*__schema, __this);
+                {fields}
+            }}
+        }}"
+    );
+    out.extend(splice(&text, &parts));
+    Ok(out.into_iter().collect())
+}

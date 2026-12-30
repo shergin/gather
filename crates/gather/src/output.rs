@@ -4,6 +4,8 @@
 //! serializer. The sink knows the declared type of the field, so `null` and errors are
 //! decided there and not by the value: `Option` and `Result` only forward.
 
+use std::sync::Arc;
+
 use gather_engine::{Failure, Flow, Sink};
 
 /// A Rust value that can be the result of a leaf field, or of a list of leaves.
@@ -65,6 +67,34 @@ impl<T: OutputRef> OutputRef for Vec<T> {
     #[inline]
     fn emit_ref(&self, sink: &mut Sink) -> Flow {
         self.as_slice().emit_ref(sink)
+    }
+}
+
+/// A reference, a `Box` and an `Arc` are written as what they point at, so that a struct
+/// may keep a `&'static str`, a `Box<str>` or an `Arc<str>` and lend it as it is.
+macro_rules! pointer_output {
+    ($($pointer:ty),*) => {$(
+        impl<T: OutputRef + ?Sized> OutputRef for $pointer {
+            #[inline]
+            fn emit_ref(&self, sink: &mut Sink) -> Flow {
+                (**self).emit_ref(sink)
+            }
+        }
+    )*};
+}
+pointer_output!(&T, Box<T>, Arc<T>);
+
+impl<T: OutputRef + ?Sized> Output for Box<T> {
+    #[inline]
+    fn emit(self, sink: &mut Sink) -> Flow {
+        (*self).emit_ref(sink)
+    }
+}
+
+impl<T: OutputRef + ?Sized> Output for Arc<T> {
+    #[inline]
+    fn emit(self, sink: &mut Sink) -> Flow {
+        (*self).emit_ref(sink)
     }
 }
 

@@ -141,6 +141,9 @@ version = "0.0.1"
 dependencies = [
  "futures",
  "gather-engine",
+ "gather-macros",
+ "gather-plan",
+ "gather-schema",
 ]
 
 [[package]]
@@ -175,6 +178,10 @@ dependencies = [
  "gather-syntax",
  "hifijson",
 ]
+
+[[package]]
+name = "gather-macros"
+version = "0.0.1"
 
 [[package]]
 name = "gather-plan"

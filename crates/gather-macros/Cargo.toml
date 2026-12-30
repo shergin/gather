@@ -1,0 +1,17 @@
+[package]
+name = "gather-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graphql", "derive"]
+categories = ["web-programming"]
+description = "Derives for Gather: object types from structs, fields from methods. Used through the crate `gather`."
+readme = "README.md"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

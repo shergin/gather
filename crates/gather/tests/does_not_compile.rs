@@ -1,0 +1,122 @@
+//! Fields of a schema that the types refuse: a resolver that does not answer the field it is
+//! given for, and an argument of a type that no value can be given for.
+//!
+//! Each case is a program of its own, checked by `cargo` in a crate that this test writes
+//! under the target directory. The crate has a target directory of its own too, which the
+//! cases share: what they depend on is built once.
+
+use std::path::Path;
+use std::process::{Command, Output};
+use std::{env, fs};
+
+/// What every case starts with.
+const BEFORE: &str = r#"
+#![allow(dead_code)]
+use gather::*;
+
+struct Query { user: User, users: Vec<User> }
+struct User { id: i64 }
+struct Post { id: i64 }
+struct Shape { object: ObjectId }
+
+impl Typed for Shape {
+    fn object(&self) -> ObjectId { self.object }
+}
+
+fn one(query: &Query) -> &User { &query.user }
+fn all(query: &Query) -> &[User] { &query.users }
+fn each(query: &Query) -> Vec<&User> { query.users.iter().collect() }
+
+fn main() {
+    let mut b = Schema::builder();
+    let (query, user, post) = (b.object::<Query>("Query"), b.object::<User>("User"), b.object::<Post>("Post"));
+    let (node, shape, found) = (b.interface("Node"), b.interface_of::<Shape>("Shape"), b.union("Found"));
+    let _ = (query, user, post, node, shape, found);
+"#;
+
+/// Lines that do compile, so that a case fails for what is wrong with it alone.
+const RIGHT: &str = r#"
+    b.field(user, "id", ID, |user: &User| user.id);
+    b.field(query, "one", user, one);
+    b.field(query, "all", user.list(), all).argument("n", INT.list());
+    b.field(query, "each", user.non_null().list().non_null(), each);
+    b.field(query, "nested", user.list().list(), |_: &Query| Vec::<Vec<&User>>::new());
+    b.field(query, "node", node, one);
+    b.field(query, "nodes", node.list(), each);
+    b.declare(node, "id", ID);
+    b.member(found, user).member(found, post).implement(user, node).implement(node, node);
+    b.field(query, "boxed", user, |_: &Query| None::<Box<User>>);
+    b.field(query, "shared", user.list(), |_: &Query| Vec::<std::sync::Arc<User>>::new());
+"#;
+
+/// A name, the lines that are wrong, and what the error has to say.
+const WRONG: [(&str, &str, &[&str]); 19] = [
+    ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
+    ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
+    ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
+    ("a_list_for_an_object", r#"b.field(query, "user", user, all);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
+    ("an_object_for_a_list", r#"b.field(query, "users", user.list(), one);"#, &["this does not resolve a field of `Query` declared as `List<Object<User>>`"]),
+    ("a_list_for_a_list_of_lists", r#"b.field(query, "users", user.list().list(), each);"#, &["this does not resolve a field of `Query` declared as `List<List<Object<User>>>`"]),
+    ("objects_of_another_type", r#"b.field(query, "post", post, one);"#, &["this does not resolve a field of `Query` declared as `Object<Post>`"]),
+    ("a_row_that_an_interface_does_not_have", r#"b.field(query, "shape", shape, one);"#, &["this does not resolve a field of `Query` declared as `OneOf<Shape>`"]),
+    ("a_list_for_a_member", r#"b.field(query, "node", node, each);"#, &["this does not resolve a field of `Query` declared as `Member`"]),
+    ("an_argument_of_an_object_type", r#"b.field(query, "one", user, one).argument("x", user);"#, &["Object<User>", "InputKind"]),
+    ("a_resolver_on_an_interface", r#"b.field(node, "id", ID, |user: &User| user.id);"#, &["mismatched types", "Member"]),
+    ("a_union_in_a_union", r#"b.member(found, found);"#, &["mismatched types", "Object<_>", "Member"]),
+    ("a_list_in_a_union", r#"b.member(found, user.list());"#, &["mismatched types", "List<Object<User>>"]),
+    ("a_member_of_an_object_type", r#"b.member(user, post);"#, &["Object<User>", "Declares"]),
+    ("an_object_type_implemented", r#"b.implement(user, post);"#, &["Object<Post>", "Declares"]),
+    ("a_pointer_to_another_type", r#"b.field(query, "user", user, |_: &Query| None::<Box<Post>>);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
+    ("pointers_for_an_object", r#"b.field(query, "user", user, |_: &Query| Vec::<Box<User>>::new());"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
+    ("a_pointer_by_value_for_a_member", r#"b.field(query, "node", node, |_: &Query| None::<std::sync::Arc<User>>);"#, &["this does not resolve a field of `Query` declared as `Member`"]),
+    ("an_object_type_declared_on", r#"b.declare(user, "id", ID);"#, &["Object<User>", "Declares"]),
+];
+
+/// Checks the program `name` of the crate at `root`.
+fn check(cargo: &str, root: &Path, name: &str) -> Output {
+    let mut command = Command::new(cargo);
+    command.args(["check", "--quiet", "--offline", "--color", "never", "--bin", name]);
+    command.current_dir(root).env("CARGO_TARGET_DIR", root.join("target"));
+    command.output().expect("`cargo` ran before")
+}
+
+#[test]
+fn what_does_not_fit_does_not_compile() {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    if !Command::new(&cargo).arg("--version").output().is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: `{cargo}` does not run here, and this test has it check programs");
+        return;
+    }
+    let library = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("does_not_compile");
+    let programs = root.join("src/bin");
+    // Programs of an earlier version of this test are not to be found by `cargo`.
+    let _ = fs::remove_dir_all(&programs);
+    fs::create_dir_all(&programs).unwrap();
+    let manifest = format!("[package]\nname = \"cases\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\ngather = {{ path = {library:?} }}\n\n[workspace]\n");
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    // The versions this test itself was built with, which are there without a network.
+    if let Ok(lock) = fs::read(library.join("../../Cargo.lock")) {
+        fs::write(root.join("Cargo.lock"), lock).unwrap();
+    }
+    let write = |name: &str, lines: &str| fs::write(programs.join(format!("{name}.rs")), format!("{BEFORE}{lines}\n}}\n")).unwrap();
+    write("right", RIGHT);
+    for (name, lines, _) in WRONG {
+        write(name, lines);
+    }
+
+    let output = check(&cargo, &root, "right");
+    assert!(output.status.success(), "what is right does not compile:\n{}", String::from_utf8_lossy(&output.stderr));
+    let mut problems = Vec::new();
+    for (name, lines, said) in WRONG {
+        let output = check(&cargo, &root, name);
+        // Whether the compiler writes the path of a type depends on what else has its name.
+        let errors = String::from_utf8_lossy(&output.stderr).replace("gather::", "");
+        if output.status.success() {
+            problems.push(format!("`{name}` compiles: {lines}"));
+        } else if let Some(missing) = said.iter().find(|said| !errors.contains(**said)) {
+            problems.push(format!("the error of `{name}` does not say `{missing}`:\n{errors}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}

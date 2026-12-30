@@ -1,11 +1,64 @@
 //! Gather, a GraphQL engine for Rust.
 //!
-//! This crate is the typed side of the engine: resolvers as they are written, the parameters
-//! they take, the values they return, and loads. It lowers all of that to the kernels of
-//! [`gather_engine`], whose public interface is all it uses.
+//! This crate is the typed side of the engine: a schema written as Rust types, resolvers as
+//! they are written, the parameters they take, the values they return, and loads. It lowers
+//! all of that to the kernels of [`gather_engine`], and hands the schema to the crates that
+//! read documents, plan operations and answer requests.
 //!
-//! There is no schema, parser or planner yet. A plan is put together by hand with
-//! [`OperationBuilder`], one field at a time, and run with [`Operation::execute`].
+//! A struct is an object type, its fields are fields, and the methods of an `impl` block
+//! are fields with resolvers:
+//!
+//! ```
+//! use gather::{Object, Request, Schema, resolvers};
+//!
+//! #[derive(Object)]
+//! struct Query { users: Vec<User> }
+//!
+//! #[derive(Object)]
+//! struct User { name: String, karma: i32 }
+//!
+//! #[resolvers]
+//! impl Query {
+//!     /// The users with the most karma.
+//!     fn top(&self, #[graphql(default = 1)] first: i32) -> Vec<&User> {
+//!         let mut users: Vec<&User> = self.users.iter().collect();
+//!         users.sort_by_key(|user| -user.karma);
+//!         users.truncate(first.max(0) as usize);
+//!         users
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut b = Schema::builder();
+//! b.register::<Query>();
+//! let schema = b.build()?;
+//!
+//! let users = vec![User { name: "Ada".into(), karma: 7 }, User { name: "Bob".into(), karma: 9 }];
+//! let service = schema.serve().query(Query { users }).build()?;
+//! let reply = pollster(service.execute("{ top { name } users { karma } }", None, None, Request::default()));
+//! assert_eq!(reply.to_json(), br#"{"data":{"top":[{"name":"Bob"}],"users":[{"karma":7},{"karma":9}]}}"#);
+//! # Ok(())
+//! # }
+//! #
+//! # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+//! #     let mut future = std::pin::pin!(future);
+//! #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+//! #     loop {
+//! #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+//! #             return value;
+//! #         }
+//! #     }
+//! # }
+//! ```
+//!
+//! Everything a derive writes is a call of [`SchemaBuilder`], which can be used by hand:
+//! types with the Rust types of their rows, and fields with their resolvers
+//! ([`SchemaBuilder::field`]). [`resolve`] lists the forms a resolver takes, and [`param`]
+//! what it may take besides its parent.
+//!
+//! Under a schema there is the plan of one operation, which can be put together by hand
+//! too, one field at a time, with [`OperationBuilder`], and run with
+//! [`Operation::execute`]:
 //!
 //! ```
 //! use gather::{Operation, Request, Ty, by_ref};
@@ -42,17 +95,41 @@
 //! # }
 //! ```
 
+// What a derive writes names this crate as `::gather`, also where it is used in this crate.
+extern crate self as gather;
+
 mod build;
 mod load;
 mod output;
 pub mod param;
 pub mod resolve;
+mod schema;
+mod types;
 
 pub use build::{AnyTy, At, Declared, ListTy, ObjectTy, Operation, OperationBuilder, any_of};
 pub use load::{Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
-pub use resolve::{Leaf, List, Object, OneOf, Resolver, Typed, Yielded, by_ref};
+pub use resolve::{Leaf, List, Member, Object, OneOf, Resolver, RowKind, Typed, Yielded, by_ref};
+pub use schema::{ArgumentList, Arguments, BOOLEAN, Declares, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, Kinded, ObjectType, STRING, Schema, SchemaBuilder, SchemaError, Type};
+#[doc(hidden)]
+pub use types::__private;
+pub use types::{Id, InputType, OutputType, Resolvers, object_type};
+
+/// The derive of an object type from a struct, and the attribute that makes the methods of
+/// an `impl` block its fields.
+pub use gather_macros::{Object, resolvers};
+/// A schema as data: its types, fields and arguments, as [`Schema::definition`] has them
+/// and [`SchemaBuilder::data`] builds them.
+pub use gather_schema as data;
+/// A value of the schema's language: what an argument has, and what a default is.
+pub use gather_schema::Value;
+
+/// What plans operations for a schema's code and answers requests: the kernel map that a
+/// [`Schema`] is, as [`Schema::kernels`] has it, and what is above it.
+pub use gather_plan as plan;
+/// What a schema's code is planned and served by.
+pub use gather_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, Step};
 
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use gather_engine as engine;
