@@ -326,9 +326,13 @@ impl SchemaBuilder {
     /// Checks everything that was said, and hands out the schema if nothing is wrong with
     /// it. If something is, every error comes back, not only the first.
     pub fn build(self) -> Result<Schema, ErrorList> {
-        let Assembled { schema, origins, mut errors, sources } = Assembler::run(self);
-        errors.extend(validate::check(&schema, &origins, &sources));
+        let Assembled { mut schema, origins, mut errors, sources } = Assembler::run(self);
+        let (found, depths) = validate::check(&schema, &origins, &sources);
+        errors.extend(found);
         if errors.is_empty() {
+            for (input, depth) in depths {
+                schema.inputs[input].default_depth = depth;
+            }
             return Ok(schema);
         }
         locate(&mut errors, &sources);
@@ -709,6 +713,7 @@ impl Assembler {
                 deprecation,
                 ty: entry.ty,
                 default: entry.default,
+                default_depth: 0,
             });
         }
         let run = Run::new(start, self.schema.inputs.len());

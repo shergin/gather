@@ -1493,7 +1493,11 @@ impl Writer {
             return self.named_value(ty.named, owner, room);
         }
         let ahead = matches!(ty.named, Named::Input(index) if index >= owner);
-        if !ahead && self.random.once_in(4) {
+        // Each list that one value stands for is a level of it. An input object has fields
+        // that can do the same, so it stands for a few lists only: a value has no more than
+        // `Value::MAX_DEPTH` levels.
+        let too_many = matches!(ty.named, Named::Input(_)) && ty.non_null.len() - level > 5;
+        if !ahead && !too_many && self.random.once_in(4) {
             self.form("one-value-for-a-list");
             // A list for a custom scalar would be read as the list that is wanted here.
             let room = if matches!(ty.named, Named::Scalar(_)) { 0 } else { room };

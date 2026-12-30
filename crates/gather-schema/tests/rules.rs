@@ -786,12 +786,24 @@ fn circular_defaults_in_lists() {
 }
 
 /// Defaults that are filled in many times over are looked at once: the last of these types
-/// is filled in 2^60 times from the first, which no check could walk through.
+/// is filled in 2^60 times from the first, which no check could walk through. Each default
+/// that comes to more values than one may be made of is refused.
 #[test]
 fn defaults_that_fan_out() {
     let last = 60;
-    let chain: String = (0..last).map(|n| format!("input N{n} {{ a: N{0} = {{}} b: N{0} = {{}} }} ", n + 1)).collect();
-    holds(&format!("{chain} input N{last} {{ x: Int = 1 }}"));
+    let types = |numbers: std::ops::Range<usize>, mark: &str| -> String { numbers.map(|n| format!("input N{n} {{ {mark}a: N{0} = {{}} {mark}b: N{0} = {{}} }} ", n + 1)).collect() };
+    let chain = types(0..last, "");
+    let end = format!("input N{last} {{ x: Int = 1 }}");
+    // The defaults of the last type but `n` are made of 3 * 2^n - 1 values each: of 49,151 for
+    // the last but 14, and of 98,303 for the one before it.
+    let small = types(last - 15..last, "");
+    holds(&format!("{small} {end}"));
+    let large = types(0..last - 15, "‹");
+    let messages: Vec<String> = (0..last - 15).flat_map(|n| ["a", "b"].map(|field| format!("`N{n}.{field}`…more than 65536 values"))).collect();
+    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+    let started = std::time::Instant::now();
+    refused(&format!("{large} {small} {end}"), &messages);
+    assert!(started.elapsed().as_secs() < 5, "this took {:?}", started.elapsed());
     // With a circle at the end, every type of the chain leads into it.
     let marked = chain.replace("input ", "input ‹");
     refused(&format!("{marked} input ‹N{last} {{ a: N{last} = {{}} }}"), &vec!["defaults…`N"; last + 1]);

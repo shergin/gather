@@ -1,8 +1,12 @@
 //! The rules for input, once, for every form a value comes in.
 //!
-//! A default in a schema and a literal in a document are checked by the same walk of a value
-//! against a type. What differs is how the value is read, which is [`Input`].
+//! A default in a schema, a literal in a document and the value of a variable in a request
+//! are checked by the same walk of a value against a type. What differs is how the value is
+//! read, which is [`Input`]. The same walk makes the value that the type's rules say was
+//! given ([`Schema::coerce`]).
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -21,8 +25,13 @@ pub enum Shape<'a> {
     Int(&'a str),
     /// A number with a fraction, an exponent or both, as it is written.
     Float(&'a str),
+    /// A string, in a form that has enum values of its own: its text is
+    /// [`Input::string`].
     String,
-    Boolean,
+    /// A string, in a form that has no enum values, as JSON has none: where an enum is
+    /// expected it names a value.
+    Text(&'a str),
+    Boolean(bool),
     /// The name of an enum value.
     Enum(&'a str),
     /// A list, with the number of its items.
@@ -48,9 +57,9 @@ impl Shape<'_> {
         match self {
             Shape::Null => "null",
             Shape::Int(_) => "an integer",
-            Shape::Float(_) => "a number",
-            Shape::String => "a string",
-            Shape::Boolean => "a boolean",
+            Shape::Float(_) => "a number with a fraction or an exponent",
+            Shape::String | Shape::Text(_) => "a string",
+            Shape::Boolean(_) => "a boolean",
             Shape::Enum(_) => "an enum value",
             Shape::List(_) => "a list",
             Shape::Object(_) => "an object",
@@ -67,6 +76,9 @@ impl Shape<'_> {
 pub trait Input<'a>: Copy + fmt::Display {
     fn shape(self) -> Shape<'a>;
 
+    /// The text of a string, and `None` for any other value.
+    fn string(self) -> Option<Cow<'a, str>>;
+
     /// The item at `index` of a list, counted from 0.
     fn item(self, index: usize) -> Option<Self>;
 
@@ -82,10 +94,17 @@ impl<'a> Input<'a> for &'a Value {
             Value::Int(text) => Shape::Int(text),
             Value::Float(text) => Shape::Float(text),
             Value::String(_) => Shape::String,
-            Value::Boolean(_) => Shape::Boolean,
+            Value::Boolean(value) => Shape::Boolean(*value),
             Value::Enum(name) => Shape::Enum(name),
             Value::List(items) => Shape::List(items.len()),
             Value::Object(fields) => Shape::Object(fields.len()),
+        }
+    }
+
+    fn string(self) -> Option<Cow<'a, str>> {
+        match self {
+            Value::String(text) => Some(Cow::Borrowed(text)),
+            _ => None,
         }
     }
 
@@ -111,11 +130,18 @@ impl<'a> Input<'a> for gather_syntax::Value<'a> {
             ValueKind::Int(text) => Shape::Int(text),
             ValueKind::Float(text) => Shape::Float(text),
             ValueKind::String(_) => Shape::String,
-            ValueKind::Boolean(_) => Shape::Boolean,
+            ValueKind::Boolean(value) => Shape::Boolean(value),
             ValueKind::Null => Shape::Null,
             ValueKind::Enum(name) => Shape::Enum(name),
             ValueKind::List(items) => Shape::List(items.len()),
             ValueKind::Object(fields) => Shape::Object(fields.len()),
+        }
+    }
+
+    fn string(self) -> Option<Cow<'a, str>> {
+        match self.kind() {
+            ValueKind::String(string) => Some(string.value()),
+            _ => None,
         }
     }
 
@@ -131,6 +157,42 @@ impl<'a> Input<'a> for gather_syntax::Value<'a> {
             ValueKind::Object(fields) => fields.get(index).map(|field| (field.name().as_str(), field.value())),
             _ => None,
         }
+    }
+}
+
+/// A value as JSON gives it, for the rules of input. JSON has no enum values: a string
+/// stands where one is expected, and names it. The values of a request's variables come
+/// this way.
+///
+/// Whatever read the JSON has decided what its numbers are: an [`Int`](Value::Int) is an
+/// integer here as anywhere.
+#[derive(Clone, Copy, Debug)]
+pub struct Json<'a>(pub &'a Value);
+
+impl fmt::Display for Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<'a> Input<'a> for Json<'a> {
+    fn shape(self) -> Shape<'a> {
+        match self.0 {
+            Value::String(text) => Shape::Text(text),
+            other => other.shape(),
+        }
+    }
+
+    fn string(self) -> Option<Cow<'a, str>> {
+        self.0.string()
+    }
+
+    fn item(self, index: usize) -> Option<Self> {
+        self.0.item(index).map(Json)
+    }
+
+    fn field(self, index: usize) -> Option<(&'a str, Self)> {
+        self.0.field(index).map(|(name, value)| (name, Json(value)))
     }
 }
 
@@ -160,6 +222,51 @@ pub struct Mismatch<V> {
     pub problem: String,
 }
 
+/// What a walk does about the variables it meets, which is also what the walk is for.
+enum Variables<'h, 'a, 'v, V> {
+    /// Their values are not known: the walk checks, and asks about each variable where it
+    /// stands.
+    Ask(&'h mut dyn FnMut(Usage<'a, V>) -> Result<(), String>),
+    /// Their values are known: the walk makes the value.
+    Read(&'h dyn Fn(&str) -> Option<&'v Value>),
+}
+
+/// One walk of a value against a type. It checks, and where the values of variables are
+/// known it also makes the value: so what is made is what was checked, by the same code.
+struct Walk<'s, 'h, 'a, 'v, V> {
+    schema: &'s Schema,
+    variables: Variables<'h, 'a, 'v, V>,
+    /// For the walk that measures a default, when a schema is built.
+    measuring: Option<Measuring<'h>>,
+}
+
+/// How deep and how large a default is as it is made, with the defaults of the fields it
+/// leaves out filled in, and theirs.
+#[derive(Clone, Copy)]
+pub(crate) struct Measure {
+    pub(crate) depth: u8,
+    /// How many values it is made of. What is given for a custom scalar is one.
+    pub(crate) size: usize,
+}
+
+/// What is known of a default from measuring it.
+#[derive(Clone, Copy)]
+pub(crate) enum Measured {
+    Known(Measure),
+    /// It came out deeper than this many levels, which were all there were when it was
+    /// tried. With more it may fit.
+    Deeper(u8),
+}
+
+/// What a walk that measures keeps: how what it walks comes out, and what is known so far of
+/// the defaults it comes by, each by the number of what it is the default of.
+struct Measuring<'h> {
+    known: &'h RefCell<Vec<Option<Measured>>>,
+    size: usize,
+    /// The least depth that was left anywhere.
+    lowest: usize,
+}
+
 impl Schema {
     /// Checks that `value` is a value of type `ty`, by the specification's rules for
     /// coercing input: a number in its range, a name of the enum, the fields of an input
@@ -172,9 +279,13 @@ impl Schema {
     /// is expected, and a variable there is not asked about. All that holds of such a value
     /// is that an object in it gives no field twice.
     ///
-    /// The first thing wrong is returned. A value that nests deeper than
-    /// [`Value::MAX_DEPTH`] is refused as that, where it is looked into: what is given for a
-    /// custom scalar is not, however deep it is.
+    /// The first thing wrong is returned.
+    ///
+    /// A value is refused if what [`coerce`](Schema::coerce) makes of it would nest deeper
+    /// than [`Value::MAX_DEPTH`]. A list that one value is taken as is a level of that, and
+    /// so are the levels of a default that a field of an input object would be given. Where
+    /// a variable is given for such a field, its default is counted, since the variable may
+    /// turn out to have no value.
     pub fn fits<'a, V: Input<'a>>(
         &self,
         value: V,
@@ -182,74 +293,188 @@ impl Schema {
         has_default: bool,
         variable: &mut dyn FnMut(Usage<'a, V>) -> Result<(), String>,
     ) -> Result<(), Mismatch<V>> {
-        self.fits_at(value, ty, has_default, false, Value::MAX_DEPTH, variable)
+        let mut walk = Walk { schema: self, variables: Variables::Ask(variable), measuring: None };
+        walk.at(value, ty, has_default, false, Value::MAX_DEPTH).map(|_| ())
+    }
+
+    /// Makes of `value` the value of type `ty` that it stands for, by the same rules that
+    /// [`fits`](Schema::fits) checks, or says the first thing that is wrong with it.
+    ///
+    /// What is made is in one form, whatever form `value` came in:
+    ///
+    /// - an `Int` is an [`Int`](Value::Int) and a `Float` a [`Float`](Value::Float), each
+    ///   written the one way its number is written; an `ID` is a string, also where an
+    ///   integer was given for it;
+    /// - a value of an enum is an [`Enum`](Value::Enum), also where a string named it;
+    /// - one value where a list is expected is a list of that one;
+    /// - an input object has its fields in the order of its type, with the default of each
+    ///   field that is not given and has one;
+    /// - what is given for a custom scalar is as it was given.
+    ///
+    /// `variable` says the value of a variable, by its name without the `$`: a value that
+    /// was made for the variable's own type, or `None` if the variable has none. Such a
+    /// value is put where the variable stands, as it is. Inside `value`, a variable that has
+    /// no value leaves out the input field it is given for, and is null as an item of a
+    /// list; one that is null, or has no value, where the type has no null is what is
+    /// wrong.
+    ///
+    /// `None` is returned if `value` is itself a variable that has no value. Whether a
+    /// default then stands in is for the caller, who knows what the value is given for.
+    ///
+    /// A value that passes `fits` is made, whatever its variables are, unless one of them
+    /// is null or missing where it may not be. What is made nests no deeper than
+    /// [`Value::MAX_DEPTH`], the values of variables apart, which are as they were given.
+    ///
+    /// `ty` is to be a type that a value can be given for: a scalar, an enum or an input
+    /// object, under any wrappers. A value for a type of another kind is a mismatch that
+    /// says so. (Null is made for any type that has it, and an empty list for any list.)
+    pub fn coerce<'a, 'v, V: Input<'a>>(&self, value: V, ty: TypeRef, variable: &dyn Fn(&str) -> Option<&'v Value>) -> Result<Option<Value>, Mismatch<V>> {
+        let mut walk = Walk { schema: self, variables: Variables::Read(variable), measuring: None };
+        walk.at(value, ty, false, false, Value::MAX_DEPTH)
+    }
+
+    /// How many values a default may be made of, with the defaults of the fields it leaves
+    /// out filled in, and theirs. A schema with a larger one is refused when it is built.
+    ///
+    /// A default can be small as it is written and large as it is made: `{}` for an input
+    /// object whose fields have defaults of their own, and so on down. This bounds what one
+    /// input object given in a request can come to.
+    pub const MAX_DEFAULT_SIZE: usize = 65_536;
+
+    /// Finds how deep and how large `value` is as it is made for type `ty`, where `depth`
+    /// more levels may be gone into, without making it: a default, or another constant of
+    /// the schema. `known` has what was found before of the defaults that are filled in, and
+    /// is given what is found on the way: so a default that many others fill in is walked
+    /// once, or once again when more levels are left than it was tried with, and the work is
+    /// in proportion to what is written.
+    pub(crate) fn measure<'a>(&self, default: &'a Value, ty: TypeRef, known: &RefCell<Vec<Option<Measured>>>, depth: usize) -> Result<Measure, Mismatch<&'a Value>> {
+        let mut constant = |_: Usage<'a, &'a Value>| Err("a variable cannot stand in a constant".to_owned());
+        let measuring = Measuring { known, size: 0, lowest: depth };
+        let mut walk = Walk { schema: self, variables: Variables::Ask(&mut constant), measuring: Some(measuring) };
+        walk.at(default, ty, false, false, depth)?;
+        let Measuring { size, lowest, .. } = walk.measuring.expect("a walk keeps what it was given");
+        // No more levels were gone into than there were.
+        Ok(Measure { depth: (depth - lowest) as u8, size })
+    }
+}
+
+impl<'a, V: Input<'a>> Walk<'_, '_, 'a, '_, V> {
+    fn making(&self) -> bool {
+        matches!(self.variables, Variables::Read(_))
+    }
+
+    /// Notes that only `depth` more levels are left where the walk is.
+    fn reach(&mut self, depth: usize) {
+        if let Some(measuring) = &mut self.measuring {
+            measuring.lowest = measuring.lowest.min(depth);
+        }
     }
 
     /// `depth` is how many more lists and objects may be gone into.
-    fn fits_at<'a, V: Input<'a>>(
-        &self,
-        value: V,
-        ty: TypeRef,
-        has_default: bool,
-        one_of: bool,
-        depth: usize,
-        variable: &mut dyn FnMut(Usage<'a, V>) -> Result<(), String>,
-    ) -> Result<(), Mismatch<V>> {
+    ///
+    /// A walk that only checks returns `None`. One that makes returns the value, or `None`
+    /// for a variable that has no value.
+    fn at(&mut self, value: V, ty: TypeRef, has_default: bool, one_of: bool, depth: usize) -> Result<Option<Value>, Mismatch<V>> {
+        let schema = self.schema;
+        let making = self.making();
         let wrong = |problem: String| Mismatch { at: value, problem };
+        if let Some(measuring) = &mut self.measuring {
+            measuring.size = measuring.size.saturating_add(1);
+        }
         let shape = value.shape();
         match shape {
-            Shape::Variable(name) => return variable(Usage { name, at: value, ty, has_default, one_of }).map_err(wrong),
-            Shape::Null if ty.is_nullable() => return Ok(()),
-            Shape::Null => return Err(wrong(format!("`{}` cannot be null", self.written(ty)))),
+            Shape::Variable(name) => {
+                return match &mut self.variables {
+                    Variables::Ask(ask) => ask(Usage { name, at: value, ty, has_default, one_of }).map(|()| None).map_err(wrong),
+                    Variables::Read(read) => match read(name) {
+                        Some(Value::Null) if !ty.is_nullable() => Err(wrong(format!("variable `${}` is null, and `{}` cannot be null", brief(name), schema.written(ty)))),
+                        found => Ok(found.cloned()),
+                    },
+                };
+            }
+            Shape::Null if ty.is_nullable() => return Ok(making.then_some(Value::Null)),
+            Shape::Null => return Err(wrong(format!("`{}` cannot be null", schema.written(ty)))),
             _ => {}
         }
         // Going into a list or an object is a level, and a value has only so many.
         let inside = || depth.checked_sub(1).ok_or_else(|| wrong(format!("the value nests deeper than {} levels", Value::MAX_DEPTH)));
         if let Some(item) = ty.item() {
             let Shape::List(len) = shape else {
-                // One value where a list is expected is a list of that one.
-                return self.fits_at(value, item, false, false, depth, variable);
+                // One value where a list is expected is a list of that one: a level, though
+                // it is not written.
+                let depth = inside()?;
+                self.reach(depth);
+                let one = self.at(value, item, false, false, depth)?;
+                return Ok(one.map(|one| Value::List(vec![one])));
             };
             let depth = inside()?;
-            for (number, value) in (0..len).filter_map(|index| value.item(index)).enumerate() {
+            self.reach(depth);
+            let mut made = Vec::with_capacity(if making { len } else { 0 });
+            for (number, inner) in (0..len).filter_map(|index| value.item(index)).enumerate() {
                 let within = |mismatch: Mismatch<V>| Mismatch { problem: format!("in item {}, {}", number + 1, mismatch.problem), ..mismatch };
-                self.fits_at(value, item, false, false, depth, variable).map_err(within)?;
+                match self.at(inner, item, false, false, depth).map_err(within)? {
+                    Some(one) => made.push(one),
+                    None if !making => {}
+                    // A variable that has no value is null here: a list has no place to
+                    // leave out.
+                    None if item.is_nullable() => made.push(Value::Null),
+                    None => return Err(within(missing(inner, format_args!("`{}` cannot be null", schema.written(item))))),
+                }
             }
-            return Ok(());
+            return Ok(making.then_some(Value::List(made)));
         }
-        let record = &self.types[ty.named().index()];
-        let named = self.type_definition(ty.named());
-        // A type that is not defined is said once, where the schema is checked.
+        let record = &schema.types[ty.named().index()];
+        let named = schema.type_definition(ty.named());
+        // A type that is not defined is said once, where the schema is checked. Nothing is
+        // made for one.
         if !record.defined {
-            return Ok(());
+            return if making { Err(wrong(format!("type `{}` is not defined", record.name))) } else { Ok(None) };
         }
         match (record.kind, shape) {
-            (TypeKind::Scalar, _) => {
-                fits_scalar(shape, named).map_err(wrong)?;
-                unique_fields(value)
-            }
-            (TypeKind::Enum, Shape::Enum(name)) => match named.value(name) {
-                Some(_) => Ok(()),
+            (TypeKind::Scalar, _) => match scalar(value, shape, named, making).map_err(wrong)? {
+                Scalar::Made(made) => Ok(made),
+                // A custom scalar reads what it likes, and only its own code knows what that
+                // is.
+                Scalar::Custom => {
+                    let levels = plain(value, depth)?;
+                    self.reach(depth - levels);
+                    match &self.variables {
+                        Variables::Ask(_) => Ok(None),
+                        Variables::Read(read) => Ok(Some(copy(value, *read))),
+                    }
+                }
+            },
+            (TypeKind::Enum, Shape::Enum(name) | Shape::Text(name)) => match named.value(name) {
+                Some(_) => Ok(making.then(|| Value::Enum(name.into()))),
                 None => Err(wrong(format!("`{}` has no value `{}`", record.name, brief(name)))),
             },
-            (TypeKind::InputObject, Shape::Object(len)) => self.fits_object(value, len, named, inside()?, variable),
+            (TypeKind::InputObject, Shape::Object(len)) => {
+                let depth = inside()?;
+                self.reach(depth);
+                self.object(value, len, named, depth)
+            }
             (TypeKind::Enum | TypeKind::InputObject, other) => {
                 Err(wrong(format!("{} is not a value of `{}`, {}", other.describe(), record.name, article(record.kind))))
             }
-            // What no value can be given for is said where the type is used.
-            _ => Ok(()),
+            // What no value can be given for is said where the type is used. Nothing is made
+            // for it.
+            _ if making => Err(wrong(format!("no value can be given for `{}`, {}", record.name, article(record.kind)))),
+            _ => Ok(None),
         }
     }
 
-    fn fits_object<'a, V: Input<'a>>(
-        &self,
-        value: V,
-        len: usize,
-        object: TypeDefinition<'_>,
-        depth: usize,
-        variable: &mut dyn FnMut(Usage<'a, V>) -> Result<(), String>,
-    ) -> Result<(), Mismatch<V>> {
+    fn object(&mut self, value: V, len: usize, object: TypeDefinition<'_>, depth: usize) -> Result<Option<Value>, Mismatch<V>> {
+        let schema = self.schema;
+        let making = self.making();
         let wrong = |problem: String| Mismatch { at: value, problem };
+        let fields = object.input_fields();
+        let first = fields.get(0).map_or(0, |field| field.id().index());
+        // What each field of the type is made as, in the order of the type.
+        let mut made: Vec<Option<Value>> = vec![None; if making { fields.len() } else { 0 }];
+        // Whether something stands for each field, so that its default does not: a value.
+        // For a walk that only checks, a variable does not count, since it may turn out to
+        // have none.
+        let mut stands = vec![false; fields.len()];
         let mut given: HashSet<&str> = HashSet::with_capacity(len);
         let mut only = None;
         for (name, inner) in (0..len).filter_map(|index| value.field(index)) {
@@ -260,10 +485,22 @@ impl Schema {
                 return Err(Mismatch { at: inner, problem: format!("`{}` has no field `{}`", object.name(), brief(name)) });
             };
             let within = |mismatch: Mismatch<V>| Mismatch { problem: format!("in field `{name}`, {}", mismatch.problem), ..mismatch };
-            self.fits_at(inner, field.ty(), field.default_value().is_some(), object.is_one_of(), depth, variable).map_err(within)?;
+            let one = self.at(inner, field.ty(), field.default_value().is_some(), object.is_one_of(), depth).map_err(within)?;
+            let index = field.id().index() - first;
+            if making {
+                // A variable that has no value leaves the field to its default. With no
+                // default and no null, the variable is what is wrong.
+                if one.is_none() && field.is_required() {
+                    return Err(within(missing(inner, format_args!("`{}` cannot be null", schema.written(field.ty())))));
+                }
+                stands[index] = one.is_some();
+                made[index] = one;
+            } else {
+                stands[index] = !matches!(inner.shape(), Shape::Variable(_));
+            }
             only = Some((name, inner));
         }
-        if let Some(missing) = object.input_fields().iter().find(|field| field.is_required() && !given.contains(field.name())) {
+        if let Some(missing) = fields.iter().find(|field| field.is_required() && !given.contains(field.name())) {
             return Err(wrong(format!("field `{}` of `{}` is required", missing.name(), object.name())));
         }
         if object.is_one_of() {
@@ -277,29 +514,104 @@ impl Schema {
                 None => return Err(wrong(format!("`{}` takes exactly one field, which is not null", object.name()))),
             }
         }
-        Ok(())
+        // A field that nothing stands for has its default, which is as deep as it is.
+        for (field, stands) in fields.iter().zip(&stands) {
+            let Some(default) = field.default_value().filter(|_| !stands) else { continue };
+            let index = field.id().index();
+            let measure = match &self.measuring {
+                // A schema that is built knows how deep each of its defaults is.
+                None => Measure { depth: schema.inputs[index].default_depth, size: 0 },
+                Some(Measuring { known, .. }) => {
+                    let found = known.borrow()[index];
+                    match found {
+                        Some(Measured::Known(measure)) => measure,
+                        // What did not fit into more levels does not fit into these.
+                        Some(Measured::Deeper(tried)) if depth <= usize::from(tried) => Measure { depth: u8::MAX, size: 0 },
+                        _ => match schema.measure(default, field.ty(), known, depth) {
+                            Ok(measure) => {
+                                known.borrow_mut()[index] = Some(Measured::Known(measure));
+                                measure
+                            }
+                            // Nothing else can be wrong with a default that is a value of
+                            // its type, which a default that is measured is.
+                            Err(_) => {
+                                known.borrow_mut()[index] = Some(Measured::Deeper(depth as u8));
+                                Measure { depth: u8::MAX, size: 0 }
+                            }
+                        },
+                    }
+                }
+            };
+            let Some(below) = depth.checked_sub(usize::from(measure.depth)) else {
+                let problem = format!("the value nests deeper than {} levels with the default of field `{}` of `{}`", Value::MAX_DEPTH, field.name(), object.name());
+                return Err(wrong(problem));
+            };
+            if let Some(measuring) = &mut self.measuring {
+                measuring.size = measuring.size.saturating_add(measure.size);
+                measuring.lowest = measuring.lowest.min(below);
+            }
+        }
+        if !making {
+            return Ok(None);
+        }
+        for (field, made) in fields.iter().zip(&mut made) {
+            let Some(default) = field.default_value().filter(|_| made.is_none()) else { continue };
+            let said = |mismatch: Mismatch<&Value>| wrong(format!("the default of field `{}` of `{}` cannot be filled in: {}", field.name(), object.name(), mismatch.problem));
+            let none = |_: &str| None;
+            let mut filling = Walk { schema, variables: Variables::Read(&none), measuring: None };
+            *made = filling.at(default, field.ty(), false, false, depth).map_err(said)?;
+        }
+        // What is written was checked above. What a variable turned out to be is checked
+        // here.
+        if object.is_one_of() {
+            let mut present = made.iter().flatten();
+            if !matches!((present.next(), present.next()), (Some(one), None) if *one != Value::Null) {
+                return Err(wrong(format!("`{}` takes exactly one field, which is not null", object.name())));
+            }
+        }
+        let fields = fields.iter().zip(made).filter_map(|(field, made)| Some((field.name().into(), made?)));
+        Ok(Some(Value::Object(fields.collect())))
     }
 }
 
-/// A value for a custom scalar is whatever the scalar makes of it, with one thing that holds
-/// for any value: an object in it gives no field twice.
-fn unique_fields<'a, V: Input<'a>>(value: V) -> Result<(), Mismatch<V>> {
+/// What is wrong where a variable that has no value stands and one is needed.
+fn missing<'a, V: Input<'a>>(variable: V, needed: fmt::Arguments<'_>) -> Mismatch<V> {
+    let name = match variable.shape() {
+        Shape::Variable(name) => name,
+        _ => "",
+    };
+    Mismatch { at: variable, problem: format!("variable `${}` has no value, and {needed}", brief(name)) }
+}
+
+/// A value for a custom scalar is whatever the scalar makes of it, with two things that hold
+/// for any value: an object in it gives no field twice, and it goes no more than `depth`
+/// levels deeper. Returns how many levels it does go.
+fn plain<'a, V: Input<'a>>(value: V, depth: usize) -> Result<usize, Mismatch<V>> {
     if !matches!(value.shape(), Shape::List(_) | Shape::Object(_)) {
-        return Ok(());
+        return Ok(0);
     }
-    // An explicit stack: nothing has bounded how deep such a value goes.
-    let mut open = vec![value];
-    while let Some(value) = open.pop() {
+    let mut lowest = depth;
+    // An explicit stack: what bounds the depth is this very walk.
+    let mut open = vec![(value, depth)];
+    while let Some((value, depth)) = open.pop() {
         let inside = open.len();
-        match value.shape() {
-            Shape::List(len) => open.extend((0..len).filter_map(|index| value.item(index))),
+        let shape = value.shape();
+        if !matches!(shape, Shape::List(_) | Shape::Object(_)) {
+            continue;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return Err(Mismatch { at: value, problem: format!("the value nests deeper than {} levels", Value::MAX_DEPTH) });
+        };
+        lowest = lowest.min(depth);
+        match shape {
+            Shape::List(len) => open.extend((0..len).filter_map(|index| value.item(index)).map(|item| (item, depth))),
             Shape::Object(len) => {
                 let mut given = HashSet::with_capacity(len);
                 for (name, inner) in (0..len).filter_map(|index| value.field(index)) {
                     if !given.insert(name) {
                         return Err(Mismatch { at: inner, problem: format!("field `{}` is given twice", brief(name)) });
                     }
-                    open.push(inner);
+                    open.push((inner, depth));
                 }
             }
             _ => {}
@@ -308,25 +620,63 @@ fn unique_fields<'a, V: Input<'a>>(value: V) -> Result<(), Mismatch<V>> {
         // looked at first.
         open[inside..].reverse();
     }
-    Ok(())
+    Ok(depth - lowest)
 }
 
-fn fits_scalar(shape: Shape<'_>, scalar: TypeDefinition<'_>) -> Result<(), String> {
-    match (scalar.id(), shape) {
+/// What is given for a custom scalar, as a value of its own, with the value of each
+/// variable in it where the variable stands. A variable that has no value leaves out the
+/// field it is given for, and is null as an item of a list or by itself. How deep the value
+/// goes was bounded before ([`plain`]).
+fn copy<'a, 'v, V: Input<'a>>(value: V, variable: &dyn Fn(&str) -> Option<&'v Value>) -> Value {
+    match value.shape() {
+        Shape::Null => Value::Null,
+        Shape::Int(text) => Value::Int(text.into()),
+        Shape::Float(text) => Value::Float(text.into()),
+        Shape::String | Shape::Text(_) => Value::String(value.string().unwrap_or_default().into()),
+        Shape::Boolean(value) => Value::Boolean(value),
+        Shape::Enum(name) => Value::Enum(name.into()),
+        Shape::Variable(name) => variable(name).cloned().unwrap_or(Value::Null),
+        Shape::List(len) => Value::List((0..len).filter_map(|index| value.item(index)).map(|item| copy(item, variable)).collect()),
+        Shape::Object(len) => {
+            let mut fields = Vec::with_capacity(len);
+            for (name, inner) in (0..len).filter_map(|index| value.field(index)) {
+                match inner.shape() {
+                    Shape::Variable(variable_name) => fields.extend(variable(variable_name).map(|value| (name.into(), value.clone()))),
+                    _ => fields.push((name.into(), copy(inner, variable))),
+                }
+            }
+            Value::Object(fields)
+        }
+    }
+}
+
+/// What a value is for a scalar.
+enum Scalar {
+    /// A value of a built-in scalar: what it is made as, by a walk that makes.
+    Made(Option<Value>),
+    /// The scalar is not a built-in one.
+    Custom,
+}
+
+/// Checks `value` for a built-in scalar, and says what it is there if `making`.
+fn scalar<'a, V: Input<'a>>(value: V, shape: Shape<'a>, scalar: TypeDefinition<'_>, making: bool) -> Result<Scalar, String> {
+    let string = || making.then(|| Value::String(value.string().unwrap_or_default().into()));
+    Ok(Scalar::Made(match (scalar.id(), shape) {
         (TypeId::INT, Shape::Int(text)) => match text.parse::<i32>() {
-            Ok(_) => Ok(()),
-            Err(_) => Err(format!("`{}` is not an integer of 32 bits", brief(text))),
+            Ok(number) => making.then(|| Value::from(number)),
+            Err(_) => return Err(format!("`{}` is not an integer of 32 bits", brief(text))),
         },
         (TypeId::FLOAT, Shape::Int(text) | Shape::Float(text)) => match text.parse::<f64>() {
-            Ok(number) if number.is_finite() => Ok(()),
-            _ => Err(format!("`{}` is not a finite number", brief(text))),
+            Ok(number) if number.is_finite() => making.then(|| Value::from(number)),
+            _ => return Err(format!("`{}` is not a finite number", brief(text))),
         },
-        (TypeId::STRING, Shape::String) | (TypeId::BOOLEAN, Shape::Boolean) => Ok(()),
-        (TypeId::ID, Shape::String | Shape::Int(_)) => Ok(()),
+        (TypeId::STRING, Shape::String | Shape::Text(_)) | (TypeId::ID, Shape::String | Shape::Text(_)) => string(),
+        (TypeId::BOOLEAN, Shape::Boolean(value)) => making.then_some(Value::Boolean(value)),
+        // The digits are the text of the `ID`, as they are written.
+        (TypeId::ID, Shape::Int(text)) => making.then(|| Value::String(text.into())),
         (TypeId::INT | TypeId::FLOAT | TypeId::STRING | TypeId::BOOLEAN | TypeId::ID, other) => {
-            Err(format!("{} is not a value of `{}`", other.describe(), scalar.name()))
+            return Err(format!("{} is not a value of `{}`", other.describe(), scalar.name()));
         }
-        // A custom scalar reads what it likes, and only its own code knows what that is.
-        _ => Ok(()),
-    }
+        _ => return Ok(Scalar::Custom),
+    }))
 }

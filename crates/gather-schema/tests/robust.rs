@@ -414,17 +414,21 @@ fn a_long_chain_of_input_objects() {
     });
 }
 
-/// Input objects whose defaults lead to the next one along two ways each are read in no more
-/// than a moment, though there are more ways through all of them than can be walked.
+/// Input objects whose defaults lead to the next one along two ways each are refused in no
+/// more than a moment, though there are more ways through all of them than can be walked.
 #[test]
 fn defaults_that_fan_out() {
-    let levels = if cfg!(miri) { 4 } else { 64 };
+    let levels: usize = if cfg!(miri) { 4 } else { 64 };
     let mut text = String::from("type Query { a: Int }\n");
     for number in 0..levels {
         text.push_str(&format!("input I{number} {{ a: I{next} = {{}} b: I{next} = {{}} }}\n", next = number + 1));
     }
     text.push_str(&format!("input I{levels} {{ end: Int }}"));
-    assert!(ends(move || text.parse::<Schema>().is_ok()));
+    // A default of the last type but `n` is made of 2^(n + 1) - 1 values: too many for all but
+    // the last 16.
+    let errors = ends(move || text.parse::<Schema>().map_or_else(|errors| errors.iter().map(|error| error.message().to_owned()).collect(), |_| Vec::new()));
+    assert_eq!(errors.len(), 2 * levels.saturating_sub(16));
+    assert!(errors.iter().all(|error| error.contains("is made of more than 65536 values")), "{errors:?}");
 }
 
 /// `open` and `close` around `inside` as many times as given.

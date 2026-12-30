@@ -5,6 +5,7 @@
 //! In a value that does not fit, `‹` and `›` stand around the part that is wrong. A value
 //! with no variable in it is checked in both forms, which have to say the same.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use gather_schema::*;
@@ -169,12 +170,12 @@ fn shapes() {
         ("1.50e3", "Float(\"1.50e3\")"),
         ("\"12\"", "String"),
         ("\"\"\"block\"\"\"", "String"),
-        ("true", "Boolean"),
+        ("true", "Boolean(true)"),
         ("RED", "Enum(\"RED\")"),
         ("[]", "List(0)"),
         ("{}", "Object(0)"),
         ("[1, [null], RED]", "List(3)<Int(\"1\") List(1)<Null> Enum(\"RED\")>"),
-        ("{b: 1, a: {c: []}, b: false}", "Object(3)<b=Int(\"1\") a=Object(1)<c=List(0)> b=Boolean>"),
+        ("{b: 1, a: {c: []}, b: false}", "Object(3)<b=Int(\"1\") a=Object(1)<c=List(0)> b=Boolean(false)>"),
     ];
     for (text, shape) in expected {
         let (document, _) = document(text);
@@ -258,21 +259,30 @@ fn the_first_repeated_field_for_a_custom_scalar() {
     );
 }
 
-/// How deep a value for a custom scalar goes is not bounded: one that is very deep is taken,
-/// and a repeated field at its bottom is still found.
+/// A value for a custom scalar is as deep as any value may be and no deeper, and a repeated
+/// field at the bottom of the deepest is still found.
 #[test]
 fn a_deep_value_for_a_custom_scalar() {
     let schema = schema();
     let any = type_of(&schema, "Any");
     let object = |fields: &[&str]| Value::Object(fields.iter().map(|&name| (name.into(), Value::Null)).collect());
-    for (bottom, fits) in [(object(&["a", "b"]), true), (object(&["a", "a"]), false)] {
-        let deep = (0..100_000).fold(bottom, |inner, level| match level % 2 {
-            0 => Value::List(vec![inner]),
-            _ => Value::Object(vec![("a".into(), inner)]),
-        });
-        assert_eq!(check(&schema, &deep, any).is_ok(), fits);
-        // To drop it would go as deep as it is.
-        std::mem::forget(deep);
+    for levels in [Value::MAX_DEPTH, Value::MAX_DEPTH + 1, 100_000] {
+        for (bottom, twice) in [(object(&["a", "b"]), false), (object(&["a", "a"]), true)] {
+            // The object at the bottom is a level too.
+            let deep = (1..levels).fold(bottom, |inner, level| match level % 2 {
+                0 => Value::List(vec![inner]),
+                _ => Value::Object(vec![("a".into(), inner)]),
+            });
+            // To drop it would go as deep as it is, also if an assertion fails.
+            let deep = std::mem::ManuallyDrop::new(deep);
+            let problem = check(&schema, &*deep, any).err().map(|mismatch| mismatch.problem);
+            let expected = match (levels > Value::MAX_DEPTH, twice) {
+                (true, _) => Some("the value nests deeper than 128 levels"),
+                (false, true) => Some("field `a` is given twice"),
+                (false, false) => None,
+            };
+            assert_eq!(problem.as_deref(), expected, "{levels} levels");
+        }
     }
 }
 
@@ -439,10 +449,12 @@ fn the_deepest_value() {
     let wrapped = format!("{}T{}", "[".repeat(63), "]".repeat(63));
     let schema: Schema = format!("type Query {{ a: Int }} input T {{ object: T list: [T] lists: {wrapped} }}").parse().unwrap();
     let ty = type_of(&schema, "T");
-    // The field that leads on, and how many lists stand in it before the next object. A type
-    // has 63 lists at most, so a value of nothing but lists is never too deep.
-    for (field, lists) in [("object", 0), ("list", 1), ("lists", 63), ("list", 0)] {
-        for levels in [1, 2, Value::MAX_DEPTH - 1, Value::MAX_DEPTH, Value::MAX_DEPTH + 1, Value::MAX_DEPTH + 2, 100_000] {
+    // The field that leads on, how many lists stand in it before the next object, and how many
+    // levels each level that is written comes to: an object given for a list is in a list that
+    // is not written. A type has 63 lists at most, so a value of nothing but lists is never
+    // too deep.
+    for (field, lists, each) in [("object", 0, 1), ("list", 1, 1), ("lists", 63, 1), ("list", 0, 2)] {
+        for levels in [1, 2, Value::MAX_DEPTH - 1, Value::MAX_DEPTH, Value::MAX_DEPTH + 1, Value::MAX_DEPTH + 2, 100_000, Value::MAX_DEPTH / 2, Value::MAX_DEPTH / 2 + 1] {
             // From the inside out. The innermost is empty, and is a level as well.
             let mut inner: Option<Value> = None;
             for level in (0..levels).rev() {
@@ -452,12 +464,14 @@ fn the_deepest_value() {
                 });
             }
             let value = inner.expect("a level");
+            // The outermost is in no list.
+            let deep = each * (levels - 1) + 1;
             match check(&schema, &value, ty) {
-                Ok(()) => assert!(levels <= Value::MAX_DEPTH, "{levels} levels through `{field}` fit"),
+                Ok(()) => assert!(deep <= Value::MAX_DEPTH, "{levels} levels through `{field}` fit"),
                 Err(mismatch) => {
-                    assert!(levels > Value::MAX_DEPTH, "{levels} levels through `{field}`: {}", mismatch.problem);
+                    assert!(deep > Value::MAX_DEPTH, "{levels} levels through `{field}`: {}", mismatch.problem);
                     assert!(mismatch.problem.contains("deeper than 128 levels"), "{}", mismatch.problem);
-                    let past = (0..Value::MAX_DEPTH).fold(&value, |value, _| match value {
+                    let past = (0..Value::MAX_DEPTH / each).fold(&value, |value, _| match value {
                         Value::Object(fields) => &fields[0].1,
                         Value::List(items) => &items[0],
                         _ => unreachable!("a level is a list or an object"),
@@ -587,6 +601,9 @@ fn a_form_of_ones_own() {
                 Numbers::One(text) => Shape::Int(text),
                 Numbers::Many(items) => Shape::List(items.len()),
             }
+        }
+        fn string(self) -> Option<Cow<'a, str>> {
+            None
         }
         fn item(self, index: usize) -> Option<Self> {
             match self {

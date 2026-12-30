@@ -4,18 +4,22 @@
 //! and find every error, not the first. A type that was never defined is reported once and
 //! then passed over, so that one missing type is one error.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use gather_syntax::{DirectiveLocation, OperationType, TypeKind};
 
 use crate::build::{Origin, Origins, article, located};
 use crate::error::Error;
+use crate::input::Measured;
 use crate::schema::*;
 use crate::ty::{DirectiveId, TypeId, TypeRef};
 use crate::value::Value;
 
-pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Box<str>]) -> Vec<Error> {
-    let mut checker = Checker { schema, origins, sources, errors: Vec::new() };
+/// Checks a schema whole. Also returns, for a schema with nothing wrong, how deep each
+/// default nests as it is made, by the number of what it is the default of.
+pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Box<str>]) -> (Vec<Error>, Vec<(usize, u8)>) {
+    let mut checker = Checker { schema, origins, sources, errors: Vec::new(), defaults: Vec::new(), applied: Vec::new() };
     checker.roots();
     checker.applied(schema.directives(), DirectiveLocation::Schema, "the schema");
     for directive in schema.directive_definitions() {
@@ -27,7 +31,10 @@ pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Box<str>]) ->
     checker.endless_inputs();
     checker.default_circles();
     checker.directive_circles();
-    checker.errors
+    // Filling a default in goes through the defaults of other fields, which has an end only
+    // in a schema that is right so far.
+    let depths = if checker.errors.is_empty() { checker.measure_defaults() } else { Vec::new() };
+    (checker.errors, depths)
 }
 
 struct Checker<'a> {
@@ -35,6 +42,11 @@ struct Checker<'a> {
     origins: &'a Origins,
     sources: &'a [Box<str>],
     errors: Vec<Error>,
+    /// Every default, with what a message calls it.
+    defaults: Vec<(InputValueDefinition<'a>, String)>,
+    /// Every argument of a directive that is applied in the schema: where it is from, its
+    /// value, the type it is given for, and what a message calls it.
+    applied: Vec<(Origin, &'a Value, TypeRef, String)>,
 }
 
 fn is_name(name: &str) -> bool {
@@ -234,6 +246,7 @@ impl<'a> Checker<'a> {
                     Some(input) => {
                         let what = format!("argument `{argument_name}` of `@{name}` on {subject}");
                         self.value(origin, argument.value(), input.ty(), &what);
+                        self.applied.push((origin, argument.value(), input.ty(), what));
                     }
                     None => self.error(origin, format!("directive `@{name}` on {subject} is given `{argument_name}`, and has no such argument")),
                 }
@@ -279,7 +292,9 @@ impl<'a> Checker<'a> {
                 self.error(origin, message);
             }
             if let Some(default) = input.default_value() {
-                self.value(origin, default, input.ty(), &format!("the default of {subject}"));
+                let what = format!("the default of {subject}");
+                self.value(origin, default, input.ty(), &what);
+                self.defaults.push((input, what));
             }
             self.applied(input.directives(), location, &subject);
         }
@@ -288,6 +303,51 @@ impl<'a> Checker<'a> {
     // -----------------------------------------------------------------------------------
     // Constant values
     // -----------------------------------------------------------------------------------
+
+    /// Finds how every default comes out as it is made where it stands in, with the defaults
+    /// of the fields it leaves out filled in, and theirs. One that comes out deeper than a
+    /// value may be, or larger than a default may be, is an error of the schema, and no
+    /// request meets it. Returns how deep each one is.
+    ///
+    /// The other constants of a schema, the arguments of the directives applied in it, are
+    /// held to the same depth: until the defaults were measured, nothing knew how deep one of
+    /// them comes out.
+    fn measure_defaults(&mut self) -> Vec<(usize, u8)> {
+        let known = RefCell::new(vec![None; self.schema.inputs.len()]);
+        let mut depths = Vec::new();
+        for (input, what) in std::mem::take(&mut self.defaults) {
+            let Some(default) = input.default_value() else { continue };
+            let index = input.id().index();
+            let origin = self.origins.inputs[index];
+            let found = known.borrow()[index];
+            let measured = match found {
+                Some(Measured::Known(measure)) => Ok(measure),
+                // Tried with every level there is.
+                Some(Measured::Deeper(tried)) if usize::from(tried) >= Value::MAX_DEPTH => Err(format!("the value nests deeper than {} levels", Value::MAX_DEPTH)),
+                _ => self.schema.measure(default, input.ty(), &known, Value::MAX_DEPTH).map_err(|mismatch| mismatch.problem),
+            };
+            match measured {
+                Ok(measure) => {
+                    known.borrow_mut()[index] = Some(Measured::Known(measure));
+                    if measure.size > Schema::MAX_DEFAULT_SIZE {
+                        let most = Schema::MAX_DEFAULT_SIZE;
+                        self.error(origin, format!("{what} is made of more than {most} values, with the defaults filled in of the fields it leaves out"));
+                    }
+                    depths.push((index, measure.depth));
+                }
+                Err(problem) => {
+                    known.borrow_mut()[index] = Some(Measured::Deeper(Value::MAX_DEPTH as u8));
+                    self.error(origin, format!("{what} cannot be filled in: {problem}"));
+                }
+            }
+        }
+        for (origin, value, ty, what) in std::mem::take(&mut self.applied) {
+            if let Err(mismatch) = self.schema.measure(value, ty, &known, Value::MAX_DEPTH) {
+                self.error(origin, format!("{what} cannot be filled in: {}", mismatch.problem));
+            }
+        }
+        depths
+    }
 
     /// A constant has to be a value of the type it stands for. A message calls it `what`.
     fn value(&mut self, origin: Origin, value: &Value, ty: TypeRef, what: &str) {

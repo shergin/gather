@@ -89,6 +89,9 @@ pub(crate) struct InputValueRecord {
     pub(crate) deprecation: Option<Box<str>>,
     pub(crate) ty: TypeRef,
     pub(crate) default: Option<Value>,
+    /// How deep the default nests as it is made, with the defaults of the fields it leaves
+    /// out filled in. Measured once the schema is known to be right.
+    pub(crate) default_depth: u8,
 }
 
 #[derive(Clone)]
