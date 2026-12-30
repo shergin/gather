@@ -167,6 +167,16 @@ name = "gather-engine"
 version = "0.0.1"
 
 [[package]]
+name = "gather-http"
+version = "0.0.1"
+dependencies = [
+ "gather-engine",
+ "gather-plan",
+ "gather-syntax",
+ "hifijson",
+]
+
+[[package]]
 name = "gather-plan"
 version = "0.0.1"
 dependencies = [

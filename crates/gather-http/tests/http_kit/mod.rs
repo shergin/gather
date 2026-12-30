@@ -1,0 +1,471 @@
+//! What the tests of this crate share: a small schema with kernels, an endpoint over it, and
+//! a way to make one HTTP request that checks what every response has to be.
+
+#![allow(dead_code)]
+
+use std::any::Any;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use gather_engine::{EffectKernel, FieldCx, Flow, Frame, PureKernel, Request, Row, RowType, Yield};
+use gather_http::{Endpoint, HttpRequest, HttpResponse};
+use gather_plan::{ArgumentSet, KernelMap, KernelMapBuilder, Service};
+
+/// The media type of the specification, as a response says it.
+pub const RESPONSE: &str = "application/graphql-response+json; charset=utf-8";
+/// The media type for a client that ranks it higher, or knows no other.
+pub const JSON: &str = "application/json; charset=utf-8";
+/// The media type of a response with status 406.
+pub const TEXT: &str = "text/plain; charset=utf-8";
+
+/// Runs a future that never waits for anything outside.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    let mut future = pin!(future);
+    for _ in 0..100_000 {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+    panic!("the future waits for something that never comes");
+}
+
+// ---------------------------------------------------------------------------------------
+// The schema and its kernels
+// ---------------------------------------------------------------------------------------
+
+pub const SCHEMA: &str = r#"
+    scalar Any
+    type Query {
+        "What the mutations have made of the counter."
+        count: Int!
+        hello(name: String = "world"): String
+        "The value it is given, as GraphQL writes it."
+        echo(value: Any): String
+        user(id: ID!): User
+        fail(with: String!): String
+        must(with: String!): String!
+        fails(times: Int!): [String]
+    }
+    type Mutation {
+        "Reads the counter, waits for so many turns, and writes the sum."
+        add(by: Int!, turns: Int! = 0): Int!
+        count: Int!
+        fail(with: String!): String
+        must(with: String!): String!
+    }
+    type Subscription { ticks: Int }
+    type User { id: ID! name: String }
+"#;
+
+/// The object that queries and mutations start at.
+#[derive(Clone, Default)]
+struct Root {
+    count: Arc<AtomicI64>,
+    /// How many times any kernel was called.
+    calls: Arc<AtomicUsize>,
+}
+
+struct User {
+    id: &'static str,
+    name: &'static str,
+}
+
+static USERS: [User; 2] = [User { id: "1", name: "ada" }, User { id: "QVBJcy5ndXJ1", name: "guru" }];
+
+/// A pure kernel that is a closure over rows of type `R`.
+struct Resolver<R, F> {
+    calls: Arc<AtomicUsize>,
+    give: F,
+    rows: PhantomData<fn(&R)>,
+}
+
+impl<R: Any + Send + Sync, F> PureKernel for Resolver<R, F>
+where
+    F: for<'a> Fn(&'a R, &'a ArgumentSet, Yield<'_, 'a>) -> Flow + Send + Sync,
+{
+    fn row_type(&self) -> RowType {
+        RowType::of::<R>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        (self.give)(row.get::<R>(), cx.args::<ArgumentSet>(), out)
+    }
+}
+
+/// Is ready after it was polled this many times, and wakes itself until then.
+struct Turns(usize);
+
+impl Future for Turns {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.0 == 0 {
+            return Poll::Ready(());
+        }
+        self.0 -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// Resolves `Mutation.add`. What it adds to is read before it waits, so two of them that
+/// overlap lose one of the sums.
+struct Add(Root);
+
+impl EffectKernel for Add {
+    fn parent(&self) -> Option<RowType> {
+        Some(RowType::of::<Root>())
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        self.0.calls.fetch_add(1, Ordering::Relaxed);
+        let (by, turns) = (number(cx.args(), "by"), number(cx.args(), "turns"));
+        let read = self.0.count.load(Ordering::Relaxed);
+        frame.each(
+            move |_| Turns(turns.clamp(0, 100) as usize),
+            move |frame, row, ()| {
+                let sum = read.wrapping_add(by);
+                self.0.count.store(sum, Ordering::Relaxed);
+                let _ = frame.at(row).leaf(|sink| sink.int(sum));
+            },
+        );
+    }
+}
+
+fn text<'a>(arguments: &'a ArgumentSet, name: &str) -> &'a str {
+    arguments.get(name).and_then(|value| value.as_str()).unwrap_or("nobody")
+}
+
+fn number(arguments: &ArgumentSet, name: &str) -> i64 {
+    arguments.get(name).and_then(|value| value.as_i32()).unwrap_or(0).into()
+}
+
+fn pure<R: Any + Send + Sync, F>(map: &mut KernelMapBuilder, calls: &Arc<AtomicUsize>, path: &str, give: F)
+where
+    F: for<'a> Fn(&'a R, &'a ArgumentSet, Yield<'_, 'a>) -> Flow + Send + Sync + 'static,
+{
+    let (ty, field) = path.split_once('.').expect("a field is written `Type.field`");
+    let field = map.schema().type_named(ty).unwrap().field(field).unwrap().id();
+    map.pure(field, Resolver { calls: calls.clone(), give, rows: PhantomData });
+}
+
+fn kernels(root: &Root) -> KernelMap {
+    let mut map = KernelMap::builder(Arc::new(SCHEMA.parse().unwrap_or_else(|errors| panic!("{errors}"))));
+    let [query, mutation, subscription, user] = ["Query", "Mutation", "Subscription", "User"].map(|name| map.schema().type_named(name).unwrap().id());
+    map.rows::<Root>(query).rows::<Root>(mutation).rows::<Root>(subscription).rows::<User>(user);
+    let add = map.schema().type_named("Mutation").unwrap().field("add").unwrap().id();
+    map.effect(add, Add(root.clone()));
+
+    let calls = &root.calls;
+    for path in ["Query.count", "Mutation.count"] {
+        pure(&mut map, calls, path, |root: &Root, _, out| out.leaf(|sink| sink.int(root.count.load(Ordering::Relaxed))));
+    }
+    for path in ["Query.fail", "Query.must", "Mutation.fail", "Mutation.must"] {
+        pure(&mut map, calls, path, |_: &Root, arguments, out| out.fail(text(arguments, "with")));
+    }
+    pure(&mut map, calls, "Query.hello", |_: &Root, arguments, out| out.leaf(|sink| sink.str(&format!("hello, {}", text(arguments, "name")))));
+    pure(&mut map, calls, "Query.echo", |_: &Root, arguments, out| match arguments.get("value") {
+        Some(value) => out.leaf(|sink| sink.str(&value.to_string())),
+        None => out.leaf(|sink| sink.str("nothing")),
+    });
+    pure(&mut map, calls, "Query.user", |_: &Root, arguments, out| match USERS.iter().find(|user| user.id == text(arguments, "id")) {
+        Some(user) => out.one(user),
+        None => out.null(),
+    });
+    pure(&mut map, calls, "Query.fails", |_: &Root, arguments, out| {
+        out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}"))))
+    });
+    pure(&mut map, calls, "Subscription.ticks", |_: &Root, _, out| out.null());
+    pure(&mut map, calls, "User.id", |user: &User, _, out| out.leaf(|sink| sink.str(user.id)));
+    pure(&mut map, calls, "User.name", |user: &User, _, out| out.leaf(|sink| sink.str(user.name)));
+    map.build().unwrap_or_else(|errors| panic!("{errors}"))
+}
+
+// ---------------------------------------------------------------------------------------
+// Requests and responses
+// ---------------------------------------------------------------------------------------
+
+/// A `POST` of a body that says it is JSON, by a client that says nothing of what it takes.
+pub fn post<B: AsRef<[u8]> + ?Sized>(body: &B) -> HttpRequest<'_> {
+    HttpRequest { method: "POST", query: "", content_type: Some("application/json"), accept: None, body: body.as_ref() }
+}
+
+/// A `GET` of a URL with this query, by a client that says nothing of what it takes.
+pub fn get(query: &str) -> HttpRequest<'_> {
+    HttpRequest { method: "GET", query, content_type: None, accept: None, body: b"" }
+}
+
+/// The body of a request for `document` and nothing else.
+pub fn asking(document: &str) -> String {
+    format!(r#"{{"query": {}}}"#, quoted(document))
+}
+
+/// `text` as JSON writes it.
+pub fn quoted(text: &str) -> String {
+    let mut out = "\"".to_owned();
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\0'..='\x1f' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            _ => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// `text` as a value in the query of a URL.
+pub fn encoded(text: &str) -> String {
+    let escaped = |byte: u8| if byte.is_ascii_alphanumeric() { (byte as char).to_string() } else { format!("%{byte:02X}") };
+    text.bytes().map(escaped).collect()
+}
+
+/// An endpoint over [`SCHEMA`], and what its kernels did.
+pub struct Kit {
+    pub endpoint: Endpoint,
+    root: Root,
+}
+
+/// One response, as text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub allow: Option<&'static str>,
+    pub body: String,
+}
+
+impl Kit {
+    pub fn new() -> Kit {
+        Kit::with(|endpoint| endpoint)
+    }
+
+    /// The same, with something more said of the endpoint.
+    pub fn with(more: impl FnOnce(Endpoint) -> Endpoint) -> Kit {
+        let root = Root::default();
+        let service = Service::builder(kernels(&root)).query(root.clone()).mutation(root.clone()).build();
+        Kit { endpoint: more(Endpoint::new(service.unwrap_or_else(|errors| panic!("{errors}")))), root }
+    }
+
+    /// What the mutations have made of the counter, which starts at 0.
+    pub fn count(&self) -> i64 {
+        self.root.count.load(Ordering::Relaxed)
+    }
+
+    /// How many times a kernel was called.
+    pub fn calls(&self) -> usize {
+        self.root.calls.load(Ordering::Relaxed)
+    }
+
+    /// Answers one request, and checks what holds for every response.
+    #[track_caller]
+    pub fn ask(&self, http: HttpRequest<'_>) -> Answer {
+        self.ask_within(http, Request::default())
+    }
+
+    /// The same, with something said to the engine.
+    #[track_caller]
+    pub fn ask_within<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Answer {
+        let before = self.calls();
+        let HttpResponse { status, content_type, allow, body } = block_on(self.endpoint.answer(http, request));
+        let body = String::from_utf8(body).expect("a body is UTF-8");
+        let answer = Answer { status, content_type, allow, body };
+        answer.check();
+        if status >= 400 {
+            assert_eq!(self.calls(), before, "something ran for {http:?}, which is refused: {answer:?}");
+        }
+        answer
+    }
+
+    /// The data that `http` is answered with. Nothing is wrong with it.
+    #[track_caller]
+    pub fn data(&self, http: HttpRequest<'_>) -> String {
+        let answer = self.ask(http);
+        assert_eq!(answer.status, 200, "{http:?}\nis answered with {answer:?}");
+        let data = answer.body.strip_prefix(r#"{"data":"#).and_then(|rest| rest.strip_suffix('}'));
+        data.unwrap_or_else(|| panic!("{http:?}\nis answered with {answer:?}")).to_owned()
+    }
+
+    /// The status and the messages that `http` is refused with.
+    #[track_caller]
+    pub fn refused(&self, http: HttpRequest<'_>) -> (u16, Vec<String>) {
+        let answer = self.ask(http);
+        assert!(answer.status >= 400, "{http:?}\nis answered with {answer:?}");
+        (answer.status, answer.messages())
+    }
+
+    /// The same, where there is one message.
+    #[track_caller]
+    pub fn refusal(&self, http: HttpRequest<'_>) -> (u16, String) {
+        let (status, messages) = self.refused(http);
+        let [message] = &messages[..] else { panic!("{http:?}\nis refused with {messages:?}") };
+        (status, message.clone())
+    }
+}
+
+impl Answer {
+    /// What holds for every response: its status is one that this crate has, its content
+    /// type and its `Allow` go with the status, and its body is a GraphQL response, of a
+    /// request that was refused or of one that ran as the status says. The one of status
+    /// 406 is a line of text.
+    #[track_caller]
+    fn check(&self) {
+        assert_eq!(self.allow.is_some(), self.status == 405, "`Allow` goes with status 405: {self:?}");
+        if self.status == 406 {
+            assert_eq!(self.content_type, TEXT, "{self:?}");
+            assert!(!self.body.is_empty(), "{self:?}");
+            return;
+        }
+        let ran = match self.status {
+            200 | 294 => true,
+            400 | 405 | 415 | 422 => false,
+            status => panic!("nothing is answered with status {status}: {self:?}"),
+        };
+        // The status 294 means something only in the media type that defines it.
+        assert!(self.content_type == RESPONSE || self.status != 294 && self.content_type == JSON, "{self:?}");
+        let Json::Object(members) = self.json() else { panic!("a response is an object: {self:?}") };
+        let keys: Vec<&str> = members.iter().map(|(key, _)| &**key).collect();
+        let has_errors = members[0].0 == "errors";
+        assert_eq!(keys, [&["errors"][..], &["data"], &["errors", "data"]][if ran { 1 + usize::from(has_errors) } else { 0 }], "{self:?}");
+        if ran {
+            let data = &members.last().unwrap().1;
+            assert!(matches!(data, Json::Object(_)) || *data == Json::Null && has_errors, "{self:?}");
+        }
+        assert_eq!(has_errors, !self.messages().is_empty(), "a list of errors has one: {self:?}");
+    }
+
+    #[track_caller]
+    pub fn json(&self) -> Json {
+        Json::read(&self.body).unwrap_or_else(|| panic!("the body is not JSON: {self:?}"))
+    }
+
+    /// The messages of the errors, of which there may be none.
+    #[track_caller]
+    pub fn messages(&self) -> Vec<String> {
+        let json = self.json();
+        let Some(Json::List(errors)) = json.get("errors") else { return Vec::new() };
+        let message = |error: &Json| match error.get("message") {
+            Some(Json::String(message)) if !message.is_empty() => message.clone(),
+            _ => panic!("an error has a message: {self:?}"),
+        };
+        errors.iter().map(message).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------------------
+
+/// A JSON value, with the members of an object in the order they come and numbers as they
+/// are written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Json {
+    Null,
+    Boolean(bool),
+    Number(String),
+    String(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// Reads a text, all of it, or finds that it is not JSON.
+    pub fn read(text: &str) -> Option<Json> {
+        let mut rest = text;
+        let value = Json::value(&mut rest)?;
+        rest.trim_start_matches(SPACE).is_empty().then_some(value)
+    }
+
+    /// The first member of this name, if this is an object that has one.
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        let Json::Object(members) = self else { return None };
+        members.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+    }
+
+    fn value(rest: &mut &str) -> Option<Json> {
+        for (word, value) in [("null", Json::Null), ("true", Json::Boolean(true)), ("false", Json::Boolean(false))] {
+            if takes(rest, word) {
+                return Some(value);
+            }
+        }
+        if takes(rest, "[") {
+            let mut items = Vec::new();
+            while !takes(rest, "]") {
+                if !items.is_empty() && !takes(rest, ",") {
+                    return None;
+                }
+                items.push(Json::value(rest)?);
+            }
+            return Some(Json::List(items));
+        }
+        if takes(rest, "{") {
+            let mut members = Vec::new();
+            while !takes(rest, "}") {
+                if !members.is_empty() && !takes(rest, ",") {
+                    return None;
+                }
+                let key = Json::string(rest)?;
+                if !takes(rest, ":") {
+                    return None;
+                }
+                members.push((key, Json::value(rest)?));
+            }
+            return Some(Json::Object(members));
+        }
+        if rest.starts_with('"') {
+            return Json::string(rest).map(Json::String);
+        }
+        let end = rest.find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')).unwrap_or(rest.len());
+        let (number, after) = rest.split_at(end);
+        *rest = after;
+        number.parse::<f64>().ok().map(|_| Json::Number(number.to_owned()))
+    }
+
+    fn string(rest: &mut &str) -> Option<String> {
+        if !takes(rest, "\"") {
+            return None;
+        }
+        let mut units: Vec<u16> = Vec::new();
+        let mut chars = rest.chars();
+        loop {
+            let c = match chars.next()? {
+                '"' => break,
+                '\0'..='\x1f' => return None,
+                '\\' => match chars.next()? {
+                    'u' => {
+                        let digits = chars.as_str().get(..4)?;
+                        units.push(u16::from_str_radix(digits, 16).ok()?);
+                        chars = chars.as_str()[4..].chars();
+                        continue;
+                    }
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    c @ ('"' | '\\' | '/') => c,
+                    _ => return None,
+                },
+                c => c,
+            };
+            units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+        }
+        *rest = chars.as_str();
+        String::from_utf16(&units).ok()
+    }
+}
+
+const SPACE: [char; 4] = [' ', '\n', '\r', '\t'];
+
+/// Whether `token` comes next, after any whitespace. If it does it is read.
+fn takes(rest: &mut &str, token: &str) -> bool {
+    *rest = rest.trim_start_matches(SPACE);
+    let after = rest.strip_prefix(token);
+    *rest = after.unwrap_or(rest);
+    after.is_some()
+}

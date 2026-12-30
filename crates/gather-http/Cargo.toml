@@ -1,0 +1,22 @@
+[package]
+name = "gather-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graphql", "http", "server"]
+categories = ["web-programming::http-server"]
+description = "GraphQL over HTTP for Gather: an HTTP request in, an HTTP response out, for whatever server carries them."
+readme = "README.md"
+
+[dependencies]
+# Published together with the crates below it, whose interfaces still change.
+gather-syntax = { version = "=0.0.1", path = "../gather-syntax" }
+gather-plan = { version = "=0.0.1", path = "../gather-plan" }
+gather-engine = { version = "=0.0.1", path = "../gather-engine" }
+# Reads the JSON of a request's body: a lexer that this crate drives.
+hifijson = { version = "0.5", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
