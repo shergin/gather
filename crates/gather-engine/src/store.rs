@@ -10,6 +10,7 @@
 use crate::plan::{Plan, Pos};
 use crate::row::Row;
 use crate::sink::{Raised, Rel, Sink};
+use crate::spare::{Spare, emptied};
 
 /// What a stored field holds for one row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,7 +31,7 @@ pub(crate) enum Value {
     Items { start: u32, len: u32 },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Slot {
     pub(crate) value: Value,
     /// The first error stored for this slot, as its index plus one; 0 if there is none.
@@ -53,7 +54,7 @@ pub(crate) struct StoredError {
 const NONE: u32 = u32::MAX;
 
 /// One row of the scope.
-struct Stored<'s> {
+pub(crate) struct Stored<'s> {
     row: Row<'s>,
     pos: Pos,
     /// Where the row's slots start.
@@ -82,21 +83,44 @@ pub(crate) struct Store<'s> {
 }
 
 impl<'s> Store<'s> {
-    pub(crate) fn new(plan: &Plan) -> Self {
+    /// A store for a scope of `plan`, in the vectors of `spare`, which are empty.
+    pub(crate) fn new(plan: &Plan, spare: &mut Spare) -> Self {
         // Room for one row at every position: what a request needs that touches one object
         // per level.
         let positions = plan.positions.len();
         let width = plan.positions.iter().map(|position| position.width).sum();
-        Store {
-            rows: Vec::with_capacity(positions),
-            slots: Vec::with_capacity(width),
-            frames: Vec::with_capacity(positions),
-            waiting: vec![(NONE, NONE); positions],
+        let mut store = Store {
+            rows: std::mem::take(&mut spare.rows),
+            slots: std::mem::take(&mut spare.slots),
+            frames: std::mem::take(&mut spare.frames),
+            waiting: std::mem::take(&mut spare.waiting),
             encoder: Sink::new(0),
-            items: Vec::new(),
-            pending: Vec::new(),
+            items: std::mem::take(&mut spare.items),
+            pending: std::mem::take(&mut spare.pending),
             errors: Vec::new(),
+        };
+        store.encoder.out = std::mem::take(&mut spare.encoded);
+        store.rows.reserve(positions);
+        store.slots.reserve(width);
+        store.frames.reserve(positions);
+        store.waiting.resize(positions, (NONE, NONE));
+        store
+    }
+
+    /// Hands the store's vectors to `spare`, emptied, for another scope. The store is not
+    /// used again.
+    pub(crate) fn give(&mut self, spare: &mut Spare) {
+        fn empty<T>(vector: &mut Vec<T>) -> Vec<T> {
+            vector.clear();
+            std::mem::take(vector)
         }
+        spare.rows = emptied(std::mem::take(&mut self.rows));
+        spare.slots = empty(&mut self.slots);
+        spare.frames = empty(&mut self.frames);
+        spare.waiting = empty(&mut self.waiting);
+        spare.encoded = empty(&mut self.encoder.out);
+        spare.items = empty(&mut self.items);
+        spare.pending = empty(&mut self.pending);
     }
 
     /// How many rows there are.

@@ -27,6 +27,7 @@
 //! | `tasks` | work that is waiting, each with a waker of its own |
 //! | `driver` | the resolve phase: frames, and the rule for when work starts |
 //! | `frame` | what a kernel sees of all that |
+//! | `spare` | the vectors of a scope, kept by a thread for the next one |
 //! | `spawn` | futures as tasks |
 //! | `ty` | declared types |
 //! | `sink` | bytes out, and the declared type enforced |
@@ -45,6 +46,7 @@ mod plan;
 mod row;
 mod scope;
 mod sink;
+mod spare;
 mod spawn;
 mod store;
 mod tasks;

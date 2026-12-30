@@ -25,6 +25,7 @@ path = "exec/main.rs"
 harness = false
 
 # Not the workspace's `forbid`: the counting allocator and the baselines have `unsafe` of their
-# own. It is allowed in exec/{alloc,attribution,direct,tree}.rs and nowhere else.
+# own. It is allowed in exec/{alloc,attribution,direct,tree}.rs, in tests/spare.rs, which counts
+# allocations too, and nowhere else.
 [lints.rust]
 unsafe_code = "deny"

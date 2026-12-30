@@ -25,6 +25,7 @@ use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Plan, Pos};
 use crate::row::{AnyRow, Row, RowType};
 use crate::scope::{Env, Shared};
+use crate::spare::Spare;
 use crate::store::{Store, Value};
 use crate::tasks::{Entry, Node, Task, Tasks};
 
@@ -143,6 +144,23 @@ pub(crate) struct Driver<'s> {
     only: Option<(Pos, u16)>,
 }
 
+impl Drop for Driver<'_> {
+    /// The scope's vectors are kept, emptied, for a scope that starts on this thread.
+    fn drop(&mut self) {
+        fn empty<T>(vector: &mut Vec<T>) -> Vec<T> {
+            vector.clear();
+            std::mem::take(vector)
+        }
+        let mut spare = Spare::default();
+        self.core.store.give(&mut spare);
+        spare.dirty = empty(&mut self.core.dirty);
+        spare.deferred = empty(&mut self.core.deferred);
+        spare.woken = empty(&mut self.woken);
+        spare.yielded = empty(&mut self.yielded);
+        spare.keep();
+    }
+}
+
 impl<'s> Driver<'s> {
     /// The driver of one scope. `left` is what the scope may use of the request's budget.
     pub(crate) fn new(
@@ -155,12 +173,14 @@ impl<'s> Driver<'s> {
         left: Budget,
     ) -> Self {
         let bits = env.bits;
-        let (store, dirty, deferred, spawned) = (Store::new(plan), Vec::new(), Vec::new(), Vec::new());
+        // The vectors of a scope that ended on this thread, if it kept any.
+        let mut spare = Spare::take();
+        let (store, dirty, deferred, spawned) = (Store::new(plan, &mut spare), spare.dirty, spare.deferred, Vec::new());
         // The root is a row too, and is not counted.
         let limit = left.objects.saturating_add(1);
         let core =
             Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, points: left.points, spent: 0, cut: None };
-        let (woken, yielded, admitting) = (Vec::new(), Vec::new(), Vec::new());
+        let (woken, yielded, admitting) = (spare.woken, spare.yielded, Vec::new());
         let (patient, stop, bytes) = (request.patient, request.stop, left.bytes);
         Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient, stop, bytes, around: false, admitting, only: None }
     }
