@@ -83,7 +83,7 @@ impl Way {
 }
 
 /// How kernels hand over the items of lists: eight decisions, which every list goes through from a
-/// place of its own. All zeros is one [`Items::item`] with a lent object after another, and lists of
+/// place of its own. All zeros is one [`ItemList::item`] with a lent object after another, and lists of
 /// leaves written as one leaf.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Handing(pub [u16; 8]);
@@ -100,7 +100,7 @@ impl Handing {
         self.0[(start + index) % 8]
     }
 
-    /// Whether the item is given with [`Items::extend`].
+    /// Whether the item is given with [`ItemList::extend`].
     fn extends(&self, start: usize, index: usize) -> bool {
         self.at(start, index) & 3 != 0
     }

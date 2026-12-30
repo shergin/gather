@@ -5,7 +5,7 @@
 //! scope's queue for their loader and are sent together when the request is quiescent:
 //! distinct keys only, from every frame and position that asked since the last call.
 //!
-//! Inside an `async fn` the same handle offers `loads.get(key).await`, which joins the same
+//! Inside an `async fn` the same handle offers `get(key).await`, which joins the same
 //! queue and is answered by the same call.
 //!
 //! The queue is a [`Batcher`]: nothing in the engine knows about loaders.
@@ -69,26 +69,26 @@ pub(crate) enum Asked<K> {
     Failed(Failure),
 }
 
-/// The request's handle to loader `L`: what a resolver takes as `users: Loads<UserById>`. It
+/// The request's handle to loader `L`: what a resolver takes as `users: Lookup<UserById>`. It
 /// is a small value, and is passed as one.
-pub struct Loads<'a, L: Loader> {
+pub struct Lookup<'a, L: Loader> {
     cx: FieldCx<'a>,
     marker: PhantomData<fn() -> L>,
 }
 
-impl<L: Loader> Clone for Loads<'_, L> {
+impl<L: Loader> Clone for Lookup<'_, L> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<L: Loader> Copy for Loads<'_, L> {}
+impl<L: Loader> Copy for Lookup<'_, L> {}
 
-impl<'a, L: Loader> Loads<'a, L> {
+impl<'a, L: Loader> Lookup<'a, L> {
     /// The handle, from what a kernel is told about its field. A resolver takes it as a
     /// parameter instead, which also has the loader checked before anything runs.
     pub fn of(cx: FieldCx<'a>) -> Self {
-        Loads { cx, marker: PhantomData }
+        Lookup { cx, marker: PhantomData }
     }
 
     /// The object with this key.
@@ -108,12 +108,12 @@ impl<'a, L: Loader> Loads<'a, L> {
     }
 
     /// The object with this key, for use inside an `async` resolver. The key joins the same
-    /// queue as keys from [`Loads::one`] and is sent in the same call.
+    /// queue as keys from [`Lookup::one`] and is sent in the same call.
     ///
     /// When the key is asked for decides which call it joins: a call goes out when nothing
     /// of the request can run, with the keys asked for by then. A resolver that awaits
     /// something else first asks later, and its key may go out in a later call than the keys
-    /// of the objects beside it. Loads written as data ([`Loads::one`]) and resolvers that
+    /// of the objects beside it. Loads written as data ([`Lookup::one`]) and resolvers that
     /// take all their parents together do not depend on timing.
     ///
     /// A failed load is the loader's [`Failure`]. A resolver that returns
@@ -413,7 +413,7 @@ impl<L: Loader> Batcher for Queue<L> {
 // The `.await` form.
 // ---------------------------------------------------------------------------------------
 
-/// The future of [`Loads::get`].
+/// The future of [`Lookup::get`].
 pub struct Get<'a, L: Loader> {
     cx: FieldCx<'a>,
     /// The key, until the first poll hands it over.

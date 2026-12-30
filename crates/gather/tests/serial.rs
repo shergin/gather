@@ -54,11 +54,11 @@ fn likes(post: &Post, store: &Store) -> i64 {
     store.likes.lock().unwrap().len() as i64
 }
 
-fn author(post: &Post, users: Loads<UserById>) -> Load<UserById> {
+fn author(post: &Post, users: Lookup<UserById>) -> Load<UserById> {
     users.one(post.id)
 }
 
-async fn author_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
+async fn author_name(post: &Post, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
     Ok(users.get(post.id).await?.map(|user| user.name.clone()))
 }
 
@@ -133,7 +133,7 @@ fn nothing_loaded_by_the_first_field_is_seen_by_the_second() {
     }
     struct Bump(Arc<Mutex<i64>>);
     impl Resource for Bump {}
-    async fn bump(_: &Mutation, by: &Bump, counts: Loads<'_, Count>) -> Result<i64, Failure> {
+    async fn bump(_: &Mutation, by: &Bump, counts: Lookup<'_, Count>) -> Result<i64, Failure> {
         *by.0.lock().unwrap() += 1;
         Ok(counts.get(()).await?.map_or(0, |count| count.0))
     }

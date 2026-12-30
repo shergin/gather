@@ -678,7 +678,7 @@ where
 }
 
 /// A load written as data: a function of the parent and typed parameters, usually
-/// `Loads<L>`, that returns `Load<L>`. The field's objects are the loader's values.
+/// `Lookup<L>`, that returns `Load<L>`. The field's objects are the loader's values.
 impl<P, C, L, Params, F> Resolver<P, Object<C>, form::Loaded<L, Params>> for F
 where
     P: 'static,

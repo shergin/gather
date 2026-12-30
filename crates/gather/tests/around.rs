@@ -1,4 +1,4 @@
-//! `Loads::get` after another await, when the answers to that arrive in different polls of the
+//! `Lookup::get` after another await, when the answers to that arrive in different polls of the
 //! request: which keys are in one call.
 
 mod kit;
@@ -23,7 +23,7 @@ struct Root {
 }
 
 /// Waits for the event of its post, and then for the user of that number.
-async fn author(post: &Post, events: &Events, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
+async fn author(post: &Post, events: &Events, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
     events.0.wait(post.id).await;
     Ok(users.get(post.id).await?.map(|user| user.name.clone()))
 }
@@ -115,7 +115,7 @@ fn a_loader_that_was_called_waits_for_nothing() {
         events.0.wait(post.id).await;
         post.id
     }
-    async fn name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
+    async fn name(post: &Post, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
         Ok(users.get(post.id).await?.map(|user| user.name.clone()))
     }
     let mut b = Operation::builder();

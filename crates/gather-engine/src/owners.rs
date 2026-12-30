@@ -2,7 +2,7 @@
 //!
 //! An effect returns objects by value. Something has to own them while frames, futures and
 //! the writer refer to them, and it has to take new values while those references are live.
-//! [`Owners`] is that: an append-only list. A value is added through a shared reference, is
+//! [`OwnerSet`] is that: an append-only list. A value is added through a shared reference, is
 //! never moved afterwards, and is dropped when the list is. The list can be read from any
 //! thread, which is what lets a resolver's future borrow from it wherever it is polled.
 
@@ -20,7 +20,7 @@ const BUCKETS: usize = 11;
 
 /// The values a request keeps. Declared before everything that borrows from it, and so
 /// dropped after.
-pub struct Owners {
+pub struct OwnerSet {
     buckets: [OnceLock<Box<[OnceLock<Kept>]>>; BUCKETS],
     len: AtomicUsize,
 }
@@ -30,15 +30,15 @@ pub struct Owners {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptId(u32);
 
-impl Default for Owners {
+impl Default for OwnerSet {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Owners {
+impl OwnerSet {
     pub fn new() -> Self {
-        Owners { buckets: [const { OnceLock::new() }; BUCKETS], len: AtomicUsize::new(0) }
+        OwnerSet { buckets: [const { OnceLock::new() }; BUCKETS], len: AtomicUsize::new(0) }
     }
 
     /// The bucket of value number `index`, and its place in that bucket.

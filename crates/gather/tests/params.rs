@@ -326,11 +326,11 @@ fn async_leaf_with_a_context_value_and_arguments() {
 /// returned by reference, to be written from the loader's values or to become a row.
 #[test]
 fn awaited_load_shares_its_call_with_a_load_as_data() {
-    async fn boss<'a>(u: &'a User, users: Loads<'a, UserById>) -> Result<Option<&'a User>, String> {
+    async fn boss<'a>(u: &'a User, users: Lookup<'a, UserById>) -> Result<Option<&'a User>, String> {
         users.get(u.boss).await.map_err(|failure| failure.message().to_owned())
     }
 
-    fn mentor(u: &User, users: Loads<UserById>) -> Load<UserById> {
+    fn mentor(u: &User, users: Lookup<UserById>) -> Load<UserById> {
         users.one(u.mentor)
     }
 
@@ -402,7 +402,7 @@ fn batch_over_references_with_a_context_value() {
 
 #[test]
 fn load_as_data_with_arguments() {
-    fn person(p: &Post, users: Loads<UserById>, Args(pick): Args<Pick>) -> Load<UserById> {
+    fn person(p: &Post, users: Lookup<UserById>, Args(pick): Args<Pick>) -> Load<UserById> {
         users.one(match pick {
             Pick::Author => p.author,
             Pick::Editor => p.editor,
@@ -508,7 +508,7 @@ fn missing_context_value_is_reported_before_anything_runs() {
 fn missing_loader_is_reported_before_anything_runs() {
     static RAN: AtomicUsize = AtomicUsize::new(0);
 
-    fn mentor(u: &User, users: Loads<UserById>) -> Load<UserById> {
+    fn mentor(u: &User, users: Lookup<UserById>) -> Load<UserById> {
         RAN.fetch_add(1, Relaxed);
         users.one(u.mentor)
     }

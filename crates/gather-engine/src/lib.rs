@@ -52,9 +52,9 @@ mod ty;
 mod writer;
 
 pub use exec::{Error, Observer, PathStep, Request, Response, execute, execute_serial};
-pub use frame::{Encoded, Frame, Items, Needed, Object, Raw, RowId, Scope, Target, Yield};
-pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, Need, PureKernel};
-pub use owners::{KeptId, Owners};
+pub use frame::{Encoded, Frame, ItemList, Needed, Object, Raw, RowId, Scope, Target, Yield};
+pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, PureKernel, Requirement};
+pub use owners::{KeptId, OwnerSet};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};
 pub use scope::Context;

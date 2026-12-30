@@ -49,7 +49,7 @@ pub mod param;
 pub mod resolve;
 
 pub use build::{AnyTy, At, Declared, ListTy, ObjectTy, Operation, OperationBuilder, any_of};
-pub use load::{Get, Load, Loaded, Loader, Loads};
+pub use load::{Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
 pub use resolve::{Leaf, List, Object, OneOf, Resolver, Typed, Yielded, by_ref};

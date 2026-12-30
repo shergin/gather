@@ -1,4 +1,4 @@
-//! `Owners` by itself.
+//! `OwnerSet` by itself.
 
 mod common;
 
@@ -9,7 +9,7 @@ const MANY: usize = if cfg!(miri) { 200 } else { 5000 };
 
 #[test]
 fn addresses_stay_valid_while_values_are_added() {
-    let owners = Owners::new();
+    let owners = OwnerSet::new();
     let kept: Vec<(KeptId, &String)> = (0..MANY).map(|n| owners.keep_with_id(n.to_string())).collect();
     for (n, (id, value)) in kept.iter().enumerate() {
         assert_eq!(**value, n.to_string());
@@ -19,7 +19,7 @@ fn addresses_stay_valid_while_values_are_added() {
 
 #[test]
 fn a_value_is_found_by_its_number_and_type() {
-    let owners = Owners::new();
+    let owners = OwnerSet::new();
     let (number, _) = owners.keep_with_id(7u64);
     let (text, _) = owners.keep_with_id("seven");
     assert_eq!(owners.get::<u64>(number), Some(&7));
@@ -31,7 +31,7 @@ fn a_value_is_found_by_its_number_and_type() {
 /// A number from another list that is past the end of this one.
 #[test]
 fn a_number_that_was_not_handed_out_finds_nothing() {
-    let (one, other) = (Owners::new(), Owners::new());
+    let (one, other) = (OwnerSet::new(), OwnerSet::new());
     let ids: Vec<KeptId> = (0..100u8).map(|n| other.keep_with_id(n).0).collect();
     one.keep(1u8);
     assert_eq!(one.get::<u8>(ids[0]), Some(&1));
@@ -40,7 +40,7 @@ fn a_number_that_was_not_handed_out_finds_nothing() {
 
 #[test]
 fn every_value_is_dropped_once_with_the_owners() {
-    let (owners, drops) = (Owners::new(), Drops::default());
+    let (owners, drops) = (OwnerSet::new(), Drops::default());
     for _ in 0..100 {
         owners.keep(drops.token());
     }
@@ -51,7 +51,7 @@ fn every_value_is_dropped_once_with_the_owners() {
 
 #[test]
 fn several_threads_keep_values_at_once() {
-    let (owners, drops) = (Owners::new(), Drops::default());
+    let (owners, drops) = (OwnerSet::new(), Drops::default());
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let (owners, drops) = (&owners, &drops);
@@ -74,7 +74,7 @@ fn several_threads_keep_values_at_once() {
 fn values_on_both_sides_of_every_bucket_end_are_kept_and_dropped_once() {
     let counts: &[usize] = if cfg!(miri) { &[7, 8, 9, 71, 72, 73] } else { &[7, 8, 9, 71, 72, 73, 583, 584, 585, 4679, 4680, 4681] };
     for &count in counts {
-        let (owners, drops) = (Owners::new(), Drops::default());
+        let (owners, drops) = (OwnerSet::new(), Drops::default());
         let kept: Vec<(KeptId, &(usize, Token))> = (0..count).map(|n| owners.keep_with_id((n, drops.token()))).collect();
         for (n, (id, value)) in kept.iter().enumerate() {
             assert_eq!(value.0, n);

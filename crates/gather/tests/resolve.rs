@@ -286,7 +286,7 @@ async fn find_first_posts(u: &User, cx: FieldCx<'_>) -> Vec<Post> {
     u.posts[..cx.args::<First>().0].to_vec()
 }
 
-fn author(p: &Post, users: Loads<UserById>) -> Load<UserById> {
+fn author(p: &Post, users: Lookup<UserById>) -> Load<UserById> {
     users.one(p.author)
 }
 
@@ -1117,7 +1117,7 @@ fn load_from_a_fn_item() {
 #[test]
 fn load_from_a_closure() {
     check_authors(|b, post, user| {
-        b.field(post, "author", user.object(), |p: &Post, users: Loads<UserById>| users.one(p.author));
+        b.field(post, "author", user.object(), |p: &Post, users: Lookup<UserById>| users.one(p.author));
     });
 }
 
@@ -1202,7 +1202,7 @@ fn mixed_forms_keep_declaration_order() {
         b.field(user, "address", address.object(), User::address);
         b.field(user, "greeting", Ty::STRING, greeting);
         b.field(user, "nick", Ty::STRING, User::nick);
-        b.field(user, "me", me.object(), |u: &User, users: Loads<UserById>| users.one(u.id));
+        b.field(user, "me", me.object(), |u: &User, users: Lookup<UserById>| users.one(u.id));
         b.field(user, "first", post.list(), first_posts).args(First(1));
         b.field(user, "found", post.object(), User::find_pinned);
         b.field(user, "name", Ty::STRING, by_ref(|u: &User| &u.name));

@@ -483,18 +483,18 @@ impl<'s> Frame<'_, 's> {
     /// text. Such a field stores what it holds as text, however its kernel gave it: the list
     /// is encoded here, by the code that writes a list in place, and an effect that needs
     /// the field reads it as it reads any encoded value.
-    fn text_list(&mut self, level: u8, fill: impl FnOnce(&mut Items<'_, 's>) -> Flow) -> Slot {
+    fn text_list(&mut self, level: u8, fill: impl FnOnce(&mut ItemList<'_, 's>) -> Flow) -> Slot {
         let (field, core) = (self.field(), &*self.core);
         let walk = Walk { plan: core.plan, kernels: core.kernels, env: core.env, store: None, bits: core.bits };
         self.leaf(level, |sink| walk.list(sink, field, fill))
     }
 
     /// A list, at `level` of the declared type: `fill` gives its items.
-    fn list(&mut self, level: u8, fill: impl FnOnce(&mut Items<'_, 's>) -> Flow) -> Slot {
+    fn list(&mut self, level: u8, fill: impl FnOnce(&mut ItemList<'_, 's>) -> Flow) -> Slot {
         if self.field().ty.depth() <= level {
             return self.misplaced(level, "a list");
         }
-        let mut items = Items(Listed::File { frame: Frame { core: &mut *self.core, target: self.target }, filing: Filing::Rows { first: 0, len: 0 }, level: level + 1 });
+        let mut items = ItemList(Listed::File { frame: Frame { core: &mut *self.core, target: self.target }, filing: Filing::Rows { first: 0, len: 0 }, level: level + 1 });
         // In a frame nothing travels up: what goes wrong with an item is stored with it.
         let _ = fill(&mut items);
         let Listed::File { filing, .. } = items.0 else { unreachable!("a list that is stored was made by a frame") };
@@ -652,7 +652,7 @@ impl<'y, 'a> To<'y, 'a> {
     }
 
     #[inline(never)]
-    fn list(self, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
+    fn list(self, fill: impl FnOnce(&mut ItemList<'_, 'a>) -> Flow) -> Flow {
         match self {
             To::Write { sink, walk, field } => walk.list(sink, field, fill),
             To::Item { sink, walk, field, broken } => told(walk.list(sink, field, fill), broken),
@@ -748,7 +748,7 @@ impl<'y, 'a> Yield<'y, 'a> {
     /// A list: `fill` gives its items, one after another. What `fill` returns is not
     /// looked at: the items alone say whether the list stands.
     #[inline]
-    pub fn list(self, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
+    pub fn list(self, fill: impl FnOnce(&mut ItemList<'_, 'a>) -> Flow) -> Flow {
         match self.0 {
             To::Write { sink, walk, field } => walk.list(sink, field, fill),
             to => to.list(fill),
@@ -774,7 +774,7 @@ impl<'y, 'a> Yield<'y, 'a> {
 }
 
 /// The items of a list, as its kernel gives them, in order.
-pub struct Items<'i, 'a>(Listed<'i, 'a>);
+pub struct ItemList<'i, 'a>(Listed<'i, 'a>);
 
 enum Listed<'i, 'a> {
     Write(Listing<'i>),
@@ -829,9 +829,9 @@ impl Filing {
     }
 }
 
-impl<'i, 'a> Items<'i, 'a> {
+impl<'i, 'a> ItemList<'i, 'a> {
     pub(crate) fn write(listing: Listing<'i>) -> Self {
-        Items(Listed::Write(listing))
+        ItemList(Listed::Write(listing))
     }
 
     /// The listing, back from a kernel that was writing into it.

@@ -94,9 +94,9 @@ A resolver that needs a keyed lookup returns a `Load`, which is only a key. No f
 object.
 
 ```rust
-use gather::{Load, Loads};
+use gather::{Load, Lookup};
 
-fn author(post: &Post, users: Loads<UserById>) -> Load<UserById> {
+fn author(post: &Post, users: Lookup<UserById>) -> Load<UserById> {
     users.one(post.author_id)
 }
 
@@ -137,7 +137,7 @@ and they share that value. A loader that returns another number of results than 
 fails every object that asked, as a batch does.
 
 Inside an `async` resolver, `users.get(key).await` joins the same queue. There the parameter is
-written with its lifetime: `Loads<'_, UserById>`.
+written with its lifetime: `Lookup<'_, UserById>`.
 
 ### Executors
 

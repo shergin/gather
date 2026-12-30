@@ -79,10 +79,10 @@ fn mixed(items: Ty, unplanned: bool) -> Mixed {
     let user = b.position::<User>();
     b.field(query, "feed", items, Feed { unplanned }).child(post.pos()).child(photo.pos()).child(event.pos());
     b.field(post, "id", Ty::INT, |p: &Post| p.id);
-    b.field(post, "owner", user.object(), |p: &Post, users: Loads<UserById>| users.one(p.owner));
+    b.field(post, "owner", user.object(), |p: &Post, users: Lookup<UserById>| users.one(p.owner));
     b.field(photo, "url", Ty::STRING, |p: &Photo| p.url.to_owned());
-    b.field(photo, "owner", user.object(), |p: &Photo, users: Loads<UserById>| users.one(p.owner));
-    b.field(event, "owner", user.object(), |e: &Event, users: Loads<UserById>| users.one(e.owner));
+    b.field(photo, "owner", user.object(), |p: &Photo, users: Lookup<UserById>| users.one(p.owner));
+    b.field(event, "owner", user.object(), |e: &Event, users: Lookup<UserById>| users.one(e.owner));
     b.field(user, "hello", Ty::STRING, hello);
     Mixed { built: b.build(), query, item: [post.pos(), photo.pos(), event.pos()], user }
 }

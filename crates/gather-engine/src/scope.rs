@@ -5,7 +5,7 @@ use std::any::{Any, TypeId, type_name};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::kernel::Batcher;
-use crate::owners::{KeptId, Owners};
+use crate::owners::{KeptId, OwnerSet};
 use crate::tasks::Signal;
 
 /// Values that are constant for a request and that kernels read by type: the application's
@@ -130,11 +130,11 @@ pub(crate) struct Env<'r> {
     pub(crate) made: &'r Made,
     /// Absent when the writer runs alone.
     shared: Option<&'r Shared>,
-    owners: Option<&'r Owners>,
+    owners: Option<&'r OwnerSet>,
 }
 
 impl<'r> Env<'r> {
-    pub(crate) fn new(context: &'r Context, bits: u64, made: &'r Made, resolving: Option<(&'r Shared, &'r Owners)>) -> Self {
+    pub(crate) fn new(context: &'r Context, bits: u64, made: &'r Made, resolving: Option<(&'r Shared, &'r OwnerSet)>) -> Self {
         Env { context, bits, made, shared: resolving.map(|(shared, _)| shared), owners: resolving.map(|(_, owners)| owners) }
     }
 

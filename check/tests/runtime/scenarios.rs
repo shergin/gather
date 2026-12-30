@@ -14,7 +14,7 @@ use std::task::{Context as TaskContext, Wake, Waker};
 use std::time::Duration;
 
 use gather::engine::Context;
-use gather::{Failure, Load, Loaded, Loader, Loads, Operation, Request, Resource, Response, Ty};
+use gather::{Failure, Load, Loaded, Loader, Lookup, Operation, Request, Resource, Response, Ty};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{unconstrained, yield_now};
@@ -53,12 +53,12 @@ pub enum Before {
 /// How the loads reach the loader.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Through {
-    /// `Loads::get(key).await`.
+    /// `Lookup::get(key).await`.
     Get,
-    /// `Loads::one(key)`: no future per parent, and nothing is waited for before.
+    /// `Lookup::one(key)`: no future per parent, and nothing is waited for before.
     One,
-    /// The parent waits and is an object then, whose field is `Loads::one(key)`. While the load waits
-    /// for its call nothing of it is in flight, as `Loads::get` is.
+    /// The parent waits and is an object then, whose field is `Lookup::one(key)`. While the load waits
+    /// for its call nothing of it is in flight, as `Lookup::get` is.
     Below,
     /// A resolver that takes every parent of the frame, and nothing is waited for before.
     Batch,
@@ -260,9 +260,9 @@ async fn yields(times: usize) {
 }
 
 /// The loader of one level: the log, how long a call takes, and what its first call answers.
-struct Items<const LEVEL: usize>(Arc<Log>, Duration, Mutex<Option<oneshot::Sender<i64>>>);
+struct ItemList<const LEVEL: usize>(Arc<Log>, Duration, Mutex<Option<oneshot::Sender<i64>>>);
 
-impl<const LEVEL: usize> Loader for Items<LEVEL> {
+impl<const LEVEL: usize> Loader for ItemList<LEVEL> {
     type Key = i64;
     type Value = Item;
 
@@ -279,12 +279,12 @@ impl<const LEVEL: usize> Loader for Items<LEVEL> {
 }
 
 /// Waits, then loads.
-async fn item<const LEVEL: usize>(parent: &Item, bed: &Bed, items: Loads<'_, Items<LEVEL>>) -> Result<Item, Failure> {
+async fn item<const LEVEL: usize>(parent: &Item, bed: &Bed, items: Lookup<'_, ItemList<LEVEL>>) -> Result<Item, Failure> {
     bed.wait(parent.id).await;
     Ok(Item { id: items.get(parent.id).await?.map_or(0, |item| item.id) })
 }
 
-async fn id<const LEVEL: usize>(parent: &Item, bed: &Bed, items: Loads<'_, Items<LEVEL>>) -> Result<i64, Failure> {
+async fn id<const LEVEL: usize>(parent: &Item, bed: &Bed, items: Lookup<'_, ItemList<LEVEL>>) -> Result<i64, Failure> {
     Ok(item(parent, bed, items).await?.id)
 }
 
@@ -293,7 +293,7 @@ async fn below(parent: &Item, bed: &Bed) -> Item {
     Item { id: parent.id }
 }
 
-fn one(parent: &Item, items: Loads<Items<1>>) -> Load<Items<1>> {
+fn one(parent: &Item, items: Lookup<ItemList<1>>) -> Load<ItemList<1>> {
     items.one(parent.id)
 }
 
@@ -482,8 +482,8 @@ pub fn run(runtime: &Runtime, scenario: Scenario) -> Outcome {
         let (early, late) = if company == Beside::Early { (Some(sender), None) } else { (None, Some(sender)) };
         let service = serve(before, rows, early, Arc::clone(&log));
         let bed = Bed { before, call, log: Arc::clone(&log), beside: Mutex::new(Some(receiver)), service };
-        let first = Items::<1>(Arc::clone(&log), call, Mutex::new(late));
-        let context = Context::new().with(bed).with(first).with(Items::<2>(Arc::clone(&log), call, Mutex::default()));
+        let first = ItemList::<1>(Arc::clone(&log), call, Mutex::new(late));
+        let context = Context::new().with(bed).with(first).with(ItemList::<2>(Arc::clone(&log), call, Mutex::default()));
         let log = Arc::clone(&log);
         let request = async move {
             let start = std::time::Instant::now();

@@ -155,9 +155,9 @@ fn an_error_that_is_not_a_failure_gives_its_message_only() {
 // ---- Loads ------------------------------------------------------------------------------
 
 /// Fails for keys below 0, and has nobody for the rest.
-struct Lookup;
+struct Nobody;
 
-impl Loader for Lookup {
+impl Loader for Nobody {
     type Key = i64;
     type Value = User;
 
@@ -171,11 +171,11 @@ struct Tree {
     below: Vec<Tree>,
 }
 
-fn by_key(tree: &Tree, loads: Loads<Lookup>) -> Load<Lookup> {
+fn by_key(tree: &Tree, loads: Lookup<Nobody>) -> Load<Nobody> {
     loads.one(tree.key)
 }
 
-async fn get(tree: &Tree, loads: Loads<'_, Lookup>) -> Result<i64, Failure> {
+async fn get(tree: &Tree, loads: Lookup<'_, Nobody>) -> Result<i64, Failure> {
     let user = loads.get(tree.key).await?;
     Ok(user.map_or(0, |user| user.id))
 }
@@ -195,7 +195,7 @@ fn trees(root: &Tree) -> Response {
         tree.below.iter().map(|tree| Tree { key: tree.key, below: vec![] }).collect()
     }
     b.field(one, "trees", two.list(), below);
-    let context = Context::new().with(Lookup);
+    let context = Context::new().with(Nobody);
     block_on(b.build().execute(query, root, Request::new(&context)))
 }
 
@@ -232,15 +232,15 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
             keys.iter().map(|_| Loaded::Failed(Failure::from("down").kind(ErrorKind::Unrepresentable))).collect()
         }
     }
-    async fn wait(user: &User, loads: Loads<'_, Broken>) -> Result<i64, Failure> {
+    async fn wait(user: &User, loads: Lookup<'_, Broken>) -> Result<i64, Failure> {
         loads.get(user.id).await.map(|_| 0)
     }
     let mut b = Operation::builder();
     let (query, found) = (b.position::<User>(), b.position::<User>());
-    b.field(query, "one", found.object(), |user: &User, loads: Loads<Broken>| -> Load<Broken> { loads.one(user.id) });
+    b.field(query, "one", found.object(), |user: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.one(user.id) });
     b.field(query, "get", Ty::INT, wait);
-    b.field(query, "no_key", found.object(), |_: &User, loads: Loads<Broken>| -> Load<Broken> { loads.fail("no key") });
-    b.field(query, "denied", found.object(), |_: &User, loads: Loads<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });
+    b.field(query, "no_key", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail("no key") });
+    b.field(query, "denied", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });
     b.field(found, "id", Ty::INT, |user: &User| user.id);
     let context = Context::new().with(Broken);
     let response = block_on(b.build().execute(query, &User { id: 1 }, Request::new(&context)));

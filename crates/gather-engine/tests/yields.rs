@@ -557,7 +557,7 @@ fn objects_given_together_have_no_type_of_their_own() {
 /// Its work runs once, and every object is in the one frame.
 #[test]
 fn a_filed_row_goes_anywhere_among_new_ones() {
-    type Fill = for<'i, 'a> fn(&'a Root, RowId, &mut Items<'i, 'a>) -> Flow;
+    type Fill = for<'i, 'a> fn(&'a Root, RowId, &mut ItemList<'i, 'a>) -> Flow;
     let ways: [(Fill, &str); 4] = [
         (
             |root, filed, items| {

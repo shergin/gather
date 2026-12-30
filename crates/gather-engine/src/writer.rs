@@ -2,7 +2,7 @@
 //! straight into the response; stored results are copied out. Key order, conditions,
 //! nullability and error paths are applied here and nowhere else.
 
-use crate::frame::{Items, Object, What, Yield};
+use crate::frame::{ItemList, Object, What, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
 use crate::row::{AnyRow, Row};
@@ -175,13 +175,13 @@ impl Walk<'_> {
     /// stands at the list; each item is one level deeper in the declared type, with its own
     /// mark and its own path step.
     #[inline]
-    pub(crate) fn list<'a>(&self, sink: &mut Sink, field: &Field, fill: impl FnOnce(&mut Items<'_, 'a>) -> Flow) -> Flow {
+    pub(crate) fn list<'a>(&self, sink: &mut Sink, field: &Field, fill: impl FnOnce(&mut ItemList<'_, 'a>) -> Flow) -> Flow {
         let (list, mark, errors) = (sink.cur, sink.mark, sink.errors.len());
         if list.ty.depth() == 0 || sink.out.len() != mark {
             return sink.misplaced("a list");
         }
         sink.out.push(b'[');
-        let mut items = Items::write(Listing { sink: &mut *sink, walk: self, field, item: list.ty.item(), count: 0, open: None, broken: false });
+        let mut items = ItemList::write(Listing { sink: &mut *sink, walk: self, field, item: list.ty.item(), count: 0, open: None, broken: false });
         // What `fill` returns is not looked at. An item that started a violation has lost
         // the list, whatever its kernel made of that, and nothing else has.
         let _ = fill(&mut items);

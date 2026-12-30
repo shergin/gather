@@ -31,7 +31,7 @@ fn rows_plan(fields: impl FnOnce(&mut OperationBuilder, At<Row>)) -> Op<Rows4> {
     Op::new(b, query)
 }
 
-async fn get_name(key: i64, users: Loads<'_, UserById>) -> Result<String, Failure> {
+async fn get_name(key: i64, users: Lookup<'_, UserById>) -> Result<String, Failure> {
     Ok(users.get(key).await?.map_or("nobody".into(), |user| user.name.clone()))
 }
 
@@ -43,7 +43,7 @@ fn users() -> (Context, Calls) {
 
 // ---- When loads are released ------------------------------------------------------------
 
-async fn io_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
+async fn io_then_load(row: &Row, users: Lookup<'_, UserById>) -> Result<String, Failure> {
     row.gate.wait(row.id).await;
     get_name(row.id, users).await
 }
@@ -80,7 +80,7 @@ fn a_load_issued_after_an_await_is_dispatched() {
     assert_eq!(calls.get(), [[2], [1]]);
 }
 
-async fn many(row: &Row, users: Loads<'_, UserById>) -> Vec<String> {
+async fn many(row: &Row, users: Lookup<'_, UserById>) -> Vec<String> {
     let children: FuturesUnordered<_> = (0..3).map(|n| get_name(row.id * 10 + n, users)).collect();
     let mut names: Vec<String> = children.map(|name| name.unwrap()).collect().await;
     names.sort();
@@ -109,7 +109,7 @@ fn a_foreign_futures_unordered_completes() {
 /// woke itself is runnable, so the request is not quiescent until the last one has asked.
 #[test]
 fn self_waking_futures_make_one_batch_not_four() {
-    async fn yield_then_load(row: &Row, users: Loads<'_, UserById>) -> Result<String, Failure> {
+    async fn yield_then_load(row: &Row, users: Lookup<'_, UserById>) -> Result<String, Failure> {
         WakeSelf(row.id as usize).await;
         get_name(row.id + 1, users).await
     }
@@ -144,7 +144,7 @@ fn self_waking_futures_make_one_batch_not_four() {
 /// A `get` that loses a race is dropped while its key is on the way.
 #[test]
 fn a_get_dropped_before_its_answer() {
-    async fn race(row: &Row, users: Loads<'_, UserById>) -> &'static str {
+    async fn race(row: &Row, users: Lookup<'_, UserById>) -> &'static str {
         let get = users.get(row.id);
         match futures::future::select(get, row.gate.wait(1)).await {
             futures::future::Either::Left(_) => "load",

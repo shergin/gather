@@ -166,18 +166,19 @@ impl KernelSet {
     }
 }
 
-/// A type that something needs, with what it is and its name, for messages.
+/// A type that a kernel asks a request or a plan for, with what it is and its name, for
+/// messages.
 #[derive(Clone, Copy)]
-pub struct Need {
+pub struct Requirement {
     pub(crate) id: TypeId,
     pub(crate) name: fn() -> &'static str,
     /// What kind of thing it is: "context value of type", "loader".
     pub(crate) what: &'static str,
 }
 
-impl Need {
+impl Requirement {
     pub fn of<T: Any>(what: &'static str) -> Self {
-        Need { id: TypeId::of::<T>(), name: type_name::<T>, what }
+        Requirement { id: TypeId::of::<T>(), name: type_name::<T>, what }
     }
 }
 
@@ -185,31 +186,31 @@ impl Need {
 #[derive(Default)]
 pub struct Manifest {
     /// Context values that every request must bring.
-    pub(crate) context: Vec<Need>,
+    pub(crate) context: Vec<Requirement>,
     /// The type of the field's arguments.
-    pub(crate) args: Option<Need>,
+    pub(crate) args: Option<Requirement>,
     /// The type of the field's artifact.
-    pub(crate) artifact: Option<Need>,
+    pub(crate) artifact: Option<Requirement>,
 }
 
 impl Manifest {
     /// A context value of type `T`.
     pub fn context<T: Any>(&mut self) {
-        self.context.push(Need::of::<T>("context value of type"));
+        self.context.push(Requirement::of::<T>("context value of type"));
     }
 
     /// A context value of type `T` that is called something else in messages, such as
     /// "loader".
     pub fn context_as<T: Any>(&mut self, what: &'static str) {
-        self.context.push(Need::of::<T>(what));
+        self.context.push(Requirement::of::<T>(what));
     }
 
     /// Arguments of type `A`.
     #[track_caller]
     pub fn args<A: Any>(&mut self) {
-        let need = Need::of::<A>("arguments of type");
-        if let Some(other) = self.args.replace(need) {
-            assert!(other.id == need.id, "a resolver takes arguments of one type, not `{}` and `{}`", (other.name)(), (need.name)());
+        let asked = Requirement::of::<A>("arguments of type");
+        if let Some(other) = self.args.replace(asked) {
+            assert!(other.id == asked.id, "a resolver takes arguments of one type, not `{}` and `{}`", (other.name)(), (asked.name)());
         }
     }
 }
@@ -218,7 +219,7 @@ impl Manifest {
     /// An artifact of type `T`, kept with the plan for this field
     /// ([`FieldRef::artifact`](crate::FieldRef::artifact)).
     pub fn artifact<T: Any>(&mut self) {
-        self.artifact = Some(Need::of::<T>("an artifact of type"));
+        self.artifact = Some(Requirement::of::<T>("an artifact of type"));
     }
 }
 

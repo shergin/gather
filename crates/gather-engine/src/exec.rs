@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::driver::Driver;
 use crate::json::write_json_str;
 use crate::kernel::KernelSet;
-use crate::owners::Owners;
+use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Plan, Pos, When};
 use crate::row::Row;
 use crate::scope::{Context, Env, Made, Shared};
@@ -219,7 +219,7 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
     }
     {
         // The owners come first and are dropped last: everything below borrows from them.
-        let owners = Owners::new();
+        let owners = OwnerSet::new();
         let shared = Shared::new();
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
@@ -266,7 +266,7 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
     let mut flow = Ok(());
     for (index, entry) in position.entries.iter().enumerate() {
         let written = if position.fields[usize::from(entry.field)].stored && entry.included(bits) {
-            let owners = Owners::new();
+            let owners = OwnerSet::new();
             let shared = Shared::new();
             let made = Made::new(plan.cells());
             let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));

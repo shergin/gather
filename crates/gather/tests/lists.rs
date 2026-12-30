@@ -128,16 +128,16 @@ fn items_that_are_absent() {
 /// An item that may fail and may be absent, in a list that may too.
 #[test]
 fn forms_that_are_wrapped_in_one_another() {
-    type Items<'a> = Vec<Result<Option<&'a Item>, String>>;
-    fn items(row: &Row) -> Items<'_> {
+    type ItemList<'a> = Vec<Result<Option<&'a Item>, String>>;
+    fn items(row: &Row) -> ItemList<'_> {
         row.items.iter().map(|item| if item.id == 3 { Err("last".into()) } else { Ok(second_absent(item.id, item)) }).collect()
     }
     let value = r#"[{"id":1},null,null]"#;
-    form!(Items<'a>, |row| items(row), |at| at[0].list(), value, ["last @ 2"]);
-    form!(Option<Items<'a>>, |row| Some(items(row)), |at| at[0].list(), value, ["last @ 2"]);
-    form!(Result<Option<Items<'a>>, String>, |row| Ok(Some(items(row))), |at| at[0].list(), value, ["last @ 2"]);
-    form!(Result<Option<Items<'a>>, String>, |_row| Ok(None), |at| at[0].list(), "null", []);
-    form!(Result<Option<Items<'a>>, String>, |_row| Err("all".into()), |at| at[0].list(), "null", ["all @ "]);
+    form!(ItemList<'a>, |row| items(row), |at| at[0].list(), value, ["last @ 2"]);
+    form!(Option<ItemList<'a>>, |row| Some(items(row)), |at| at[0].list(), value, ["last @ 2"]);
+    form!(Result<Option<ItemList<'a>>, String>, |row| Ok(Some(items(row))), |at| at[0].list(), value, ["last @ 2"]);
+    form!(Result<Option<ItemList<'a>>, String>, |_row| Ok(None), |at| at[0].list(), "null", []);
+    form!(Result<Option<ItemList<'a>>, String>, |_row| Err("all".into()), |at| at[0].list(), "null", ["all @ "]);
 }
 
 #[test]

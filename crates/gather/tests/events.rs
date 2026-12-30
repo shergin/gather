@@ -231,11 +231,11 @@ async fn stamp(event: &Event, world: &World) -> Stamp {
     Stamp { at: event.id * 1000, _token: world.tally.token("stamp") }
 }
 
-fn author(event: &Event, authors: Loads<Authors>) -> Load<Authors> {
+fn author(event: &Event, authors: Lookup<Authors>) -> Load<Authors> {
     authors.one(event.author)
 }
 
-async fn byline(event: &Event, authors: Loads<'_, Authors>) -> Result<String, Failure> {
+async fn byline(event: &Event, authors: Lookup<'_, Authors>) -> Result<String, Failure> {
     Ok(format!("by {}", authors.get(event.author).await?.unwrap().name))
 }
 
@@ -897,7 +897,7 @@ fn topics() -> [Topic; 2] {
     let mut b = Operation::builder();
     let (root, by) = (b.position::<Removed>(), b.position::<Author>());
     b.field(root, "messageRemoved", Ty::INT, |removed: &Removed| removed.id);
-    b.field(root, "author", by.object(), |removed: &Removed, authors: Loads<Authors>| -> Load<Authors> { authors.one(removed.id % 10) });
+    b.field(root, "author", by.object(), |removed: &Removed, authors: Lookup<Authors>| -> Load<Authors> { authors.one(removed.id % 10) });
     b.field(by, "name", Ty::STRING, by_ref(|a: &Author| &a.name));
     [Topic { operation: added.operation, at: added.at.pos() }, Topic { operation: b.build(), at: root.pos() }]
 }

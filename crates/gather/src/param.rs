@@ -4,13 +4,13 @@
 //! |---|---|
 //! | `&T`, `T: Resource` | the request's context value of type `T` |
 //! | `Args<A>` | the field's arguments |
-//! | `Loads<L>` | the request's handle to loader `L`, a small value |
+//! | `Lookup<L>` | the request's handle to loader `L`, a small value |
 //! | `FieldCx` | what the engine tells a kernel about its field, through which all of the above can be read |
 //!
 //! A resolver takes up to four of them after its parent, in any order.
 //!
-//! `Args` and `Loads` have a lifetime. A plain `fn` and a closure may leave it out; an
-//! `async fn` has to write it, as Rust requires there: `Args<'_, Size>`, `Loads<'_, ById>`.
+//! `Args` and `Lookup` have a lifetime. A plain `fn` and a closure may leave it out; an
+//! `async fn` has to write it, as Rust requires there: `Args<'_, Size>`, `Lookup<'_, ById>`.
 //!
 //! Each parameter type works in two phases. `describe` runs when a plan is built and records
 //! what the resolver needs, so that a missing context value or loader is reported when a
@@ -26,7 +26,7 @@ use std::future::Future;
 
 use gather_engine::{FieldCx, Manifest};
 
-use crate::load::{Loader, Loads};
+use crate::load::{Loader, Lookup};
 
 /// A context value that a resolver may take by reference: `cdn: &Cdn`.
 ///
@@ -144,16 +144,16 @@ impl<A: Any> Param for Args<'_, A> {
     }
 }
 
-impl<L: Loader> Param for Loads<'_, L> {
-    type Item<'a> = Loads<'a, L>;
+impl<L: Loader> Param for Lookup<'_, L> {
+    type Item<'a> = Lookup<'a, L>;
 
     fn describe(manifest: &mut Manifest) {
         manifest.context_as::<L>("loader");
     }
 
     #[inline]
-    fn fetch<'a>(cx: FieldCx<'a>) -> Loads<'a, L> {
-        Loads::of(cx)
+    fn fetch<'a>(cx: FieldCx<'a>) -> Lookup<'a, L> {
+        Lookup::of(cx)
     }
 }
 

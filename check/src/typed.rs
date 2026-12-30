@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gather::engine::{FieldCx, FieldRef, Flow, ObjectId, Sink};
-use gather::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Loads, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
+use gather::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
 use gather::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
@@ -542,7 +542,7 @@ fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
 }
 
 /// A load as data.
-fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED>> {
+fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED>> {
     hit(Point::TypedLoad);
     let run = &run.0;
     run.started_row(spec.position, spec.field, obj);
@@ -555,7 +555,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Ar
         }
         Outcome::Error(failing) if !by_key => {
             hit(Point::LoadsFail);
-            loads.fail(run.failure(failing, Point::KeptLoads))
+            loads.fail(run.failure(failing, Point::KeptLookup))
         }
         outcome => {
             hit(Point::LoadsOne);
@@ -567,7 +567,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Loads<'a, ById<SHARED>>, Ar
 }
 
 /// Awaits what the loader has for `outcome`.
-async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Loads<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
+async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Lookup<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::LoadsGet);
     let key = key_for(spec, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
@@ -583,7 +583,7 @@ async fn get<'a, const SHARED: bool>(
     obj: &'a Obj,
     Args(spec): Args<'a, Given>,
     cx: FieldCx<'a>,
-    loads: Loads<'a, ById<SHARED>>,
+    loads: Lookup<'a, ById<SHARED>>,
     run: &'a Shared,
 ) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::TypedGet);
@@ -593,7 +593,7 @@ async fn get<'a, const SHARED: bool>(
     drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
     let loads = if spec.way.reversed {
         hit(Point::LoadsOf);
-        Loads::of(cx)
+        Lookup::of(cx)
     } else {
         loads
     };
@@ -603,7 +603,7 @@ async fn get<'a, const SHARED: bool>(
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Loads<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
+async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Lookup<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
     hit(Point::TypedGet);
     let run = &*run.0;
     run.started_row(spec.position, spec.field, obj);

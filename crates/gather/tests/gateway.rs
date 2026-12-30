@@ -678,7 +678,7 @@ impl Loader for UserById {
     }
 }
 
-fn author(review: &Entity, users: Loads<UserById>) -> Load<UserById> {
+fn author(review: &Entity, users: Lookup<UserById>) -> Load<UserById> {
     match review.at("author.id") {
         Some(Value::Int(id)) => users.one(*id),
         _ => users.none(),

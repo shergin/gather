@@ -174,7 +174,7 @@ fn awaits_many<F: for<'a> Fn(&'a Dynamic) -> BoxFuture<'a, Found<'a, [Dynamic]>>
     f
 }
 
-fn awaits_load<F: for<'a> Fn(&'a Dynamic, Loads<'a, Tables>) -> BoxFuture<'a, Found<'a, Dynamic>>>(f: F) -> F {
+fn awaits_load<F: for<'a> Fn(&'a Dynamic, Lookup<'a, Tables>) -> BoxFuture<'a, Found<'a, Dynamic>>>(f: F) -> F {
     f
 }
 
@@ -683,8 +683,8 @@ impl Planner<'_> {
             }
 
             // The same closure for one object type and for an abstract one.
-            ("load", Shape::One(ty)) => lower(ty, move |row: &Dynamic, tables: Loads<Tables>| load(row, &column, &table, tables)),
-            ("load", Shape::OneAny(ty)) => lower(ty, move |row: &Dynamic, tables: Loads<Tables>| load(row, &column, &table, tables)),
+            ("load", Shape::One(ty)) => lower(ty, move |row: &Dynamic, tables: Lookup<Tables>| load(row, &column, &table, tables)),
+            ("load", Shape::OneAny(ty)) => lower(ty, move |row: &Dynamic, tables: Lookup<Tables>| load(row, &column, &table, tables)),
             ("get", Shape::OneAny(ty)) => {
                 let resolver = awaits_load(move |row, tables| {
                     let (column, table) = (column.clone(), table.clone());
@@ -730,7 +730,7 @@ impl Planner<'_> {
 }
 
 /// A load as data. A key that is not one fails the field.
-fn load(row: &Dynamic, column: &str, table: &Arc<str>, tables: Loads<Tables>) -> Load<Tables> {
+fn load(row: &Dynamic, column: &str, table: &Arc<str>, tables: Lookup<Tables>) -> Load<Tables> {
     match row.get(column) {
         Value::Null => tables.none(),
         Value::Int(id) => tables.one((table.clone(), *id)),

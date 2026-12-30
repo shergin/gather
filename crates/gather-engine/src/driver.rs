@@ -21,7 +21,7 @@ use std::task::{Context, Poll, Waker};
 use crate::exec::{Observer, Request};
 use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
-use crate::owners::Owners;
+use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Plan, Pos};
 use crate::row::{AnyRow, Row, RowType};
 use crate::scope::{Env, Shared};
@@ -34,7 +34,7 @@ pub(crate) struct Core<'s> {
     pub(crate) plan: &'s Plan,
     pub(crate) kernels: &'s KernelSet,
     pub(crate) env: &'s Env<'s>,
-    pub(crate) owners: &'s Owners,
+    pub(crate) owners: &'s OwnerSet,
     /// The request's true conditions.
     pub(crate) bits: u64,
     pub(crate) store: Store<'s>,
@@ -109,7 +109,7 @@ impl<'s> Driver<'s> {
         kernels: &'s KernelSet,
         env: &'s Env<'s>,
         shared: &'s Shared,
-        owners: &'s Owners,
+        owners: &'s OwnerSet,
         bits: u64,
         request: &Request<'s>,
     ) -> Self {

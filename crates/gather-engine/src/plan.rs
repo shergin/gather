@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::json::write_json_str;
-use crate::kernel::{KernelId, KernelSet, Manifest, Need};
+use crate::kernel::{KernelId, KernelSet, Manifest, Requirement};
 use crate::row::{Row, RowType};
 use crate::scope::Context;
 use crate::sink::{Cur, Seg};
@@ -131,12 +131,12 @@ pub struct Field {
     pub(crate) artifact: Option<Box<dyn Any + Send + Sync>>,
     /// The type of arguments the kernel reads, checked against `args` when the plan is
     /// finished.
-    wants_args: Option<Need>,
+    wants_args: Option<Requirement>,
     /// The type of `args`.
-    given_args: Option<Need>,
+    given_args: Option<Requirement>,
     /// The type of artifact the kernel reads, and the type of `artifact`, checked likewise.
-    wants_artifact: Option<Need>,
-    given_artifact: Option<Need>,
+    wants_artifact: Option<Requirement>,
+    given_artifact: Option<Requirement>,
     /// For a field of objects: the Rust type the kernel says they have.
     child_type: Option<RowType>,
     /// Stored fields of the same position that this effect reads. It starts on a frame once
@@ -246,7 +246,7 @@ pub struct Plan {
     kernels: u32,
     /// The context values that kernels and recipes need, each with the first field that
     /// needs it.
-    needs: Vec<(Need, Box<str>)>,
+    requirements: Vec<(Requirement, Box<str>)>,
     /// How many fields have a recipe for their arguments.
     cells: u32,
 }
@@ -368,8 +368,8 @@ impl Plan {
     /// executing with it would panic with, or `None` if it has them all. For a caller that
     /// wants to know before the first execution, as one that serves a subscription does.
     pub fn lacking(&self, context: &Context) -> Option<String> {
-        let (need, field) = self.needs.iter().find(|(need, _)| !context.has(need.id))?;
-        Some(format!("the request has no {} `{}`, which field `{field}` needs", need.what, (need.name)()))
+        let (lacking, field) = self.requirements.iter().find(|(requirement, _)| !context.has(requirement.id))?;
+        Some(format!("the request has no {} `{}`, which field `{field}` needs", lacking.what, (lacking.name)()))
     }
 }
 
@@ -398,7 +398,7 @@ impl Default for PlanBuilder {
 impl PlanBuilder {
     pub fn new() -> Self {
         static PLANS: AtomicU32 = AtomicU32::new(1);
-        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, needs: Vec::new(), cells: 0 } }
+        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0 } }
     }
 
     /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
@@ -441,9 +441,9 @@ impl PlanBuilder {
             pure.describe(&mut manifest);
             (FieldKind::Pure(kernel.index), pure.child_type())
         };
-        for need in manifest.context {
-            if !self.plan.needs.iter().any(|(known, _)| known.id == need.id) {
-                self.plan.needs.push((need, key.into()));
+        for requirement in manifest.context {
+            if !self.plan.requirements.iter().any(|(known, _)| known.id == requirement.id) {
+                self.plan.requirements.push((requirement, key.into()));
             }
         }
         let id = self.add(at, key, ty, kind);
@@ -632,16 +632,16 @@ impl PlanBuilder {
             }
             position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
         }
-        let Plan { positions, needs: known, cells, .. } = &mut self.plan;
+        let Plan { positions, requirements: known, cells, .. } = &mut self.plan;
         for field in positions.iter_mut().flat_map(|position| &mut position.fields) {
             let Some((recipe, cell)) = &mut field.recipe else { continue };
             *cell = *cells;
             *cells += 1;
             let mut manifest = Manifest::default();
             recipe.describe(&mut manifest);
-            for need in manifest.context {
-                if !known.iter().any(|(other, _)| other.id == need.id) {
-                    known.push((need, field.name.clone()));
+            for requirement in manifest.context {
+                if !known.iter().any(|(other, _)| other.id == requirement.id) {
+                    known.push((requirement, field.name.clone()));
                 }
             }
         }
@@ -749,7 +749,7 @@ impl FieldRef<'_> {
         let field = self.field();
         field.args = Some(Box::new(args));
         field.recipe = None;
-        field.given_args = Some(Need::of::<A>("arguments of type"));
+        field.given_args = Some(Requirement::of::<A>("arguments of type"));
         self
     }
 
@@ -760,7 +760,7 @@ impl FieldRef<'_> {
         field.args = None;
         // `build` numbers the cell, when it is known which recipes stand.
         field.recipe = Some((Box::new(recipe), 0));
-        field.given_args = Some(Need::of::<R::Args>("arguments of type"));
+        field.given_args = Some(Requirement::of::<R::Args>("arguments of type"));
         self
     }
 
@@ -771,7 +771,7 @@ impl FieldRef<'_> {
     pub fn artifact<T: Any + Send + Sync>(mut self, artifact: T) -> Self {
         let field = self.field();
         field.artifact = Some(Box::new(artifact));
-        field.given_artifact = Some(Need::of::<T>("an artifact of type"));
+        field.given_artifact = Some(Requirement::of::<T>("an artifact of type"));
         self
     }
 

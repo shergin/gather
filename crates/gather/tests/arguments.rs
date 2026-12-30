@@ -112,7 +112,7 @@ fn a_load_takes_them() {
     let recipe = FromVariable::default();
     let op = rows_plan(|b, row| {
         let user = b.position::<User>();
-        b.field(row, "user", user.object(), |row: &Row, Args(times): Args<Times>, users: Loads<UserById>| -> Load<UserById> { users.one(row.id * times.by) }).args_from(recipe.clone());
+        b.field(row, "user", user.object(), |row: &Row, Args(times): Args<Times>, users: Lookup<UserById>| -> Load<UserById> { users.one(row.id * times.by) }).args_from(recipe.clone());
         b.field(user, "name", Ty::STRING, |user: &User| user.name.clone());
     });
     for (request, by) in [1, 2].into_iter().enumerate() {
