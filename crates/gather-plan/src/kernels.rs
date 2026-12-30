@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use gather_engine::{EffectKernel, FieldCx, Flow, Frame, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{EffectKernel, FieldCx, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
 use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
 
 use crate::arguments::ArgumentSet;
@@ -223,6 +223,15 @@ impl KernelMapBuilder {
         self
     }
 
+    /// Gives `field`, a field of an object type, a kernel of either kind: what a layer above
+    /// has when it has lowered a resolver to one.
+    pub fn kernel(&mut self, field: FieldId, kernel: Kernel) -> &mut Self {
+        match kernel {
+            Kernel::Pure(kernel) => self.pure(field, Lowered(kernel)),
+            Kernel::Effect(kernel) => self.effect(field, Lowered(kernel)),
+        }
+    }
+
     /// Says what `field` costs, in the points of a request's budget, for every object it is
     /// resolved for. For a field whose kernel is an effect, given before this.
     ///
@@ -339,6 +348,45 @@ pub(crate) fn objects_of(ty: TypeDefinition<'_>) -> impl Iterator<Item = TypeDef
         _ => (None, Some(ty.possible_types().iter())),
     };
     itself.into_iter().chain(possible.into_iter().flatten())
+}
+
+/// A kernel that is in a box already.
+struct Lowered<K: ?Sized>(Box<K>);
+
+impl PureKernel for Lowered<dyn PureKernel> {
+    fn row_type(&self) -> RowType {
+        self.0.row_type()
+    }
+
+    fn child_type(&self) -> Option<RowType> {
+        self.0.child_type()
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        self.0.resolve(row, cx, out)
+    }
+}
+
+impl EffectKernel for Lowered<dyn EffectKernel> {
+    fn parent(&self) -> Option<RowType> {
+        self.0.parent()
+    }
+
+    fn child(&self) -> Option<RowType> {
+        self.0.child()
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        self.0.start(frame, cx);
+    }
 }
 
 /// Answers `__typename` for the objects of one type.

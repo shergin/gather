@@ -1,0 +1,419 @@
+//! A service: a request in, a response out.
+//!
+//! This is the whole way from what a client sends, the text of a document, the name of an
+//! operation and the JSON of its variables, to what it is sent back. Everything that is
+//! done once for a document, reading it, binding it and planning the operation, is kept in
+//! a cache, so a document that comes again costs a lookup.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use gather_engine::json::write_json_str;
+use gather_engine::{AnyRow, Request, Response, Row};
+use gather_schema::{OperationType, Schema};
+use gather_syntax::Document;
+
+use crate::error::{Budget, Error, ErrorList};
+use crate::kernels::KernelMap;
+use crate::operation::OperationSet;
+use crate::plan::OperationPlan;
+use crate::variables::VariableSet;
+
+/// A GraphQL service: the code of a schema with the objects its operations start at, ready
+/// to answer requests.
+///
+/// [`execute`] takes what a client sends and returns what it is to be sent back
+/// ([`Reply`]). The steps can be taken one at a time: [`prepare`] finds the plan of an
+/// operation, without running anything, for a caller that has to know what kind of
+/// operation it is before it lets it run, and [`run`] runs a plan.
+///
+/// A service is shared by every request, from any thread.
+///
+/// # Bounds
+///
+/// A service is made for documents that come from outside, and has a bound on what one may
+/// cost unless its builder is told otherwise: the length of its text, the work of checking
+/// it and of planning it, and how many errors are reported for it. A document that goes
+/// past one is refused, with an error that says so. What a request then costs to run is the
+/// engine's to bound, through the [`Request`] it is run with; a service sets nothing there.
+/// Nor does it bound the text of a request's variables, which is as long as its caller lets
+/// it be: whatever carries requests bounds their length.
+///
+/// [`execute`]: Service::execute
+/// [`prepare`]: Service::prepare
+/// [`run`]: Service::run
+pub struct Service {
+    kernels: KernelMap,
+    /// The object each kind of operation starts at: a query, a mutation.
+    roots: [Option<Box<dyn AnyRow>>; 2],
+    text: gather_syntax::Budget,
+    binding: Budget,
+    planning: Budget,
+    cache: Mutex<Cache>,
+}
+
+impl Service {
+    /// A service for the schema that `kernels` is the code of.
+    pub fn builder(kernels: KernelMap) -> ServiceBuilder {
+        ServiceBuilder {
+            kernels,
+            roots: [None, None],
+            text: gather_syntax::Budget { bytes: 1 << 20, tokens: 100_000 },
+            binding: Budget { work: 1_000_000, errors: 100 },
+            planning: Budget { work: 1_000_000, errors: 100 },
+            plans: 1_000,
+            weight: 64 << 20,
+        }
+    }
+
+    pub fn schema(&self) -> &Arc<Schema> {
+        self.kernels.schema()
+    }
+
+    /// The code of the schema.
+    pub fn kernels(&self) -> &KernelMap {
+        &self.kernels
+    }
+
+    /// Answers one request: the operation named `operation` of `document`, or its only one
+    /// if no name is given, with `variables`, the text of a JSON object or of `null`, or
+    /// nothing at all.
+    ///
+    /// `request` says what the engine is told of this request: its context, and what it
+    /// may use. The object the operation starts at is the service's own.
+    ///
+    /// A request that is wrong is refused before anything runs, with every reason that was
+    /// found: a document that cannot be read or is not right for the schema, an operation
+    /// that the document does not have, variables that are not values of their types.
+    ///
+    /// The future holds on to nothing of the three texts: they are read before this returns.
+    pub fn execute<'a>(&'a self, document: &str, operation: Option<&str>, variables: Option<&str>, request: Request<'a>) -> impl Future<Output = Reply> + Send + use<'a> {
+        // What can be wrong with the request is found out here, before there is a future.
+        let prepared = self.prepare(document, operation).and_then(|plan| {
+            let variables = self.variables(&plan, variables)?;
+            Ok((plan, variables))
+        });
+        async move {
+            match prepared {
+                Ok((plan, variables)) => Reply::Answered(self.start(&plan, variables, request).await),
+                Err(refusal) => Reply::Refused(refusal),
+            }
+        }
+    }
+
+    fn variables(&self, plan: &OperationPlan, json: Option<&str>) -> Result<VariableSet, Refusal> {
+        VariableSet::read(self.schema(), plan.variables(), json.unwrap_or("null")).map_err(|errors| Refusal { step: Step::Variables, errors })
+    }
+
+    /// Finds the plan of an operation of a document: the one named `operation`, or the only
+    /// one if no name is given. The first time a document comes it is read, checked against
+    /// the schema and planned; after that its plan is found again by its text, for as long
+    /// as the cache keeps it.
+    pub fn prepare(&self, document: &str, operation: Option<&str>) -> Result<Arc<OperationPlan>, Refusal> {
+        if let Some(plan) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).find(document, operation) {
+            return Ok(plan);
+        }
+        let at = |step: Step| move |error: Error| Refusal { step, errors: ErrorList::new(vec![error]) };
+        let read = Document::parse(document, self.text).map_err(|error| at(Step::Syntax)(Error::new(error.message()).placed(error.span(), error.location())))?;
+        let set = OperationSet::bind(self.schema(), &read, self.binding).map_err(|errors| Refusal { step: Step::Validation, errors })?;
+        let operation_of = set.operation(operation).map_err(at(Step::Operation))?;
+        let plan = Arc::new(self.kernels.plan(operation_of, self.planning).map_err(at(Step::Planning))?);
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keep(document, operation, plan.clone());
+        Ok(plan)
+    }
+
+    /// Runs a plan that this service prepared, with `variables`, the text of a JSON object
+    /// or of `null`, or nothing at all. The variables are read before this returns: the
+    /// future holds on to the plan and to nothing of the text.
+    pub fn run<'a>(&'a self, plan: Arc<OperationPlan>, variables: Option<&str>, request: Request<'a>) -> impl Future<Output = Reply> + Send + use<'a> {
+        let variables = self.variables(&plan, variables);
+        async move {
+            match variables {
+                Ok(variables) => Reply::Answered(self.start(&plan, variables, request).await),
+                Err(refusal) => Reply::Refused(refusal),
+            }
+        }
+    }
+
+    fn start<'a>(&'a self, plan: &'a OperationPlan, variables: VariableSet, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+        let root = match plan.operation_type() {
+            OperationType::Mutation => &self.roots[1],
+            _ => &self.roots[0],
+        };
+        // A service is built with the object of every kind of operation its schema has, and
+        // plans no operation of another kind.
+        let root: &dyn AnyRow = root.as_deref().expect("a service has the object that each of its operations starts at");
+        plan.execute(&self.kernels, Row::from(root), variables, request)
+    }
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service").finish_non_exhaustive()
+    }
+}
+
+/// A [`Service`] while it is put together.
+pub struct ServiceBuilder {
+    kernels: KernelMap,
+    roots: [Option<Box<dyn AnyRow>>; 2],
+    text: gather_syntax::Budget,
+    binding: Budget,
+    planning: Budget,
+    plans: usize,
+    weight: usize,
+}
+
+impl ServiceBuilder {
+    /// The object that queries start at: a row of the type the kernel map has for the
+    /// schema's query type. Every service has one.
+    pub fn query(mut self, root: impl AnyRow) -> Self {
+        self.roots[0] = Some(Box::new(root));
+        self
+    }
+
+    /// The object that mutations start at, for a schema that has mutations.
+    pub fn mutation(mut self, root: impl AnyRow) -> Self {
+        self.roots[1] = Some(Box::new(root));
+        self
+    }
+
+    /// What the text of a document may be: its length, and how many tokens it has. Unless
+    /// this says otherwise, 1 MiB and 100,000.
+    pub fn text(mut self, budget: gather_syntax::Budget) -> Self {
+        self.text = budget;
+        self
+    }
+
+    /// What checking a document against the schema may use. Unless this says otherwise,
+    /// 1,000,000 units of work and 100 errors.
+    pub fn binding(mut self, budget: Budget) -> Self {
+        self.binding = budget;
+        self
+    }
+
+    /// What planning an operation may use. Unless this says otherwise, 1,000,000 units of
+    /// work.
+    pub fn planning(mut self, budget: Budget) -> Self {
+        self.planning = budget;
+        self
+    }
+
+    /// What the cache of plans may hold: how many plans, and how much they may weigh
+    /// together. A plan weighs about as many bytes as it takes, as an upper estimate: its
+    /// document's text, and what the work of planning it comes to
+    /// ([`OperationPlan::weight`]). Unless this says otherwise, 1,000 plans and 64 MiB. With
+    /// either at 0 nothing is kept, and every request is planned anew.
+    ///
+    /// When a plan has to go for another to come, the one that was used longest ago is
+    /// looked for among all of them: time in proportion to the number of plans kept, a few
+    /// microseconds at a thousand. Room for very many plans makes every new document wait
+    /// that much longer.
+    pub fn cache(mut self, plans: usize, weight: usize) -> Self {
+        (self.plans, self.weight) = (plans, weight);
+        self
+    }
+
+    /// Checks that there is an object for every kind of operation the schema has, of the
+    /// rows the kernel map has for it, and hands the service out.
+    pub fn build(self) -> Result<Service, ErrorList> {
+        let schema = self.kernels.schema().clone();
+        let mut errors = Vec::new();
+        for (root, operation, said) in [(&self.roots[0], OperationType::Query, "query"), (&self.roots[1], OperationType::Mutation, "mutation")] {
+            match (schema.root(operation), root) {
+                (Some(ty), Some(root)) => {
+                    let (given, rows) = (Row::from(&**root).row_type(), self.kernels.rows(ty.id()));
+                    if rows.is_some_and(|rows| rows != given) {
+                        let rows = rows.map_or("", |rows| rows.name());
+                        errors.push(Error::new(format!("the object that a {said} starts at is of type `{}`, and `{}` has rows of type `{rows}`", given.name(), ty.name())));
+                    }
+                }
+                (Some(ty), None) => errors.push(Error::new(format!("the service is given no object for a {said} to start at, and its schema has the {said} type `{}`", ty.name()))),
+                (None, Some(_)) => errors.push(Error::new(format!("the service is given an object for a {said} to start at, and its schema has no {said} type"))),
+                (None, None) => {}
+            }
+        }
+        if !errors.is_empty() {
+            return Err(ErrorList::new(errors));
+        }
+        let cache = Mutex::new(Cache { documents: HashMap::new(), plans: 0, weight: 0, most_plans: self.plans, most_weight: self.weight, clock: 0 });
+        Ok(Service { kernels: self.kernels, roots: self.roots, text: self.text, binding: self.binding, planning: self.planning, cache })
+    }
+}
+
+/// The step at which a request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// The text of the document could not be read, or is longer than a document may be.
+    Syntax,
+    /// The document is not right for the schema.
+    Validation,
+    /// The document has no operation of the name that was given, or has several and none
+    /// was named.
+    Operation,
+    /// The operation is not planned: it goes past a limit of a plan or of planning, or it
+    /// is of a kind that this version does not run.
+    Planning,
+    /// The variables are not JSON, or not values of the types the operation defines them
+    /// with.
+    Variables,
+}
+
+/// A request that was refused before anything ran: at which step, and every reason that was
+/// found there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub step: Step,
+    pub errors: ErrorList,
+}
+
+/// What a request is answered with.
+pub enum Reply {
+    /// The request was wrong, and nothing ran.
+    Refused(Refusal),
+    /// The operation ran: its data, and the errors of the fields that failed.
+    Answered(Response),
+}
+
+impl Reply {
+    /// Whether the request was refused before anything ran.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Reply::Refused(_))
+    }
+
+    /// The response as the specification has it, in JSON: `errors` if there are any, each
+    /// with its message and where it applies, and `data` if the operation ran.
+    ///
+    /// An error of a request says its place in the document, as `locations`. An error of a
+    /// field says its `path` in the response.
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    /// Writes [`to_json`](Reply::to_json) to the end of `out`.
+    pub fn write_json(&self, out: &mut Vec<u8>) {
+        let message = |out: &mut Vec<u8>, number: usize, message: &str| {
+            out.extend_from_slice(if number == 0 { b"{\"message\":" } else { b",{\"message\":" });
+            write_json_str(out, message);
+        };
+        match self {
+            Reply::Refused(refusal) => {
+                out.extend_from_slice(b"{\"errors\":[");
+                for (number, error) in refusal.errors.iter().enumerate() {
+                    message(out, number, error.message());
+                    if let Some(location) = error.location() {
+                        out.extend_from_slice(format!(",\"locations\":[{{\"line\":{},\"column\":{}}}]", location.line, location.column).as_bytes());
+                    }
+                    out.push(b'}');
+                }
+                out.extend_from_slice(b"]}");
+            }
+            Reply::Answered(response) => {
+                out.push(b'{');
+                if !response.errors.is_empty() || response.unlisted > 0 {
+                    out.extend_from_slice(b"\"errors\":[");
+                    for (number, error) in response.errors.iter().enumerate() {
+                        message(out, number, &error.message);
+                        // An error of the response as a whole is at no place in it.
+                        if !error.path.is_empty() {
+                            out.extend_from_slice(b",\"path\":");
+                            out.extend_from_slice(error.path_json().as_bytes());
+                        }
+                        out.push(b'}');
+                    }
+                    if response.unlisted > 0 {
+                        let more = match response.unlisted {
+                            1 => "1 more error is not listed".to_owned(),
+                            more => format!("{more} more errors are not listed"),
+                        };
+                        message(out, response.errors.len(), &more);
+                        out.push(b'}');
+                    }
+                    out.extend_from_slice(b"],");
+                }
+                out.extend_from_slice(b"\"data\":");
+                out.extend_from_slice(&response.data);
+                out.push(b'}');
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.to_json()))
+    }
+}
+
+/// The plans that are kept, by the text of their documents.
+struct Cache {
+    documents: HashMap<Box<str>, Vec<Kept>>,
+    /// How many plans are kept, and what they weigh together.
+    plans: usize,
+    weight: usize,
+    most_plans: usize,
+    most_weight: usize,
+    /// Counts the times the cache was looked into: what a plan was last used at.
+    clock: u64,
+}
+
+/// One plan of a document.
+struct Kept {
+    /// The name the operation was asked for by.
+    operation: Option<Box<str>>,
+    plan: Arc<OperationPlan>,
+    weight: usize,
+    used: u64,
+}
+
+impl Cache {
+    fn find(&mut self, document: &str, operation: Option<&str>) -> Option<Arc<OperationPlan>> {
+        self.clock += 1;
+        let kept = self.documents.get_mut(document)?.iter_mut().find(|kept| kept.operation.as_deref() == operation)?;
+        kept.used = self.clock;
+        Some(kept.plan.clone())
+    }
+
+    fn keep(&mut self, document: &str, operation: Option<&str>, plan: Arc<OperationPlan>) {
+        // The text is kept once for each plan of it, which is once for all but a document
+        // with several operations.
+        let weight = document.len().saturating_add(plan.weight());
+        // What would take a good part of the room by itself is not kept, so that one large
+        // document does not put the others out.
+        if self.most_plans == 0 || weight > self.most_weight / 8 {
+            return;
+        }
+        // Another request may have planned the same in the meantime.
+        if self.documents.get(document).is_some_and(|plans| plans.iter().any(|kept| kept.operation.as_deref() == operation)) {
+            return;
+        }
+        while self.plans >= self.most_plans || self.weight.saturating_add(weight) > self.most_weight {
+            if !self.drop_oldest() {
+                break;
+            }
+        }
+        self.clock += 1;
+        let kept = Kept { operation: operation.map(Into::into), plan, weight, used: self.clock };
+        self.documents.entry(document.into()).or_default().push(kept);
+        self.plans += 1;
+        self.weight += weight;
+    }
+
+    /// Lets go of the plan that was used longest ago. Returns whether there was one.
+    fn drop_oldest(&mut self) -> bool {
+        let oldest = self.documents.iter().flat_map(|(text, plans)| plans.iter().map(move |kept| (kept.used, text))).min_by_key(|(used, _)| *used);
+        let Some((used, text)) = oldest.map(|(used, text)| (used, text.clone())) else { return false };
+        let plans = self.documents.get_mut(&text).expect("the document was just found");
+        let at = plans.iter().position(|kept| kept.used == used).expect("the plan was just found");
+        let kept = plans.swap_remove(at);
+        if plans.is_empty() {
+            self.documents.remove(&text);
+        }
+        self.plans -= 1;
+        self.weight -= kept.weight;
+        true
+    }
+}

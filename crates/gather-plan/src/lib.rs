@@ -33,6 +33,7 @@
 //! | `kernels` | the code of a schema: a kernel for each field, a row type for each object type |
 //! | `introspection` | the kernels every schema has: it answers questions about itself |
 //! | `plan` | the planner, and a plan with what a request needs to run it |
+//! | `service` | a request in, a response out: the steps together, with a cache of plans |
 //! | `variables` | the variables of a request, made into values of their types |
 //! | `arguments` | the arguments of a field, and how a plan makes them for a request |
 //! | `json` | the JSON that a request gives its variables in |
@@ -52,6 +53,7 @@ mod kernels;
 mod merge;
 mod operation;
 mod plan;
+mod service;
 mod variables;
 
 pub use arguments::ArgumentSet;
@@ -61,4 +63,5 @@ pub use gather_syntax::{Location, OperationType, Span};
 pub use kernels::{KernelMap, KernelMapBuilder, object_id};
 pub use operation::{Argument, Condition, Directive, Field, Fragment, Input, Operation, OperationSet, Selection, SelectionSet, VariableDefinition};
 pub use plan::OperationPlan;
+pub use service::{Refusal, Reply, Service, ServiceBuilder, Step};
 pub use variables::VariableSet;

@@ -172,9 +172,99 @@ them, with the defaults of the object's own field filled in. Those that depend o
 made with the plan, and the others in each request, when the field is first reached. If an argument
 that cannot be null comes out null or without a value, the field fails and its kernel is not called.
 
+**Introspection** is answered from the schema, with nothing to write: `__schema`, `__type` and every
+field of the types they lead to. `KernelMapBuilder::introspection(false)` turns it off, for a schema
+that is not to be read by whoever can send a query: an operation that selects `__schema` or `__type`
+is then refused when it is planned. `__typename` is answered either way.
+
 **Executing** a plan answers with the engine's `Response`: the JSON text of `data`, and the errors
 with their paths. The fields of a mutation's root run one after another. `Request` has the context,
 the budget and the deadline of a request, as `gather-engine` documents them.
+
+## Serving requests
+
+A `Service` takes all of these steps, from what a client sends to what it is sent back.
+
+```rust
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use gather_engine::{FieldCx, Flow, PureKernel, Request, Row, RowType, Yield};
+use gather_plan::{ArgumentSet, KernelMap, Reply, Service, Step};
+use gather_schema::Schema;
+
+/// The object that queries start at.
+struct Greeter {
+    greeting: String,
+}
+
+/// Resolves `Query.hello`.
+struct Hello;
+
+impl PureKernel for Hello {
+    fn row_type(&self) -> RowType {
+        RowType::of::<Greeter>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        match cx.args::<ArgumentSet>().get("name").and_then(|name| name.as_str()) {
+            Some("") => out.fail("a name has a letter"),
+            Some(name) => out.leaf(|sink| sink.str(&format!("{}, {name}", row.get::<Greeter>().greeting))),
+            None => out.null(),
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let schema: Arc<Schema> = Arc::new("type Query { hello(name: String!): String }".parse()?);
+    let query = schema.query_type();
+    let mut map = KernelMap::builder(schema.clone());
+    map.rows::<Greeter>(query.id());
+    map.pure(query.field("hello").unwrap().id(), Hello);
+    let service = Service::builder(map.build()?).query(Greeter { greeting: "Hello".to_owned() }).build()?;
+
+    // A request: a document, the name of an operation if it has several, and variables.
+    let answer = |document: &str, variables: Option<&str>| -> Reply {
+        let reply = pin!(service.execute(document, None, variables, Request::default()));
+        // With pure kernels alone there is nothing to wait for. Otherwise, any executor will do.
+        let Poll::Ready(reply) = reply.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+        reply
+    };
+    let document = "query ($name: String!) { hello(name: $name) }";
+    let reply = answer(document, Some(r#"{ "name": "Ada" }"#));
+    assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"hello":"Hello, Ada"}}"#);
+
+    // A field that fails is null, and the error says where.
+    let reply = answer(document, Some(r#"{ "name": "" }"#));
+    assert_eq!(String::from_utf8(reply.to_json())?, r#"{"errors":[{"message":"a name has a letter","path":["hello"]}],"data":{"hello":null}}"#);
+
+    // A request that is wrong is refused before anything runs.
+    let reply = answer("{ goodbye }", None);
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        r#"{"errors":[{"message":"type `Query` has no field `goodbye`","locations":[{"line":1,"column":3}]}]}"#
+    );
+    let Reply::Refused(refusal) = reply else { unreachable!() };
+    assert_eq!(refusal.step, Step::Validation);
+    Ok(())
+}
+```
+
+A reply is `Refused`, with the step that refused the request and every error found there, or
+`Answered`, with the engine's `Response`. `Service::prepare` and `Service::run` are the two halves of
+`execute`, for a caller that has to know whether an operation is a query or a mutation before it runs.
+
+A service bounds what a document may cost before it runs: the length and the tokens of its text, and
+the work of checking and of planning it. The defaults are for documents that come from outside, and
+the builder changes them. The length of the variables, and what an operation may use while it runs,
+are the caller's to bound, the second with the `Request`.
+
+Plans are kept by the text of the document and the name of the operation, so a document that comes
+again is not read, checked or planned again. The cache has room for a number of plans and for a
+weight, an estimate of the bytes they take, both set with `ServiceBuilder::cache`. The plan that was
+used longest ago goes first, and one that would take more than an eighth of the room is not kept.
 
 ## Bounds
 
@@ -187,7 +277,6 @@ nest at most 128 levels deep.
 ## What it does not do
 
 - Subscriptions are bound and not planned.
-- Introspection is not answered: an operation that selects `__schema` or `__type` is not planned.
 - `@skip` and `@include` can be given variables in at most 63 combinations in one operation.
 - Objects and lists nest at most 128 levels deep in a response, a type has at most 7 list wrappers,
   and one object has at most 65535 fields. An operation that goes beyond any of these is refused

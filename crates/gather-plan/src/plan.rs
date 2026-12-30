@@ -78,9 +78,16 @@ impl OperationPlan {
     }
 
     /// How much work planning took, in the units of [`Budget::work`]: a measure of how large
-    /// the plan is, for what keeps plans and has room for only so much.
+    /// the plan is, for what keeps plans and has room for only so much. A unit leaves about
+    /// a kilobyte in a plan, as an upper estimate: a field of a position, or that much of
+    /// the values of arguments.
     pub fn work(&self) -> usize {
         self.work
+    }
+
+    /// About how many bytes the plan takes, by that estimate.
+    pub fn weight(&self) -> usize {
+        self.work.saturating_mul(BYTES_OF_WORK)
     }
 
     /// Runs the operation for one request: against `root`, an object of the type the
@@ -172,7 +179,7 @@ impl KernelMap {
     /// the work of making it: a unit for every selection looked at, each again for every
     /// position it is selected in, and for every position made or found again, with more
     /// for what grows with the document in other ways (long lists of selection sets under
-    /// one field, long combinations of `@skip` and `@include`).
+    /// one field, long combinations of `@skip` and `@include`, long values of arguments).
     ///
     /// The error is of the operation, for this version of the planner or for the engine:
     ///
@@ -196,6 +203,7 @@ impl KernelMap {
             variables: operation.variables().iter().enumerate().map(|(number, variable)| (variable.name(), number as u32)).collect(),
             builder: PlanBuilder::new(),
             work: budget.work,
+            bytes: 0,
             conjunctions: vec![Rc::default()],
             known: HashMap::from([(Rc::default(), 0)]),
             bits: vec![None],
@@ -204,10 +212,13 @@ impl KernelMap {
             constants: HashMap::new(),
             mixed: HashMap::new(),
             defaults: HashMap::new(),
+            names: HashMap::new(),
         };
+        // A plan keeps the defaults of its operation's variables.
+        let defaults: usize = operation.variables().iter().filter_map(|variable| variable.default_value()).map(bytes_made).sum();
         let planned = match operation.operation_type() {
             OperationType::Subscription => Err(Error::new("a subscription is not planned yet: this version runs queries and mutations").at(operation.span())),
-            _ => planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span()),
+            _ => planner.weigh(defaults, operation.span()).and_then(|()| planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span())),
         };
         let (root, _) = planned.map_err(|mut error| {
             locate(std::slice::from_mut(&mut error), operation.set.source());
@@ -245,6 +256,9 @@ struct Planner<'a> {
     builder: PlanBuilder,
     /// How much of the budget's work is left.
     work: usize,
+    /// The bytes of values the plan keeps that are not yet counted in work: less than a
+    /// unit's worth.
+    bytes: usize,
     /// Every combination of `@skip` and `@include` that was met, each once, as what it asks
     /// of the variables, in order. Number 0 asks nothing, and always holds.
     conjunctions: Vec<Rc<[Literal]>>,
@@ -264,6 +278,35 @@ struct Planner<'a> {
     mixed: HashMap<usize, Arc<Input>>,
     /// What was made of the default of each argument of the schema.
     defaults: HashMap<InputValueId, Option<Arc<Value>>>,
+    /// The names of the arguments of each field of the schema that was planned, which every
+    /// selection of the field shares.
+    names: HashMap<gather_schema::FieldId, Arc<[Box<str>]>>,
+}
+
+/// About how many bytes a unit of work leaves in a plan: what a field of a position takes,
+/// which is most of what work is counted in. What keeps plans weighs them by it
+/// ([`OperationPlan::work`]), and what is made for a plan and is not a field is counted in
+/// work by it: the values of arguments.
+const BYTES_OF_WORK: usize = 1024;
+
+/// About how many bytes a value takes that is kept as it is written.
+fn bytes_written(value: &Input) -> usize {
+    48 + match value {
+        Input::Variable(text) | Input::Int(text) | Input::Float(text) | Input::String(text) | Input::Enum(text) => text.len(),
+        Input::List(items) => items.iter().map(bytes_written).sum(),
+        Input::Object(fields) => fields.iter().map(|(name, value)| name.len() + bytes_written(value)).sum(),
+        Input::Null | Input::Boolean(_) => 0,
+    }
+}
+
+/// About how many bytes a value takes that was made.
+fn bytes_made(value: &Value) -> usize {
+    48 + match value {
+        Value::Int(text) | Value::Float(text) | Value::String(text) | Value::Enum(text) => text.len(),
+        Value::List(items) => items.iter().map(bytes_made).sum(),
+        Value::Object(fields) => fields.iter().map(|(name, value)| name.len() + bytes_made(value)).sum(),
+        Value::Null | Value::Boolean(_) => 0,
+    }
 }
 
 impl<'a> Planner<'a> {
@@ -276,6 +319,15 @@ impl<'a> Planner<'a> {
             }
             None => Err(Error::new("the operation asks for more work to plan than its budget allows").at(at)),
         }
+    }
+
+    /// Counts in work `bytes` of values that the plan keeps: a unit for each
+    /// [`BYTES_OF_WORK`] of them, with what is left over carried to the next.
+    fn weigh(&mut self, bytes: usize, at: Span) -> Result<(), Error> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        let units = self.bytes / BYTES_OF_WORK;
+        self.bytes %= BYTES_OF_WORK;
+        self.charge(units, at)
     }
 
     /// The number of the combination that asks `literals`. `None` if it asks a variable to
@@ -616,6 +668,8 @@ impl<'a> Planner<'a> {
                     (Some(made), _) => Source::Constant(made.clone()),
                     (None, Some(value)) => Source::Mixed { value: value.clone(), ty },
                     (None, None) if value.has_variable() => {
+                        // What the plan keeps of a value is work in proportion to it.
+                        self.weigh(bytes_written(value), node.span)?;
                         let value = Arc::new(value.clone());
                         self.mixed.insert(index, value.clone());
                         Source::Mixed { value, ty }
@@ -625,15 +679,21 @@ impl<'a> Planner<'a> {
                             let (name, field, ty) = (argument.name(), definition.name(), schema.written(ty));
                             Error::new(format!("what is given for argument `{name}` of field `{field}` is not a value of `{ty}`: {}", mismatch.problem)).at(node.span)
                         };
+                        // It is counted as it is written before it is made, so that a budget
+                        // stops the making, and as it is made afterwards: the defaults that
+                        // are filled in can make it many times what is written.
+                        let written = bytes_written(value);
+                        self.weigh(written, node.span)?;
                         let made = schema.coerce(value, ty, &|_| None).map_err(wrong)?.map(Arc::new);
+                        self.weigh(made.as_deref().map_or(0, bytes_made).saturating_sub(written), node.span)?;
                         self.constants.insert(index, made.clone());
                         Source::Constant(made)
                     }
                 },
             });
         }
-        let names = definition.arguments().iter().map(|argument| argument.name().into()).collect();
-        Ok(ArgumentRecipe { schema: self.map.schema().clone(), names, sources: sources.into() })
+        let names = self.names.entry(definition.id()).or_insert_with(|| definition.arguments().iter().map(|argument| argument.name().into()).collect());
+        Ok(ArgumentRecipe { schema: self.map.schema().clone(), names: names.clone(), sources: sources.into() })
     }
 
     /// The default of `argument`, an argument of `field`, as it is made.
@@ -651,6 +711,8 @@ impl<'a> Planner<'a> {
                 self.schema.coerce(default, argument.ty(), &|_| None).map_err(wrong)?.map(Arc::new)
             }
         };
+        // A default is the schema's, and a plan has a copy of it as it is made.
+        self.weigh(made.as_deref().map_or(0, bytes_made), at)?;
         self.defaults.insert(argument.id(), made.clone());
         Ok(made)
     }
