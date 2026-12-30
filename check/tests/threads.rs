@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use common::*;
 use gather_check::choices::{bytes_for, to_hex};
+use gather_check::limits::{Halt, Limits};
 use gather_check::model::{Kind, Outcome};
 use gather_check::render::{self, Handing, Rendering, Way};
 use gather_check::rig::Wait;
@@ -26,7 +27,7 @@ fn waiting(mode: render::Mode) -> Case {
     model.nodes = 3;
     let way = |mode| Way { mode, form: 0, waits: [Wait::PARTS; 4], reversed: false, named: false, typed: false, whole: None };
     let rendering = Rendering { ways: vec![vec![way(render::Mode::Pure)], vec![way(mode)]], reversed: false, typed: true, meddles: false, builder: false, patient: false, loads: [Wait(0); 2], steps: [0; 8], items: Handing::default() };
-    Case { model: Arc::new(model), renderings: vec![rendering], cancel_after: None, blunder: None, miscounts: false }
+    Case { model: Arc::new(model), renderings: vec![rendering], cancel_after: None, blunder: None, miscounts: false, limits: Limits::default() }
 }
 
 /// Each future waits for an event of two parts, and two threads bring about one each. The poll
@@ -37,6 +38,18 @@ fn two_wake_ups_of_a_future_are_not_lost() {
         let case = waiting(mode);
         for _ in 0..if cfg!(miri) { 4 } else { 300 } {
             check_case(&case, Mode::Threaded).unwrap_or_else(|fault| panic!("{mode:?}: {fault:?}"));
+        }
+    }
+}
+
+/// Another thread stops the request, and nothing else happens after that: the stop alone must wake it.
+#[test]
+fn a_stop_from_another_thread_is_not_lost() {
+    for delay in 0..if cfg!(miri) { 3 } else { 20 } {
+        let limits = Limits { halt: Some(Halt::Poll(delay)), ..Limits::default() };
+        let case = Case { limits, ..waiting(render::Mode::Each) };
+        for _ in 0..if cfg!(miri) { 2 } else { 50 } {
+            check_case(&case, Mode::Threaded).unwrap_or_else(|fault| panic!("after {delay}: {fault:?}"));
         }
     }
 }

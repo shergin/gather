@@ -236,6 +236,17 @@ fn wrong_rows(holds: RowType, found: RowType) -> ! {
     panic!("rows do not match the position's type: the position holds `{}`, the rows are `{}`", holds.name(), found.name())
 }
 
+impl Plan {
+    /// How deep a response may nest: every object is a level, and so is every list. A field
+    /// of lists of lists of objects, on an object at the root, makes four. The writer goes
+    /// down its own stack by a level for each, so a plan has to say where that ends, and
+    /// one that nests deeper is refused when it is built. JSON that a kernel hands over as
+    /// text is held to the same number from where it starts ([`json::MAX_DEPTH`]).
+    ///
+    /// [`json::MAX_DEPTH`]: crate::json::MAX_DEPTH
+    pub const MAX_DEPTH: usize = 128;
+}
+
 /// What to do for one operation. Immutable, and shared by every request that runs it.
 pub struct Plan {
     pub(crate) positions: Vec<Position>,
@@ -594,19 +605,21 @@ impl PlanBuilder {
         for position in positions.iter() {
             waits_in_a_circle(position);
         }
-        // What is stored, bottom up. Positions form a directed acyclic graph.
-        let mut below = vec![None; positions.len()];
+        // What is stored, bottom up. Positions form a directed acyclic graph, of a depth
+        // that the writer can follow.
+        let mut below = vec![Below::Unknown; positions.len()];
         for pos in 0..positions.len() {
-            stored_below(positions, pos, &mut below, 0);
+            look_below(positions, pos, &mut below, 0);
         }
+        let below: Vec<bool> = below.iter().map(|below| matches!(below, Below::Known { stored: true, .. })).collect();
         for pos in 0..positions.len() {
             let position = &mut positions[pos];
-            position.stored = below[pos].expect("computed above");
+            position.stored = below[pos];
             let mut width = 0;
             for (index, field) in position.fields.iter_mut().enumerate() {
                 field.stored = match field.kind {
                     FieldKind::Effect(_) | FieldKind::Provided => true,
-                    FieldKind::Pure(_) => field.children.iter().any(|child| below[child.index()].expect("computed above")),
+                    FieldKind::Pure(_) => field.children.iter().any(|child| below[child.index()]),
                 };
                 if let FieldKind::Pure(_) = field.kind {
                     field.start = if field.stored { field.run } else { When::NEVER };
@@ -686,25 +699,53 @@ fn waits_in_a_circle(position: &Position) {
     }
 }
 
-/// Whether anything at or below position `pos` is stored.
-fn stored_below(positions: &[Position], pos: usize, memo: &mut [Option<bool>], depth: usize) -> bool {
-    if let Some(known) = memo[pos] {
-        return known;
+/// What is known of a position and the positions below it.
+#[derive(Clone, Copy)]
+enum Below {
+    Unknown,
+    /// Being looked at: to meet it again below itself is a cycle.
+    Looking,
+    /// Whether anything at or below the position is stored, and how many levels of objects
+    /// and lists there are from one of its objects down, the object included.
+    Known { stored: bool, levels: usize },
+}
+
+/// Finds out what is at and below position `pos`, whose objects lie `depth` levels of objects
+/// and lists below where the look began. Returns whether anything there is stored, and how
+/// many levels there are. Panics if positions form a cycle, or if objects and lists nest
+/// deeper than [`Plan::MAX_DEPTH`].
+fn look_below(positions: &[Position], pos: usize, memo: &mut [Below], depth: usize) -> (bool, usize) {
+    let too_deep = |levels: usize| assert!(depth + levels <= Plan::MAX_DEPTH, "objects and lists nest more than {} deep, which is as deep as a plan goes", Plan::MAX_DEPTH);
+    match memo[pos] {
+        Below::Known { stored, levels } => {
+            too_deep(levels);
+            return (stored, levels);
+        }
+        Below::Looking => panic!("positions form a cycle"),
+        Below::Unknown => too_deep(1),
     }
-    assert!(depth <= positions.len(), "positions form a cycle");
-    let mut stored = false;
+    memo[pos] = Below::Looking;
+    let (mut stored, mut levels) = (false, 1);
     for field in &positions[pos].fields {
-        // Every child of every field is looked at, so that every position is checked for
-        // cycles.
-        let below = field.children.iter().fold(false, |below, child| below | stored_below(positions, child.index(), memo, depth + 1));
+        // The object, then the lists the field's values are in: of leaves, or of objects.
+        let lists = usize::from(field.ty.depth());
+        levels = levels.max(1 + lists);
+        too_deep(levels);
+        // Every child of every field is looked at, so that every position is checked.
+        let mut below = false;
+        for child in &field.children {
+            let (stored, deep) = look_below(positions, child.index(), memo, depth + 1 + lists);
+            below |= stored;
+            levels = levels.max(1 + lists + deep);
+        }
         stored |= match field.kind {
             FieldKind::Effect(_) => field.start != When::NEVER,
             FieldKind::Provided => field.run != When::NEVER,
             FieldKind::Pure(_) => below,
         };
     }
-    memo[pos] = Some(stored);
-    stored
+    memo[pos] = Below::Known { stored, levels };
+    (stored, levels)
 }
 
 /// A field that was just added, for the rest of its description.

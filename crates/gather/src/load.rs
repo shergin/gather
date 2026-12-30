@@ -54,6 +54,9 @@ pub trait Loader: Send + Sync + 'static {
     const SHARED: bool = true;
 
     /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order.
+    ///
+    /// Every key that waits is given in one call. A loader that must not ask its back end
+    /// for more than so many at once splits them itself.
     fn load<'a>(&'a self, keys: &'a [Self::Key]) -> impl Future<Output = Vec<Loaded<Self::Value>>> + Send + 'a;
 }
 

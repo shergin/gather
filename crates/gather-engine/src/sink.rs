@@ -47,6 +47,9 @@ pub enum ErrorKind {
     /// kind than the declared type, no value or more than one, text that is not JSON, an
     /// object of a type the field was not planned for, a field that nothing resolved.
     Mistake,
+    /// The request was cut short before the value was there: it was stopped, or it had
+    /// spent its budget ([`Cut`](crate::Cut)).
+    Cut,
 }
 
 /// The value a failure came from, as its kernel handed it over ([`Failure::of`]).
@@ -253,11 +256,51 @@ pub struct Sink {
     pub(crate) errors: Vec<RawError>,
     /// Keys of error paths that are not the plan's: [`Seg`] names them by number.
     pub(crate) foreign: Vec<Box<str>>,
+    /// How many errors are listed at most, and how many there were beyond that.
+    pub(crate) listed: usize,
+    pub(crate) unlisted: usize,
+    /// How long `out` may get, and whether it got longer. Once it has, no level takes a
+    /// `null` for what failed below it: the violation travels to the root.
+    pub(crate) room: usize,
+    pub(crate) over: bool,
+    /// Whether a value is missing because the request was cut short before it was there.
+    pub(crate) short: bool,
 }
 
 impl Sink {
     pub(crate) fn new(capacity: usize) -> Self {
-        Sink { out: Vec::with_capacity(capacity), mark: 0, cur: Cur { ty: Ty::OBJECT, seg: Seg::NONE }, errors: Vec::new(), foreign: Vec::new() }
+        Sink {
+            out: Vec::with_capacity(capacity),
+            mark: 0,
+            cur: Cur { ty: Ty::OBJECT, seg: Seg::NONE },
+            errors: Vec::new(),
+            foreign: Vec::new(),
+            listed: usize::MAX,
+            unlisted: 0,
+            room: usize::MAX,
+            over: false,
+            short: false,
+        }
+    }
+
+    /// The response is larger than it may be. Recorded once, where it was found; from here
+    /// on every value fails, up to the root.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn overflow(&mut self) -> Flow {
+        if !self.over {
+            self.over = true;
+            self.record(Raised::new(ErrorKind::Cut, format_args!("the response is larger than its budget of {} bytes", self.room)));
+        }
+        Err(Bubble::new())
+    }
+
+    /// The whole response is refused for its size: `data` is `null`.
+    pub(crate) fn refuse(&mut self) {
+        self.cur = Cur { ty: Ty::OBJECT, seg: Seg::NONE };
+        let _ = self.overflow();
+        self.out.clear();
+        self.out.extend_from_slice(b"null");
     }
 
     /// Starts a value of type `ty` at path step `seg`. Returns where it starts.
@@ -441,7 +484,7 @@ impl Sink {
     #[inline]
     pub(crate) fn null_after_error(&mut self) -> Flow {
         self.out.truncate(self.mark);
-        if self.cur.ty.nullable(0) {
+        if self.cur.ty.nullable(0) && !self.over {
             self.out.extend_from_slice(b"null");
             Ok(())
         } else {
@@ -462,6 +505,10 @@ impl Sink {
     #[cold]
     #[inline(never)]
     pub(crate) fn record(&mut self, raised: Raised) {
+        if self.errors.len() >= self.listed {
+            self.unlisted += 1;
+            return;
+        }
         self.errors.push(RawError { raised, path: vec![self.cur.seg] });
     }
 
@@ -469,6 +516,10 @@ impl Sink {
     #[cold]
     #[inline(never)]
     pub(crate) fn record_at(&mut self, raised: Raised, relative: &[Rel]) {
+        if self.errors.len() >= self.listed {
+            self.unlisted += 1;
+            return;
+        }
         let mut path = Vec::with_capacity(relative.len() + 1);
         for step in relative.iter().rev() {
             path.push(match step {

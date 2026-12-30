@@ -30,7 +30,7 @@ pub(crate) struct Signal {
 struct State {
     /// Tasks woken since the driver last looked, in order.
     woken: Vec<u32>,
-    /// The waker of the task that runs the request.
+    /// The waker of the task that runs the request, while the driver waits for it.
     outer: Option<Waker>,
     /// Whether the driver has returned `Pending` and waits for `outer` to be woken.
     parked: bool,
@@ -43,10 +43,11 @@ impl Signal {
     }
 
     fn notify(&self, change: impl FnOnce(&mut State)) {
+        // The waker is taken, not cloned: no waker's own code runs while the lock is held.
         let outer = {
             let mut state = self.lock();
             change(&mut state);
-            if std::mem::take(&mut state.parked) { state.outer.clone() } else { None }
+            if std::mem::take(&mut state.parked) { state.outer.take() } else { None }
         };
         // Outside the lock: a waker may run arbitrary code.
         if let Some(outer) = outer {
@@ -66,14 +67,17 @@ impl Signal {
     /// Prepares to return `Pending`. Returns `false` if something happened in the meantime,
     /// in which case the driver must go on instead.
     pub(crate) fn park(&self, outer: &Waker) -> bool {
-        let mut state = self.lock();
-        if !state.woken.is_empty() {
-            return false;
-        }
-        if !state.outer.as_ref().is_some_and(|known| known.will_wake(outer)) {
-            state.outer = Some(outer.clone());
-        }
-        state.parked = true;
+        // A waker is cloned and dropped outside the lock: either may run arbitrary code.
+        let new = outer.clone();
+        let old = {
+            let mut state = self.lock();
+            if !state.woken.is_empty() {
+                return false;
+            }
+            state.parked = true;
+            state.outer.replace(new)
+        };
+        drop(old);
         true
     }
 }

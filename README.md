@@ -167,6 +167,54 @@ not ready, even when they are. If a frame has more than about a hundred objects 
 one, the limit splits their loads into several calls, patient or not. Wrap the request in
 `tokio::task::unconstrained` then, which lifts it.
 
+### Limits
+
+A host can stop a request, and the request still answers with what it has.
+
+```rust
+use gather::Stop;
+
+let stop = Stop::new();
+let request = Request::new(&context).stop(&stop);
+let answer = operation.execute(user, &ada, request);
+```
+
+`stop.now()` may be called from any thread. The engine has no timer. A host that has one races it
+against `answer`, calls `stop.now()` when the timer is first, and awaits the same future again: its
+next poll completes it. What was in flight is dropped and nothing else starts. Dropping the future
+instead ends the request with no answer.
+
+A budget bounds what one request may use:
+
+```rust
+use gather::Budget;
+
+let budget = Budget { objects: 10_000, ..Budget::UNLIMITED };
+let request = Request::new(&context).budget(budget);
+```
+
+- `objects` is how many objects the resolve phase may gather. A list that does not fit is not kept in
+  part.
+- `bytes` is how long `data` may be.
+- `errors` is how many errors are listed. `Response::unlisted` counts the rest.
+
+There is no bound unless one is given.
+
+`Response::cut` says why the response lacks something, if it does. After a stop, or when the objects
+are spent, each stored field that was not resolved is `null`, or what its type makes of that, with an
+error of kind `Cut`. Pure fields of the objects that did arrive are still computed. A response that is
+too long is not delivered: `data` is `null`, with an error of kind `Cut`. A request that was stopped
+with nothing of its response missing has `None`. In `execute_serial`, no root field runs after the
+one that was cut short.
+
+Some things the engine does not bound. A stop takes effect between polls, so a resolver that does
+not return is not interrupted. A loader is given every key that waits in one call; one that must not
+ask for so many at once splits them itself. Objects that are written in place are not gathered, and
+only `bytes` bounds them.
+
+Objects and lists together nest at most `Plan::MAX_DEPTH` deep. A plan that goes deeper is refused
+when it is built.
+
 ### A context value
 
 A parameter `&T` is the request's context value of type `T`. The type opts in with `Resource`.
@@ -287,13 +335,13 @@ The engine catches no panic. A panic in a resolver unwinds through the request's
 everything the request kept is dropped on the way. To isolate it is the host's choice.
 
 The libraries panic for these mistakes of the program, at the earliest point where they can be seen:
-a mistake in how a plan is put together, such as positions that form a cycle; a request that lacks a
-context value that the plan needs; and a kernel that breaks the engine's own rules, such as a row of
-the wrong Rust type or a row index out of range. A value that does not fit the declared type is an
-error of its field. Its kind is `Mistake` if it is of another shape or kind than declared, `Null`
-for a null where none may be, and `Unrepresentable` for a number out of range. A batch or a loader
-that returns a wrong number of results is an error of kind `Mistake` as well, at every field that
-waited for it.
+a mistake in how a plan is put together, such as positions that form a cycle, or objects and lists
+that together nest more than `Plan::MAX_DEPTH` deep; a request that lacks a context value that the
+plan needs; and a kernel that breaks the engine's own rules, such as a row of the wrong Rust type or
+a row index out of range. A value that does not fit the declared type is an error of its field. Its
+kind is `Mistake` if it is of another shape or kind than declared, `Null` for a null where none may
+be, and `Unrepresentable` for a number out of range. A batch or a loader that returns a wrong number
+of results is an error of kind `Mistake` as well, at every field that waited for it.
 
 ## Layout
 
@@ -369,7 +417,8 @@ say nothing about any published library's speed.
 - Derive macros.
 - HTTP, and the response envelope: `Response` holds the JSON of `data` and a list of errors.
 - A panic policy. A panic in a resolver unwinds through the request.
-- The writer as an explicit stack. It is recursive now.
+- The writer as an explicit stack. It is recursive now, and how deep it goes is bounded when a plan is
+  built.
 - Incremental delivery (`@defer`, `@stream`).
 - Subscriptions and sources as parts of the library. Both can be built on the public
   interface today, and the tests `events.rs` and `raw_source.rs` do so; but a source is

@@ -2,6 +2,7 @@
 //! straight into the response; stored results are copied out. Key order, conditions,
 //! nullability and error paths are applied here and nowhere else.
 
+use crate::exec::Cut;
 use crate::frame::{ItemList, Object, What, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
@@ -21,6 +22,9 @@ pub(crate) struct Walk<'w> {
     pub(crate) store: Option<&'w Store<'w>>,
     /// The request's true conditions.
     pub(crate) bits: u64,
+    /// Why the resolve phase ended before its work was done, if it did. A stored field
+    /// that has no value then is one the request did not get to.
+    pub(crate) cut: Option<Cut>,
 }
 
 /// An object that is being written: where it starts, and what was known before it.
@@ -83,6 +87,9 @@ impl Walk<'_> {
 
     /// The fields of one object, in emission order.
     fn fields(&self, sink: &mut Sink, pos: Pos, row: Row<'_>, stored: Option<u32>) -> Flow {
+        if sink.out.len() > sink.room {
+            return sink.overflow();
+        }
         let position = self.plan.pos(pos);
         let open = Open::new(sink);
         let mut flow = Ok(());
@@ -137,7 +144,7 @@ impl Walk<'_> {
         if flow.is_err() {
             // A violation leaves nothing of the value behind, whoever it is passed to.
             sink.out.truncate(mark);
-            if nullable {
+            if nullable && !sink.over {
                 sink.out.extend_from_slice(b"null");
                 return Ok(());
             }
@@ -254,10 +261,13 @@ impl Walk<'_> {
             Value::Violation => Err(Bubble::new()),
             Value::Null if slot.errors != 0 => sink.null_after_error(),
             Value::Null => sink.null(),
-            Value::Unset => {
-                sink.record(Raised::new(ErrorKind::Mistake, format_args!("field `{}` was not resolved", field.name)));
-                sink.null_after_error()
-            }
+            Value::Unset => match self.cut {
+                Some(cut) => {
+                    sink.short = true;
+                    sink.raise(ErrorKind::Cut, unresolved(field, cut))
+                }
+                None => sink.raise(ErrorKind::Mistake, format_args!("field `{}` was not resolved", field.name)),
+            },
         }
     }
 
@@ -282,6 +292,29 @@ impl Walk<'_> {
         }
         self.close(sink, list, mark, errors, lost)
     }
+}
+
+/// Entry `index` of the root position `pos`, for a request that was cut short before or at
+/// the entry's turn: its key, and in place of its value the error that says so. Returns
+/// `None` if the request, whose true conditions are `bits`, does not include the entry.
+pub(crate) fn cut_entry(plan: &Plan, bits: u64, sink: &mut Sink, pos: Pos, index: usize, cut: Cut) -> Option<Flow> {
+    let position = plan.pos(pos);
+    let entry = &position.entries[index];
+    entry.included(bits).then(|| {
+        sink.out.extend_from_slice(&entry.key);
+        sink.cur = entry.cur;
+        sink.mark = sink.out.len();
+        sink.short = true;
+        match cut {
+            Cut::Bytes => sink.overflow(),
+            _ => sink.raise(ErrorKind::Cut, unresolved(&position.fields[usize::from(entry.field)], cut)),
+        }
+    })
+}
+
+/// What is said of a field that a request did not get to before it was cut short.
+fn unresolved(field: &Field, cut: Cut) -> String {
+    format!("field `{}` was not resolved: {cut}", field.name)
 }
 
 /// A list that is being written: the sink, and how far the list has got.

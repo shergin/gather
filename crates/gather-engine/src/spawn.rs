@@ -21,12 +21,17 @@ use crate::tasks::Task;
 
 impl<'s> Scope<'_, 's> {
     /// Runs one future, and hands its result to `done`: now if it is ready on its first
-    /// poll, or when it completes.
+    /// poll, or when it completes. Once the request is cut short the future is dropped
+    /// without being polled, and `done` is not called.
     pub fn once<F, D>(&mut self, future: F, done: D)
     where
         F: Future + Send + 's,
         D: FnOnce(&mut Scope<'_, 's>, F::Output) + Send + 's,
     {
+        // A request that is cut short starts nothing more: the future is dropped as it is.
+        if self.core.cut.is_some() {
+            return;
+        }
         let mut future = Box::pin(future);
         match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(value) => done(self, value),
@@ -56,7 +61,8 @@ where
 
 impl<'s> Frame<'_, 's> {
     /// Runs one future for the whole frame, and hands its result to `done` with the frame:
-    /// now if it is ready on its first poll, or when it completes.
+    /// now if it is ready on its first poll, or when it completes. Once the request is cut
+    /// short the future is dropped without being polled, and `done` is not called.
     pub fn once<F, D>(&mut self, future: F, done: D)
     where
         F: Future + Send + 's,
@@ -81,6 +87,11 @@ impl<'s> Frame<'_, 's> {
         let mut spare: Option<Pin<Box<Option<F>>>> = None;
         let mut waiting: Vec<Cell<F>> = Vec::new();
         for row in 0..self.len() {
+            // A request that is cut short starts nothing more: the rows that are left stay
+            // as they are.
+            if self.core.cut.is_some() {
+                break;
+            }
             let future = make(self.row(row));
             let mut cell = match spare.take() {
                 Some(mut cell) => {
@@ -167,6 +178,11 @@ impl<F, D> Each<F, D> {
         F: Future,
         D: Fn(&mut Frame<'_, 's>, usize, F::Output),
     {
+        // Nothing goes on once the request is cut short, and a row before this one may have
+        // been what cut it. The driver drops the task when it next looks.
+        if scope.core.cut.is_some() {
+            return;
+        }
         let cell = &mut self.cells[index];
         let Some(future) = cell.future.as_mut().as_pin_mut() else {
             // A wake for a future that has completed since.

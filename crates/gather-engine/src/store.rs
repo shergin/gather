@@ -37,7 +37,7 @@ pub(crate) struct Slot {
     pub(crate) errors: u32,
 }
 
-const UNSET: Slot = Slot { value: Value::Unset, errors: 0 };
+pub(crate) const UNSET: Slot = Slot { value: Value::Unset, errors: 0 };
 
 /// An error raised while a field was resolved, kept until the writer reaches the field and
 /// knows the path that leads to it.
@@ -97,6 +97,11 @@ impl<'s> Store<'s> {
             pending: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    /// How many rows there are.
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
     }
 
     /// `row` arrives at `pos`, whose rows have `width` slots each. Returns its number, and

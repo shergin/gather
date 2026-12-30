@@ -573,6 +573,7 @@ struct Reader<'c, 'b> {
     failures: usize,
 }
 
+// Few enough that no plan nests objects and lists deeper than one may.
 const DEEPEST_POSITION: usize = 4;
 const MOST_POSITIONS: usize = 10;
 /// Past these many objects or outcomes, lists are empty.

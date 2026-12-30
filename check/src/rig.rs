@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{ErrorKind, Failure, Response, RowId};
+use gather_engine::{Budget, ErrorKind, Failure, Response, RowId, Stop};
 
 use crate::cover::{Point, hit};
+use crate::limits::{Halt, Meter, Shape};
 use crate::model::{Failing, Model, Obj, Work};
 use crate::reference::{self, Quiet};
 
@@ -74,6 +75,10 @@ pub enum Class {
     Loads,
     /// A plan in which nothing is stored was not written on the first poll, or opened a frame.
     PurePlan,
+    /// A request took more than its budget, or `cut` is not what the response says.
+    Limits,
+    /// Something went on after the request was cut short.
+    AfterCut,
 }
 
 /// Something found wrong while a request ran.
@@ -142,6 +147,12 @@ struct Asks {
     failed: HashMap<Key, String>,
     /// The objects it has filed as rows.
     filed: HashSet<usize>,
+    /// The same, when they have really been loaded.
+    made: HashSet<usize>,
+    /// The keys that have an answer, if it is shared.
+    answered: HashSet<Key>,
+    /// Loads as data that have no answer yet, if it is shared.
+    pending: Vec<Ask>,
 }
 
 impl Blunder {
@@ -334,6 +345,7 @@ impl Waiting<'_> {
     fn go_on(&mut self, cx: &mut Context<'_>) -> Poll<Token> {
         self.polls += 1;
         self.run.polled(self.id);
+        self.run.goes_on(!self.own_waker && self.polls == 1);
         while self.at < self.wait.steps() {
             match self.wait.step(self.at) {
                 step @ (Step::Yield | Step::Cross) => {
@@ -344,7 +356,7 @@ impl Waiting<'_> {
                     }
                     self.run.runnable(self.id, self.task);
                     // The first poll of a future may be with a waker that wakes nobody.
-                    if !cx.waker().will_wake(Waker::noop()) {
+                    if cx.waker().data() != Waker::noop().data() {
                         self.run.yields(self.id, self.task, cx.waker());
                     }
                     cx.waker().wake_by_ref();
@@ -476,6 +488,9 @@ struct Calls {
     arguments: Arguments,
     /// By loader: the one that is not shared, and the one that is.
     asks: [Asks; 2],
+    meter: Meter,
+    /// How many kernels were called and futures polled.
+    steps: usize,
     /// What the failure of a whole call made of fields, by object and field.
     overrides: HashMap<(usize, usize), String>,
     /// How many futures of [`Wait`]s are pending.
@@ -588,6 +603,13 @@ pub struct Run {
     /// The positions where what arrives, and when, is not known here.
     opaque: Vec<bool>,
     starts: Vec<Vec<Starts>>,
+    /// What stops the request, when, and whether it was done from outside of its polls: between
+    /// two of them, or by another thread. `stopped` is set when that call has returned.
+    pub stop: Stop,
+    halt: Option<Halt>,
+    between: AtomicBool,
+    elsewhere: AtomicBool,
+    stopped: AtomicBool,
 }
 
 /// How a request runs, besides what its rendering says.
@@ -602,6 +624,8 @@ pub struct Manner {
     pub blunder: Option<Blunder>,
     /// Whether a loader or a batch resolver returns a wrong number of results once.
     pub miscount: bool,
+    pub budget: Budget,
+    pub halt: Option<Halt>,
 }
 
 /// The context value that holds the request's variables.
@@ -613,7 +637,7 @@ pub struct Shared(pub Arc<Run>);
 impl Run {
     pub fn new(model: &Arc<Model>, meddles: bool, opaque: Vec<bool>, starts: Vec<Vec<Starts>>, manner: Manner) -> Run {
         let cells = model.nodes * Model::MOST_FIELDS;
-        let calls = Calls { ran: vec![0; cells], rows: vec![0; model.nodes], reported: vec![0; cells], places: vec![Place::default(); model.positions.len()], ..Calls::default() };
+        let calls = Calls { ran: vec![0; cells], rows: vec![0; model.nodes], reported: vec![0; cells], places: vec![Place::default(); model.positions.len()], meter: Meter::new(manner.budget != Budget::UNLIMITED || manner.halt.is_some(), manner.budget), ..Calls::default() };
         let run = Run {
             work: model.positions.iter().map(|position| position.work(|when| when.holds(model.conditions))).collect(),
             model: model.clone(),
@@ -632,6 +656,11 @@ impl Run {
             discards: AtomicBool::new(false),
             opaque,
             starts,
+            stop: Stop::new(),
+            halt: manner.halt,
+            between: AtomicBool::new(false),
+            elsewhere: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         };
         run.arrived(&model.data);
         run
@@ -644,6 +673,10 @@ impl Run {
     pub fn fault(&self, class: Class, text: String) {
         // These compare the times of things that happen on different threads.
         if self.threaded && matches!(class, Class::Early | Class::IdlePoll) {
+            return;
+        }
+        // What was refused never arrived, and what waited never starts.
+        if matches!(class, Class::Frames | Class::Early | Class::Around | Class::Idle | Class::Loads) && self.is_full() {
             return;
         }
         lock(&self.faults).push(Fault { class, text });
@@ -738,6 +771,103 @@ impl Run {
     }
 
     // ---- For the runner ------------------------------------------------------------------
+
+    /// Calls `f` with the meter and the root field that is being resolved.
+    pub fn with_meter<T>(&self, f: impl FnOnce(&mut Meter, Option<usize>) -> T) -> T {
+        let calls = &mut *lock(&self.calls);
+        f(&mut calls.meter, calls.arguments.root)
+    }
+
+    /// Whether an object was refused.
+    pub fn is_full(&self) -> bool {
+        lock(&self.calls).meter.is_full()
+    }
+
+    /// Whether the request may have been cut short.
+    pub fn may_be_cut(&self) -> bool {
+        self.was_stopped() || self.elsewhere.load(Ordering::SeqCst) || self.with_meter(|meter, _| meter.is_stopped() || meter.is_full() || meter.has_stored_too_much())
+    }
+
+    /// How many objects were taken.
+    pub fn gathered(&self) -> usize {
+        lock(&self.calls).meter.gathered
+    }
+
+    /// Whether the request is to be stopped before poll number `polls`.
+    pub fn stops_before(&self, polls: usize) -> bool {
+        !self.threaded && self.halt == Some(Halt::Poll(polls))
+    }
+
+    /// After how long another thread stops the request, if one does.
+    pub fn stops_elsewhere(&self) -> Option<usize> {
+        match self.halt {
+            Some(Halt::Poll(polls)) if self.threaded => Some(polls),
+            _ => None,
+        }
+    }
+
+    /// Stops the request between two polls.
+    pub fn stop_between(&self) {
+        self.with_meter(|meter, root| meter.stops(root, false));
+        self.between.store(true, Ordering::SeqCst);
+        self.stop.now();
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops the request from another thread.
+    pub fn stop_elsewhere(&self) {
+        self.elsewhere.store(true, Ordering::SeqCst);
+        self.stop.now();
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the call that stopped the request has returned.
+    pub fn was_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Whether another thread was to stop the request, whatever came of it.
+    pub fn is_stopped_elsewhere(&self) -> bool {
+        self.elsewhere.load(Ordering::SeqCst)
+    }
+
+    /// How many futures are in flight.
+    pub fn in_flight(&self) -> usize {
+        lock(&self.calls).in_flight
+    }
+
+    /// A kernel is called or a future is polled. Stops the request if it is time. `writing` says
+    /// that the response is being written.
+    fn steps(&self, writing: bool) {
+        let halts = {
+            let mut calls = lock(&self.calls);
+            calls.steps += 1;
+            self.halt == Some(Halt::Event(calls.steps - 1))
+        };
+        if halts {
+            hit(if writing { Point::StopWriting } else { Point::StopInside });
+            self.with_meter(|meter, root| meter.stops(root, writing));
+            self.stop.now();
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A future is polled. After an object was refused none is, not even where it is given to the
+    /// engine. `by_task` says that a task written by hand polls it for the first time: such a task
+    /// goes on until it returns, and the engine has no part in that.
+    fn goes_on(&self, by_task: bool) {
+        if self.between.load(Ordering::SeqCst) || (!by_task && self.is_full()) {
+            self.fault(Class::AfterCut, "a future was polled after the request was cut short".to_owned());
+        }
+        self.steps(false);
+    }
+
+    /// Work starts that must not after the request was cut short.
+    pub fn begins(&self, what: &str) {
+        if self.between.load(Ordering::SeqCst) || self.is_full() {
+            self.fault(Class::AfterCut, format!("{what} after the request was cut short"));
+        }
+    }
 
     /// How many events something waits for.
     pub fn waiting(&self) -> usize {
@@ -844,7 +974,7 @@ impl Run {
     /// The request, or the scope of a root field, is over.
     pub fn is_over(&self) {
         let turns = std::mem::take(&mut lock(&self.calls).turns);
-        if turns.around && !self.threaded {
+        if turns.around && !self.threaded && !self.may_be_cut() {
             self.fault(Class::Around, "the request went around, and ended with nothing to start".to_owned());
         }
         if turns.count > 0 {
@@ -960,6 +1090,12 @@ impl Run {
     pub fn called(&self, field: usize, obj: &Obj, stored: bool) {
         let (id, position) = (obj.node.id, obj.node.position);
         self.enters_scope(position, field);
+        if stored {
+            self.begins("a kernel was called");
+        } else if self.in_flight() > 0 {
+            self.fault(Class::AfterCut, "the response is being written, and a future is still there".to_owned());
+        }
+        self.steps(!stored);
         let (ran, rows) = {
             let mut calls = lock(&self.calls);
             let ran = &mut calls.ran[id * Model::MOST_FIELDS + field];
@@ -980,10 +1116,19 @@ impl Run {
         if !self.serial || position != self.model.root {
             return;
         }
-        let arguments = &mut lock(&self.calls).arguments;
-        if arguments.root.replace(field).is_some_and(|root| root != field) {
-            let before = arguments.before.union(&arguments.made).copied().collect();
-            *arguments = Arguments { scope: arguments.scope + 1, root: Some(field), before, ..Arguments::default() };
+        let late = {
+            let calls = &mut *lock(&self.calls);
+            let arguments = &mut calls.arguments;
+            let another = arguments.root != Some(field);
+            if arguments.root.replace(field).is_some_and(|root| root != field) {
+                let before = arguments.before.union(&arguments.made).copied().collect();
+                *arguments = Arguments { scope: arguments.scope + 1, root: Some(field), before, ..Arguments::default() };
+            }
+            calls.meter.enters(field);
+            another && (calls.meter.is_stopped() || calls.meter.is_full())
+        };
+        if late {
+            self.fault(Class::AfterCut, format!("root field {field} was run after the request was cut short"));
         }
     }
 
@@ -1167,6 +1312,14 @@ impl Run {
         calls.clock += 1;
         let ask = Ask { key: key.clone(), object: obj.node.id, field, at: calls.clock, awaited: !as_data };
         let asks = &mut calls.asks[usize::from(shared)];
+        if as_data && shared {
+            if asks.answered.contains(key) {
+                calls.answer(&self.model, shared, std::slice::from_ref(&ask));
+            } else {
+                asks.pending.push(ask.clone());
+            }
+        }
+        let asks = &mut calls.asks[usize::from(shared)];
         if let (Key::Object(id), true) = (key, as_data) && (!shared || asks.filed.insert(*id)) {
             calls.rows[*id] += 1;
         }
@@ -1186,6 +1339,7 @@ impl Run {
     /// A loader is called with `keys`. Returns who asked for them.
     pub fn loads(&self, shared: bool, keys: &[Key]) -> Vec<Ask> {
         self.starts_waiting("a loader was called");
+        self.begins("a loader was called");
         let mut calls = lock(&self.calls);
         let asks = &mut calls.asks[usize::from(shared)];
         let known: Vec<Ask> = asks.open.extract_if(.., |ask| ask.at == 0).collect();
@@ -1214,6 +1368,20 @@ impl Run {
             self.released(last);
         }
         open
+    }
+
+    /// The call that `asks` waited for returns what it was asked for. Loads as data report what was
+    /// found now, in the order in which they were asked for.
+    pub fn answers(&self, shared: bool, keys: &[Key], asks: &[Ask]) {
+        let calls = &mut *lock(&self.calls);
+        let answered: Vec<Ask> = if shared {
+            let state = &mut calls.asks[1];
+            state.answered.extend(keys.iter().cloned());
+            state.pending.extract_if(.., |ask| keys.contains(&ask.key)).collect()
+        } else {
+            asks.iter().filter(|ask| !ask.awaited).cloned().collect()
+        };
+        calls.answer(&self.model, shared, &answered);
     }
 
     /// Whether a call returns a wrong number of results now: once, in a run that is there for it.
@@ -1296,6 +1464,25 @@ impl Run {
 }
 
 impl Calls {
+    /// What was asked for in `asks` is there, and is reported.
+    fn answer(&mut self, model: &Model, shared: bool, asks: &[Ask]) {
+        for ask in asks {
+            let children = &model.positions[model.catalog[ask.object].position].fields[ask.field].children;
+            let (shape, fresh) = match &ask.key {
+                Key::Object(id) if children.contains(&model.catalog[*id].position) && !(shared && self.asks[1].made.contains(id)) => (Shape::One, vec![*id]),
+                _ => (Shape::Plain, vec![]),
+            };
+            let (gathered, full) = (self.meter.gathered, self.meter.is_full());
+            self.meter.hands(self.arguments.root, (ask.object, ask.field), shape, &fresh, || 0);
+            if shared && self.meter.gathered > gathered {
+                self.asks[1].made.extend(fresh);
+            }
+            if self.meter.is_full() && !full {
+                hit(Point::ObjectsLoaded);
+            }
+        }
+    }
+
     /// What waits to start, if something does. Rows that arrive at `opaque` positions are not known.
     fn waits(&self, opaque: &[bool]) -> Option<String> {
         let place = self.places.iter().zip(opaque).position(|(place, opaque)| place.waiting_since.is_some() && !opaque);
@@ -1349,7 +1536,16 @@ impl Run {
             self.next_scope();
         }
         self.starts_waiting("a frame was opened");
+        self.begins("a frame was opened");
         let mut calls = lock(&self.calls);
+        if position != self.model.root {
+            calls.meter.framed += rows;
+        }
+        let (framed, budget) = (calls.meter.framed, calls.meter.budget);
+        if calls.meter.on && framed > budget {
+            drop(calls);
+            return self.fault(Class::Limits, format!("the frames have {framed} objects, and the budget is {budget}"));
+        }
         let place = &mut calls.places[position];
         let arrived = place.arrived.len();
         let before = place.frames.last().map_or(0, |(from, len)| from + len);
@@ -1400,6 +1596,7 @@ impl Run {
     /// Checks that every effect that the request wants was started once on every frame of its
     /// position: when a request has its response, or the scope of a root field ends.
     pub fn check_starts(&self) {
+        let cut = self.may_be_cut();
         let calls = lock(&self.calls);
         let mut wrong = None;
         for (index, place) in calls.places.iter().enumerate() {
@@ -1415,7 +1612,7 @@ impl Run {
                 };
                 let expected = if self.work[index].starts[field] { expected } else { 0 };
                 total += found;
-                if if alone { found > expected } else { found != expected } {
+                if if alone || cut { found > expected } else { found != expected } {
                     wrong = Some(format!("the effect of field {field} at position {index} started {found} times ({seen:?}), where {expected} was right"));
                 }
             }

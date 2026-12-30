@@ -239,7 +239,9 @@ macro_rules! resolvers {
             fn pure<'a>(obj: &'a Obj, Args(spec): Args<'a, Given>, run: &'a Shared) -> $ret {
                 hit(Point::TypedPure);
                 spec.runs_for(&run.0, obj);
-                read(spec, &run.0, obj)
+                let value = read(spec, &run.0, obj);
+                spec.hands(&run.0, obj, |_| true);
+                value
             }
 
             async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Given>) -> $ret {
@@ -250,6 +252,7 @@ macro_rules! resolvers {
                 drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
                 let value = read(spec, run, obj);
                 run.reported(spec.field, obj);
+                spec.hands(run, obj, |_| true);
                 value
             }
 
@@ -272,7 +275,9 @@ macro_rules! resolvers {
                     run.fail_batch(spec.field, &objects, &format!("a batch resolver returned {} results for {count} parents", returned.len()));
                     return run.discarding(|| values(&returned));
                 }
-                values(&objects)
+                let values = values(&objects);
+                objects.iter().for_each(|obj| spec.hands(run, obj, |_| true));
+                values
             }
 
             /// One error for the whole frame, if every object has the same one.
@@ -280,6 +285,7 @@ macro_rules! resolvers {
                 hit(Point::TypedTried);
                 wait(&objects, spec, &run.0).await;
                 let first = spec.outcome(objects[0]);
+                objects.iter().for_each(|obj| spec.hands(&run.0, obj, |_| true));
                 match &*first {
                     Outcome::Error(failing) if objects.iter().all(|obj| spec.outcome(obj) == first) => {
                         hit(Point::TypedBatchError);
@@ -525,6 +531,8 @@ impl<const SHARED: bool> Loader for ById<SHARED> {
                 hit(Point::LoaderMiscounts);
                 if keys.len().is_multiple_of(2) { loaded.push(Loaded::Missing) } else { drop(loaded.pop()) }
                 self.run.fail_load(SHARED, asks, format!("loader `{}` returned {} results for {} keys", type_name::<Self>(), loaded.len(), keys.len()));
+            } else {
+                self.run.answers(SHARED, keys, &asks);
             }
             loaded
         }
@@ -551,10 +559,12 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED>>, A
     match &*spec.outcome(obj) {
         Outcome::Null if !by_key => {
             hit(Point::LoadsNone);
+            spec.hands(run, obj, |_| false);
             loads.none()
         }
         Outcome::Error(failing) if !by_key => {
             hit(Point::LoadsFail);
+            spec.hands(run, obj, |_| false);
             loads.fail(run.failure(failing, Point::KeptLookup))
         }
         outcome => {
@@ -599,6 +609,7 @@ async fn get<'a, const SHARED: bool>(
     };
     let found = find(spec, run, obj, loads, &spec.outcome(obj)).await;
     run.reported(spec.field, obj);
+    spec.hands(run, obj, |_| true);
     found
 }
 
@@ -627,6 +638,7 @@ async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: 
         found.iter().flatten().for_each(|child| spec.arrives(run, child));
     }
     run.reported(spec.field, obj);
+    spec.hands(run, obj, |_| true);
     found
 }
 

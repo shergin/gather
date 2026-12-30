@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use crate::exec::{Observer, Request};
+use crate::exec::{Cut, Observer, Request, Stop};
 use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::owners::OwnerSet;
@@ -46,6 +46,25 @@ pub(crate) struct Core<'s> {
     /// Tasks that were spawned and that the driver has not taken yet.
     pub(crate) spawned: Vec<Box<dyn Task<'s> + 's>>,
     observer: Option<&'s dyn Observer>,
+    /// How many rows the store may hold, the root among them.
+    limit: usize,
+    /// Why the request is to be cut short, once it is. No object arrives after that, no list
+    /// is stored and nothing starts, and the driver ends the resolve phase when it next
+    /// looks.
+    pub(crate) cut: Option<Cut>,
+}
+
+impl Core<'_> {
+    /// Whether `count` more objects may arrive. If not, the request is cut short. None may
+    /// once it is, whatever room is left: the request is over.
+    #[inline]
+    pub(crate) fn room(&mut self, count: usize) -> bool {
+        let room = self.cut.is_none() && self.limit.saturating_sub(self.store.len()) >= count;
+        if !room {
+            self.cut.get_or_insert(Cut::Objects);
+        }
+        room
+    }
 }
 
 impl<'s> Core<'s> {
@@ -93,6 +112,10 @@ pub(crate) struct Driver<'s> {
     /// Whether the request goes back to its executor before it starts what waited, when a
     /// wake brought it there ([`Request::patient`]).
     patient: bool,
+    /// What stops the request from outside, and how many bytes of encoded values the
+    /// resolve phase may store.
+    stop: Option<&'s Stop>,
+    bytes: usize,
     /// Whether the request has gone back to its executor to let company arrive, and has not
     /// been at the point of starting what waits since.
     around: bool,
@@ -110,13 +133,17 @@ impl<'s> Driver<'s> {
         env: &'s Env<'s>,
         shared: &'s Shared,
         owners: &'s OwnerSet,
-        bits: u64,
         request: &Request<'s>,
+        objects: usize,
     ) -> Self {
-        let core =
-            Core { plan, kernels, env, owners, bits, store: Store::new(plan), dirty: Vec::new(), deferred: Vec::new(), spawned: Vec::new(), observer: request.observer };
+        let bits = env.bits;
+        let (store, dirty, deferred, spawned) = (Store::new(plan), Vec::new(), Vec::new(), Vec::new());
+        // The root is a row too, and is not counted.
+        let limit = objects.saturating_add(1);
+        let core = Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, cut: None };
         let (woken, yielded, admitting) = (Vec::new(), Vec::new(), Vec::new());
-        Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient: request.patient, around: false, admitting, only: None }
+        let (patient, stop, bytes) = (request.patient, request.stop, request.budget.bytes);
+        Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient, stop, bytes, around: false, admitting, only: None }
     }
 
     /// Makes `root` the one row of position `pos`. Its frame opens on the first poll.
@@ -139,6 +166,9 @@ impl<'s> Driver<'s> {
         // this poll began. What the request's own work wakes during the poll is not news.
         let (mut news, mut began) = (false, false);
         loop {
+            if self.cut_short() {
+                return Poll::Ready(());
+            }
             if let Some(signal) = self.shared.signal_if_any() {
                 news |= signal.drain(&mut self.woken) && !began;
             }
@@ -184,6 +214,10 @@ impl<'s> Driver<'s> {
                 }
                 return Poll::Ready(());
             }
+            // A stop that comes from here on wakes the request.
+            if self.stop.is_some_and(|stop| stop.listen(cx.waker())) {
+                continue;
+            }
             match self.shared.signal_if_any() {
                 Some(signal) if !signal.park(cx.waker()) => continue,
                 _ => return Poll::Pending,
@@ -191,7 +225,33 @@ impl<'s> Driver<'s> {
         }
     }
 
+    /// Whether the request is cut short: it was stopped, an object arrived that it had no
+    /// room for, or it has stored more bytes than its response may have. If so, the resolve
+    /// phase ends here: what was in flight is dropped, and nothing that waited starts.
+    fn cut_short(&mut self) -> bool {
+        if self.core.cut.is_none() {
+            if self.stop.is_some_and(Stop::is_set) {
+                self.core.cut = Some(Cut::Stop);
+            } else if self.core.store.encoder.out.len() > self.bytes {
+                self.core.cut = Some(Cut::Bytes);
+            } else {
+                return false;
+            }
+        }
+        self.tasks = Tasks::default();
+        self.woken.clear();
+        self.yielded.clear();
+        self.core.spawned.clear();
+        self.core.deferred.clear();
+        self.core.dirty.clear();
+        true
+    }
+
     fn poll_task(&mut self, id: u32) {
+        // Nothing goes on once the request is cut short.
+        if self.core.cut.is_some() {
+            return;
+        }
         let Some(entry) = self.tasks.slab.get_mut(id as usize).and_then(Option::as_mut) else {
             // A wake for a task that has finished since.
             return;
@@ -216,6 +276,10 @@ impl<'s> Driver<'s> {
         while !self.core.spawned.is_empty() {
             std::mem::swap(&mut self.core.spawned, &mut self.admitting);
             for mut task in self.admitting.drain(..) {
+                // Spawned before the request was cut short, and dropped as it is.
+                if self.core.cut.is_some() {
+                    continue;
+                }
                 let id = u32::try_from(self.tasks.slab.len()).expect("too many tasks in one scope");
                 let node = Node::new(Arc::clone(self.shared.signal()), id);
                 let waker = Waker::from(Arc::clone(&node));
@@ -242,6 +306,9 @@ impl<'s> Driver<'s> {
         // and wait for the next time nothing else can run.
         let (plan, waiting) = (self.core.plan, self.core.dirty.len());
         for at in 0..waiting {
+            if self.core.cut.is_some() {
+                break;
+            }
             let pos = self.core.dirty[at];
             let (first, len) = self.core.store.open(pos);
             if let Some(observer) = self.core.observer {
@@ -268,6 +335,10 @@ impl<'s> Driver<'s> {
     /// Starts the work of one field on one frame: an effect, or a pure field whose results
     /// are stored.
     fn start(&mut self, target: Target) {
+        // Nothing starts once the request is cut short.
+        if self.core.cut.is_some() {
+            return;
+        }
         let (plan, kernels, env) = (self.core.plan, self.core.kernels, self.core.env);
         let field = &plan.pos(target.pos).fields[usize::from(target.field)];
         let cx = FieldCx { field, env };
@@ -287,12 +358,16 @@ impl<'s> Driver<'s> {
             FieldKind::Pure(kernel) => {
                 let kernel = kernels.pure_at(kernel);
                 for index in 0..target.len {
+                    if self.core.cut.is_some() {
+                        break;
+                    }
                     let (row, _) = self.core.store.row(self.core.store.framed(target.first + index));
                     // Whatever goes wrong is stored with the row, and raised when it is written.
                     let _ = kernel.resolve(row, cx, Yield::file(Frame { core: &mut self.core, target }, index as usize));
                     // A kernel that yielded nothing gets the answer it would get from the writer.
+                    // Not once the request is cut short: what it yields then is not taken.
                     let mut frame = Frame { core: &mut self.core, target };
-                    if frame.unset(index as usize) {
+                    if frame.unset(index as usize) && frame.core.cut.is_none() {
                         frame.no_value(index as usize);
                     }
                 }
@@ -347,6 +422,11 @@ impl<'s> Driver<'s> {
         let mut started = false;
         let mut index = 0;
         while let Some(batcher) = self.shared.batcher_at(index) {
+            // What one batcher started may have cut the request short: the rest keep what
+            // they hold.
+            if self.core.cut.is_some() {
+                break;
+            }
             started |= batcher.release(&mut Scope { core: &mut self.core });
             index += 1;
         }

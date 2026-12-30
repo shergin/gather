@@ -93,6 +93,7 @@
 //! | `Failed` | a failure that a kernel gave and said nothing else of, and a field that fails because one it needs did |
 //! | `Null` | a null where none may be |
 //! | `Unrepresentable` | an integer out of the range of an `Int`, a float that is not finite |
+//! | `Cut` | a field that the request did not get to, and a response that is too long |
 //! | `Mistake` | everything else: another kind or shape than declared, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
 //!
 //! A kernel may say of a failure that it is of any kind, wherever it gives it: for a field, an item,
@@ -136,11 +137,52 @@
 //! between, and nothing starts before that. It wakes itself for nothing else. Each root field of a
 //! serial operation goes by this
 //! alone: a wake for the one before it does not count.
+//!
+//! # Limits
+//!
+//! A request may have a budget of objects, of bytes and of errors, and may be stopped. What it had
+//! resolved by the time it was cut short is known to the rig, which sees every result handed over;
+//! [`Progress`] is what it says. From that the response follows:
+//!
+//! * A *stored* field is one that an effect resolves, or a pure one with a stored field somewhere
+//!   below it. One of an object that the response gets to, for which the request had no result when
+//!   it was cut short, is an error of kind `Cut` that names the field and the reason, and is then
+//!   null or a violation like any other error. A field that its effect did not report is such a
+//!   field too. All other fields are what they are without limits.
+//! * What ends the work is the first of these. An object more than the budget allows: the field
+//!   that it was handed over for has no result, and none has a field that is given an object or a
+//!   list after that. A stop, which counts from the next time the request looks, and it looks between any two
+//!   units of its work. More bytes encoded for stored values than the response may have.
+//! * After it no object is taken, whatever room is left: one that is filed gets no row. No kernel is
+//!   called for a stored field, no future is polled, and what was in flight is dropped. A future
+//!   that is given to `once` then is dropped unpolled, and its callback does not run.
+//! * Bytes. The response is refused, and `data` is null, if what is written is longer than the
+//!   budget where an object starts, after a root field of a serial operation, or at the end; or if
+//!   more than that was encoded for stored values. Where an object starts counts what a violation
+//!   would have taken back later. The error stands at that object or that root field, and at the
+//!   root if it is found at the end or for stored values, but for a serial operation at the root
+//!   field whose values were too many. Errors recorded before stay, unless the response was not
+//!   begun.
+//! * Errors. The first errors are listed, as many as the budget says, in document order. The others
+//!   are counted. Nothing else changes.
+//! * `cut` says why the response lacks something. It is `Bytes` if and only if the response was
+//!   refused. Otherwise it is `Stop` or `Objects`, whichever ended the work, if and only if there
+//!   is an error of kind `Cut`, listed or not. Otherwise it is `None`, and the response is the one
+//!   without limits, but for the errors that are not listed.
+//! * A serial operation has one budget of objects. After a cut no root field runs, a pure one
+//!   neither, and each is an error of kind `Cut`. Nor does one after a root field that made the
+//!   response too long, or whose violation reached the root. A stop between two of them, or while
+//!   one is written, is seen before the next.
+//!
+//! All of this is exact, with one exception. An object may be several rows, of which some have a
+//! result for a field and some have none, and the rig does not know which row is where. Such a field
+//! is taken from the response: it has a result unless there is a `Cut` error at its path.
+//! Everything else in the response is held to that.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use gather_engine::{ErrorKind, PathStep};
+use gather_engine::{Cut, ErrorKind, PathStep};
 
 use crate::json::{self, Value};
 use crate::model::{Failing, Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
@@ -180,6 +222,37 @@ pub struct Failed {
 pub struct Expected {
     pub data: Value,
     pub errors: Vec<Failed>,
+    pub cut: Option<Cut>,
+    pub unlisted: usize,
+    /// How long the text of the data is.
+    pub size: usize,
+    /// The root fields of a serial operation that the response got to. No other is run.
+    pub reached: Vec<usize>,
+}
+
+impl Expected {
+    /// The same, if at most `count` errors are listed.
+    pub fn listing(mut self, count: usize) -> Expected {
+        self.unlisted += self.errors.len().saturating_sub(count);
+        self.errors.truncate(count);
+        self
+    }
+}
+
+/// What is known of a request that has limits. `root` is a root field of a serial operation, and
+/// `None` for any other.
+pub trait Progress {
+    /// Why the work ended early, if it did.
+    fn reason(&self) -> Option<Cut>;
+
+    /// Whether it ended before `field` of `node` had its result, or before it was run.
+    fn lacks(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> bool;
+
+    /// Whether more was encoded for stored values than the response may have.
+    fn too_long(&self, root: Option<usize>) -> bool;
+
+    /// The length of the text that `field` of `node` is delivered as, objects and all, if it is.
+    fn text(&self, node: &Node, field: usize) -> Option<usize>;
 }
 
 /// What an effect reads from a field it needs.
@@ -201,9 +274,49 @@ pub fn execute(model: &Model) -> Expected {
 /// Like [`execute`], where some fields fail for a mistake with a message of its own, by object and
 /// field: what becomes of a field that was part of a call with a wrong number of results.
 pub fn execute_with(model: &Model, overrides: &HashMap<(usize, usize), String>) -> Expected {
-    let mut walk = Walk { overrides: Some(overrides), ..Walk::new(model) };
-    let data = walk.object(&model.data.node).unwrap_or(Value::Null);
-    Expected { data, errors: walk.errors }
+    Walk { overrides: Some(overrides), ..Walk::new(model) }.response()
+}
+
+/// Like [`execute`], for a request that got as far as `progress` says and whose response has at most
+/// `bytes` bytes.
+pub fn execute_within(model: &Model, progress: &dyn Progress, serial: bool, bytes: usize) -> Expected {
+    let mut walk = Walk { progress: Some(progress), serial, bytes, ..Walk::new(model) };
+    if !serial && progress.too_long(None) {
+        // The response was not begun.
+        let _ = walk.overflow();
+        return Expected { data: Value::Null, errors: walk.errors, cut: Some(Cut::Bytes), unlisted: 0, size: 4, reached: Vec::new() };
+    }
+    walk.response()
+}
+
+/// How many bytes are stored for `field` of `node`. `text` is the length of the text that its kernel
+/// delivers it as, if it does.
+pub fn stored_size(model: &Model, node: &Node, field: usize, text: Option<usize>) -> usize {
+    let declared = &model.positions[node.position].fields[field];
+    let mut walk = Walk::new(model);
+    if text.is_some() || declared.children.is_empty() {
+        // A null and a violation are stored as such.
+        return match walk.field(node, field) {
+            Ok(Value::Null) | Err(Violation) => 0,
+            Ok(_) => text.unwrap_or(walk.size),
+        };
+    }
+    /// The text among the items of lists. Objects are rows, and everything else has no text.
+    fn held<'m>(walk: &mut Walk<'m>, at: &At<'m>, level: usize, outcome: &Outcome) -> usize {
+        match outcome {
+            Outcome::List(items) if level < at.ty.depth() => items.iter().map(|item| held(walk, at, level + 1, item)).sum(),
+            Outcome::Text(_) => {
+                walk.size = 0;
+                match walk.value(at, level, outcome, level > 0) {
+                    Ok(Value::Null) | Err(Violation) => 0,
+                    Ok(_) => walk.size,
+                }
+            }
+            _ => 0,
+        }
+    }
+    let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+    held(&mut walk, &at, 0, &outcome(model, node, field))
 }
 
 /// The value of `field` of `node` with its errors, whose paths start below the field. `None` for a
@@ -293,6 +406,25 @@ fn fails(model: &Model, node: &Node, field: usize) -> bool {
     need(model, node, field, false) == Need::Failed
 }
 
+/// What an error says of the reason.
+fn reads(cut: Cut) -> &'static str {
+    match cut {
+        Cut::Stop => "the request was stopped",
+        Cut::Objects => "the request had gathered as many objects as its budget allows",
+        Cut::Bytes => unreachable!("a response that is too long does not say of a field that it is missing"),
+    }
+}
+
+/// The length of a string as the engine writes it.
+fn string_size(text: &str) -> usize {
+    let size = |byte: u8| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 2,
+        ..0x20 => 6,
+        _ => 1,
+    };
+    2 + text.bytes().map(size).sum::<usize>()
+}
+
 /// A declared type from one level on, as messages name it.
 fn type_name(ty: &Type, level: usize) -> String {
     let mark = |level: usize| if ty.non_null[level] { "!" } else { "" };
@@ -316,6 +448,19 @@ struct Walk<'m> {
     overrides: Option<&'m HashMap<(usize, usize), String>>,
     path: Vec<PathStep>,
     errors: Vec<Failed>,
+    /// What is known of the request, where it matters: not below a field that is delivered as text.
+    progress: Option<&'m dyn Progress>,
+    serial: bool,
+    /// The root field of a serial operation that this is in.
+    root: Option<usize>,
+    reached: Vec<usize>,
+    /// How long the response may be, and how long it is so far.
+    bytes: usize,
+    size: usize,
+    /// Whether it was longer. Then no level makes a null of a violation.
+    over: bool,
+    /// Whether something is missing because the request was cut short.
+    short: bool,
 }
 
 /// What is the same at every level of a field: its declaration, and the objects that its
@@ -329,10 +474,61 @@ struct At<'m> {
 
 impl<'m> Walk<'m> {
     fn new(model: &'m Model) -> Self {
-        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new() }
+        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new(), progress: None, serial: false, root: None, reached: Vec::new(), bytes: usize::MAX, size: 0, over: false, short: false }
+    }
+
+    fn response(mut self) -> Expected {
+        let data = self.object(&self.model.data.node);
+        if data.is_err() {
+            // The text `null`, which has a length like any other.
+            self.size = 4;
+        }
+        if !self.over && self.size > self.bytes {
+            // Found at the end, by nobody but the root.
+            let _ = self.overflow();
+        }
+        let refused = self.over;
+        let data = data.ok().filter(|_| !refused);
+        let cut = if refused { Some(Cut::Bytes) } else { self.progress.and_then(|progress| progress.reason()).filter(|_| self.short) };
+        Expected { size: if data.is_some() { self.size } else { 4 }, data: data.unwrap_or(Value::Null), errors: self.errors, cut, unlisted: 0, reached: self.reached }
+    }
+
+    /// The response is too long.
+    fn overflow(&mut self) -> Result<Value, Violation> {
+        self.over = true;
+        self.record(format!("the response is larger than its budget of {} bytes", self.bytes), ErrorKind::Cut, None);
+        Err(Violation)
+    }
+
+    /// What becomes at a level of a value that began at `start`.
+    fn level(&mut self, start: usize, nullable: bool, produced: Result<Value, Violation>) -> Result<Value, Violation> {
+        match produced {
+            Err(Violation) if nullable && !self.over => {
+                self.size = start + 4;
+                Ok(Value::Null)
+            }
+            Err(Violation) => {
+                self.size = start;
+                Err(Violation)
+            }
+            produced => produced,
+        }
+    }
+
+    /// A leaf that is written.
+    fn written(&mut self, value: Value) -> Result<Value, Violation> {
+        self.size += match &value {
+            Value::Str(text) => string_size(text),
+            Value::Float(value) => value.to_string().len(),
+            value => value.to_json(0).len(),
+        };
+        Ok(value)
     }
 
     fn object(&mut self, node: &'m Node) -> Result<Value, Violation> {
+        if self.size > self.bytes {
+            return self.overflow();
+        }
         let position = &self.model.positions[node.position];
         let mut included = Vec::new();
         let mut members = Vec::new();
@@ -343,31 +539,69 @@ impl<'m> Walk<'m> {
             }
             included.push(entry.field);
             let key = &position.fields[entry.field].key;
+            let is_root = self.serial && self.path.is_empty();
+            if is_root {
+                self.root = Some(entry.field);
+                self.reached.push(entry.field);
+            }
             self.path.push(PathStep::Key(key.clone()));
-            let value = self.field(node, entry.field);
+            // A comma or the brace, the key and a colon.
+            self.size += 1 + string_size(key) + 1;
+            let mut value = self.field(node, entry.field);
+            if is_root && value.is_ok() && self.size > self.bytes {
+                value = self.overflow();
+            }
             self.path.pop();
             members.push((key.clone(), value?));
         }
+        self.size += if members.is_empty() { 2 } else { 1 };
         Ok(Value::Object(members))
     }
 
     fn field(&mut self, node: &'m Node, field: usize) -> Result<Value, Violation> {
         let declared = &self.model.positions[node.position].fields[field];
         let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+        let progress = self.progress;
+        let start = self.size;
+        if let Some(progress) = progress {
+            if self.serial && self.path.len() == 1 && progress.too_long(self.root) {
+                return self.overflow();
+            }
+            if let Some(cut) = progress.reason().filter(|_| progress.lacks(self.root, node, field, &self.path)) {
+                self.short = true;
+                self.record(format!("field `{}` was not resolved: {}", declared.key, reads(cut)), ErrorKind::Cut, None);
+                return self.level(start, !declared.ty.non_null[0], Err(Violation));
+            }
+        }
+        if let Some(text) = progress.and_then(|progress| progress.text(node, field)) {
+            // One text, in which nothing is looked at.
+            let bytes = std::mem::replace(&mut self.bytes, usize::MAX);
+            self.progress = None;
+            let value = self.whole(node, field, &at);
+            (self.progress, self.bytes) = (progress, bytes);
+            if value.as_ref().is_ok_and(|value| *value != Value::Null) {
+                self.size = start + text;
+            }
+            return value;
+        }
+        self.whole(node, field, &at)
+    }
+
+    fn whole(&mut self, node: &'m Node, field: usize, at: &At<'m>) -> Result<Value, Violation> {
         let outcome = match self.overrides.and_then(|overrides| overrides.get(&(node.id, field))) {
             Some(message) => Cow::Owned(engines(ErrorKind::Mistake, message.clone())),
             None => outcome(self.model, node, field),
         };
-        self.value(&at, 0, &outcome, false)
+        self.value(at, 0, &outcome, false)
     }
 
     /// The value at one level of a declared type.
     fn value(&mut self, at: &At<'m>, level: usize, outcome: &Outcome, is_item: bool) -> Result<Value, Violation> {
-        let nullable = !at.ty.non_null[level];
+        let (nullable, start) = (!at.ty.non_null[level], self.size);
         let instead = |what: &str| format!("the resolver returned {what} where the field is declared as `{}`", type_name(at.ty, level));
         let takes = level == at.ty.depth() && at.ty.kind.takes(outcome);
         let produced = match outcome {
-            Outcome::Null if nullable => return Ok(Value::Null),
+            Outcome::Null if nullable => return self.written(Value::Null),
             Outcome::Null => self.value_is_null(is_item),
             Outcome::Error(failing) => {
                 self.record(failing.message.clone(), self.model.kind(failing), self.model.keeps(failing));
@@ -390,14 +624,23 @@ impl<'m> Walk<'m> {
             Outcome::Bool(_) if !takes => self.mistaken(instead("a boolean")),
             Outcome::Int(value) => match (at.ty.kind, i32::try_from(*value)) {
                 (Kind::Int, Err(_)) => self.unrepresentable(format!("Int cannot represent the value {value}")),
-                (Kind::Id, _) => Ok(Value::Str(value.to_string())),
-                _ => Ok(Value::Int(*value)),
+                (Kind::Id, _) => self.written(Value::Str(value.to_string())),
+                _ => self.written(Value::Int(*value)),
             },
-            Outcome::Float(value) if value.is_finite() => Ok(Value::Float(*value)),
+            Outcome::Float(value) if value.is_finite() => self.written(Value::Float(*value)),
             Outcome::Float(value) => self.unrepresentable(format!("Float cannot represent the value {value}")),
-            Outcome::Str(value) => Ok(Value::Str(value.clone())),
-            Outcome::Bool(value) => Ok(Value::Bool(*value)),
-            Outcome::Text(text) => return self.text(text, nullable, is_item),
+            Outcome::Str(value) => self.written(Value::Str(value.clone())),
+            Outcome::Bool(value) => self.written(Value::Bool(*value)),
+            Outcome::Text(text) => {
+                let value = self.text(text, nullable, is_item);
+                let length = match &value {
+                    Ok(Value::Null) => 4,
+                    Ok(_) => text.json.trim_matches([' ', '\t', '\n', '\r']).len(),
+                    Err(Violation) => 0,
+                };
+                self.size = start + length;
+                return value;
+            }
             Outcome::Mistake(mistake) => self.mistaken(match mistake {
                 Mistake::List | Mistake::Objects => instead("a list"),
                 Mistake::Object => instead("an object"),
@@ -407,10 +650,7 @@ impl<'m> Walk<'m> {
                 Mistake::Unreported => format!("field `{}` was not resolved", at.key),
             }),
         };
-        match produced {
-            Err(Violation) if nullable => Ok(Value::Null),
-            produced => produced,
-        }
+        self.level(start, nullable, produced)
     }
 
     fn text(&mut self, text: &Text, nullable: bool, is_item: bool) -> Result<Value, Violation> {
@@ -438,12 +678,15 @@ impl<'m> Walk<'m> {
 
     fn list(&mut self, at: &At<'m>, level: usize, items: &[Outcome]) -> Result<Value, Violation> {
         let mut values = Vec::new();
+        self.size += 1;
         for (index, item) in items.iter().enumerate() {
+            self.size += usize::from(index > 0);
             self.path.push(PathStep::Index(index));
             let value = self.value(at, level, item, true);
             self.path.pop();
             values.push(value?);
         }
+        self.size += 1;
         Ok(Value::List(values))
     }
 

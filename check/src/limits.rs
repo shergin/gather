@@ -1,0 +1,358 @@
+//! Limits of requests: what a case says of them, and what the rig knows of a request that has some.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use gather_engine::{Budget, Cut, ErrorKind, PathStep, Response};
+
+use crate::choices::Choices;
+use crate::cover::{Point, hit};
+use crate::model::{Model, Node};
+use crate::reference::Progress;
+use crate::render::Rendering;
+use crate::rig::Run;
+
+/// A part of what the same request takes without limits.
+#[derive(Clone, Copy, Debug)]
+pub struct Share {
+    form: u8,
+    amount: u8,
+}
+
+impl Share {
+    fn read(choices: &mut Choices<'_>) -> Share {
+        Share { form: choices.byte() % 4, amount: choices.byte() }
+    }
+
+    pub fn of(self, total: usize) -> usize {
+        let amount = usize::from(self.amount);
+        match self.form {
+            // Around all of it.
+            0 => (total + amount % 7).saturating_sub(3),
+            // Next to nothing.
+            1 => amount % 8,
+            _ => total * amount / 256,
+        }
+    }
+}
+
+/// When a request is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// Before this poll, and on several threads from another one, sooner or later.
+    Poll(usize),
+    /// When this many kernels were called and futures polled, by the one that comes next.
+    Event(usize),
+}
+
+/// The limits of one more run of a rendering. None of them is there if all bytes are zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits {
+    pub errors: Option<usize>,
+    pub bytes: Option<Share>,
+    pub objects: Option<Share>,
+    pub halt: Option<Halt>,
+}
+
+impl Limits {
+    pub fn read(choices: &mut Choices<'_>) -> Limits {
+        // One bit for each limit. Most have one, and some have several.
+        let kinds = choices.pick(&[0, 1, 2, 4, 8, 4, 8, 2, 12, 5, 10, 6, 9, 15, 0, 0]);
+        let mut limits = Limits::default();
+        if kinds & 1 != 0 {
+            limits.errors = Some(choices.below(6));
+        }
+        if kinds & 2 != 0 {
+            limits.bytes = Some(Share::read(choices));
+        }
+        if kinds & 4 != 0 {
+            limits.objects = Some(Share::read(choices));
+        }
+        if kinds & 8 != 0 {
+            let form = choices.byte();
+            let most = [3, 8, 24, 96][usize::from(form >> 2) % 4];
+            let count = choices.below(most);
+            limits.halt = Some(if form % 2 == 1 { Halt::Poll(count) } else { Halt::Event(count) });
+        }
+        limits
+    }
+
+    pub fn are_there(&self) -> bool {
+        self.errors.is_some() || self.bytes.is_some() || self.objects.is_some() || self.halt.is_some()
+    }
+
+    /// The budget for a request that takes `objects` and `bytes` without one, with all errors listed.
+    pub fn budget(&self, objects: usize, bytes: usize) -> Budget {
+        let share = |share: Option<Share>, total| share.map_or(usize::MAX, |share| share.of(total));
+        Budget { objects: share(self.objects, objects), bytes: share(self.bytes, bytes), errors: usize::MAX }
+    }
+
+    /// Notes which there are.
+    pub fn count(&self) {
+        let kinds = [(self.errors.is_some(), Point::LimitErrors), (self.bytes.is_some(), Point::LimitBytes), (self.objects.is_some(), Point::LimitObjects), (self.halt.is_some(), Point::LimitStop)];
+        kinds.iter().filter(|(there, _)| *there).for_each(|(_, point)| hit(*point));
+        if kinds.iter().filter(|(there, _)| *there).count() > 1 {
+            hit(Point::LimitSeveral);
+        }
+    }
+}
+
+impl fmt::Display for Limits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "errors {:?}, bytes {:?}, objects {:?}, stopped {:?}", self.errors, self.bytes, self.objects, self.halt)
+    }
+}
+
+// ---- What the rig knows -----------------------------------------------------------------
+
+/// What a kernel hands over for a field of one object, as far as a budget of objects is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Something that is stored whatever the budget is.
+    Plain,
+    /// One object that is not a row yet.
+    One,
+    /// A list in which objects may be.
+    List,
+}
+
+/// What became of a field, at the rows of one object.
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    resolved: usize,
+    refused: usize,
+}
+
+/// Where a request was cut short.
+#[derive(Clone, Copy)]
+struct End {
+    /// The root field of a serial operation that it was in.
+    root: Option<usize>,
+    /// Whether the work of that root field, or of the request, was done.
+    writing: bool,
+}
+
+/// What a request has gathered, and what of it was refused. A `root` is a root field of a serial
+/// operation, and `None` for any other.
+#[derive(Default)]
+pub struct Meter {
+    /// Whether the request has limits. If not, only objects are counted.
+    pub on: bool,
+    /// The objects that were taken.
+    pub gathered: usize,
+    /// The rows of all frames but those of the root.
+    pub framed: usize,
+    pub budget: usize,
+    /// How many bytes the response may have.
+    bytes: usize,
+    /// How many objects there is room for, as long as none was refused.
+    room: usize,
+    /// Set when an object was refused. None is taken after that, whatever room is left.
+    refused: Option<End>,
+    /// Set when the request was stopped on its own thread.
+    stopped: Option<End>,
+    /// By root field, object and field.
+    marks: HashMap<(Option<usize>, usize, usize), Marks>,
+    /// By root field and object: how many rows it is.
+    rows: HashMap<(Option<usize>, usize), usize>,
+    /// By root field: how much was encoded for stored values.
+    stored: HashMap<Option<usize>, usize>,
+    /// The root fields that were run, and the last one.
+    entered: HashSet<usize>,
+    last: Option<usize>,
+    /// While the list is handed over that is the first thing refused: how many of its objects
+    /// there is still room for. Only to note how it was refused.
+    left: Option<usize>,
+}
+
+impl Meter {
+    pub fn new(on: bool, budget: Budget) -> Meter {
+        Meter { on, budget: budget.objects, bytes: budget.bytes, room: budget.objects, ..Meter::default() }
+    }
+
+    /// Whether an object was refused.
+    pub fn is_full(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    /// Whether `count` more objects are taken.
+    fn fits(&self, count: usize) -> bool {
+        !self.is_full() && count <= self.room
+    }
+
+    /// The root fields of a serial operation that were run.
+    pub fn entered(&self) -> &HashSet<usize> {
+        &self.entered
+    }
+
+    /// Whether the request was stopped on its own thread.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// Whether more was encoded for the stored values of a scope than the response may have.
+    pub fn has_stored_too_much(&self) -> bool {
+        self.stored.values().any(|stored| *stored > self.bytes)
+    }
+
+    pub fn enters(&mut self, root: usize) {
+        self.entered.insert(root);
+        self.last = Some(root);
+    }
+
+    pub fn stops(&mut self, root: Option<usize>, writing: bool) {
+        self.stopped.get_or_insert(End { root, writing });
+    }
+
+    fn refuses(&mut self, root: Option<usize>) {
+        self.refused.get_or_insert(End { root, writing: false });
+    }
+
+    fn takes(&mut self, root: Option<usize>, objects: &[usize]) {
+        self.gathered += objects.len();
+        self.room = self.room.saturating_sub(objects.len());
+        if self.on {
+            for object in objects {
+                *self.rows.entry((root, *object)).or_default() += 1;
+            }
+        }
+    }
+
+    /// Something is handed over for `field` of `object`: `fresh` are its objects that are no rows
+    /// yet, and `bytes` tells how much of it is encoded.
+    pub fn hands(&mut self, root: Option<usize>, (object, field): (usize, usize), shape: Shape, fresh: &[usize], bytes: impl FnOnce() -> usize) {
+        let (count, full) = (fresh.len(), self.is_full());
+        self.left = None;
+        if !self.on {
+            return self.takes(root, fresh);
+        }
+        // No list is stored after a refusal, not even an empty one. What holds no object is.
+        let taken = match shape {
+            Shape::Plain => true,
+            Shape::One | Shape::List => self.fits(count),
+        };
+        let marks = self.marks.entry((root, object, field)).or_default();
+        if taken {
+            marks.resolved += 1;
+            self.takes(root, fresh);
+            *self.stored.entry(root).or_default() += bytes();
+            return;
+        }
+        marks.refused += 1;
+        match shape {
+            Shape::One if full => hit(Point::ObjectsLater),
+            Shape::One => hit(Point::ObjectsOne),
+            _ if !full => self.left = Some(self.room),
+            _ => {}
+        }
+        self.refuses(root);
+    }
+
+    /// `object` was given to be filed, and it was or not. Returns whether that is wrong.
+    pub fn files(&mut self, root: Option<usize>, object: usize, filed: bool) -> bool {
+        let wrong = filed != self.fits(1);
+        if filed {
+            self.takes(root, &[object]);
+        } else if self.on && !self.is_full() {
+            hit(Point::ObjectsFile);
+            self.refuses(root);
+        }
+        wrong
+    }
+
+    fn lacks(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
+        let marks = self.marks.get(&(root, object, field)).copied().unwrap_or_default();
+        let rows = self.rows.get(&(root, object)).copied().unwrap_or(1);
+        match marks {
+            Marks { resolved: 0, .. } => Some(true),
+            Marks { resolved, refused: 0 } if resolved >= rows => Some(false),
+            _ => None,
+        }
+    }
+}
+
+// ---- What may have happened ---------------------------------------------------------------
+
+/// One account of a request that has limits: why its work ended, and where. On one thread there is
+/// one that is right. When it was stopped from another thread nobody saw where it was then.
+#[derive(Clone, Copy)]
+pub struct Account(Option<(Cut, End)>);
+
+/// The accounts that `meter` leaves open. `elsewhere` says that the request was stopped from
+/// another thread.
+pub fn accounts(meter: &Meter, elsewhere: bool) -> Vec<Account> {
+    let last = meter.last;
+    match (meter.refused, meter.stopped) {
+        (Some(end), _) => vec![Account(Some((Cut::Objects, end)))],
+        (_, Some(end)) => vec![Account(Some((Cut::Stop, end)))],
+        _ if elsewhere => {
+            let end = |writing| Account(Some((Cut::Stop, End { root: last, writing })));
+            vec![end(false), end(true), Account(None)]
+        }
+        _ => vec![Account(None)],
+    }
+}
+
+/// A request that has limits, by one account of it.
+pub struct Seen<'a> {
+    pub meter: &'a Meter,
+    pub account: Account,
+    pub serial: bool,
+    pub model: &'a Model,
+    pub rendering: &'a Rendering,
+    /// By position and field: whether results are stored.
+    pub stored: &'a [Vec<bool>],
+    pub response: &'a Response,
+}
+
+impl Progress for Seen<'_> {
+    fn reason(&self) -> Option<Cut> {
+        let (cut, end) = self.account.0?;
+        // Only a serial operation looks again once it writes.
+        (self.serial || !end.writing).then_some(cut)
+    }
+
+    fn lacks(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> bool {
+        let Some((_, end)) = self.account.0 else { return false };
+        if self.serial && path.len() == 1 && !self.meter.entered.contains(&field) {
+            hit(Point::CutSerial);
+            if !self.stored[node.position][field] {
+                hit(Point::CutSerialPure);
+            }
+            return true;
+        }
+        if end.root != root || end.writing || !self.stored[node.position][field] {
+            return false;
+        }
+        self.meter.lacks(root, node.id, field).unwrap_or_else(|| {
+            hit(Point::CutTaken);
+            self.response.errors.iter().any(|error| error.kind == ErrorKind::Cut && error.path == path)
+        })
+    }
+
+    fn too_long(&self, root: Option<usize>) -> bool {
+        // Where something else ended the work, nobody looked after that.
+        let looked = self.account.0.is_none_or(|(_, end)| end.root != root || end.writing);
+        looked && self.meter.stored.get(&root).is_some_and(|stored| *stored > self.meter.bytes)
+    }
+
+    fn text(&self, node: &Node, field: usize) -> Option<usize> {
+        self.rendering.text(self.model, node, field).map(|text| text.trim_matches([' ', '\t', '\n', '\r']).len())
+    }
+}
+
+impl Run {
+    /// `count` objects of a list are about to be handed over, `at_once` or as an item. Notes which
+    /// of the two is refused, if it is the first that is.
+    pub fn passes(&self, count: usize, at_once: bool) {
+        self.with_meter(|meter, _| {
+            let Some(left) = &mut meter.left else { return };
+            if *left < count {
+                hit(if at_once { Point::ObjectsExtend } else { Point::ObjectsItem });
+                meter.left = None;
+            } else {
+                *left -= count;
+            }
+        });
+    }
+}

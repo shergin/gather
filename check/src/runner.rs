@@ -3,15 +3,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Once};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use gather_engine::{Context, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
+use gather_engine::{Budget, Context, Cut, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
 
 use crate::choices::{Choices, Rng, join, split, to_hex};
 use crate::cover::{Point, hit, next_case};
 use crate::json::{self, Difference, Value};
+use crate::limits::{Limits, Seen, accounts};
 use crate::model::{Argument, Model};
 use crate::reference::{self, Expected};
 use crate::render::{Built, Handing, Pending, Rendering};
@@ -30,6 +31,8 @@ pub struct Case {
     /// Whether the first rendering runs once more with a loader or a batch resolver that returns a
     /// wrong number of results.
     pub miscounts: bool,
+    /// The limits that the first rendering runs with once more.
+    pub limits: Limits,
 }
 
 impl Case {
@@ -48,7 +51,9 @@ impl Case {
         // Read last, so that the bytes before mean the same with arguments and kept values, and without.
         model.read_arguments(&mut choices);
         model.read_kept(&mut choices);
-        Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts }
+        // And the limits after those.
+        let limits = Limits::read(&mut choices);
+        Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
     }
 }
 
@@ -91,7 +96,15 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
                 hit(Point::Serial);
             }
             let answer = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            let objects = answer.run.gathered();
             let data = judge(&expected, answer)?;
+            if rendering.is_exact() && data.len() != expected.size {
+                return Err(Fault { class: Class::Data, text: format!("the data has {} bytes, and the reference counts {}", data.len(), expected.size) });
+            }
+            if index == 0 && case.limits.are_there() {
+                let budget = case.limits.budget(objects, data.len());
+                run_limited(case, rendering, &built, Manner { budget, halt: case.limits.halt, ..manner }, &expected)?;
+            }
             match &first {
                 Some((other, exact, first)) if *exact && rendering.is_exact() => {
                     hit(Point::SeveralRenderings);
@@ -129,6 +142,104 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
         }
     }
     Ok(())
+}
+
+/// Runs a request that has limits. `unlimited` is what it answers without.
+fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner, unlimited: &Expected) -> Result<(), Fault> {
+    let (model, limits) = (&case.model, &case.limits);
+    limits.count();
+    let marked = |fault: Fault| Fault { text: format!("with {:?}, {:?}, serial {}: {}", manner.budget, manner.halt, manner.serial, fault.text), ..fault };
+    let run = |manner| run(model, rendering, built, manner, None).map(|answer| answer.expect("the request is not dropped"));
+    // All errors are listed at first: they tell what the rig cannot.
+    let answer = run(manner).map_err(marked)?;
+    let expected = judge_limited(model, rendering, manner, unlimited, answer).map_err(marked)?;
+    let Some(errors) = limits.errors else { return Ok(()) };
+    // Another run of a request that events on other threads cut short is another one.
+    if manner.threaded && (manner.halt.is_some() || limits.objects.is_some()) {
+        return Ok(());
+    }
+    let manner = Manner { budget: Budget { errors, ..manner.budget }, ..manner };
+    let expected = expected.listing(errors);
+    if expected.unlisted > 0 {
+        hit(Point::Unlisted);
+    }
+    let answer = run(manner).map_err(marked)?;
+    judge(&expected, answer).map_err(marked)?;
+    Ok(())
+}
+
+/// Holds the answer of a request that has limits and lists all its errors against the reference.
+/// Returns what was expected.
+fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited: &Expected, answer: Answer) -> Result<Expected, Fault> {
+    let (response, run, budget) = (&answer.response, &answer.run, manner.budget);
+    let wrong = |text: String| Err(Fault { class: Class::Limits, text });
+    // What holds whatever the rig knows.
+    if response.data.len() > budget.bytes && response.data != b"null" {
+        return wrong(format!("the data has {} bytes", response.data.len()));
+    }
+    if run.gathered() > budget.objects {
+        return wrong(format!("{} objects were taken", run.gathered()));
+    }
+    let cuts = response.errors.iter().filter(|error| error.kind == ErrorKind::Cut).count();
+    match response.cut {
+        Some(Cut::Bytes) if response.data != b"null" => return wrong("the response is refused and has data".to_owned()),
+        Some(cut @ (Cut::Stop | Cut::Objects)) => {
+            let reason = cut.to_string();
+            if cuts == 0 || response.errors.iter().any(|error| error.kind == ErrorKind::Cut && !error.message.ends_with(&reason)) {
+                return wrong(format!("`cut` is {cut:?}, and the errors are {:?}", response.errors));
+            }
+        }
+        None if cuts > 0 => return wrong(format!("`cut` is `None`, and the errors are {:?}", response.errors)),
+        // Nothing is missing.
+        None => compare(unlimited, response)?,
+        _ => {}
+    }
+    let positions = 0..model.positions.len();
+    let stored: Vec<Vec<bool>> = positions.map(|position| (0..model.positions[position].fields.len()).map(|field| rendering.is_stored(model, position, field)).collect()).collect();
+    let (full, expected) = run.with_meter(|meter, _| {
+        let expect = |account| {
+            let seen = Seen { meter, account, serial: manner.serial, model, rendering, stored: &stored, response };
+            reference::execute_within(model, &seen, manner.serial, budget.bytes)
+        };
+        (meter.is_full(), accounts(meter, run.is_stopped_elsewhere()).into_iter().map(expect).collect::<Vec<_>>())
+    });
+    let found: Vec<Result<(), Fault>> = expected.iter().map(|expected| compare(expected, response)).collect();
+    let Some(right) = found.iter().position(Result::is_ok) else {
+        return Err(found.into_iter().next().and_then(Result::err).expect("there is an account of every request"));
+    };
+    let expected = expected.into_iter().nth(right).expect("the place is that of one of them");
+    if let Some(late) = run.with_meter(|meter, _| meter.entered().iter().copied().find(|field| !expected.reached.contains(field))) {
+        return Err(Fault { class: Class::AfterCut, text: format!("root field {late} was run, and the response had ended before it") });
+    }
+    count_cut(&expected, run, full, manner.serial);
+    judge(&expected, answer)?;
+    Ok(expected)
+}
+
+/// Notes what cut a request short, and what came of it.
+fn count_cut(expected: &Expected, run: &Run, full: bool, serial: bool) {
+    let stopped = run.may_be_cut() && !full;
+    match expected.cut {
+        Some(Cut::Stop) => hit(Point::CutStop),
+        Some(Cut::Objects) => hit(Point::CutObjects),
+        Some(Cut::Bytes) => {
+            hit(Point::CutBytes);
+            let error = expected.errors.last().expect("a response that is refused has an error");
+            let stored = run.with_meter(|meter, _| meter.has_stored_too_much());
+            hit(match error.path[..] {
+                _ if stored => Point::BytesStored,
+                [] => Point::BytesEnd,
+                [_] if serial => Point::BytesRoot,
+                _ => Point::BytesWriter,
+            });
+        }
+        None if full => hit(Point::ObjectsUnshown),
+        None if stopped => hit(Point::StopDone),
+        None => hit(Point::LimitKept),
+    }
+    if expected.cut != Some(Cut::Bytes) && expected.errors.iter().any(|error| error.kind == ErrorKind::Cut && !leads_to_null(&expected.data, &error.path)) {
+        hit(Point::CutViolated);
+    }
 }
 
 /// Runs a request in which a kernel makes a mistake that should panic.
@@ -204,7 +315,13 @@ impl Answer {
 
 /// Holds `answer` against what is expected, and drops it. Returns the text of the data.
 fn judge(expected: &Expected, mut answer: Answer) -> Result<Vec<u8>, Fault> {
-    let response = &answer.response;
+    compare(expected, &answer.response)?;
+    let data = std::mem::take(&mut answer.response.data);
+    answer.end()?;
+    Ok(data)
+}
+
+fn compare(expected: &Expected, response: &Response) -> Result<(), Fault> {
     let text = String::from_utf8_lossy(&response.data);
     let fault = |class, text| Err(Fault { class, text });
     let found = match json::parse(&response.data) {
@@ -231,6 +348,7 @@ fn judge(expected: &Expected, mut answer: Answer) -> Result<Vec<u8>, Fault> {
             ErrorKind::Null => Point::KindNull,
             ErrorKind::Unrepresentable => Point::KindUnrepresentable,
             ErrorKind::Mistake => Point::KindMistake,
+            ErrorKind::Cut => Point::KindCut,
         });
         if kept.is_some() {
             hit(Point::ErrorKept);
@@ -256,20 +374,22 @@ fn judge(expected: &Expected, mut answer: Answer) -> Result<Vec<u8>, Fault> {
     if expected.errors.len() != response.errors.len() {
         return fault(Class::Errors, format!("expected {} errors, found {}", expected.errors.len(), response.errors.len()));
     }
-    let data = std::mem::take(&mut answer.response.data);
-    answer.end()?;
-    Ok(data)
+    if (expected.cut, expected.unlisted) != (response.cut, response.unlisted) {
+        return fault(Class::Limits, format!("expected `cut` to be {:?} and {} errors not listed, found {:?} and {}", expected.cut, expected.unlisted, response.cut, response.unlisted));
+    }
+    Ok(())
 }
 
 // ---- Running a request ------------------------------------------------------------------
 
-/// A waker that remembers being called.
+/// A waker that remembers being called, and how often.
 #[derive(Default)]
-struct Flag(AtomicBool);
+struct Flag(AtomicBool, AtomicUsize);
 
 impl Wake for Flag {
     fn wake(self: Arc<Self>) {
         self.0.store(true, SeqCst);
+        self.1.fetch_add(1, SeqCst);
     }
 }
 
@@ -322,6 +442,12 @@ fn run_in(
     if rendering.patient {
         request = request.patient();
     }
+    if manner.budget != Budget::UNLIMITED {
+        request = request.budget(manner.budget);
+    }
+    if manner.halt.is_some() {
+        request = request.stop(&run.stop);
+    }
     for bit in (0..63).filter(|bit| model.conditions >> bit & 1 == 1) {
         request = request.condition(bit);
     }
@@ -362,12 +488,24 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
     let (mut step, mut turn) = (0, 0);
     // Set while a poll is made that nothing asked for.
     let mut spurious = false;
+    // The waker of the last poll.
+    let mut before = flag.clone();
     for polls in 0..MOST_POLLS {
         if cancel_after == Some(polls) {
             hit(Point::Cancelled);
             return Ok(None);
         }
+        if run.stops_before(polls) {
+            hit(if polls == 0 { Point::StopFirst } else { Point::StopBetween });
+            run.stop_between();
+            if polls > 0 && !before.0.load(SeqCst) {
+                return fault(Class::LostWake, format!("the request was stopped after {polls} polls, and not woken"));
+            }
+            spurious = false;
+        }
         flag.0.store(false, SeqCst);
+        flag.1.store(0, SeqCst);
+        before = flag.clone();
         run.begins_poll();
         let waker = Waker::from(flag.clone());
         if let Poll::Ready(response) = future.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
@@ -375,7 +513,10 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
                 return fault(Class::LostWake, "the request was ready, and nothing had woken it".to_owned());
             }
             run.is_over();
-            return Ok(Some(response));
+            return ended(run, response);
+        }
+        if run.was_stopped() {
+            return fault(Class::AfterCut, format!("the request was stopped, and is pending after {} polls", polls + 1));
         }
         run.pauses(flag.0.load(SeqCst));
         if polls == 0 && !rendering.has_waits() {
@@ -423,8 +564,21 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
         if !flag.0.load(SeqCst) {
             return fault(Class::LostWake, format!("an event happened after {} polls, and the request was not woken", polls + 1));
         }
+        // It waited, so nothing had woken it since its last poll.
+        let woken = flag.1.swap(0, SeqCst);
+        if woken > 1 {
+            return fault(Class::LostWake, format!("the request was woken {woken} times for one wait after {} polls", polls + 1));
+        }
     }
     fault(Class::Hang, format!("the request is pending after {MOST_POLLS} polls"))
+}
+
+/// A request is ready: nothing of it may be left.
+fn ended(run: &Run, response: Response) -> Result<Option<Response>, Fault> {
+    match run.in_flight() {
+        0 => Ok(Some(response)),
+        count => Err(Fault { class: Class::Drops, text: format!("the request is ready, and {count} futures are still there") }),
+    }
 }
 
 /// How many threads bring about events.
@@ -444,7 +598,8 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
     let over = Over(AtomicBool::new(false));
     let fire = |seed: u64| {
         let mut rng = Rng::new(seed);
-        while !over.0.load(SeqCst) {
+        // Nothing happens any more once the request has been stopped: that alone must wake it.
+        while !over.0.load(SeqCst) && !run.was_stopped() {
             match run.waiting() {
                 0 => std::thread::yield_now(),
                 waiting => run.bring_about(&[rng.below(waiting)], rng.below(4) == 0),
@@ -465,6 +620,19 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
                 }
             });
         }
+        if let Some(delay) = run.stops_elsewhere() {
+            let over = &over;
+            hit(Point::StopElsewhere);
+            scope.spawn(move || {
+                for _ in 0..delay * 4 {
+                    if over.0.load(SeqCst) {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+                run.stop_elsewhere();
+            });
+        }
         let flag = Arc::<Flag>::default();
         for polls in 0..MOST_POLLS {
             if cancel_after == Some(polls) {
@@ -474,6 +642,7 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
             }
             flag.0.store(false, SeqCst);
             run.begins_poll();
+            let stopped = run.was_stopped();
             let waker = Waker::from(flag.clone());
             let mut poll = || unwinding(|| Ok(future.as_mut().poll(&mut TaskContext::from_waker(&waker))));
             let polled = if polls % 2 == 1 {
@@ -485,7 +654,10 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
             if let Poll::Ready(response) = polled {
                 drop(future);
                 drop(end);
-                return Ok(Some(response));
+                return ended(run, response);
+            }
+            if stopped {
+                return Err(Fault { class: Class::AfterCut, text: format!("the request was stopped, and is pending after {} polls", polls + 1) });
             }
             hit(Point::Waits);
             for look in 1.. {
@@ -497,6 +669,9 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
                 // put the threads in order where the engine has to, so it is done now and then.
                 if look % 16 != 0 {
                     continue;
+                }
+                if run.was_stopped() && !flag.0.load(SeqCst) {
+                    return Err(Fault { class: Class::LostWake, text: format!("the request is pending after {} polls, it was stopped, and that did not wake it", polls + 1) });
                 }
                 // The wake-ups of events that have been brought about are over when this says
                 // so, and then the request has been woken if it ever will be.
@@ -626,6 +801,9 @@ pub fn describe(bytes: &[u8]) -> String {
     }
     if let Some(polls) = case.cancel_after {
         line(format!("\nrendering 0 is also dropped after {polls} polls"));
+    }
+    if case.limits.are_there() {
+        line(format!("\nrendering 0 also runs with the limits: {}", case.limits));
     }
     if let Some(blunder) = case.blunder {
         line(format!("\nrendering 0 also runs with the mistake {blunder:?}"));

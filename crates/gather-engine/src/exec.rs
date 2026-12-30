@@ -3,7 +3,9 @@
 use std::any::Any;
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
 
 use crate::driver::Driver;
 use crate::json::write_json_str;
@@ -13,7 +15,7 @@ use crate::plan::{FieldKind, Plan, Pos, When};
 use crate::row::Row;
 use crate::scope::{Context, Env, Made, Shared};
 use crate::sink::{ErrorKind, RawError, Sink, Source, Step};
-use crate::writer::{Open, Walk};
+use crate::writer::{Open, Walk, cut_entry};
 
 static NO_CONTEXT: Context = Context::new();
 
@@ -23,6 +25,115 @@ pub trait Observer: Sync {
     /// A frame of `rows` rows was opened at `pos`.
     fn frame(&self, pos: Pos, rows: usize) {
         let _ = (pos, rows);
+    }
+}
+
+/// What a request may use. A request that would use more is cut short ([`Cut`]). Errors
+/// beyond the budget are counted and not listed.
+///
+/// There is no bound unless one is given: `Budget { objects: 10_000, ..Budget::UNLIMITED }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// Objects the resolve phase may gather, the root not counted. A value that would bring
+    /// more is not taken, and the request is cut short: no request holds more than this.
+    /// Objects that pure fields hand to the writer are written where they are and are not
+    /// gathered; `bytes` is what bounds those.
+    pub objects: usize,
+    /// Bytes `data` may have. A response that is longer is not delivered: `data` is `null`.
+    /// The writer looks at every object it starts, and the resolve phase at what it has
+    /// encoded for stored fields, so neither goes far beyond the bound. What the resolve
+    /// phase has encoded counts even if the response will not show it, a field that is only
+    /// needed or a value below a `null`: a response that would just have fitted may be
+    /// refused.
+    pub bytes: usize,
+    /// Errors the response lists. The rest are counted ([`Response::unlisted`]).
+    pub errors: usize,
+}
+
+impl Budget {
+    /// No bound on anything.
+    pub const UNLIMITED: Budget = Budget { objects: usize::MAX, bytes: usize::MAX, errors: usize::MAX };
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget::UNLIMITED
+    }
+}
+
+/// Stops a request from outside, so that it answers with what it has. A deadline is the
+/// usual reason: the host keeps a `Stop`, gives it to the request ([`Request::stop`]), and
+/// calls [`now`](Stop::now) when the time has come.
+///
+/// A request that is stopped does nothing more. What it had in flight is dropped, nothing
+/// else starts, and the response is written from what was resolved: a field that was not
+/// is `null` there, or what its type makes of that, with an error of kind
+/// [`ErrorKind::Cut`]. Pure fields of the objects that were resolved are still computed.
+///
+/// A `Stop` is for one request at a time: it is that request's task that `now` wakes.
+#[derive(Default)]
+pub struct Stop {
+    set: AtomicBool,
+    /// The waker of the request's task, while the request waits.
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Stop {
+    pub const fn new() -> Self {
+        Stop { set: AtomicBool::new(false), waker: Mutex::new(None) }
+    }
+
+    /// Stops the request, from any thread. If the request is waiting it is woken, and its
+    /// response is ready on its next poll. A request that has completed is not affected.
+    pub fn now(&self) {
+        self.set.store(true, Release);
+        let waker = self.waker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        // Outside the lock: a waker may run arbitrary code.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Whether [`now`](Stop::now) was called.
+    pub fn is_set(&self) -> bool {
+        self.set.load(Acquire)
+    }
+
+    /// Has `waker` woken by [`now`](Stop::now). Returns whether it was called already: the
+    /// flag is read after the waker is in place, so a call is seen here or wakes.
+    pub(crate) fn listen(&self, waker: &Waker) -> bool {
+        let lock = || self.waker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let known = lock().as_ref().is_some_and(|known| known.will_wake(waker));
+        if !known {
+            // A waker is cloned and dropped outside the lock: either may run arbitrary code.
+            let new = waker.clone();
+            let old = lock().replace(new);
+            drop(old);
+        }
+        self.is_set()
+    }
+}
+
+/// Why a request was cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// It was stopped ([`Stop::now`]).
+    Stop,
+    /// It had gathered as many objects as its budget allows ([`Budget::objects`]). The
+    /// value that would have brought more, and everything not resolved by then, is an
+    /// error of kind [`ErrorKind::Cut`].
+    Objects,
+    /// Its response is larger than its budget allows ([`Budget::bytes`]): `data` is `null`.
+    Bytes,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Cut::Stop => "the request was stopped",
+            Cut::Objects => "the request had gathered as many objects as its budget allows",
+            Cut::Bytes => "the response is larger than its budget allows",
+        })
     }
 }
 
@@ -37,17 +148,33 @@ pub struct Request<'r> {
     /// Whether the request lets company arrive before it starts what waited for it
     /// ([`Request::patient`]).
     pub patient: bool,
+    /// What the request may use.
+    pub budget: Budget,
+    /// What stops the request from outside, if anything can.
+    pub stop: Option<&'r Stop>,
 }
 
 impl Default for Request<'static> {
     fn default() -> Self {
-        Request { context: &NO_CONTEXT, conditions: 0, observer: None, patient: false }
+        Request::new(&NO_CONTEXT)
     }
 }
 
 impl<'r> Request<'r> {
     pub fn new(context: &'r Context) -> Self {
-        Request { context, conditions: 0, observer: None, patient: false }
+        Request { context, conditions: 0, observer: None, patient: false, budget: Budget::UNLIMITED, stop: None }
+    }
+
+    /// The request with `budget` for what it may use.
+    pub fn budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// The request, which `stop` can stop.
+    pub fn stop(mut self, stop: &'r Stop) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// The request, patient: when a wake has brought it to the point of starting work that
@@ -142,9 +269,32 @@ pub struct Response {
     pub data: Vec<u8>,
     /// Execution errors, in the order the writer met them: document order.
     pub errors: Vec<Error>,
+    /// Why the response lacks something, if it does: the request was cut short before a
+    /// field that the response has a place for was resolved, or the response was refused
+    /// for its size. A request that was stopped with nothing of the response missing has
+    /// `None` here.
+    pub cut: Option<Cut>,
+    /// How many errors there were beyond the ones listed ([`Budget::errors`]).
+    pub unlisted: usize,
 }
 
-fn respond(plan: &Plan, sink: Sink) -> Response {
+/// The sink a request's response is written to.
+fn sink_for(request: &Request<'_>) -> Sink {
+    let mut sink = Sink::new(256);
+    sink.listed = request.budget.errors;
+    sink.room = request.budget.bytes;
+    sink
+}
+
+fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>) -> Response {
+    // Also a response that got too long in its last object, after the writer last looked.
+    if cut == Some(Cut::Bytes) || sink.over || sink.out.len() > sink.room {
+        sink.refuse();
+    }
+    // A request that was cut short and whose response lacks nothing for it was not, as far
+    // as anyone can tell.
+    let cut = if sink.over { Some(Cut::Bytes) } else { cut.filter(|_| sink.short) };
+    let unlisted = sink.unlisted;
     let foreign = &sink.foreign;
     let locate = |error: RawError| Error {
         message: error.raised.message,
@@ -162,7 +312,7 @@ fn respond(plan: &Plan, sink: Sink) -> Response {
             })
             .collect(),
     };
-    Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect() }
+    Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect(), cut, unlisted }
 }
 
 /// Executes `plan` against `root`, the single object at position `at`. The root is given by
@@ -199,6 +349,19 @@ fn respond(plan: &Plan, sink: Sink) -> Response {
 /// the use of its own resources in this way, and lifts the limit for a future that is
 /// wrapped in `tokio::task::unconstrained`. A request whose frames have more than about a
 /// hundred objects, each waiting for a Tokio channel or timer, belongs in that wrapper.
+///
+/// # Limits
+///
+/// A request runs until it is done, unless it is cut short: by its host, which has a
+/// deadline ([`Stop`]), or by its [`Budget`] of objects and bytes. A request that is cut
+/// short still answers. What it had resolved is in the response, what it had not is an
+/// error of kind [`ErrorKind::Cut`], and [`Response::cut`] says why. Dropping the future
+/// ends a request with no answer at all.
+///
+/// What is not the engine's to bound: how long one resolver runs before it returns or
+/// awaits, since a stop takes effect between polls; and how many keys a loader is given in
+/// one call, which a loader that must not be asked for more splits itself. How deep a plan
+/// nests is bounded when the plan is built ([`Plan::MAX_DEPTH`]).
 #[track_caller]
 pub fn execute<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
@@ -210,29 +373,34 @@ pub fn execute<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl I
 
 async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
-    let mut sink = Sink::new(256);
+    let mut sink = sink_for(&request);
     if !plan.pos(at).stored {
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, None);
-        Walk { plan, kernels, env: &env, store: None, bits }.root(&mut sink, at, root, None);
-        return respond(plan, sink);
+        Walk { plan, kernels, env: &env, store: None, bits, cut: None }.root(&mut sink, at, root, None);
+        return respond(plan, sink, None);
     }
-    {
+    let cut = {
         // The owners come first and are dropped last: everything below borrows from them.
         let owners = OwnerSet::new();
         let shared = Shared::new();
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, &request);
+        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, request.budget.objects);
         driver.open_root(at, root);
         poll_fn(|cx| driver.poll(cx)).await;
-        let env = env.writing();
-        Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits }.root(&mut sink, at, root, Some(0));
+        let cut = driver.core.cut;
+        // A response that is refused for its size is not written.
+        if cut != Some(Cut::Bytes) {
+            let env = env.writing();
+            Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits, cut }.root(&mut sink, at, root, Some(0));
+        }
+        cut
         // The scope ends here, while the response is still the sink: if a kept value's
         // destructor panics, the sink is dropped with the other locals. As a response on
         // its way out it would be leaked.
-    }
-    respond(plan, sink)
+    };
+    respond(plan, sink, cut)
 }
 
 /// Executes `plan` against `root` as a mutation does: each field of the root is resolved
@@ -245,6 +413,10 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
 ///
 /// The root fields must stand alone: one that needs another, provides another or is
 /// provided by another cannot be resolved by itself, and such a plan is refused here.
+///
+/// A request that is cut short ([`Stop`], [`Budget`]) runs no root field after the one it
+/// was cut short in, a pure one neither: each of them is an error of kind
+/// [`ErrorKind::Cut`]. The budget of objects is for all root fields together.
 #[track_caller]
 pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
@@ -261,32 +433,53 @@ pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root:
 async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
     let position = plan.pos(at);
-    let mut sink = Sink::new(256);
+    let mut sink = sink_for(&request);
     let object = Open::root(&mut sink);
     let mut flow = Ok(());
+    // Why the request was cut short, once it was, and how many objects it may still gather.
+    let (mut cut, mut room) = (None, request.budget.objects);
     for (index, entry) in position.entries.iter().enumerate() {
-        let written = if position.fields[usize::from(entry.field)].stored && entry.included(bits) {
+        if cut.is_none() && request.stop.is_some_and(Stop::is_set) {
+            cut = Some(Cut::Stop);
+        }
+        let written = if let Some(cut) = cut {
+            // Nothing runs after the cut, and a pure field is no exception: what comes
+            // after a mutation that did not happen is not to happen either.
+            cut_entry(plan, bits, &mut sink, at, index, cut)
+        } else if position.fields[usize::from(entry.field)].stored && entry.included(bits) {
             let owners = OwnerSet::new();
             let shared = Shared::new();
             let made = Made::new(plan.cells());
             let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, &request);
+            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, room);
             driver.open_root_for(at, root, entry.field);
             poll_fn(|cx| driver.poll(cx)).await;
-            let env = env.writing();
-            Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits }.root_entry(&mut sink, at, index, root, Some(0))
+            cut = driver.core.cut;
+            room = room.saturating_sub(driver.core.store.len() - 1);
+            match cut {
+                Some(Cut::Bytes) => cut_entry(plan, bits, &mut sink, at, index, Cut::Bytes),
+                _ => {
+                    let env = env.writing();
+                    Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits, cut }.root_entry(&mut sink, at, index, root, Some(0))
+                }
+            }
         } else {
             let made = Made::new(plan.cells());
             let env = Env::new(request.context, bits, &made, None);
-            Walk { plan, kernels, env: &env, store: None, bits }.root_entry(&mut sink, at, index, root, None)
+            Walk { plan, kernels, env: &env, store: None, bits, cut: None }.root_entry(&mut sink, at, index, root, None)
         };
         if let Some(result) = written {
             flow = result;
+            // What this field wrote may be too much already. No later one runs then.
+            if flow.is_ok() && sink.out.len() > sink.room {
+                sink.cur = entry.cur;
+                flow = sink.overflow();
+            }
             if flow.is_err() {
                 break;
             }
         }
     }
     object.close_root(&mut sink, flow);
-    respond(plan, sink)
+    respond(plan, sink, cut)
 }

@@ -17,7 +17,8 @@ use gather_engine::*;
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
-use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Obj, Outcome, Text, Via};
+use crate::limits::Shape;
+use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
 use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
@@ -79,6 +80,16 @@ impl Way {
 
     pub fn wait(&self, id: usize) -> Wait {
         self.waits[id % 4]
+    }
+
+    /// The style in which the kernel delivers `field` of `node` whole, if it does.
+    fn style(&self, model: &Model, node: &Node, field: usize) -> Option<u8> {
+        let style = self.whole?;
+        // An effect that needs a field of objects does not learn of a violation below them. From
+        // the same value as text it does, so that the way would show.
+        let failed = |whole| reference::need(model, node, field, whole) == Need::Failed;
+        let needed = model.positions[node.position].fields[field].links.needed;
+        (!needed || failed(true) == failed(false)).then_some(style)
     }
 }
 
@@ -267,8 +278,15 @@ impl Rendering {
         })
     }
 
+    /// The text that a field of `node` is delivered as, objects and all, if it is.
+    pub fn text(&self, model: &Model, node: &Node, field: usize) -> Option<String> {
+        let way = &self.ways[node.position][field];
+        let style = way.style(model, node, field)?;
+        Some(reference::part(model, node, field).0.unwrap_or(Value::Null).to_json(style & 7))
+    }
+
     /// Whether the results of a field are stored.
-    fn is_stored(&self, model: &Model, position: usize, field: usize) -> bool {
+    pub fn is_stored(&self, model: &Model, position: usize, field: usize) -> bool {
         self.ways[position][field].mode != Mode::Pure || model.positions[position].fields[field].children.iter().any(|child| self.stores_below(model, *child))
     }
 
@@ -850,6 +868,12 @@ impl Spec {
                 }
                 let Some(item) = items.get(at) else { break };
                 let extends = self.items.extends(start, at);
+                let by_item = |index: usize| {
+                    // It is about to be a row, if there is room for it.
+                    if stored && level + 1 == self.ty.depth() && self.plans(&objects[index]) && !matches!(handed(index), Handed::Filed(_)) {
+                        run.passes(1, false);
+                    }
+                };
                 let mut count = 1;
                 let flow = match item {
                     Outcome::Object(index) if extends && lies(at, *index) => {
@@ -857,18 +881,28 @@ impl Spec {
                             count += 1;
                         }
                         hit(if count == 1 { Point::ExtendOne } else { Point::ExtendMany });
+                        if stored {
+                            run.passes(count, true);
+                        }
                         list.extend(&objects[*index..index + count])
                     }
                     Outcome::Object(index) => match handed(*index) {
                         Handed::Made(kept) if extends && plain(kept) => {
                             hit(Point::ExtendOne);
+                            if stored {
+                                run.passes(1, true);
+                            }
                             list.extend(std::slice::from_ref(kept))
                         }
                         Handed::Lent if self.items.keeps(start, at) => {
                             hit(Point::ItemKept);
+                            by_item(*index);
                             list.item().keep(run.copy(&objects[*index]), |kept, out| out.one(self.object(kept)))
                         }
-                        _ => self.give_value(source, item, level + 1, start, list.item()),
+                        _ => {
+                            by_item(*index);
+                            self.give_value(source, item, level + 1, start, list.item())
+                        }
                     },
                     Outcome::Mistake(Mistake::Unnamed) if extends => {
                         let object = any.expect("a list with an item that does not say its type is given with one");
@@ -913,13 +947,7 @@ impl Spec {
 
     /// The style in which the kernel delivers the field of `obj` whole, if it does.
     fn style(&self, run: &Run, obj: &Obj) -> Option<u8> {
-        let style = self.way.whole?;
-        // An effect that needs a field of objects does not learn of a violation below them. From
-        // the same value as text it does, so that the way would show.
-        let model = run.model();
-        let failed = |whole| reference::need(model, &obj.node, self.field, whole) == Need::Failed;
-        let needed = model.positions[self.position].fields[self.field].links.needed;
-        (!needed || failed(true) == failed(false)).then_some(style)
+        self.way.style(run.model(), &obj.node, self.field)
     }
 
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
@@ -934,7 +962,9 @@ impl Spec {
         }
         let object = if self.way.form & 8 == 0 { self.object(child) } else { self.object(frame.scope().keep(run.copy(child))) };
         let filed = frame.file(object);
-        if filed.is_some() != self.plans(child) {
+        let planned = self.plans(child);
+        let wrong = if planned { run.with_meter(|meter, root| meter.files(root, child.node.id, filed.is_some())) } else { filed.is_some() };
+        if wrong {
             run.fault(Class::Told, format!("{} filed an object of type {} as {filed:?}", self.name(), child.object().0));
         }
         let filed = filed?;
@@ -1122,6 +1152,26 @@ impl Given {
         self.check(run);
     }
 
+    /// Notes that what the field holds for `obj` is handed over to be stored. `lent` tells of the
+    /// field's objects which of them are no rows yet.
+    pub(crate) fn hands(&self, run: &Run, obj: &Obj, lent: impl Fn(usize) -> bool) {
+        if !self.stored {
+            return;
+        }
+        let (model, children) = (run.model(), self.objects(obj));
+        let text = self.style(run, obj).map(|style| reference::part(model, &obj.node, self.field).0.unwrap_or(Value::Null).to_json(style & 7).trim().len());
+        let outcome = &*self.outcome(obj);
+        let fresh = |index: usize| lent(index) && self.plans(&children[index]);
+        let shape = match outcome {
+            _ if text.is_some() || self.children.is_empty() => Shape::Plain,
+            Outcome::List(_) | Outcome::Mistake(Mistake::Objects) if self.ty.depth() > 0 => Shape::List,
+            Outcome::Object(index) if self.ty.depth() == 0 && fresh(*index) => Shape::One,
+            _ => Shape::Plain,
+        };
+        let taken: Vec<usize> = if shape == Shape::Plain { Vec::new() } else { self.landing(outcome).into_iter().filter(|index| fresh(*index)).map(|index| children[index].node.id).collect() };
+        run.with_meter(|meter, root| meter.hands(root, (obj.node.id, self.field), shape, &taken, || reference::stored_size(model, &obj.node, self.field, text)));
+    }
+
     /// What the field yields for `obj`.
     pub(crate) fn outcome<'o>(&self, obj: &'o Obj) -> Cow<'o, Outcome> {
         let kind = if self.leaf { Kind::Any } else { Kind::Object };
@@ -1134,6 +1184,7 @@ impl Given {
         let form = self.way.form(obj);
         let outcome = &*self.outcome(obj);
         let children = self.objects(obj);
+        self.hands(run, obj, |index| given.as_ref().is_none_or(|given| !matches!(given[index], Handed::Filed(_))));
         if let Some(style) = self.style(run, obj) {
             let (value, errors) = reference::part(run.model(), &obj.node, self.field);
             let value = value.unwrap_or(Value::Null);
@@ -1519,6 +1570,7 @@ impl PureKernel for PureField {
         let given = given(run, cx);
         if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
             hit(Point::Unused);
+            given.hands(run, obj, |_| false);
             return Ok(());
         }
         given.give(run, obj, None, out)
@@ -1551,8 +1603,14 @@ impl EffectKernel for EffectField {
             if !check_needs(spec, run, frame, row) {
                 // The engine has failed the row, at every field of the effect.
                 hit(Point::FailedForNeed);
-                run.reported(spec.field, obj);
-                (0..spec.provides).for_each(|index| run.reported(given(run, frame.provided(index).cx()).field, obj));
+                let own = given(run, frame.cx());
+                run.reported(own.field, obj);
+                own.hands(run, obj, |_| false);
+                for index in 0..spec.provides {
+                    let other = given(run, frame.provided(index).cx());
+                    run.reported(other.field, obj);
+                    other.hands(run, obj, |_| false);
+                }
             }
         }
         let first = ids[0];
@@ -1567,7 +1625,10 @@ impl EffectKernel for EffectField {
                 hit(Point::FrameEach);
                 let task = run.task();
                 frame.each(
-                    move |row| run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id)),
+                    move |row| {
+                        run.begins("a future was made for a row");
+                        run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id))
+                    },
                     move |frame, row, _token| answer(run, frame, row),
                 );
             }
@@ -1579,6 +1640,9 @@ impl EffectKernel for EffectField {
                     let obj = frame.row(row).get::<Obj>();
                     hit(Point::FrameScope);
                     hit(Point::ScopeOnce);
+                    if run.is_full() {
+                        hit(Point::OnceDropped);
+                    }
                     frame.scope().once(run.wait(spec.way.wait(obj.node.id)), move |scope, _token| {
                         hit(Point::ScopeFrame);
                         answer(run, &mut scope.frame(target), row);
@@ -1608,7 +1672,10 @@ impl EffectKernel for EffectField {
                 hit(Point::FrameEach);
                 let task = run.task();
                 frame.each(
-                    move |row| run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id)),
+                    move |row| {
+                        run.begins("a future was made for a row");
+                        run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id))
+                    },
                     move |frame, row, _token| {
                         hit(Point::FrameTarget);
                         ask(run, cx, spec, frame.target(), row);
@@ -1657,6 +1724,7 @@ impl<const N: usize> Batcher for Queue<N> {
         };
         hit(Point::Release);
         run.starts_waiting("a batcher was released");
+        run.begins("a batcher was released");
         run.unqueued(asked.len());
         run.released(last.at);
         hit(Point::ScopeBatcher);
@@ -1704,6 +1772,7 @@ struct ByHand<'s> {
 impl<'s> Task<'s> for ByHand<'s> {
     fn poll(&mut self, cx: &mut TaskContext<'_>, scope: &mut Scope<'_, 's>) -> Poll<()> {
         let (spec, run) = (self.spec, self.run);
+        run.begins("a task was polled");
         // `will_wake` may say no to clones of one waker.
         if self.waker.get_or_insert_with(|| cx.waker().clone()).data() != cx.waker().data() {
             run.fault(Class::Told, format!("the task of {} was polled with another waker than before", spec.name()));

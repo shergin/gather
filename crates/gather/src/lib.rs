@@ -57,6 +57,6 @@ pub use resolve::{Leaf, List, Object, OneOf, Resolver, Typed, Yielded, by_ref};
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use gather_engine as engine;
 pub use gather_engine::{
-    AnyRow, Context, EffectKernel, Error, ErrorKind, Failure, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, KernelSet, Manifest, Needed, ObjectId, Observer, PathStep, Plan,
-    Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Ty, When, Yield,
+    AnyRow, Budget, Context, Cut, EffectKernel, Error, ErrorKind, Failure, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, KernelSet, Manifest, Needed, ObjectId, Observer, PathStep, Plan,
+    Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Stop, Ty, When, Yield,
 };

@@ -17,10 +17,10 @@ use crate::exec::PathStep;
 use crate::json::trim;
 use crate::kernel::{Batcher, FieldCx};
 use crate::owners::KeptId;
-use crate::plan::{Field, NoChild, ObjectId, Pos, Position};
+use crate::plan::{Field, ObjectId, Pos, Position};
 use crate::row::{AnyRow, Row};
 use crate::sink::{ErrorKind, Failure, Flow, Raised, RawError, Rel, Seg, Sink, Step};
-use crate::store::{Slot, Value};
+use crate::store::{Slot, UNSET, Value};
 use crate::tasks::Task;
 use crate::writer::{Listing, Walk};
 
@@ -291,8 +291,10 @@ impl<'s> Frame<'_, 's> {
     /// hand to any number of [`Yield`]s, of this frame or of another: this is how several
     /// rows come to share one child, and the work below it runs once.
     ///
-    /// `None` if the field has no position for such an object, or if the request does not
-    /// want the field. Handing the same object to a `Yield` does what is due in either case.
+    /// `None` if the field has no position for such an object, if the request does not want
+    /// the field, or if it has no room for another object ([`Budget`](crate::Budget)) or is
+    /// cut short already, whatever room is left. Handing the same object to a `Yield` does
+    /// what is due in each case.
     #[track_caller]
     pub fn file(&mut self, object: impl Into<Object<'s>>) -> Option<RowId> {
         let object = object.into();
@@ -304,6 +306,10 @@ impl<'s> Frame<'_, 's> {
                     return None;
                 }
                 let pos = self.child(object.object)?;
+                // Nor for an object the request has no room for.
+                if !self.core.room(1) {
+                    return None;
+                }
                 Some(RowId(self.core.arrive(pos, row)))
             }
         }
@@ -443,19 +449,6 @@ impl<'s> Frame<'_, 's> {
         self.mistaken(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
-    /// The row that `object` is: the one it was filed as, or a new one at the position for
-    /// its object type.
-    #[inline]
-    #[track_caller]
-    fn arrive(&mut self, object: Object<'s>) -> Result<u32, NoChild> {
-        match object.what {
-            What::Filed(row) => Ok(row.0),
-            What::Lent(row) => {
-                let pos = self.core.plan.child_for(self.field(), object.object)?;
-                Ok(self.core.arrive(pos, row))
-            }
-        }
-    }
 
     /// Whether an object fits the declared type at `level`.
     #[inline]
@@ -472,10 +465,19 @@ impl<'s> Frame<'_, 's> {
         if !self.takes_object(level) {
             return (self.misplaced(level, "an object"), None);
         }
-        match (object.what, self.arrive(object)) {
-            (What::Lent(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, Some(row)),
-            (What::Filed(_), Ok(row)) => (Slot { value: Value::One(row), errors: 0 }, None),
-            (_, Err(error)) => (self.mistaken(error.at(self.field())), None),
+        let row = match object.what {
+            What::Filed(row) => return (Slot { value: Value::One(row.0), errors: 0 }, None),
+            What::Lent(row) => row,
+        };
+        match self.core.plan.child_for(self.field(), object.object) {
+            // The request has no room for the object: nothing is stored, and the field is
+            // one the request did not get to.
+            Ok(_) if !self.core.room(1) => (UNSET, None),
+            Ok(pos) => {
+                let row = self.core.arrive(pos, row);
+                (Slot { value: Value::One(row), errors: 0 }, Some(row))
+            }
+            Err(error) => (self.mistaken(error.at(self.field())), None),
         }
     }
 
@@ -485,7 +487,7 @@ impl<'s> Frame<'_, 's> {
     /// the field reads it as it reads any encoded value.
     fn text_list(&mut self, level: u8, fill: impl FnOnce(&mut ItemList<'_, 's>) -> Flow) -> Slot {
         let (field, core) = (self.field(), &*self.core);
-        let walk = Walk { plan: core.plan, kernels: core.kernels, env: core.env, store: None, bits: core.bits };
+        let walk = Walk { plan: core.plan, kernels: core.kernels, env: core.env, store: None, bits: core.bits, cut: None };
         self.leaf(level, |sink| walk.list(sink, field, fill))
     }
 
@@ -498,7 +500,12 @@ impl<'s> Frame<'_, 's> {
         // In a frame nothing travels up: what goes wrong with an item is stored with it.
         let _ = fill(&mut items);
         let Listed::File { filing, .. } = items.0 else { unreachable!("a list that is stored was made by a frame") };
-        Slot { value: filing.finish(self.core), errors: 0 }
+        let value = filing.finish(self.core);
+        // A list that the request had no room for all of is not there at all.
+        if self.core.cut.is_some() {
+            return UNSET;
+        }
+        Slot { value, errors: 0 }
     }
 }
 
@@ -874,9 +881,12 @@ impl<'i, 'a> ItemList<'i, 'a> {
                     return Ok(());
                 }
                 match frame.core.plan.child_for(field, None) {
+                    // All of them or none: without room for them, the list is not there.
                     Ok(pos) => {
-                        let first = frame.core.arrive_all(pos, objects);
-                        filing.rows(frame.core, first, objects.len());
+                        if frame.core.room(objects.len()) {
+                            let first = frame.core.arrive_all(pos, objects);
+                            filing.rows(frame.core, first, objects.len());
+                        }
                     }
                     Err(error) => {
                         for _ in objects {

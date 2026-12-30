@@ -5,10 +5,10 @@
 //!
 //! A case is a string of bytes and nothing else. The first part of it makes a
 //! [`Model`](model::Model): positions, fields, data and conditions. The second part makes
-//! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is left
-//! of it gives fields of the model arguments, and the request variables to take them from. The model
-//! alone decides the response, so every rendering must give the same one, and it must be the one
-//! that [`reference`] gives.
+//! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is
+//! left of it gives fields of the model arguments, and the request variables to take them from, and
+//! says which limits the first rendering runs with once more. The model alone decides the response,
+//! so every rendering must give the same one, and it must be the one that [`reference`] gives.
 //!
 //! | Module | What it is |
 //! |---|---|
@@ -19,6 +19,7 @@
 //! | `render` | one way to compute a model with the engine: kernels, a plan, a schedule |
 //! | `typed` | the same through the typed crate: resolvers and loaders |
 //! | `rig` | what kernels report to while a request runs: events, drops, calls |
+//! | `limits` | limits of a request, and what is known of one that has some |
 //! | `runner` | a case run and judged |
 //! | `shrink` | a failing case made smaller |
 //! | `cover` | counters of what the cases exercised |
@@ -26,6 +27,7 @@
 pub mod choices;
 pub mod cover;
 pub mod json;
+pub mod limits;
 pub mod model;
 pub mod reference;
 pub mod render;
