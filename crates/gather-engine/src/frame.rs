@@ -17,7 +17,7 @@ use crate::json::trim;
 use crate::kernel::{Batcher, FieldCx};
 use crate::owners::KeptId;
 use crate::plan::{Field, ObjectId, Pos, Position};
-use crate::row::{AnyRow, Row};
+use crate::row::{AnyRow, Row, RowType};
 use crate::sink::{ErrorKind, Failure, Flow, Raised, RawError, Rel, Seg, Sink, Step};
 use crate::store::{Slot, UNSET, Value};
 use crate::tasks::Task;
@@ -102,7 +102,8 @@ impl<'s> Scope<'_, 's> {
 /// [filed](Frame::file) before is an object too: that is how several rows share one child.
 ///
 /// At a field of an abstract type an object says which object type it is, with
-/// [`of`](Object::of).
+/// [`of`](Object::of). It need not where the object types of the field have rows of Rust
+/// types of their own: the object's Rust type then says it.
 #[derive(Clone, Copy)]
 pub struct Object<'a> {
     pub(crate) what: What<'a>,
@@ -315,7 +316,13 @@ impl<'s> Frame<'_, 's> {
                 if !self.wanted() {
                     return None;
                 }
-                let pos = self.child(object.object)?;
+                // Where the object names no type, its Rust type says where it goes, as for
+                // an object that is yielded.
+                let field = self.field();
+                if field.children.is_empty() {
+                    return None;
+                }
+                let pos = self.core.plan.child_for(field, object.object, || Some(row.row_type())).ok()?;
                 // Nor for an object the request has no room for.
                 if !self.core.room(1) {
                     return None;
@@ -333,7 +340,7 @@ impl<'s> Frame<'_, 's> {
         if field.children.is_empty() {
             return None;
         }
-        self.core.plan.child_for(field, object).ok()
+        self.core.plan.child_for(field, object, || None).ok()
     }
 
     /// Fails every row for which a field this effect needs has failed, at the field this
@@ -486,7 +493,7 @@ impl<'s> Frame<'_, 's> {
             What::Filed(row) => return (Slot { value: Value::One(row.0), errors: 0 }, None),
             What::Lent(row) => row,
         };
-        match self.core.plan.child_for(self.field(), object.object) {
+        match self.core.plan.child_for(self.field(), object.object, || Some(row.row_type())) {
             // The request has no room for the object: nothing is stored, and the field is
             // one the request did not get to.
             Ok(_) if !self.core.room(1) => (UNSET, None),
@@ -897,7 +904,7 @@ impl<'i, 'a> ItemList<'i, 'a> {
                     }
                     return Ok(());
                 }
-                match frame.core.plan.child_for(field, None) {
+                match frame.core.plan.child_for(field, None, || Some(RowType::of::<C>())) {
                     // All of them or none: without room for them, the list is not there.
                     Ok(pos) => {
                         if frame.core.room(objects.len()) {

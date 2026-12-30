@@ -6,7 +6,7 @@ use crate::exec::Cut;
 use crate::frame::{ItemList, Object, What, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
-use crate::row::{AnyRow, Row};
+use crate::row::{AnyRow, Row, RowType};
 use crate::scope::Env;
 use crate::sink::{Bubble, Cur, ErrorKind, Flow, Raised, Seg, Sink};
 use crate::store::{Slot, Store, Value};
@@ -165,7 +165,7 @@ impl Walk<'_> {
     /// it. A row is written as the store has it.
     fn object(&self, sink: &mut Sink, field: &Field, object: Object<'_>) -> Flow {
         match object.what {
-            What::Lent(row) => match self.plan.child_for(field, object.object) {
+            What::Lent(row) => match self.plan.child_for(field, object.object, || Some(row.row_type())) {
                 Ok(pos) => self.fields(sink, pos, row, None),
                 Err(error) => {
                     sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
@@ -381,7 +381,7 @@ impl<'i> Listing<'i> {
     #[inline]
     pub(crate) fn objects<C: AnyRow>(&mut self, objects: &[C]) -> Flow {
         let (walk, field, item) = (self.walk, self.field, self.item);
-        let child = if item.is_object() && item.depth() == 0 { walk.plan.child_for(field, None).ok() } else { None };
+        let child = if item.is_object() && item.depth() == 0 { walk.plan.child_for(field, None, || Some(RowType::of::<C>())).ok() } else { None };
         for object in objects {
             if self.broken {
                 break;

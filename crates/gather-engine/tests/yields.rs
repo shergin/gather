@@ -536,8 +536,8 @@ fn a_run_of_objects_is_broken_by_a_null_or_a_failure_anywhere() {
     check_everywhere(Ty::OBJECT.non_null().list(), &[ONE], middle, r#"{"v":null,"w":0}"#, &[r#"boom @ ["v",2]"#]);
 }
 
-/// Objects given together do not say their type, so at a field of an abstract type each of them
-/// is an error at its own place.
+/// Objects given together do not name their type. Where both positions of the field have rows of
+/// their Rust type, that does not say it either, and each of them is an error at its own place.
 #[test]
 fn objects_given_together_have_no_type_of_their_own() {
     let give: Give = |root, out| {
@@ -638,6 +638,7 @@ fn a_kept_value_lends_its_objects() {
 
 // ---- Object types -----------------------------------------------------------------------
 
+/// The positions here have rows of one Rust type. Where each has its own, see `rust_types.rs`.
 #[test]
 fn an_object_says_its_type_where_there_are_several() {
     let named: Give = |root, out| out.one(Object::from(&root.0[0]).of(OTHER));

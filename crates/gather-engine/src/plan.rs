@@ -337,19 +337,30 @@ impl Plan {
     }
 
     /// The position an object of `field` goes to: the one for the object type it names, or
-    /// the field's only one if it names none. An object that names a type the field was not
-    /// planned for, or none where there are several, is a mistake of the resolver, and the
-    /// error says so. (A field of objects that was given no position at all is a mistake of
-    /// the plan, and panics.)
+    /// the field's only one if it names none. Where the field has several and the object
+    /// names none, its Rust type says it, if `rows` gives that and exactly one of the
+    /// positions has rows of that type. An object that names a type the field was not
+    /// planned for, or one that cannot be told, is a mistake of the resolver, and the error
+    /// says so. (A field of objects that was given no position at all is a mistake of the
+    /// plan, and panics.)
     #[inline]
     #[track_caller]
-    pub(crate) fn child_for(&self, field: &Field, object: Option<ObjectId>) -> Result<Pos, NoChild> {
+    pub(crate) fn child_for(&self, field: &Field, object: Option<ObjectId>, rows: impl FnOnce() -> Option<RowType>) -> Result<Pos, NoChild> {
         match (object, &field.children[..]) {
             (None, [child]) => Ok(*child),
             (Some(object), children) => children.iter().copied().find(|child| self.pos(*child).object == object).ok_or(NoChild::Unplanned(object)),
             (None, []) => panic!("field `{}` yields objects but has no child position", field.name),
-            (None, _) => Err(NoChild::Unnamed),
+            (None, children) => self.child_by_rows(children, rows()).ok_or(NoChild::Unnamed),
         }
+    }
+
+    /// The one position of `children` whose rows are of the type `rows`, if there is one
+    /// such and no other.
+    #[cold]
+    fn child_by_rows(&self, children: &[Pos], rows: Option<RowType>) -> Option<Pos> {
+        let rows = rows?;
+        let mut fitting = children.iter().copied().filter(|child| self.pos(*child).rows == rows);
+        fitting.next().filter(|_| fitting.next().is_none())
     }
 
     /// How many fields have a recipe for their arguments.
