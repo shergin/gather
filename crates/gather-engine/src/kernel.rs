@@ -75,7 +75,15 @@ pub trait EffectKernel: Send + Sync {
 /// A scope has at most one batcher of each type, made on first use
 /// ([`FieldCx::batcher`]). It is shared between the driver and resolver futures, which may
 /// be polled on any thread, so it guards its own state.
+///
+/// What must not be mixed in one call is the batcher's to keep apart. A batcher that serves
+/// several things of one kind, the subgraphs of a gateway or one lookup under different
+/// parameters, holds a queue for each and starts one call per queue.
 pub trait Batcher: Any + Send + Sync {
+    /// Whether anything is waiting to be started. A [patient](crate::Request::patient)
+    /// request asks, to know whether there is anything to let company arrive for.
+    fn waiting(&self) -> bool;
+
     /// Starts what was waiting. Called when the request is quiescent. Returns whether
     /// anything was started.
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool;

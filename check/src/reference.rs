@@ -110,6 +110,32 @@
 //! was returned is not looked at.
 //!
 //! `execute_serial` gives the same response as `execute`.
+//!
+//! When work starts. None of it changes the response, and the rig holds the engine to it. Rows
+//! that arrived wait to become a frame, and rows that a batcher or a loader was asked for wait to
+//! be released. They start together, when nothing of the request can run: no future that was
+//! woken is left to poll, and no effect has what it needs and has not started. Then:
+//!
+//! * The request *goes around*, which is to wake itself and to return to its executor, if all of
+//!   this is so: it is patient, a wake for one of its futures was there when this poll of it began, nothing that
+//!   waited has started since in this poll, it has not gone around since it last started
+//!   something, a future of it is in flight, and something waits to start.
+//! * Otherwise everything that waits starts at once.
+//!
+//! So a request that is not patient starts what waits as soon as nothing of it can run. The first
+//! poll of one that is patient does not go around either, nor does a poll that nothing but the
+//! request itself brought about, by going around or for a future that yielded. A future woken during
+//! a poll, by another future or by an answer that is there at once, does not count for that poll or
+//! for the next, also if it is woken once more in between. While a future that yielded waits for
+//! the next poll, neither does a wake for another future of the same task, as those of the rows of
+//! one frame are: the task runs in the next poll anyway.
+//!
+//! Going around costs one poll for a start at most. What arrives in the poll after it starts with
+//! what waited before it. For a future that yields the request, patient or not, wakes itself and
+//! returns to its executor. It polls the future in its next poll, once, whatever else woke it in
+//! between, and nothing starts before that. It wakes itself for nothing else. Each root field of a
+//! serial operation goes by this
+//! alone: a wake for the one before it does not count.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -118,6 +144,26 @@ use gather_engine::{ErrorKind, PathStep};
 
 use crate::json::{self, Value};
 use crate::model::{Failing, Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
+
+/// A request of which nothing can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quiet {
+    /// It is to let company arrive before it starts what waits.
+    pub patient: bool,
+    /// A wake was there when this poll began, and nothing that waited has started since.
+    pub woken: bool,
+    /// It has gone around since it last started something.
+    pub around: bool,
+    /// A future is in flight.
+    pub in_flight: bool,
+    /// Something waits to start.
+    pub waits: bool,
+}
+
+/// Whether a request that is `quiet` goes around. If not, what waits starts now.
+pub fn goes_around(quiet: Quiet) -> bool {
+    quiet.patient && quiet.woken && !quiet.around && quiet.in_flight && quiet.waits
+}
 
 /// An error of the response.
 #[derive(Clone, Debug, PartialEq)]

@@ -5,11 +5,20 @@
 //! together, everything that was waiting for company.* Rows waiting to become a frame, and
 //! work waiting in a batcher, are released when the driver has nothing else to run. There
 //! are no timers and no levels.
+//!
+//! What can be done now may be more than the driver sees. On an executor that runs a woken
+//! task ahead of the others, a wake that reaches the request is the first of several that
+//! are ready, and the rest are delivered only when the request's task has returned. A
+//! *patient* request allows for that: when a wake has brought it to the point of starting
+//! what waits, while more of it is in flight, it goes back to its executor once, and starts
+//! what waits when it is polled again. A wake counts if it was waiting when the poll began:
+//! what the request's own work wakes has no company behind it. A request that nothing woke,
+//! or with nothing else in flight, starts what waits at once, patient or not.
 
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use crate::exec::Observer;
+use crate::exec::{Observer, Request};
 use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, Kernels};
 use crate::owners::Owners;
@@ -81,6 +90,12 @@ pub(crate) struct Driver<'s> {
     /// the request, after its task has been back to its executor, and nothing is released
     /// while any is waiting.
     yielded: Vec<u32>,
+    /// Whether the request goes back to its executor before it starts what waited, when a
+    /// wake brought it there ([`Request::patient`]).
+    patient: bool,
+    /// Whether the request has gone back to its executor to let company arrive, and has not
+    /// been at the point of starting what waits since.
+    around: bool,
     /// Tasks being taken: `spawned`, swapped out.
     admitting: Vec<Box<dyn Task<'s> + 's>>,
     /// For a root object that is resolved one field at a time: its position, and the one
@@ -96,10 +111,12 @@ impl<'s> Driver<'s> {
         shared: &'s Shared,
         owners: &'s Owners,
         bits: u64,
-        observer: Option<&'s dyn Observer>,
+        request: &Request<'s>,
     ) -> Self {
-        let core = Core { plan, kernels, env, owners, bits, store: Store::new(plan), dirty: Vec::new(), deferred: Vec::new(), spawned: Vec::new(), observer };
-        Driver { core, shared, tasks: Tasks::default(), woken: Vec::new(), yielded: Vec::new(), admitting: Vec::new(), only: None }
+        let core =
+            Core { plan, kernels, env, owners, bits, store: Store::new(plan), dirty: Vec::new(), deferred: Vec::new(), spawned: Vec::new(), observer: request.observer };
+        let (woken, yielded, admitting) = (Vec::new(), Vec::new(), Vec::new());
+        Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient: request.patient, around: false, admitting, only: None }
     }
 
     /// Makes `root` the one row of position `pos`. Its frame opens on the first poll.
@@ -118,10 +135,14 @@ impl<'s> Driver<'s> {
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // The request's task has been back to its executor since these tasks yielded.
         self.woken.append(&mut self.yielded);
+        // Whether a wake brought the request here: one was waiting for a task of its when
+        // this poll began. What the request's own work wakes during the poll is not news.
+        let (mut news, mut began) = (false, false);
         loop {
             if let Some(signal) = self.shared.signal_if_any() {
-                signal.drain(&mut self.woken);
+                news |= signal.drain(&mut self.woken) && !began;
             }
+            began = true;
             if !self.woken.is_empty() {
                 let mut next = 0;
                 while let Some(&id) = self.woken.get(next) {
@@ -137,9 +158,21 @@ impl<'s> Driver<'s> {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            // Quiescent: nothing can run. Release what was waiting for company: effects whose
-            // needs are met, then rows as frames, then whatever the batchers hold.
-            if self.start_deferred() || self.open_frames() || self.release() {
+            // Quiescent: nothing can run. An effect whose needs are met waits for nothing.
+            if self.start_deferred() {
+                continue;
+            }
+            // What waited for company starts now: rows as frames, then whatever the batchers
+            // hold. But a wake that brought the request here may have company behind it that
+            // the executor has not delivered: a patient request lets it, once.
+            let around = std::mem::take(&mut self.around);
+            if self.patient && news && !around && self.tasks.live > 0 && self.waits() {
+                self.around = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.open_frames() || self.release() {
+                news = false;
                 continue;
             }
             if self.tasks.live == 0 {
@@ -302,6 +335,11 @@ impl<'s> Driver<'s> {
         };
         let at = core.deferred.iter().position(|target| !behind_another(target))?;
         Some(self.core.deferred.remove(at))
+    }
+
+    /// Whether anything waits for company: rows to become a frame, or work in a batcher.
+    fn waits(&self) -> bool {
+        !self.core.dirty.is_empty() || self.shared.waiting()
     }
 
     /// Lets every batcher start what it holds. Returns whether any did.

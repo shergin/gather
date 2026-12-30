@@ -13,6 +13,10 @@ use crate::tasks::Signal;
 ///
 /// A context is cheap to copy: the copy shares the values. That is how a request's own
 /// values are put over the application's: `shared.clone().with(viewer)`.
+///
+/// A value is found by its Rust type, and there is one of a type. A server that learns what
+/// it has only at run time, the back ends named in a file, puts them into one value of one
+/// type: a map from name to back end.
 #[derive(Clone, Default)]
 pub struct Context {
     values: Vec<(TypeId, Arc<dyn Any + Send + Sync>)>,
@@ -80,6 +84,12 @@ impl Shared {
         let made = Arc::new(make());
         batchers.push(Registered { ty, any: made.clone(), batcher: made.clone() });
         made
+    }
+
+    /// Whether any batcher of the scope holds work that waits to be started.
+    pub(crate) fn waiting(&self) -> bool {
+        // A batcher is asked outside the lock: it takes its own.
+        (0..).map_while(|index| self.batcher_at(index)).any(|batcher| batcher.waiting())
     }
 
     /// The `index`th batcher of the scope, in the order they were made.

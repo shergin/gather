@@ -40,6 +40,11 @@ pub enum Loaded<V> {
 }
 
 /// A batched lookup by key. It lives in the request's context.
+///
+/// A loader is found by its Rust type, so each lookup is a type of its own. A server that
+/// learns its lookups only at run time has one loader type for them all and makes what tells
+/// them apart a part of the key: the loader is then called once with every key, and groups
+/// them itself.
 pub trait Loader: Send + Sync + 'static {
     type Key: Clone + Eq + Hash + Send + Sync + 'static;
     type Value: Send + Sync + 'static;
@@ -104,6 +109,12 @@ impl<'a, L: Loader> Loads<'a, L> {
 
     /// The object with this key, for use inside an `async` resolver. The key joins the same
     /// queue as keys from [`Loads::one`] and is sent in the same call.
+    ///
+    /// When the key is asked for decides which call it joins: a call goes out when nothing
+    /// of the request can run, with the keys asked for by then. A resolver that awaits
+    /// something else first asks later, and its key may go out in a later call than the keys
+    /// of the objects beside it. Loads written as data ([`Loads::one`]) and resolvers that
+    /// take all their parents together do not depend on timing.
     ///
     /// A failed load is the loader's [`Failure`]. A resolver that returns
     /// `Result<_, Failure>` passes it on with `?`, with what it kept; `?` also turns it into
@@ -372,6 +383,11 @@ impl<L: Loader> Queue<L> {
 }
 
 impl<L: Loader> Batcher for Queue<L> {
+    fn waiting(&self) -> bool {
+        let state = self.lock();
+        state.open < state.entries.len()
+    }
+
     /// Sends the waiting keys in one call.
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let (first, keys) = {

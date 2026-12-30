@@ -9,5 +9,9 @@ description = "A reference executor and a differential checker for the Gather en
 gather-engine = { path = "../crates/gather-engine" }
 gather = { path = "../crates/gather" }
 
+[dev-dependencies]
+# For the tests that run the engine on a real runtime. The libraries depend on nothing.
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "test-util"] }
+
 [lints]
 workspace = true

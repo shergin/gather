@@ -366,6 +366,10 @@ fn a_provided_frame_leads_to_its_siblings() {
 struct Late(Mutex<Vec<Target>>);
 
 impl Batcher for Late {
+    fn waiting(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let targets = std::mem::take(&mut *self.0.lock().unwrap());
         for target in &targets {

@@ -54,9 +54,13 @@ impl Signal {
         }
     }
 
-    /// Moves the tasks woken since the last call into `woken`.
-    pub(crate) fn drain(&self, woken: &mut Vec<u32>) {
-        woken.append(&mut self.lock().woken);
+    /// Moves the tasks woken since the last call into `woken`. Returns whether there were
+    /// any.
+    pub(crate) fn drain(&self, woken: &mut Vec<u32>) -> bool {
+        let mut state = self.lock();
+        let any = !state.woken.is_empty();
+        woken.append(&mut state.woken);
+        any
     }
 
     /// Prepares to return `Pending`. Returns `false` if something happened in the meantime,
@@ -127,9 +131,21 @@ impl Node {
         self.state.swap(POLLING, AcqRel);
     }
 
-    /// Ends a poll. Returns whether the task was woken while it was being polled.
+    /// Ends a poll. Returns whether the task was woken while it was being polled. Such a
+    /// task, if it is not done, stays queued: the driver has it, and a wake before its next
+    /// poll adds nothing.
     pub(crate) fn end_poll(&self, done: bool) -> bool {
-        self.state.swap(if done { DONE } else { IDLE }, AcqRel) == POLLING_WOKEN
+        if done {
+            return self.state.swap(DONE, AcqRel) == POLLING_WOKEN;
+        }
+        let woken = self.state.compare_exchange(POLLING, IDLE, AcqRel, Acquire).is_err();
+        if woken {
+            // Only the driver moves a task out of this state. A swap, because a wake may
+            // have written the state again since: it counts on the next poll to see what
+            // its caller did, and that poll sees it through what is read here.
+            self.state.swap(QUEUED, AcqRel);
+        }
+        woken
     }
 }
 
@@ -145,4 +161,42 @@ pub(crate) struct Entry<'s> {
 pub(crate) struct Tasks<'s> {
     pub(crate) slab: Vec<Option<Entry<'s>>>,
     pub(crate) live: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::Release};
+
+    use super::*;
+
+    /// Under Miri, with many seeds and preemption, this finds a poll that ends with a plain
+    /// store: `-Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.3`.
+    #[test]
+    fn a_wake_while_a_poll_ends_is_seen_by_the_next_poll() {
+        for _ in 0..100 {
+            let signal = Arc::<Signal>::default();
+            let node = Node::new(signal.clone(), 0);
+            let (flag, go) = (AtomicBool::new(false), AtomicBool::new(false));
+            // The task yields, and something outside is done and wakes it while its poll ends.
+            node.wake_by_ref();
+            let lost = std::thread::scope(|scope| {
+                let waker = Waker::from(node.clone());
+                let outside = scope.spawn(|| {
+                    go.store(true, Release);
+                    flag.store(true, Release);
+                    waker.wake();
+                });
+                while !go.load(Acquire) {
+                    std::hint::spin_loop();
+                }
+                assert!(node.end_poll(false));
+                node.begin_poll();
+                let seen = flag.load(Acquire);
+                let woken = node.end_poll(false);
+                outside.join().unwrap();
+                !seen && !woken && !signal.drain(&mut Vec::new())
+            });
+            assert!(!lost, "the wake was lost");
+        }
+    }
 }

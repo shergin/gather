@@ -139,6 +139,34 @@ fails every object that asked, as a batch does.
 Inside an `async` resolver, `users.get(key).await` joins the same queue. There the parameter is
 written with its lifetime: `Loads<'_, UserById>`.
 
+### Executors
+
+The request future runs on any executor and uses none itself. Loads written as data and batch
+resolvers are batched the same on every executor.
+
+`get(key).await` joins the call that goes out when nothing of the request can run. So what a resolver
+awaits first decides which call that is. A key that is asked for after the call has gone out goes
+with a later one.
+
+On an executor that runs tasks in the order they became ready, nothing more is needed: answers that
+are ready together reach the request together. Tokio's multi-thread runtime runs a woken task next,
+ahead of the tasks that bring the other answers, and a loader may be called for one key at a time.
+Make the request patient there:
+
+```rust
+let request = Request::new(&context).patient();
+```
+
+When a patient request was woken, has more in flight and is about to start what waits, it goes back to
+its executor once. Then it starts what waits, whether or not more has arrived. Such a turn costs next
+to nothing on an idle executor. On a busy one it takes as long as the work that is queued before the
+request.
+
+Tokio limits what one task does with Tokio's channels and timers per poll. Beyond the limit they are
+not ready, even when they are. If a frame has more than about a hundred objects that each wait for
+one, the limit splits their loads into several calls, patient or not. Wrap the request in
+`tokio::task::unconstrained` then, which lifts it.
+
 ### A context value
 
 A parameter `&T` is the request's context value of type `T`. The type opts in with `Resource`.
@@ -318,6 +346,9 @@ per request or with wake-ups from other threads:
 cargo run --release -p gather-check -- --cases 1000000 --seed 1
 cargo run --release -p gather-check -- --cases 100000 --seed 1 --mode threaded
 ```
+
+`check/tests/runtime.rs` runs requests on Tokio's runtimes and says which loads share a call there. It
+runs with the other tests.
 
 The benchmark compares the engine with baseline executors on synthetic data. To run one scenario and
 print tab-separated samples:

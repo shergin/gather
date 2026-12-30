@@ -34,17 +34,29 @@ pub struct Request<'r> {
     /// The conditions that hold for this request: bit `n` for `When::bit(n)`.
     pub conditions: u64,
     pub observer: Option<&'r dyn Observer>,
+    /// Whether the request lets company arrive before it starts what waited for it
+    /// ([`Request::patient`]).
+    pub patient: bool,
 }
 
 impl Default for Request<'static> {
     fn default() -> Self {
-        Request { context: &NO_CONTEXT, conditions: 0, observer: None }
+        Request { context: &NO_CONTEXT, conditions: 0, observer: None, patient: false }
     }
 }
 
 impl<'r> Request<'r> {
     pub fn new(context: &'r Context) -> Self {
-        Request { context, conditions: 0, observer: None }
+        Request { context, conditions: 0, observer: None, patient: false }
+    }
+
+    /// The request, patient: when a wake has brought it to the point of starting work that
+    /// waited for company, and more of it is in flight, it wakes itself and returns to its
+    /// executor once before it starts that work. For an executor that runs a woken task
+    /// ahead of tasks that were ready before it; [`execute`] says why.
+    pub fn patient(mut self) -> Self {
+        self.patient = true;
+        self
     }
 
     /// The request with condition number `bit` true.
@@ -163,6 +175,30 @@ fn respond(plan: &Plan, sink: Sink) -> Response {
 ///
 /// The plan and the request are checked here, when the call is made, so that a mistake is
 /// reported where it was made and not at the first poll.
+///
+/// # Executors
+///
+/// The future runs on any executor and uses none itself. Work that waits for company, the
+/// rows of a frame and what a [`Batcher`](crate::Batcher) holds, starts when nothing of the
+/// request can run.
+///
+/// On an executor that runs tasks in the order they became ready, that is all there is to
+/// it: a request that is woken runs after everything that was ready before it, so answers
+/// that are ready together reach it together. An executor that runs a woken task ahead of
+/// the others hands the request the first answer alone, and what waited starts without the
+/// rest: in the worst case one call for each. Tokio's multi-thread runtime runs a woken
+/// task next. On such an executor a request should be [patient](Request::patient): when a
+/// wake has brought it to the point of starting what waits, and more of it is in flight, it
+/// wakes itself and returns to the executor once, and starts what waits when it is polled
+/// again. Each such turn takes as long as the work the executor has queued, which is next to
+/// nothing on an idle executor and is not on a busy one. On an executor that keeps order,
+/// patience costs that and gains nothing.
+///
+/// An executor that limits what one task may do in one poll cuts frames and batches at its
+/// limit, because what it holds back looks like a wait for something outside. Tokio limits
+/// the use of its own resources in this way, and lifts the limit for a future that is
+/// wrapped in `tokio::task::unconstrained`. A request whose frames have more than about a
+/// hundred objects, each waiting for a Tokio channel or timer, belongs in that wrapper.
 #[track_caller]
 pub fn execute<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
@@ -187,7 +223,7 @@ async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, r
         let shared = Shared::new();
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
+        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, &request);
         driver.open_root(at, root);
         poll_fn(|cx| driver.poll(cx)).await;
         let env = env.writing();
@@ -234,7 +270,7 @@ async fn run_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row
             let shared = Shared::new();
             let made = Made::new(plan.cells());
             let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, request.observer);
+            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, bits, &request);
             driver.open_root_for(at, root, entry.field);
             poll_fn(|cx| driver.poll(cx)).await;
             let env = env.writing();

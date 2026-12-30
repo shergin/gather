@@ -239,6 +239,10 @@ struct Made(Arc<Mutex<Vec<&'static str>>>);
 struct Queue(Made, Mutex<Vec<Target>>);
 
 impl Batcher for Queue {
+    fn waiting(&self) -> bool {
+        !self.1.lock().unwrap().is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let waiting = std::mem::take(&mut *self.1.lock().unwrap());
         for target in &waiting {

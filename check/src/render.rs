@@ -174,6 +174,8 @@ pub struct Rendering {
     pub meddles: bool,
     /// Whether the plan is built with the typed crate's builder.
     pub builder: bool,
+    /// Whether its requests are patient.
+    pub patient: bool,
     /// What the loaders wait for.
     pub loads: [Wait; 2],
     /// What happens when the request waits, step after step, over and over.
@@ -221,7 +223,7 @@ impl Rendering {
             way
         };
         let ways = model.positions.iter().map(|position| position.fields.iter().map(&mut way).collect()).collect();
-        Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, loads, steps, items: Handing::default() }
+        Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, patient: flags & 16 != 0, loads, steps, items: Handing::default() }
     }
 
     /// Whether any future has to wait.
@@ -1563,8 +1565,9 @@ impl EffectKernel for EffectField {
             }
             Mode::Each => {
                 hit(Point::FrameEach);
+                let task = run.task();
                 frame.each(
-                    move |row| run.wait(spec.way.wait(row.get::<Obj>().node.id)),
+                    move |row| run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id)),
                     move |frame, row, _token| answer(run, frame, row),
                 );
             }
@@ -1603,8 +1606,9 @@ impl EffectKernel for EffectField {
             }
             Mode::LateBatch => {
                 hit(Point::FrameEach);
+                let task = run.task();
                 frame.each(
-                    move |row| run.wait(spec.way.wait(row.get::<Obj>().node.id)),
+                    move |row| run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id)),
                     move |frame, row, _token| {
                         hit(Point::FrameTarget);
                         ask(run, cx, spec, frame.target(), row);
@@ -1633,11 +1637,16 @@ fn ask(run: &Run, cx: FieldCx<'_>, spec: &Spec, target: Target, row: usize) {
         hit(Point::CxBatcher);
         cx.batcher(|| Queue::<N>(Mutex::default())).0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(asked);
     }
-    let asked = Asked { target, row, at: run.now() };
+    let asked = Asked { target, row, at: run.queued() };
     if spec.way.form >> 6 == 3 { push::<1>(cx, asked) } else { push::<0>(cx, asked) }
 }
 
 impl<const N: usize> Batcher for Queue<N> {
+    fn waiting(&self) -> bool {
+        hit(Point::BatcherWaiting);
+        !self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         hit(Point::BatcherRelease);
         let run: &'s Run = &scope.context::<Shared>().0;
@@ -1647,6 +1656,8 @@ impl<const N: usize> Batcher for Queue<N> {
             return false;
         };
         hit(Point::Release);
+        run.starts_waiting("a batcher was released");
+        run.unqueued(asked.len());
         run.released(last.at);
         hit(Point::ScopeBatcher);
         if !std::ptr::eq(self, &*scope.batcher::<Self>(|| Queue(Mutex::default()))) {
@@ -1729,6 +1740,9 @@ impl fmt::Display for Rendering {
         write!(f, "positions {order}, kernels {kernels}, steps {:02x?}, items {:04x?}", self.steps, self.items.0)?;
         if self.meddles {
             f.write_str(", events in idle batchers")?;
+        }
+        if self.patient {
+            f.write_str(", patient")?;
         }
         if self.builder {
             write!(f, ", built with the typed crate, loaders wait {:02x?}", self.loads.map(|wait| wait.0))?;

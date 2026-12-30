@@ -466,6 +466,10 @@ struct Claimed {
 }
 
 impl Batcher for Merge {
+    fn waiting(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let claimed = std::mem::take(&mut *self.0.lock().unwrap());
         let started = !claimed.is_empty();

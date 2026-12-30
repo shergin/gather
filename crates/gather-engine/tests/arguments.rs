@@ -187,6 +187,10 @@ fn a_task_reads_them() {
 struct Queue(Mutex<Vec<(Target, usize)>>);
 
 impl Batcher for Queue {
+    fn waiting(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let asked = std::mem::take(&mut *self.0.lock().unwrap());
         for (target, row) in &asked {

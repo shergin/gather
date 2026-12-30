@@ -14,7 +14,7 @@ use gather_engine::{ErrorKind, Failure, Response, RowId};
 
 use crate::cover::{Point, hit};
 use crate::model::{Failing, Model, Obj, Work};
-use crate::reference;
+use crate::reference::{self, Quiet};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -50,12 +50,19 @@ pub enum Class {
     Frames,
     /// A frame was opened, or a batcher was released, while something else could run.
     Early,
+    /// The request went around when it had no reason to, or started what waited when it had one.
+    Around,
+    /// The request waits for an event, and something that could start does not.
+    Idle,
     /// An effect started before what it needs was there, or read something else.
     Needs,
     /// An effect did not start exactly once on each frame of its position.
     Starts,
     /// A future was polled though nothing woke it.
     IdlePoll,
+    /// A future that yielded was polled again before the request had returned to its executor, or
+    /// not in the next poll of the request.
+    Yield,
     /// A kernel was told something about its field that is not so.
     Told,
     /// A mistake that should panic did not, or not with its message.
@@ -120,6 +127,8 @@ pub struct Ask {
     object: usize,
     field: usize,
     at: usize,
+    /// Whether a future awaits the answer.
+    awaited: bool,
 }
 
 /// What one loader was asked for.
@@ -221,8 +230,9 @@ enum Event {
 }
 
 struct Waiter {
-    /// The number of the future.
+    /// The number of the future, and that of its task.
     future: usize,
+    task: usize,
     waker: Waker,
     /// For an event of two parts, and how many of them were brought about.
     parts: Option<(Arc<Parts>, usize)>,
@@ -296,6 +306,8 @@ pub struct Waiting<'r> {
     wait: Wait,
     /// The number of the future in its run.
     id: usize,
+    /// The number of the task that polls it.
+    task: usize,
     at: u8,
     event: Option<usize>,
     /// The parts of the event, how many had happened at the last poll, and the waker of that.
@@ -304,14 +316,24 @@ pub struct Waiting<'r> {
     token: Option<Token>,
     /// Whether nothing else is woken by the wakers it is given.
     own_waker: bool,
+    /// Whether it was pending and is not ready yet.
+    in_flight: bool,
 }
 
 impl Future for Waiting<'_> {
     type Output = Token;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Token> {
+        let poll = self.go_on(cx);
+        self.flies(poll.is_pending());
+        poll
+    }
+}
+
+impl Waiting<'_> {
+    fn go_on(&mut self, cx: &mut Context<'_>) -> Poll<Token> {
         self.polls += 1;
-        self.run.resting(self.id);
+        self.run.polled(self.id);
         while self.at < self.wait.steps() {
             match self.wait.step(self.at) {
                 step @ (Step::Yield | Step::Cross) => {
@@ -320,7 +342,11 @@ impl Future for Waiting<'_> {
                         hit(Point::CrossWake);
                         self.run.bring_about(&[0], false);
                     }
-                    self.run.runnable(self.id);
+                    self.run.runnable(self.id, self.task);
+                    // The first poll of a future may be with a waker that wakes nobody.
+                    if !cx.waker().will_wake(Waker::noop()) {
+                        self.run.yields(self.id, self.task, cx.waker());
+                    }
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -329,7 +355,7 @@ impl Future for Waiting<'_> {
                     let event = match self.event {
                         Some(event) => event,
                         None => {
-                            reactor.events.push(Event::Waiting(Waiter { future: self.id, waker: cx.waker().clone(), parts: None }));
+                            reactor.events.push(Event::Waiting(Waiter { future: self.id, task: self.task, waker: cx.waker().clone(), parts: None }));
                             let event = reactor.events.len() - 1;
                             reactor.waiting.push(event);
                             drop(reactor);
@@ -367,15 +393,21 @@ impl Future for Waiting<'_> {
         }
         Poll::Ready(self.token.take().expect("a future is not polled after it is ready"))
     }
-}
 
-impl Waiting<'_> {
+    /// Counts the future among those in flight, or no longer.
+    fn flies(&mut self, in_flight: bool) {
+        if in_flight != std::mem::replace(&mut self.in_flight, in_flight) {
+            let count = &mut lock(&self.run.calls).in_flight;
+            *count = if in_flight { *count + 1 } else { *count - 1 };
+        }
+    }
+
     /// Polls an event of two parts. Returns whether both have happened.
     fn poll_parts(&mut self, cx: &mut Context<'_>) -> bool {
         let Some((parts, seen, waker)) = &mut self.parts else {
             let parts = Arc::<Parts>::default();
             let mut reactor = lock(&self.run.reactor);
-            reactor.events.push(Event::Waiting(Waiter { future: self.id, waker: cx.waker().clone(), parts: Some((parts.clone(), 0)) }));
+            reactor.events.push(Event::Waiting(Waiter { future: self.id, task: self.task, waker: cx.waker().clone(), parts: Some((parts.clone(), 0)) }));
             let event = reactor.events.len() - 1;
             reactor.waiting.extend([event, event]);
             drop(reactor);
@@ -406,6 +438,7 @@ impl Waiting<'_> {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        self.flies(false);
         self.run.resting(self.id);
         let Some(event) = self.event else { return };
         let mut reactor = lock(&self.run.reactor);
@@ -424,6 +457,8 @@ struct Calls {
     clock: usize,
     /// The number of futures made.
     futures: usize,
+    /// The number of tasks that futures were made for.
+    tasks: usize,
     /// The futures that were woken and not polled since, each with the time of the wake-up.
     runnable: Vec<(usize, usize)>,
     /// How often the kernel of each field ran for each object.
@@ -443,6 +478,40 @@ struct Calls {
     asks: [Asks; 2],
     /// What the failure of a whole call made of fields, by object and field.
     overrides: HashMap<(usize, usize), String>,
+    /// How many futures of [`Wait`]s are pending.
+    in_flight: usize,
+    /// How many rows the checker's own batchers were asked for and have not released.
+    queued: usize,
+    turns: Turns,
+}
+
+/// What the rig knows of the polls of the request, to tell when it goes around and when a future
+/// that yielded runs again. The first is only known where the runner knows when events happen: on
+/// one thread.
+#[derive(Default)]
+struct Turns {
+    /// Events are being brought about between two polls.
+    between: bool,
+    /// One of them woke a future, for the poll that comes. A future that had been woken already is
+    /// not woken again, nor is one of a task that has yielded: the task runs anyway.
+    outside: bool,
+    /// One of them would have, but for that its task has yielded.
+    absorbed: bool,
+    /// That was so for this poll, and nothing that waited has started since.
+    woken: bool,
+    /// The futures that woke themselves in this poll, each with its task and its waker. The request
+    /// returns to its executor for them, and polls them in its next poll.
+    yielded: Vec<(usize, usize, Waker)>,
+    /// Those of the poll before that were not polled since.
+    due: Vec<usize>,
+    /// This poll was for futures that yielded, and an event that woke one of their tasks.
+    only_absorbed: bool,
+    /// The request has gone around since it last started something.
+    around: bool,
+    /// Something began to wait since then.
+    joined: bool,
+    /// How often it went around.
+    count: usize,
 }
 
 /// What became of arguments. A scope has its own: those of a serial operation are told apart by
@@ -483,6 +552,10 @@ struct Place {
     started: Vec<Vec<usize>>,
     /// By field: how many objects a resolver of one object at a time was called for.
     called: Vec<usize>,
+    /// By field: the number of the task for the frame that it was called for last.
+    tasks: Vec<usize>,
+    /// How many rows were in frames before each of its frames.
+    firsts: Vec<usize>,
     /// How many rows its frames have together.
     framed: usize,
 }
@@ -503,6 +576,8 @@ pub struct Run {
     threaded: bool,
     /// Whether each root field has a scope of its own.
     serial: bool,
+    /// Whether the request goes around at all.
+    patient: bool,
     /// The mistake that a kernel makes in this run, and whether it made it.
     pub blunder: Option<Blunder>,
     made: AtomicBool,
@@ -522,6 +597,8 @@ pub struct Manner {
     pub threaded: bool,
     /// Whether it is a serial operation.
     pub serial: bool,
+    /// Whether it is patient. The rendering says so.
+    pub patient: bool,
     pub blunder: Option<Blunder>,
     /// Whether a loader or a batch resolver returns a wrong number of results once.
     pub miscount: bool,
@@ -548,6 +625,7 @@ impl Run {
             meddles,
             threaded: manner.threaded,
             serial: manner.serial,
+            patient: manner.patient,
             blunder: manner.blunder,
             made: AtomicBool::new(false),
             miscount: AtomicBool::new(manner.miscount),
@@ -629,13 +707,26 @@ impl Run {
         }
     }
 
+    /// The number of a new task.
+    pub fn task(&self) -> usize {
+        let mut calls = lock(&self.calls);
+        calls.tasks += 1;
+        calls.tasks
+    }
+
+    /// The future of a `wait` that has a task to itself.
     pub fn wait(&self, wait: Wait) -> Waiting<'_> {
+        self.wait_with(self.task(), wait)
+    }
+
+    /// Like [`wait`](Self::wait), for a future that is one of several of `task`.
+    pub fn wait_with(&self, task: usize, wait: Wait) -> Waiting<'_> {
         let id = {
             let mut calls = lock(&self.calls);
             calls.futures += 1;
             calls.futures
         };
-        Waiting { run: self, wait, id, at: 0, event: None, parts: None, polls: 0, token: Some(self.token()), own_waker: true }
+        Waiting { run: self, wait, id, task, at: 0, event: None, parts: None, polls: 0, token: Some(self.token()), own_waker: true, in_flight: false }
     }
 
     /// Like [`wait`](Self::wait), for a task that waits for several things in turn: a late call
@@ -660,13 +751,141 @@ impl Run {
         !reactor.waiting.is_empty() || reactor.firing > 0
     }
 
+    /// Like [`bring_about`](Self::bring_about), between two polls of the request.
+    pub fn bring_about_between(&self, places: &[usize], twice: bool) {
+        lock(&self.calls).turns.between = true;
+        self.bring_about(places, twice);
+        lock(&self.calls).turns.between = false;
+    }
+
+    /// Calls the wakers of the futures that yielded in the last poll of the request, between two
+    /// polls. They are polled in the next one, and this must not change anything.
+    pub fn wake_yielded(&self) {
+        let wakers: Vec<Waker> = lock(&self.calls).turns.yielded.iter().map(|(_, _, waker)| waker.clone()).collect();
+        if !wakers.is_empty() {
+            hit(Point::YieldAgain);
+            lock(&self.calls).turns.absorbed = true;
+        }
+        wakers.into_iter().for_each(Waker::wake);
+    }
+
+    /// A future wakes itself while it is polled.
+    fn yields(&self, future: usize, task: usize, waker: &Waker) {
+        lock(&self.calls).turns.yielded.push((future, task, waker.clone()));
+    }
+
+    /// The future with number `future` is polled.
+    fn polled(&self, future: usize) {
+        if lock(&self.calls).turns.yielded.iter().any(|(yielded, ..)| *yielded == future) {
+            self.fault(Class::Yield, format!("future {future} yielded, and was polled again in the same poll of the request"));
+        }
+        self.resting(future);
+    }
+
+    /// A poll of the request begins.
+    pub fn begins_poll(&self) {
+        let mut calls = lock(&self.calls);
+        let turns = &mut calls.turns;
+        turns.woken = std::mem::take(&mut turns.outside);
+        turns.only_absorbed = std::mem::take(&mut turns.absorbed) && !turns.woken;
+        let yielded = std::mem::take(&mut turns.yielded);
+        let late = std::mem::replace(&mut turns.due, yielded.iter().map(|(future, ..)| *future).collect());
+        if turns.around {
+            hit(if turns.woken { Point::AroundWoken } else { Point::AroundQuiet });
+        }
+        drop(calls);
+        if !late.is_empty() {
+            self.fault(Class::Yield, format!("futures {late:?} yielded, and were not polled in the next poll of the request"));
+        }
+    }
+
+    /// A poll of the request ended and left it pending. `woken` says whether it woke itself.
+    pub fn pauses(&self, woken: bool) {
+        let mut calls = lock(&self.calls);
+        if !calls.turns.yielded.is_empty() {
+            drop(calls);
+            if !woken {
+                self.fault(Class::LostWake, "a future woke itself while it was polled, and the request was not woken".to_owned());
+            }
+            return;
+        }
+        let waits = calls.waits(&self.opaque);
+        if !woken {
+            let around = calls.turns.around;
+            drop(calls);
+            if let Some(what) = waits {
+                self.fault(Class::Idle, format!("the request waits for an event, and {what}"));
+            } else if around {
+                self.fault(Class::Around, "the request went around, and there was nothing to start".to_owned());
+            }
+            return;
+        }
+        // What loaders file is not seen here. If it was not there, nothing will start.
+        let quiet = Quiet { waits: waits.is_some() || self.opaque.contains(&true), ..calls.quiet(self.patient) };
+        calls.turns.around = true;
+        calls.turns.joined = false;
+        calls.turns.count += 1;
+        let count = calls.turns.count;
+        drop(calls);
+        hit(Point::WentAround);
+        if count == 2 {
+            hit(Point::AroundTwice);
+        }
+        if !reference::goes_around(quiet) {
+            self.fault(Class::Around, format!("the request went around, and it was {quiet:?}"));
+        }
+    }
+
+    /// Whether the request has gone around and not started anything since.
+    pub fn goes_around(&self) -> bool {
+        lock(&self.calls).turns.around
+    }
+
+    /// The request, or the scope of a root field, is over.
+    pub fn is_over(&self) {
+        let turns = std::mem::take(&mut lock(&self.calls).turns);
+        if turns.around && !self.threaded {
+            self.fault(Class::Around, "the request went around, and ended with nothing to start".to_owned());
+        }
+        if turns.count > 0 {
+            hit(Point::AroundOver);
+        }
+    }
+
+    /// Something that waited starts, of all that does: `what` is the first that is seen.
+    pub fn starts_waiting(&self, what: &str) {
+        if self.threaded {
+            return;
+        }
+        let mut calls = lock(&self.calls);
+        let quiet = calls.quiet(self.patient);
+        // Whether it would go around if that were so.
+        let would = |quiet| reference::goes_around(quiet);
+        if std::mem::take(&mut calls.turns.only_absorbed) && would(Quiet { woken: true, ..quiet }) {
+            hit(Point::YieldNoNews);
+        }
+        if !self.patient && would(Quiet { patient: true, ..quiet }) {
+            hit(Point::NotPatient);
+        }
+        calls.turns.woken = false;
+        let went = std::mem::take(&mut calls.turns.around);
+        let joined = calls.turns.joined;
+        drop(calls);
+        if went {
+            hit(if joined { Point::AroundJoined } else { Point::AroundAlone });
+        }
+        if reference::goes_around(quiet) {
+            self.fault(Class::Around, format!("{what} before the request went around, and it was {quiet:?}"));
+        }
+    }
+
     /// Brings about events, named by their place among those that something waits for. Places
     /// that are not there are passed over: another thread may have been faster.
     pub fn bring_about(&self, places: &[usize], twice: bool) {
         /// What is left to do for an event outside the lock.
         enum Then {
             Wake(Waiter),
-            Part(usize, usize, Arc<Parts>, usize),
+            Part(usize, (usize, usize), Arc<Parts>, usize),
         }
         let mut then = Vec::with_capacity(places.len());
         {
@@ -681,7 +900,7 @@ impl Run {
             for event in events {
                 let Event::Waiting(waiter) = &mut reactor.events[event] else { unreachable!("only events that something waits for are in the list") };
                 if let Some((parts, brought)) = &mut waiter.parts {
-                    then.push(Then::Part(event, waiter.future, parts.clone(), *brought));
+                    then.push(Then::Part(event, (waiter.future, waiter.task), parts.clone(), *brought));
                     *brought += 1;
                     continue;
                 }
@@ -693,11 +912,11 @@ impl Run {
         for then in then {
             let waker = match then {
                 Then::Wake(waiter) => {
-                    self.runnable(waiter.future);
+                    self.runnable(waiter.future, waiter.task);
                     waiter.waker
                 }
-                Then::Part(event, future, parts, part) => {
-                    self.runnable(future);
+                Then::Part(event, (future, task), parts, part) => {
+                    self.runnable(future, task);
                     parts.happened[part].store(true, Ordering::Release);
                     // The future may have seen both parts already, and be gone.
                     let Event::Waiting(waiter) = &lock(&self.reactor).events[event] else { continue };
@@ -815,17 +1034,31 @@ impl Run {
         self.scope()
     }
 
-    /// The future with number `future` was woken.
-    fn runnable(&self, future: usize) {
+    /// The future with number `future`, of the task with number `task`, was woken.
+    fn runnable(&self, future: usize, task: usize) {
         let mut calls = lock(&self.calls);
         calls.clock += 1;
         let now = calls.clock;
+        if calls.turns.between && calls.runnable.iter().all(|(woken, _)| *woken != future) {
+            if calls.turns.yielded.iter().any(|(_, yielded, _)| *yielded == task) {
+                hit(Point::YieldCompany);
+                calls.turns.absorbed = true;
+            } else {
+                calls.turns.outside = true;
+            }
+        }
         calls.runnable.push((future, now));
     }
 
     /// The future with number `future` is polled, or is gone.
     fn resting(&self, future: usize) {
-        lock(&self.calls).runnable.retain(|(woken, _)| *woken != future);
+        let mut calls = lock(&self.calls);
+        calls.runnable.retain(|(woken, _)| *woken != future);
+        calls.turns.due.retain(|due| *due != future);
+        let at = calls.turns.yielded.iter().position(|(yielded, ..)| *yielded == future);
+        let _waker = at.map(|at| calls.turns.yielded.remove(at));
+        // The waker is dropped after the lock is released.
+        drop(calls);
     }
 
     /// `obj` is reported: it is part of the next frame at its position, if one is opened there.
@@ -841,6 +1074,7 @@ impl Run {
         if let Some(place) = calls.places.get_mut(obj.node.position) {
             place.arrived.push(obj.node.id);
             place.waiting_since.get_or_insert(now);
+            calls.turns.joined = true;
         }
     }
 
@@ -881,11 +1115,18 @@ impl Run {
         calls.reported[obj.node.id * Model::MOST_FIELDS + field] = now;
     }
 
-    /// The time, for something that will be released.
-    pub fn now(&self) -> usize {
+    /// A batcher is asked for a row. Returns the time.
+    pub fn queued(&self) -> usize {
         let mut calls = lock(&self.calls);
+        calls.queued += 1;
+        calls.turns.joined = true;
         calls.clock += 1;
         calls.clock
+    }
+
+    /// A batcher releases `rows` that it was asked for.
+    pub fn unqueued(&self, rows: usize) {
+        lock(&self.calls).queued -= rows;
     }
 
     /// The number `id` stands for, by value.
@@ -894,19 +1135,28 @@ impl Run {
     }
 
     /// A resolver of one object at a time is called for `obj`: for all of a frame, in order,
-    /// before anything else happens.
-    pub fn started_row(&self, position: usize, field: usize, obj: &Obj) {
+    /// before anything else happens. Returns the number of the task that the futures of the frame
+    /// share.
+    pub fn started_row(&self, position: usize, field: usize, obj: &Obj) -> usize {
         let mut calls = lock(&self.calls);
-        let place = &mut calls.places[position];
+        let Calls { places, tasks, .. } = &mut *calls;
+        let place = &mut places[position];
         if place.called.is_empty() {
             place.called = vec![0; self.model.positions[position].fields.len()];
+            place.tasks = place.called.clone();
         }
+        if place.firsts.contains(&place.called[field]) {
+            *tasks += 1;
+            place.tasks[field] = *tasks;
+        }
+        let task = place.tasks[field];
         place.called[field] += 1;
         let expected = place.arrived.get(place.called[field] - 1).copied();
         drop(calls);
         if !self.opaque[position] && expected != Some(obj.node.id) {
             self.fault(Class::Frames, format!("field {field} of position {position} was resolved for object #{}, and it was the turn of {expected:?}", obj.node.id));
         }
+        task
     }
 
     /// `obj` asks a loader for `key`, for its field `field`. A load as data makes the loaded
@@ -915,7 +1165,7 @@ impl Run {
         let mut calls = lock(&self.calls);
         let calls = &mut *calls;
         calls.clock += 1;
-        let ask = Ask { key: key.clone(), object: obj.node.id, field, at: calls.clock };
+        let ask = Ask { key: key.clone(), object: obj.node.id, field, at: calls.clock, awaited: !as_data };
         let asks = &mut calls.asks[usize::from(shared)];
         if let (Key::Object(id), true) = (key, as_data) && (!shared || asks.filed.insert(*id)) {
             calls.rows[*id] += 1;
@@ -930,10 +1180,12 @@ impl Run {
             return;
         }
         asks.open.push(ask);
+        calls.turns.joined = true;
     }
 
     /// A loader is called with `keys`. Returns who asked for them.
     pub fn loads(&self, shared: bool, keys: &[Key]) -> Vec<Ask> {
+        self.starts_waiting("a loader was called");
         let mut calls = lock(&self.calls);
         let asks = &mut calls.asks[usize::from(shared)];
         let known: Vec<Ask> = asks.open.extract_if(.., |ask| ask.at == 0).collect();
@@ -1044,6 +1296,22 @@ impl Run {
 }
 
 impl Calls {
+    /// What waits to start, if something does. Rows that arrive at `opaque` positions are not known.
+    fn waits(&self, opaque: &[bool]) -> Option<String> {
+        let place = self.places.iter().zip(opaque).position(|(place, opaque)| place.waiting_since.is_some() && !opaque);
+        let asked = || self.asks.iter().flat_map(|asks| &asks.open).any(|ask| ask.at > 0);
+        place
+            .map(|position| format!("objects wait for a frame at position {position}"))
+            .or_else(|| (self.queued > 0).then(|| "a batcher holds rows".to_owned()))
+            .or_else(|| asked().then(|| "a loader was asked for keys".to_owned()))
+    }
+
+    /// The request, of which nothing can run and something waits to start.
+    fn quiet(&self, patient: bool) -> Quiet {
+        let awaited = || self.asks.iter().flat_map(|asks| &asks.open).any(|ask| ask.at > 0 && ask.awaited);
+        Quiet { patient, woken: self.turns.woken, around: self.turns.around, in_flight: self.in_flight > 0 || awaited(), waits: true }
+    }
+
     /// Something that the engine should have done before it starts what has waited since
     /// `since`. Things that wait are started together, so one of them may have brought about
     /// something else that can run; but not something that was there before the last of them
@@ -1080,12 +1348,14 @@ impl Run {
         if self.serial && position == self.model.root {
             self.next_scope();
         }
+        self.starts_waiting("a frame was opened");
         let mut calls = lock(&self.calls);
         let place = &mut calls.places[position];
         let arrived = place.arrived.len();
         let before = place.frames.last().map_or(0, |(from, len)| from + len);
         place.frames.push((before.min(arrived), rows.min(arrived - before.min(arrived))));
         // Then it is not known either how long this one waited.
+        place.firsts.push(place.framed);
         place.framed += rows;
         let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
         let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
@@ -1106,6 +1376,7 @@ impl Run {
     /// its errors keep.
     fn next_scope(&self) {
         self.check_starts();
+        self.is_over();
         let kept = lock(&self.drops.0).iter().filter(|fate| fate.drops == 0 && !fate.kept).count();
         if kept > 0 {
             self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));

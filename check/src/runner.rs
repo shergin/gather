@@ -305,6 +305,7 @@ fn run_in(
     made: &mut bool,
     overrides: &mut HashMap<(usize, usize), String>,
 ) -> Result<Option<Answer>, Fault> {
+    let manner = Manner { patient: rendering.patient, ..manner };
     let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
@@ -318,6 +319,9 @@ fn run_in(
     }
     let watch = Watch { run: &run, rendering };
     let mut request = Request::new(&context).observer(&watch);
+    if rendering.patient {
+        request = request.patient();
+    }
     for bit in (0..63).filter(|bit| model.conditions >> bit & 1 == 1) {
         request = request.condition(bit);
     }
@@ -355,7 +359,7 @@ fn run_in(
 fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after: Option<usize>) -> Result<Option<Response>, Fault> {
     let fault = |class, text: String| Err(Fault { class, text });
     let mut flag = Arc::<Flag>::default();
-    let mut step = 0;
+    let (mut step, mut turn) = (0, 0);
     // Set while a poll is made that nothing asked for.
     let mut spurious = false;
     for polls in 0..MOST_POLLS {
@@ -364,18 +368,35 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
             return Ok(None);
         }
         flag.0.store(false, SeqCst);
+        run.begins_poll();
         let waker = Waker::from(flag.clone());
         if let Poll::Ready(response) = future.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
             if spurious {
                 return fault(Class::LostWake, "the request was ready, and nothing had woken it".to_owned());
             }
+            run.is_over();
             return Ok(Some(response));
         }
+        run.pauses(flag.0.load(SeqCst));
         if polls == 0 && !rendering.has_waits() {
             return fault(Class::PurePlan, "the first poll left the request pending, and nothing has to wait".to_owned());
         }
         if flag.0.load(SeqCst) {
             spurious = false;
+            // The request is polled again. Some of the time its executor has more wakes for it
+            // before that.
+            let decision = rendering.steps[turn % rendering.steps.len()];
+            turn += 1;
+            let waiting = run.waiting();
+            if decision & 0x04 != 0 && waiting > 0 {
+                if !run.goes_around() {
+                    hit(Point::WokenYield);
+                }
+                run.bring_about_between(&chosen(decision, turn, waiting), decision & 0x80 != 0);
+            }
+            if decision & 0x08 != 0 {
+                run.wake_yielded();
+            }
             continue;
         }
         let waiting = run.waiting();
@@ -397,7 +418,7 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
         if decision & 0x40 != 0 {
             run.wake_late();
         }
-        run.bring_about(&chosen(decision, step, waiting), decision & 0x80 != 0);
+        run.bring_about_between(&chosen(decision, step, waiting), decision & 0x80 != 0);
         step += 1;
         if !flag.0.load(SeqCst) {
             return fault(Class::LostWake, format!("an event happened after {} polls, and the request was not woken", polls + 1));
@@ -452,6 +473,7 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
                 return Ok(None);
             }
             flag.0.store(false, SeqCst);
+            run.begins_poll();
             let waker = Waker::from(flag.clone());
             let mut poll = || unwinding(|| Ok(future.as_mut().poll(&mut TaskContext::from_waker(&waker))));
             let polled = if polls % 2 == 1 {

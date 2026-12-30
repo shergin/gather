@@ -277,6 +277,10 @@ impl Prepared {
     /// A plan in which nothing is stored never creates a store: the writer runs alone, and
     /// the future completes on its first poll.
     ///
+    /// The future runs on any executor. [`gather_engine::execute`] says when work that waits
+    /// for company starts, and what an executor that limits a task's work per poll does to
+    /// that.
+    ///
     /// The root has the type of the position's rows, or the call does not compile:
     ///
     /// ```compile_fail,E0308

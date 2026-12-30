@@ -478,6 +478,10 @@ impl Queue {
 }
 
 impl Batcher for Queue {
+    fn waiting(&self) -> bool {
+        !self.0.lock().unwrap().open.is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let mut queue = self.0.lock().unwrap();
         let (first, open) = (queue.calls.len(), std::mem::take(&mut queue.open));
@@ -1118,6 +1122,10 @@ fn upc(frame: &Frame<'_, '_>, row: usize) -> Representation {
 }
 
 impl Batcher for Pages {
+    fn waiting(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         let targets = std::mem::take(&mut *self.0.lock().unwrap());
         if targets.is_empty() {

@@ -180,7 +180,8 @@ fn work(options: &Options, notes: &Path) -> ExitCode {
     over.store(true, Relaxed);
     let seconds = begun.elapsed().as_secs_f64();
     if let Some((index, fault)) = failed.into_inner().unwrap() {
-        println!("seed {} case {index} failed after {seconds:.1} s: {:?}", options.seed, fault.class);
+        // On several threads the next run may not fail the same way.
+        println!("seed {} case {index} failed after {seconds:.1} s: {:?}: {}", options.seed, fault.class, fault.text);
         let bytes = bytes_for(options.seed, index);
         println!("shrinking {} bytes", bytes.len());
         println!("{}", describe(&shrink_case(&bytes, options.mode, fault.class)));

@@ -245,9 +245,9 @@ macro_rules! resolvers {
             async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Given>) -> $ret {
                 hit(Point::TypedEach);
                 let run = spec.enter_typed(cx, run);
-                run.started_row(spec.position, spec.field, obj);
+                let task = run.started_row(spec.position, spec.field, obj);
                 spec.runs_for(run, obj);
-                drop(run.wait(spec.way.wait(obj.node.id)).await);
+                drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
                 let value = read(spec, run, obj);
                 run.reported(spec.field, obj);
                 value
@@ -588,9 +588,9 @@ async fn get<'a, const SHARED: bool>(
 ) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::TypedGet);
     let run = spec.enter_typed(cx, run);
-    run.started_row(spec.position, spec.field, obj);
+    let task = run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
-    drop(run.wait(spec.way.wait(obj.node.id)).await);
+    drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
     let loads = if spec.way.reversed {
         hit(Point::LoadsOf);
         Loads::of(cx)

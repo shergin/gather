@@ -5,7 +5,9 @@
 //!   completes, so that a slow row does not hold back a fast one.
 //!
 //! Both poll a future once before deciding to keep it. A future that is ready then leaves
-//! no task behind.
+//! no task behind. One that is not is polled again at once, with a waker of its own: its
+//! first poll was with a waker that wakes nobody. A future whose first act is to yield to
+//! its executor therefore goes on without having yielded.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -140,8 +142,10 @@ impl Wake for RowWaker {
     fn wake_by_ref(self: &Arc<Self>) {
         if !self.queued.swap(true, AcqRel) {
             self.ready.woken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(self.cell);
-            self.task.wake_by_ref();
         }
+        // Every time, and not only when the cell was named: the task knows whether it is
+        // being polled, and a wake from the row's own poll is a yield whoever named the cell.
+        self.task.wake_by_ref();
     }
 }
 
@@ -204,5 +208,50 @@ where
             self.woken.clear();
         }
         if self.left == 0 { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    /// A task's waker that counts its wakes.
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn row_waker(cell: u32) -> (Arc<RowWaker>, Arc<Count>) {
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let task = Waker::from(Arc::clone(&count));
+        (Arc::new(RowWaker { ready: Arc::default(), cell, queued: AtomicBool::new(false), task }), count)
+    }
+
+    #[test]
+    fn a_wake_of_a_row_already_named_still_wakes_the_task() {
+        let (row, count) = row_waker(7);
+        for wakes in 1..=3 {
+            row.wake_by_ref();
+            assert_eq!(count.0.load(Relaxed), wakes, "every wake reaches the task");
+            assert_eq!(*row.ready.woken.lock().unwrap(), [7], "the cell is listed once");
+        }
+    }
+
+    #[test]
+    fn a_wake_after_the_flag_is_cleared_names_the_row_again() {
+        let (row, count) = row_waker(7);
+        row.wake_by_ref();
+        // What a turn of `Each` does before it polls the cell.
+        row.ready.woken.lock().unwrap().clear();
+        row.queued.swap(false, AcqRel);
+
+        row.wake_by_ref();
+        assert_eq!(*row.ready.woken.lock().unwrap(), [7]);
+        assert_eq!(count.0.load(Relaxed), 2);
     }
 }
