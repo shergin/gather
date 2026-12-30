@@ -5,6 +5,7 @@
 //! [`Node`], by kernels and by the reference executor alike, and nothing in it changes while a
 //! request runs.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use crate::cover::{Point, hit};
 use crate::json::{self, Value};
 use crate::reference;
 use crate::rig::Token;
+use crate::typed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -420,6 +422,12 @@ pub struct Model {
     pub loads: [u32; 2],
     /// The objects by number.
     pub catalog: Vec<Arc<Node>>,
+    /// By object: the number that loaders know it by. It is the object's own, or that of an object
+    /// at another position: then the two are what one key finds. The object whose number it is has
+    /// its own.
+    pub keys: Vec<usize>,
+    /// By key and position: what the key's object is there, if that is another object.
+    pub others: Arc<HashMap<(usize, usize), Obj>>,
 }
 
 impl Model {
@@ -457,7 +465,7 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], catalog: catalog(&node, nodes), keys: (0..nodes).collect(), others: Arc::default(), data: Obj { node, token: None }, nodes, shares }
     }
 
     /// Gives fields their arguments, and the request its variables. This is read after everything
@@ -515,6 +523,106 @@ impl Model {
         self.loads != [0; 2] || self.positions.iter().flat_map(|position| &position.fields).any(|field| field.cost > 0 || field.own > 0)
     }
 
+    /// Has loaders know objects by the keys of others, so that one key finds objects at several
+    /// positions. This is read after everything else in a case, costs and all: eight decisions that
+    /// the objects share in turns.
+    ///
+    /// A loader returns the key's own object, which says that it is of its own type. So only fields
+    /// with one position for their objects may have another in its place.
+    pub fn read_keys(&mut self, choices: &mut Choices<'_>) {
+        /// At most this many keys are looked at for one object.
+        const ENOUGH_KEYS: usize = 200;
+        if !choices.odds(230) {
+            return;
+        }
+        let decisions = [(); 8].map(|()| choices.byte());
+        // By object: the positions with a field that has it and can be a load as data, a bit for each,
+        // whether a loader can find it for some field that has it, and whether some field that has it
+        // is of an abstract type.
+        let mut parents = vec![0_u64; self.nodes];
+        let (mut loadable, mut named) = (vec![false; self.nodes], vec![false; self.nodes]);
+        // The objects that a loader can find, about as they are asked for: level by level, and of the
+        // objects of one position on a level field by field.
+        let mut found = Vec::new();
+        let mut seen = vec![false; self.nodes];
+        let mut level = vec![&self.data.node];
+        while !level.is_empty() {
+            let mut below = Vec::new();
+            for (index, position) in self.positions.iter().enumerate() {
+                let nodes: Vec<&Arc<Node>> = level.iter().copied().filter(|node| node.position == index).collect();
+                for (number, field) in position.fields.iter().enumerate() {
+                    let loads = typed::can_key(field);
+                    for child in nodes.iter().flat_map(|node| &node.children[number]) {
+                        let id = child.node.id;
+                        parents[id] |= u64::from(loads && typed::can_load(field)) << index;
+                        loadable[id] |= loads;
+                        named[id] |= field.is_abstract();
+                        if !std::mem::replace(&mut seen[id], true) {
+                            found.push(id);
+                            below.push(&child.node);
+                        }
+                    }
+                }
+            }
+            level = below;
+        }
+        found.retain(|id| loadable[*id] && self.catalog[*id].position < self.positions.len());
+        // Only a load as data makes the object a row that others share.
+        let is_row = |id: &usize| parents[*id] != 0;
+        let first = found.iter().find(|id| is_row(id)).map(|id| self.catalog[*id].position);
+        let mut others = HashMap::new();
+        let mut is_key = vec![false; self.nodes];
+        for (index, (at, id)) in found.iter().copied().enumerate().filter(|(_, id)| !named[*id]).enumerate() {
+            let decision = usize::from(decisions[(index + index / decisions.len()) % decisions.len()]);
+            if decision % 8 == 0 || is_key[id] {
+                continue;
+            }
+            let position = self.catalog[id].position;
+            let fits = |key: &usize| self.catalog[*key].position != position && self.keys[*key] == *key && !others.contains_key(&(*key, position));
+            let pick = |from: &[usize], likes: &dyn Fn(&usize) -> bool| {
+                let start = ((decision >> 3) + index) % from.len().max(1);
+                from[start..].iter().chain(&from[..start]).copied().take(ENOUGH_KEYS).find(|key| likes(key) && fits(key))
+            };
+            let any = || pick(&found, &is_row).or_else(|| pick(&found, &|_| true));
+            let key = match decision >> 3 & 3 {
+                0 => any(),
+                // Where the loader's objects go first, one whose key was a row elsewhere before.
+                1 | 2 if is_row(&id) && Some(position) == first => pick(&found[..at], &is_row).or_else(any),
+                // Fields of one frame ask for the keys of objects that have parents at one position.
+                _ => pick(&found, &|key| parents[*key] & parents[id] != 0).or_else(any),
+            };
+            let Some(key) = key else { continue };
+            hit(Point::SharedKey);
+            is_key[key] = true;
+            self.keys[id] = key;
+            others.insert((key, position), Obj { node: self.catalog[id].clone(), token: None });
+        }
+        self.others = Arc::new(others);
+    }
+
+    /// The number that loaders know object `id` by.
+    pub fn key(&self, id: usize) -> usize {
+        self.keys[id]
+    }
+
+    /// Whether loaders know some object by the key of another.
+    pub fn shares_keys(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// What `obj` is at `position`: itself, or the object that its key finds there.
+    pub fn at<'a>(&'a self, obj: &'a Obj, position: usize) -> &'a Obj {
+        if obj.node.position == position {
+            return obj;
+        }
+        self.others.get(&(self.keys[obj.node.id], position)).unwrap_or(obj)
+    }
+
+    /// The number of the object that `key` finds at `position`, if it finds one there.
+    pub fn found(&self, key: usize, position: usize) -> Option<usize> {
+        if self.catalog[key].position == position { Some(key) } else { self.others.get(&(key, position)).map(|obj| obj.node.id) }
+    }
+
     /// Whether the error of `failing` keeps the value it came from: the number of that value.
     pub fn keeps(&self, failing: &Failing) -> Option<usize> {
         failing.number.filter(|number| self.kept >> (number % 32) & 1 == 1)
@@ -539,6 +647,8 @@ impl Model {
             variables: self.other_variables(),
             data: Obj { node: self.data.node.clone(), token: None },
             catalog: self.catalog.clone(),
+            keys: self.keys.clone(),
+            others: self.others.clone(),
             ..*self
         })
     }
@@ -1225,7 +1335,11 @@ impl Model {
         let Some(position) = self.positions.get(node.position) else {
             return writeln!(f, "{pad}object #{} of the unplanned type {}", node.id, node.position);
         };
-        writeln!(f, "{pad}object #{} at position {}", node.id, node.position)?;
+        write!(f, "{pad}object #{} at position {}", node.id, node.position)?;
+        if self.key(node.id) != node.id {
+            write!(f, ", which loaders know as #{}", self.key(node.id))?;
+        }
+        writeln!(f)?;
         for (index, outcome) in node.outcomes.iter().enumerate() {
             writeln!(f, "{pad}  {:?} = {outcome:?}", position.fields[index].key)?;
             for child in &node.children[index] {

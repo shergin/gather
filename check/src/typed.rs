@@ -56,6 +56,12 @@ pub fn can_get(field: &Field) -> bool {
     field.ty.kind == Kind::Object && field.ty.depth() < 2 && !field.seen.failing_items && !field.links.needed
 }
 
+/// Whether a loader can find the objects of `field`: by a load as data, or for a resolver that
+/// awaits it.
+pub fn can_key(field: &Field) -> bool {
+    can_resolve(field) && (can_load(field) || can_get(field))
+}
+
 // ---- Leaves -----------------------------------------------------------------------------
 
 /// The outcome of a leaf field, written with the crate's own implementations of [`Output`].
@@ -227,6 +233,11 @@ const PLAIN: &str = "the field has a value for every object";
 
 // ---- Resolvers --------------------------------------------------------------------------
 
+/// What `rows`, the parents of a field, are at its position.
+fn seen<'a>(spec: &Spec, run: &'a Run, rows: Vec<&'a Obj>) -> Vec<&'a Obj> {
+    rows.into_iter().map(|row| spec.sees(run, row)).collect()
+}
+
 /// Defines a function that adds a field of one kind, resolved by functions that all return the
 /// same type: a pure one, an `async` one per object, and two batches.
 macro_rules! resolvers {
@@ -238,6 +249,7 @@ macro_rules! resolvers {
 
             fn pure<'a>(obj: &'a Obj, Args(spec): Args<'a, Given>, run: &'a Shared) -> $ret {
                 hit(Point::TypedPure);
+                let obj = spec.sees(&run.0, obj);
                 spec.runs_for(&run.0, obj);
                 let value = read(spec, &run.0, obj);
                 spec.hands(&run.0, obj, |_| true);
@@ -247,6 +259,7 @@ macro_rules! resolvers {
             async fn each<'a>(obj: &'a Obj, run: &'a Shared, cx: FieldCx<'a>, Args(spec): Args<'a, Given>) -> $ret {
                 hit(Point::TypedEach);
                 let run = spec.enter_typed(cx, run);
+                let obj = spec.sees(run, obj);
                 let task = run.started_row(spec.position, spec.field, obj);
                 spec.runs_for(run, obj);
                 drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
@@ -266,6 +279,7 @@ macro_rules! resolvers {
             async fn batch<'a>(objects: Vec<&'a Obj>, cx: FieldCx<'a>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Vec<$ret> {
                 hit(Point::TypedBatch);
                 let run = spec.enter_typed(cx, run);
+                let objects = seen(spec, run, objects);
                 wait(&objects, spec, run).await;
                 let values = |objects: &[&'a Obj]| objects.iter().map(|obj| read(spec, run, obj)).collect::<Vec<$ret>>();
                 if spec.may_miscount(run) && run.miscounts() {
@@ -283,6 +297,7 @@ macro_rules! resolvers {
             /// One error for the whole frame, if every object has the same one.
             async fn tried<'a>(objects: Vec<&'a Obj>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Result<Vec<$ret>, Failure> {
                 hit(Point::TypedTried);
+                let objects = seen(spec, &run.0, objects);
                 wait(&objects, spec, &run.0).await;
                 let first = spec.outcome(objects[0]);
                 objects.iter().for_each(|obj| spec.hands(&run.0, obj, |_| true));
@@ -494,7 +509,7 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
 
 // ---- Loads ------------------------------------------------------------------------------
 
-/// Looks objects up by their number. `SHARED` is the loader's.
+/// Looks objects up by the number of a key. `SHARED` is the loader's.
 pub struct ById<const SHARED: bool, const COST: u32> {
     pub run: Arc<Run>,
     pub wait: Wait,
@@ -541,11 +556,11 @@ impl<const SHARED: bool, const COST: u32> Loader for ById<SHARED, COST> {
 }
 
 /// The key under which a loader finds what `outcome` says.
-fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
+fn key_for(spec: &Spec, run: &Run, obj: &Obj, outcome: &Outcome) -> Key {
     match outcome {
         Outcome::Null => Key::Missing(obj.node.id % 3),
         Outcome::Error(failing) => Key::Failed(failing.clone()),
-        Outcome::Object(index) => Key::Object(spec.objects(obj)[*index].node.id),
+        Outcome::Object(index) => Key::Object(run.model().key(spec.objects(obj)[*index].node.id)),
         _ => unreachable!("a field of objects yields objects"),
     }
 }
@@ -554,10 +569,11 @@ fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
 fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED, COST>> {
     hit(Point::TypedLoad);
     let run = &run.0;
+    let obj = spec.sees(run, obj);
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
     let by_key = spec.way.form(obj) & 1 == 0;
-    match &*spec.outcome(obj) {
+    let load = match &*spec.outcome(obj) {
         Outcome::Null if !by_key => {
             hit(Point::LoadsNone);
             spec.hands(run, obj, |_| false);
@@ -570,21 +586,23 @@ fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a,
         }
         outcome => {
             hit(Point::LoadsOne);
-            let key = key_for(spec, obj, outcome);
+            let key = key_for(spec, run, obj, outcome);
             run.asks(SHARED, &key, spec.field, obj, true);
             loads.one(key)
         }
-    }
+    };
+    run.asked(spec.field, obj);
+    load
 }
 
 /// Awaits what the loader has for `outcome`.
 async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, obj: &Obj, loads: Lookup<'a, ById<SHARED, COST>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::LoadsGet);
-    let key = key_for(spec, obj, outcome);
+    let key = key_for(spec, run, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
     let found = loads.get(key).await?;
     if let Some(child) = found {
-        spec.arrives(run, child);
+        spec.arrives(run, spec.lands(run, child));
     }
     Ok(found)
 }
@@ -599,6 +617,7 @@ async fn get<'a, const SHARED: bool, const COST: u32>(
 ) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::TypedGet);
     let run = spec.enter_typed(cx, run);
+    let obj = spec.sees(run, obj);
     let task = run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
     drop(run.wait_with(task, spec.way.wait(obj.node.id)).await);
@@ -618,13 +637,14 @@ async fn get<'a, const SHARED: bool, const COST: u32>(
 async fn get_list<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, run: &'a Shared, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
     hit(Point::TypedGet);
     let run = &*run.0;
+    let obj = spec.sees(run, obj);
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
     let found = match &*spec.outcome(obj) {
         Outcome::List(items) => {
             let mut found = Vec::with_capacity(items.len());
             for item in items {
-                let key = key_for(spec, obj, item);
+                let key = key_for(spec, run, obj, item);
                 hit(Point::LoadsGet);
                 run.asks(SHARED, &key, spec.field, obj, false);
                 found.push(loads.get(key).await);
@@ -636,7 +656,7 @@ async fn get_list<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, run: &'
     };
     if let Ok(Some(found)) = &found {
         // The objects arrive when the resolver returns them.
-        found.iter().flatten().for_each(|child| spec.arrives(run, child));
+        found.iter().flatten().for_each(|child| spec.arrives(run, spec.lands(run, child)));
     }
     run.reported(spec.field, obj);
     spec.hands(run, obj, |_| true);

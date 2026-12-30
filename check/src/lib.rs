@@ -7,7 +7,8 @@
 //! [`Model`](model::Model): positions, fields, data and conditions. The second part makes
 //! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is
 //! left of it gives fields of the model arguments, and the request variables to take them from, and
-//! says which limits the first rendering runs with once more, and last what fields and loaders cost. The model alone decides the response,
+//! says which limits the first rendering runs with once more, what fields and loaders cost, and last
+//! which objects one key finds. The model alone decides the response,
 //! so every rendering must give the same one, and it must be the one that [`reference`] gives.
 //!
 //! | Module | What it is |

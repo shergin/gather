@@ -58,6 +58,14 @@ impl Case {
             limits.read_points(&mut choices);
             model.read_costs(&mut choices);
         }
+        // And after that by which keys loaders know objects, and which fields load them if they share any.
+        model.read_keys(&mut choices);
+        if model.shares_keys() {
+            let decisions = [(); 8].map(|()| choices.byte());
+            for (turn, rendering) in renderings.iter_mut().enumerate() {
+                rendering.load(&model, &decisions, turn);
+            }
+        }
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
     }
 }

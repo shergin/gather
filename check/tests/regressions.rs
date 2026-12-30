@@ -70,6 +70,7 @@ fn kept_cases_pass() {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
         assert!(!Case::read(&bytes).limits.are_there(), "{caught}: the case runs with limits, and it was found without");
         assert!(!Case::read(&bytes).model.has_costs(), "{caught}: the case has costs, and it was found without");
+        assert!(!Case::read(&bytes).model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -80,6 +81,7 @@ fn kept_cases_with_limits_pass() {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
         assert!(Case::read(&bytes).limits.are_there(), "{caught}: the case has no limits any more");
         assert!(!Case::read(&bytes).model.has_costs(), "{caught}: the case has costs, and it was found without");
+        assert!(!Case::read(&bytes).model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -90,6 +92,7 @@ fn kept_cases_with_costs_pass() {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
         let case = Case::read(&bytes);
         assert!(case.model.has_costs() && case.limits.points.is_some(), "{caught}: the case has no budget of points any more");
+        assert!(!case.model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }

@@ -29,5 +29,5 @@ pub fn object(position: usize, fields: Vec<(Outcome, Vec<Obj>)>) -> Obj {
 
 /// A model whose root is position 0.
 pub fn model(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
-    Model { positions: Arc::new(positions), root: 0, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], data, nodes: 1, shares: false, catalog: vec![] }
+    Model { positions: Arc::new(positions), root: 0, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], data, nodes: 1, shares: false, catalog: vec![], keys: vec![0], others: Arc::default() }
 }

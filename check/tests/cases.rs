@@ -270,3 +270,14 @@ fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);
 }
+
+/// And one key that finds objects at several positions.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_way_to_share_a_key() {
+    use Point::*;
+    let cover = run_cases_that(7, |bytes| Case::read(bytes).model.shares_keys());
+    let points = [SharedKey, TypedLoad, TypedGet, LoaderKnown, LoaderJoined, LoaderFirstOther, LoaderOtherFirst, LoaderOneFrame, LoaderTwoFrames, LoaderOthers, Abstract];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}

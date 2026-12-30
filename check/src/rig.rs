@@ -2,7 +2,7 @@
 //! whose drops are counted, and what was called. One [`Run`] serves one request, and kernels
 //! find it as a context value.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -129,9 +129,14 @@ pub enum Key {
 #[derive(Clone)]
 pub struct Ask {
     key: Key,
+    /// What the key finds where the field's objects go, if it finds an object.
+    arrives: Option<usize>,
     object: usize,
     field: usize,
     at: usize,
+    /// The frame of the row: its position, and its number there. Nothing is told of the frame of one
+    /// that awaits the answer.
+    frame: (usize, usize),
     /// Whether a future awaits the answer.
     awaited: bool,
 }
@@ -153,6 +158,11 @@ struct Asks {
     answered: HashSet<Key>,
     /// Loads as data that have no answer yet, if it is shared.
     pending: Vec<Ask>,
+    /// The position where the first object became a row that it has loaded, if it is shared.
+    first: Option<usize>,
+    /// By key and position, if it is shared: the frame that asked first for the row that the key's
+    /// object is there.
+    landed: BTreeMap<(usize, usize), (usize, usize)>,
 }
 
 impl Blunder {
@@ -1321,18 +1331,23 @@ impl Run {
         let mut calls = lock(&self.calls);
         let calls = &mut *calls;
         calls.clock += 1;
-        let ask = Ask { key: key.clone(), object: obj.node.id, field, at: calls.clock, awaited: !as_data };
+        let position = obj.node.position;
+        let arrives = match (key, &self.model.positions[position].fields[field].children[..]) {
+            (Key::Object(id), [child]) => Some(self.model.found(*id, *child).unwrap_or(*id)),
+            // The object says itself which of the positions is its own.
+            (Key::Object(id), _) => Some(*id),
+            _ => None,
+        };
+        // The resolver was called for the row just now.
+        let place = &calls.places[position];
+        let frame = if as_data { place.firsts.iter().rposition(|first| *first < place.called[field]).unwrap_or(0) } else { 0 };
+        let ask = Ask { key: key.clone(), arrives, object: obj.node.id, field, at: calls.clock, frame: (position, frame), awaited: !as_data };
         let asks = &mut calls.asks[usize::from(shared)];
         if as_data && shared {
-            if asks.answered.contains(key) {
-                calls.answer(&self.model, shared, std::slice::from_ref(&ask));
-            } else {
-                asks.pending.push(ask.clone());
-            }
+            asks.pending.push(ask.clone());
         }
-        let asks = &mut calls.asks[usize::from(shared)];
-        if let (Key::Object(id), true) = (key, as_data) && (!shared || asks.filed.insert(*id)) {
-            calls.rows[*id] += 1;
+        if let (Some(id), true) = (arrives, as_data) && (!shared || asks.filed.insert(id)) {
+            calls.rows[id] += 1;
         }
         if shared && asks.sent.contains(key) {
             hit(Point::LoaderKnown);
@@ -1345,6 +1360,21 @@ impl Run {
         }
         asks.open.push(ask);
         calls.turns.joined = true;
+    }
+
+    /// A resolver has returned a load as data for its field `field` of `obj`. The loader takes in the
+    /// keys of a frame when the resolver was called for all of it. Those that are answered already
+    /// are reported then, in order.
+    pub fn asked(&self, field: usize, obj: &Obj) {
+        let calls = &mut *lock(&self.calls);
+        let place = &calls.places[obj.node.position];
+        let called = place.called[field];
+        if called != place.framed && !place.firsts.contains(&called) {
+            return;
+        }
+        let state = &mut calls.asks[1];
+        let known: Vec<Ask> = state.pending.extract_if(.., |ask| state.answered.contains(&ask.key)).collect();
+        calls.answer(&self.model, true, &known);
     }
 
     /// A loader is called with `keys`. Returns who asked for them.
@@ -1477,18 +1507,39 @@ impl Run {
     }
 }
 
+impl Asks {
+    /// The object of `key` became a row at `position`, where it was none, for a field of `frame`.
+    fn lands(&mut self, key: usize, position: usize, frame: (usize, usize)) {
+        let first = *self.first.get_or_insert(position);
+        for (&(_, other), before) in self.landed.range((key, 0)..=(key, usize::MAX)) {
+            hit(if position == first {
+                Point::LoaderOtherFirst
+            } else if other == first {
+                Point::LoaderFirstOther
+            } else {
+                Point::LoaderOthers
+            });
+            hit(if *before == frame { Point::LoaderOneFrame } else { Point::LoaderTwoFrames });
+        }
+        self.landed.insert((key, position), frame);
+    }
+}
+
 impl Calls {
     /// What was asked for in `asks` is there, and is reported.
     fn answer(&mut self, model: &Model, shared: bool, asks: &[Ask]) {
         for ask in asks {
             let children = &model.positions[model.catalog[ask.object].position].fields[ask.field].children;
-            let (shape, fresh) = match &ask.key {
-                Key::Object(id) if children.contains(&model.catalog[*id].position) && !(shared && self.asks[1].made.contains(id)) => (Shape::One, vec![*id]),
+            let (shape, fresh) = match ask.arrives {
+                Some(id) if children.contains(&model.catalog[id].position) && !(shared && self.asks[1].made.contains(&id)) => (Shape::One, vec![id]),
                 _ => (Shape::Plain, vec![]),
             };
             let (gathered, full) = (self.meter.gathered, self.meter.is_full());
             self.meter.hands(self.arguments.root, (ask.object, ask.field), shape, &fresh, || 0);
             if shared && self.meter.gathered > gathered {
+                if let (Key::Object(key), [id]) = (&ask.key, &fresh[..]) {
+                    self.asks[1].lands(*key, model.catalog[*id].position, ask.frame);
+                }
                 self.asks[1].made.extend(fresh);
             }
             if self.meter.is_full() && !full {

@@ -237,6 +237,25 @@ impl Rendering {
         Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, patient: flags & 16 != 0, loads, steps, items: Handing::default() }
     }
 
+    /// Has loads find the objects of more fields, most of them by the loader that is shared. The
+    /// fields share `decisions` in turns, from number `turn` on.
+    pub fn load(&mut self, model: &Model, decisions: &[u8; 8], turn: usize) {
+        let fields = model.positions.iter().flat_map(|position| &position.fields);
+        for (index, (way, field)) in self.ways.iter_mut().flatten().zip(fields).enumerate() {
+            let decision = decisions[(index + turn) % decisions.len()];
+            if decision.is_multiple_of(8) || !typed::can_key(field) {
+                continue;
+            }
+            way.typed = true;
+            way.whole = None;
+            way.mode = if typed::can_load(field) && (decision % 8 != 1 || !typed::can_get(field)) { Mode::TypedLoad } else { Mode::TypedGet };
+            if decision < 0xe0 {
+                way.form &= 0x7f;
+            }
+            self.builder = true;
+        }
+    }
+
     /// Whether any future has to wait.
     pub fn has_waits(&self) -> bool {
         let loads = if self.builder { &self.loads[..] } else { &[] };
@@ -691,6 +710,21 @@ impl Spec {
         &obj.node.children[self.field]
     }
 
+    /// What a row of the field's position is there. A loaded object is one at several positions, and
+    /// arrives as the object whose key it has.
+    pub(crate) fn sees<'a>(&self, run: &'a Run, row: &'a Obj) -> &'a Obj {
+        run.model().at(row, self.position)
+    }
+
+    /// What `obj`, which a loader found, is where the field's objects go.
+    pub(crate) fn lands<'a>(&self, run: &'a Run, obj: &'a Obj) -> &'a Obj {
+        match self.children[..] {
+            [(_, object)] => run.model().at(obj, object.0 as usize),
+            // The object says itself which of the positions is its own.
+            _ => obj,
+        }
+    }
+
     fn check_cx(&self, run: &Run, cx: FieldCx<'_>) {
         for point in [Point::CxKey, Point::CxTy, Point::CxHolds, Point::CxArgs, Point::CxArtifact] {
             hit(point);
@@ -1039,7 +1073,7 @@ impl Spec {
                 [(pos, _)] => Some(pos),
                 _ => None,
             };
-        let rows: Vec<usize> = (0..frame.len()).map(|row| frame.row(row).get::<Obj>().node.id).collect();
+        let rows: Vec<usize> = (0..frame.len()).map(|row| self.sees(run, frame.row(row).get()).node.id).collect();
         if !told {
             run.fault(Class::Told, format!("the frame of {} does not describe it", self.name()));
         }
@@ -1365,9 +1399,9 @@ fn write_text(sink: &mut Sink, json: &str, via: Via) -> Flow {
 }
 
 /// Reports row `row` of the field that `frame` reports, and nothing else.
-fn answer_field(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
+fn answer_field<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     let spec = given(run, frame.cx());
-    let obj = frame.row(row).get::<Obj>();
+    let obj = spec.sees(run, frame.row(row).get());
     if !spec.runs {
         return spec.waste(run, frame, row, obj);
     }
@@ -1380,7 +1414,7 @@ fn answer_field(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
 /// whether none of them failed.
 fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> bool {
     let mut complete = true;
-    let node = &frame.row(row).get::<Obj>().node;
+    let node = &spec.sees(run, frame.row(row).get()).node;
     for (index, field) in spec.needs.iter().enumerate() {
         hit(Point::FrameNeed);
         let found = match frame.need(index, row) {
@@ -1416,7 +1450,7 @@ fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> boo
 
 /// Reports row `row` of every field that the effect of `frame` fills. A row for which a needed
 /// field failed is the engine's to fail, and is left alone.
-fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
+fn answer<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     let spec = given(run, frame.cx());
     if run.blunder.is_some() {
         blunder(run, frame);
@@ -1446,7 +1480,7 @@ fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
 }
 
 /// Reports every row of `frame`.
-fn answer_all(run: &Run, frame: &mut Frame<'_, '_>) {
+fn answer_all<'s>(run: &'s Run, frame: &mut Frame<'_, 's>) {
     let spec = given(run, frame.cx());
     for at in 0..frame.len() {
         answer(run, frame, spec.nth(at, frame.len()));
@@ -1526,7 +1560,7 @@ fn write_something(sink: &mut Sink) -> Flow {
 struct Stranger;
 
 /// Makes the mistake that the run is there for, if it can be made in this frame.
-fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
+fn blunder<'s>(run: &'s Run, frame: &mut Frame<'_, 's>) {
     let spec = given(run, frame.cx());
     match run.blunder {
         Some(Blunder::File) if spec.runs && !spec.children.is_empty() && run.makes(Blunder::File) => {
@@ -1542,7 +1576,7 @@ fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
                 _ => _ = frame.file(stranger),
             }
         }
-        Some(Blunder::Homeless) if spec.runs && spec.is_homeless() && run.makes(Blunder::Homeless) => _ = spec.settle(frame.row(0).get(), frame.at(0)),
+        Some(Blunder::Homeless) if spec.runs && spec.is_homeless() && run.makes(Blunder::Homeless) => _ = spec.settle(spec.sees(run, frame.row(0).get()), frame.at(0)),
         Some(Blunder::PastTheEnd) if run.makes(Blunder::PastTheEnd) => _ = frame.at(frame.len()).null(),
         Some(Blunder::Read) if run.makes(Blunder::Read) => _ = frame.row(0).get::<Stranger>(),
         Some(Blunder::Provided) if run.makes(Blunder::Provided) => _ = frame.provided(spec.provides).wanted(),
@@ -1578,7 +1612,7 @@ impl PureKernel for PureField {
 
     fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
         let run = self.0.enter(cx);
-        let obj: &'a Obj = row.get();
+        let obj = self.0.sees(run, row.get());
         run.called(self.0.field, obj, self.0.stored);
         if !self.0.stored && run.blunder == Some(Blunder::Batcher) && run.makes(Blunder::Batcher) {
             cx.batcher(|| Queue::<0>(Mutex::default()));
@@ -1617,7 +1651,7 @@ impl EffectKernel for EffectField {
         let ids = spec.check_frame(run, frame);
         run.started(spec.position, spec.field, &ids);
         for row in 0..frame.len() {
-            let obj = frame.row(row).get::<Obj>();
+            let obj = spec.sees(run, frame.row(row).get());
             run.called(spec.field, obj, true);
             if !check_needs(spec, run, frame, row) {
                 // The engine has failed the row, at every field of the effect.
@@ -1659,7 +1693,7 @@ impl EffectKernel for EffectField {
                 frame.each(
                     move |row| {
                         run.begins("a future was made for a row");
-                        run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id))
+                        run.wait_with(task, spec.way.wait(spec.sees(run, row.get()).node.id))
                     },
                     move |frame, row, _token| answer(run, frame, row),
                 );
@@ -1669,7 +1703,7 @@ impl EffectKernel for EffectField {
                 let target = frame.target();
                 for at in 0..frame.len() {
                     let row = spec.nth(at, frame.len());
-                    let obj = frame.row(row).get::<Obj>();
+                    let obj = spec.sees(run, frame.row(row).get());
                     hit(Point::FrameScope);
                     hit(Point::ScopeOnce);
                     if run.is_full() {
@@ -1706,7 +1740,7 @@ impl EffectKernel for EffectField {
                 frame.each(
                     move |row| {
                         run.begins("a future was made for a row");
-                        run.wait_with(task, spec.way.wait(row.get::<Obj>().node.id))
+                        run.wait_with(task, spec.way.wait(spec.sees(run, row.get()).node.id))
                     },
                     move |frame, row, _token| {
                         hit(Point::FrameTarget);
@@ -1818,7 +1852,7 @@ impl<'s> Task<'s> for ByHand<'s> {
         while self.at < self.rows {
             let row = spec.nth(self.at, self.rows);
             hit(Point::ScopeFrame);
-            let obj = scope.frame(self.target).row(row).get::<Obj>();
+            let obj = spec.sees(run, scope.frame(self.target).row(row).get());
             let waiting = self.waiting.get_or_insert_with(|| Box::pin(run.wait_in_task(spec.way.wait(obj.node.id))));
             if waiting.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
