@@ -162,6 +162,7 @@ where
 
     fn describe(&self, manifest: &mut Manifest) {
         manifest.artifact::<Arc<Introspection>>();
+        manifest.args::<ArgumentSet>();
     }
 
     fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
@@ -249,6 +250,7 @@ where
 
     fn describe(&self, manifest: &mut Manifest) {
         manifest.artifact::<Arc<Introspection>>();
+        manifest.args::<ArgumentSet>();
     }
 
     fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {

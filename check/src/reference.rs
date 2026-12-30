@@ -45,6 +45,20 @@
 //! needed field failed is told by what it yields under its own argument, and the message for it is
 //! the engine's, which no argument changes.
 //!
+//! The arguments of a field are made for each request, and that may fail: a recipe may refuse the
+//! variables that are even, or those that are odd. Then the field fails with what the recipe says, and
+//! the same for every object of the request, whatever the object holds. No kernel is called for it and
+//! nothing is charged. An effect answers its own field and those it provides in one call, so all of them
+//! fail in the same way if the recipe of one does: that of its own field, or else the first of those of
+//! the provided fields that the request wants. That comes before needs: such an effect fails with this
+//! also where a field that it needs failed. To an effect that needs one of these fields it is a field that failed like any other.
+//!
+//! Arguments are made the first time that their field is resolved in a scope, just before its kernel
+//! would be called. They are made once, and not for a field that does not run or that no object asks for.
+//! Those of a provided field are made with those of the effect that provides it, if the request wants
+//! the field and no recipe before it failed. If the request does not want it, they are made when the
+//! effect asks for them, and to ask where they cannot be made is a mistake that panics.
+//!
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
 //! recorded at each of them. An object that no result refers to is not written.
 //!
@@ -181,7 +195,7 @@
 //!
 //! * the effect of a field on a frame: what the plan says that the field costs, for every parent in the
 //!   frame, also for those that fail for a field that is needed. A pure field costs nothing, nor does a
-//!   provided one;
+//!   provided one, nor one whose arguments could not be made;
 //! * the call of a loader: what a key costs, for every key of the call, each once if the loader is shared;
 //! * what a kernel, a task or a batcher charges by itself.
 //!
@@ -384,8 +398,11 @@ pub fn is_unreported(model: &Model, node: &Node, field: usize) -> bool {
 }
 
 /// What `field` of `node` yields: what the data says under the field's argument, or an error if the effect that reports it
-/// needs a field that failed.
+/// cannot be started for its arguments or needs a field that failed.
 fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcome> {
+    if let Some(failing) = model.unmade(node.position, field) {
+        return Cow::Owned(Outcome::Error(failing));
+    }
     let position = &model.positions[node.position];
     let needs = &position.fields[position.leader(field)].links.needs;
     match needs.iter().find(|needed| fails(model, node, **needed)) {
@@ -405,6 +422,14 @@ fn engines(kind: ErrorKind, message: String) -> Outcome {
 /// Whether a field of objects fails under `argument`.
 pub fn refuses(argument: i64) -> bool {
     argument.rem_euclid(4) == 3
+}
+
+/// What a recipe that refuses variables that leave `refuses`, if it refuses any, fails with for the
+/// variable `argument`, if it does.
+pub fn no_arguments(refuses: Option<i64>, argument: i64) -> Option<Failing> {
+    // Numbers that neither the model nor `under` gives.
+    let number = usize::MAX - 64 - argument.rem_euclid(64) as usize;
+    (refuses? == argument.rem_euclid(2)).then(|| Failing { message: format!("no arguments from {argument}"), ..Failing::numbered(number) })
 }
 
 /// What a field of `kind` that holds `held` yields under its argument, if it has one.

@@ -383,6 +383,22 @@ impl<'s> Driver<'s> {
         let (plan, kernels, env) = (self.core.plan, self.core.kernels, self.core.env);
         let field = &plan.pos(target.pos).fields[usize::from(target.field)];
         let cx = FieldCx { field, env };
+        // A field whose arguments could not be made for this request fails for every row, at
+        // everything its effect would have reported. Its kernel is not called, and nothing
+        // is paid for it. One call of an effect answers the fields it provides too, so the
+        // arguments of each of those that the request wants are its arguments as well.
+        let fields = &plan.pos(target.pos).fields;
+        let provided = || field.provides.iter().map(|index| &fields[usize::from(*index)]).filter(|provided| provided.run.on(env.bits));
+        let failed = cx.failed().or_else(|| provided().find_map(|field| FieldCx { field, env }.failed()));
+        if let Some(failure) = failed {
+            let mut frame = Frame { core: &mut self.core, target };
+            frame.fail_all(failure);
+            for index in 0..field.provides.len() {
+                frame.provided(index).fail_all(failure);
+            }
+            self.admit();
+            return;
+        }
         match field.kind {
             FieldKind::Effect(kernel) => {
                 // An effect is paid for before it starts: so much for every parent.

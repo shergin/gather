@@ -26,7 +26,7 @@ use crate::owners::KeptId;
 use crate::plan::{Field, When};
 use crate::row::{Row, RowType};
 use crate::scope::Env;
-use crate::sink::Flow;
+use crate::sink::{Failure, Flow};
 use crate::ty::Ty;
 
 /// A pure field, erased: one object in, its result out.
@@ -233,18 +233,34 @@ pub struct FieldCx<'r> {
 
 impl<'r> FieldCx<'r> {
     /// The field's arguments: the ones the plan holds, or the ones the field's
-    /// [recipe](crate::Recipe) makes for this request, which are made the first time they
-    /// are asked for and then stand for the rest of the scope. Panics if the field was
-    /// planned with arguments of another type, or with none.
+    /// [recipe](crate::Recipe) made for this request, which stand for the rest of the
+    /// scope. Panics if the field was planned with arguments of another type, or with none.
+    ///
+    /// A kernel is not called for a request that its field's arguments could not be made
+    /// for, nor an effect for one that the arguments of a field it provides could not be
+    /// made for, if the request wants that field. So there is no failure to meet here,
+    /// except for the arguments of a provided field that the request does not want: to
+    /// ask for those when they cannot be made panics.
     #[inline]
     #[track_caller]
     pub fn args<A: Any>(&self) -> &'r A {
         let args: Option<&'r (dyn Any + Send + Sync)> = match (&self.field.args, &self.field.recipe) {
             (Some(args), _) => Some(&**args),
-            (None, Some((recipe, cell))) => Some(self.env.made.get(*cell as usize, || recipe.make(self.env.context))),
+            (None, Some((recipe, cell))) => match self.env.made.get(*cell as usize, || recipe.make(self.env.context)) {
+                Ok(args) => Some(args),
+                Err(failure) => panic!("the arguments of field `{}` could not be made: {}", self.field.name, failure.message()),
+            },
             (None, None) => None,
         };
         args.and_then(|args| args.downcast_ref()).unwrap_or_else(|| panic!("field `{}` has no arguments of type `{}`", self.field.name, type_name::<A>()))
+    }
+
+    /// Why the field's arguments could not be made for this request, if its recipe says so.
+    /// They are made here, if this is the first time the field is resolved in the scope.
+    #[inline]
+    pub(crate) fn failed(&self) -> Option<&'r Failure> {
+        let (recipe, cell) = self.field.recipe.as_ref()?;
+        self.env.made.get(*cell as usize, || recipe.make(self.env.context)).err()
     }
 
     /// What this field's kernel made of the selection below it when the plan was built

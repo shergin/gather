@@ -176,6 +176,11 @@ pub struct Meter {
     stopped: Option<End>,
     /// By root field, object and field.
     marks: HashMap<(Option<usize>, usize, usize), Marks>,
+    /// Where the rows are whose field fails for want of arguments, by root field, object and field: the
+    /// number of the frame, or 0 if it is known that the field was resolved there. No kernel is called.
+    unmade: HashMap<(Option<usize>, usize, usize), usize>,
+    /// How many frames were opened.
+    frames: usize,
     /// By root field and object: how many rows it is.
     rows: HashMap<(Option<usize>, usize), usize>,
     /// By root field: how much was encoded for stored values.
@@ -329,6 +334,29 @@ impl Meter {
         wrong
     }
 
+    /// A frame is opened.
+    pub fn opens(&mut self) {
+        self.frames += 1;
+    }
+
+    /// `field` fails for `object` for want of arguments, if the request gets to that field of the
+    /// frame that was just opened. `resolved` says that it has.
+    pub fn fails(&mut self, root: Option<usize>, object: usize, field: usize, resolved: bool) {
+        self.unmade.insert((root, object, field), if resolved { 0 } else { self.frames });
+    }
+
+    /// Whether the request did not get to `field` of `object`, which fails for want of arguments.
+    /// `None` if it had opened the frame and work was refused after that.
+    fn lacks_unmade(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
+        match self.unmade.get(&(root, object, field)) {
+            None => Some(true),
+            // Nothing but a refusal keeps a field from being resolved once its frame is open, and
+            // then no other frame is opened.
+            Some(frame) if *frame < self.frames || !(self.is_full() || self.unsure) => Some(false),
+            Some(_) => None,
+        }
+    }
+
     fn lacks(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
         let marks = self.marks.get(&(root, object, field)).copied().unwrap_or_default();
         let rows = self.rows.get(&(root, object)).copied().unwrap_or(1);
@@ -376,6 +404,10 @@ pub struct Seen<'a> {
     pub rendering: &'a Rendering,
     /// By position and field: whether results are stored.
     pub stored: &'a [Vec<bool>],
+    /// The positions where what arrives is not known.
+    pub opaque: &'a [bool],
+    /// The fields for which arguments were made, or could not be, in the last scope.
+    pub made: &'a HashSet<(usize, usize)>,
     pub response: &'a Response,
 }
 
@@ -398,7 +430,11 @@ impl Progress for Seen<'_> {
         if end.root != root || end.writing || !self.stored[node.position][field] {
             return false;
         }
-        self.meter.lacks(root, node.id, field).unwrap_or_else(|| {
+        let lacks = match self.model.refusing(node.position, field) {
+            Some(refusing) => self.lacks_unmade(root, node, field, refusing),
+            None => self.meter.lacks(root, node.id, field),
+        };
+        lacks.unwrap_or_else(|| {
             hit(Point::CutTaken);
             self.response.errors.iter().any(|error| error.kind == ErrorKind::Cut && error.path == path)
         })
@@ -412,6 +448,25 @@ impl Progress for Seen<'_> {
 
     fn text(&self, node: &Node, field: usize) -> Option<usize> {
         self.rendering.text(self.model, node, field).map(|text| text.trim_matches([' ', '\t', '\n', '\r']).len())
+    }
+}
+
+impl Seen<'_> {
+    /// Whether the request did not get to a field whose arguments cannot be made. The rig sees the
+    /// recipe of the field `refusing` fail once, and nothing of the rows. `None` if it cannot tell.
+    fn lacks_unmade(&self, root: Option<usize>, node: &Node, field: usize, refusing: usize) -> Option<bool> {
+        let position = &self.model.positions[node.position];
+        if !self.made.contains(&(node.position, refusing)) {
+            hit(Point::RefusedLacks);
+            return Some(true);
+        }
+        hit(Point::RefusedCut);
+        if self.opaque[node.position] {
+            return None;
+        }
+        let lacks = self.meter.lacks_unmade(root, node.id, field);
+        // An effect that needs others starts some time after its frame is opened.
+        lacks.filter(|lacks| *lacks || position.fields[position.leader(field)].links.needs.is_empty())
     }
 }
 

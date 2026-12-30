@@ -4,10 +4,10 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use gather_engine::{EffectKernel, FieldCx, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{Context, EffectKernel, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Row, RowType, Yield};
 use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
 
-use crate::arguments::ArgumentSet;
+use crate::arguments::{ArgumentRecipe, ArgumentSet};
 use crate::error::{Error, ErrorList};
 use crate::introspection::{self, Introspection};
 
@@ -34,9 +34,11 @@ pub(crate) struct Entry {
 /// plan is made from an operation and this ([`KernelMap::plan`]).
 ///
 /// A kernel is the engine's: a [`PureKernel`] or an [`EffectKernel`], written by hand or
-/// made by a layer above. It reads its field's arguments as an [`ArgumentSet`]. Kernels are
-/// given for the fields of object types only. A field selected through an interface is
-/// resolved by the kernel of the object type that each object turns out to be of.
+/// made by a layer above. It reads its field's arguments as an [`ArgumentSet`], or as a type
+/// of its own if the map is told how one is read from the set
+/// ([`KernelMapBuilder::arguments`]). Kernels are given for the fields of object types only.
+/// A field selected through an interface is resolved by the kernel of the object type that
+/// each object turns out to be of.
 ///
 /// `__typename` needs no kernel: the map answers it for every object type. So it does
 /// `__schema` and `__type`, and every field of the types of introspection, from the schema
@@ -46,6 +48,9 @@ pub struct KernelMap {
     kernels: KernelSet,
     /// By the number of a field.
     fields: Box<[Option<Entry>]>,
+    /// By the number of a field: how its arguments become what its kernel reads, for a
+    /// kernel that does not read them by name.
+    readers: Box<[Option<Box<dyn Reads>>]>,
     /// By the number of a type, for object types.
     rows: Box<[Option<RowType>]>,
     /// By the number of a type, for object types: the kernel that answers `__typename`.
@@ -71,6 +76,7 @@ impl KernelMap {
             schema,
             kernels: KernelSet::new(),
             fields: vec![None; own.len()],
+            readers: Vec::new(),
             own,
             said: Vec::new(),
             rows: vec![None; types],
@@ -107,6 +113,12 @@ impl KernelMap {
         self.rows.get(object.index()).copied().flatten()
     }
 
+    /// How the arguments of `field` become what its kernel reads, if that is not the set
+    /// by name.
+    pub(crate) fn reader(&self, field: FieldId) -> Option<&dyn Reads> {
+        self.readers.get(field.index())?.as_deref()
+    }
+
     pub(crate) fn typename(&self, object: TypeId) -> Option<KernelId> {
         self.typenames.get(object.index()).copied().flatten()
     }
@@ -135,6 +147,7 @@ pub struct KernelMapBuilder {
     schema: Arc<Schema>,
     kernels: KernelSet,
     fields: Vec<Option<Entry>>,
+    readers: Vec<Option<Box<dyn Reads>>>,
     /// By the number of a field: whether it is a field of an object type that takes a
     /// kernel.
     own: Vec<bool>,
@@ -185,7 +198,7 @@ impl KernelMapBuilder {
         // A query starts into introspection from an object of the query type.
         if object == schema.query_type().id() {
             let (schema, ty) = introspection::entries(rows);
-            self.entries = Some([self.kernels.pure(schema), self.kernels.pure(PureGuard(ty))]);
+            self.entries = Some([self.kernels.pure(schema), self.kernels.pure(ty)]);
         }
         self
     }
@@ -211,9 +224,8 @@ impl KernelMapBuilder {
     /// Gives `field`, a field of an object type, the pure kernel that resolves it.
     pub fn pure(&mut self, field: FieldId, kernel: impl PureKernel + 'static) -> &mut Self {
         let says = Says { reads: Some(kernel.row_type()), yields: kernel.child_type() };
-        if let Some(takes_arguments) = self.admit(field, says) {
-            let kernel = if takes_arguments { self.kernels.pure(PureGuard(kernel)) } else { self.kernels.pure(kernel) };
-            self.fields[field.index()] = Some(Entry { kernel, effect: false, cost: 0 });
+        if self.admit(field, says) {
+            self.fields[field.index()] = Some(Entry { kernel: self.kernels.pure(kernel), effect: false, cost: 0 });
         }
         self
     }
@@ -221,9 +233,8 @@ impl KernelMapBuilder {
     /// Gives `field`, a field of an object type, the effect kernel that resolves it.
     pub fn effect(&mut self, field: FieldId, kernel: impl EffectKernel + 'static) -> &mut Self {
         let says = Says { reads: kernel.parent(), yields: kernel.child() };
-        if let Some(takes_arguments) = self.admit(field, says) {
-            let kernel = if takes_arguments { self.kernels.effect(EffectGuard(kernel)) } else { self.kernels.effect(kernel) };
-            self.fields[field.index()] = Some(Entry { kernel, effect: true, cost: 0 });
+        if self.admit(field, says) {
+            self.fields[field.index()] = Some(Entry { kernel: self.kernels.effect(kernel), effect: true, cost: 0 });
         }
         self
     }
@@ -237,11 +248,30 @@ impl KernelMapBuilder {
         }
     }
 
-    /// Says what `field` costs, in the points of a request's budget, for every object it is
-    /// resolved for. For a field whose kernel is an effect, given before this.
+    /// Says that the kernel of `field` reads its arguments as an `A`, and how one is read
+    /// from the arguments by name. Without this a kernel reads the [`ArgumentSet`] itself.
     ///
-    /// The engine charges a field before it starts it, so the cost is charged also where the
-    /// field then fails for its arguments and its kernel is not called.
+    /// The arguments are read once for a request, or once for a plan where no request can
+    /// change them. Where `read` refuses them, the field fails with what it says for every
+    /// object of the request, and the kernel is not called.
+    pub fn arguments<A: Any + Send + Sync>(&mut self, field: FieldId, read: fn(&ArgumentSet) -> Result<A, String>) -> &mut Self {
+        if !self.own.get(field.index()).is_some_and(|own| *own) {
+            self.errors.push(Error::new("the arguments are said of something that is not a field of an object type of the schema"));
+            return self;
+        }
+        if self.readers.len() <= field.index() {
+            self.readers.resize_with(field.index() + 1, || None);
+        }
+        if self.readers[field.index()].replace(Box::new(Reader(read))).is_some() {
+            let message = format!("field `{}` is told twice what its arguments are read as", self.name(field));
+            self.errors.push(Error::new(message));
+        }
+        self
+    }
+
+    /// Says what `field` costs, in the points of a request's budget, for every object it is
+    /// resolved for. For a field whose kernel is an effect, given before this. A field that
+    /// fails for its arguments is not paid for.
     pub fn cost(&mut self, field: FieldId, points: u32) -> &mut Self {
         match self.fields.get_mut(field.index()).and_then(Option::as_mut) {
             Some(entry) if entry.effect => entry.cost = points,
@@ -261,20 +291,19 @@ impl KernelMapBuilder {
     }
 
     /// Checks that `field` can be given a kernel that says this of itself, as far as that
-    /// can be told before every type has its rows. Returns whether the field takes
-    /// arguments, or `None` if it cannot be given the kernel.
-    fn admit(&mut self, field: FieldId, says: Says) -> Option<bool> {
+    /// can be told before every type has its rows. Returns whether it can.
+    fn admit(&mut self, field: FieldId, says: Says) -> bool {
         if !self.own.get(field.index()).is_some_and(|own| *own) {
             self.errors.push(Error::new("a kernel is given for something that is not a field of an object type of the schema"));
-            return None;
+            return false;
         }
         if self.fields[field.index()].is_some() {
             let message = format!("field `{}` is given a kernel twice", self.name(field));
             self.errors.push(Error::new(message));
-            return None;
+            return false;
         }
         self.said.push((field, says));
-        Some(!self.schema.field(field).arguments().is_empty())
+        true
     }
 
     /// Checks the map whole, and hands it out: every object type has its rows and every
@@ -328,7 +357,7 @@ impl KernelMapBuilder {
         }
         // The query type has its rows, or the map would not be built.
         let introspection = self.entries.filter(|_| self.introspection).map(|entries| (entries, Arc::new(Introspection::new(schema.clone()))));
-        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), rows: self.rows.into(), typenames: self.typenames.into(), introspection })
+        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), readers: self.readers.into(), rows: self.rows.into(), typenames: self.typenames.into(), introspection })
     }
 }
 
@@ -336,12 +365,11 @@ impl introspection::Install for KernelMapBuilder {
     fn install(&mut self, ty: &str, field: &str, kernel: impl PureKernel + 'static) {
         // Every schema has the types of introspection, with these fields.
         let Some(field) = self.schema.type_named(ty).and_then(|ty| ty.field(field)) else { return };
-        let (index, guarded) = (field.id().index(), !field.arguments().is_empty());
+        let index = field.id().index();
         if self.fields.len() <= index {
             self.fields.resize(index + 1, None);
         }
-        let kernel = if guarded { self.kernels.pure(PureGuard(kernel)) } else { self.kernels.pure(kernel) };
-        self.fields[index] = Some(Entry { kernel, effect: false, cost: 0 });
+        self.fields[index] = Some(Entry { kernel: self.kernels.pure(kernel), effect: false, cost: 0 });
     }
 }
 
@@ -410,58 +438,42 @@ impl PureKernel for Typename {
     }
 }
 
-/// A pure kernel of a field that takes arguments. Arguments that could not be made for a
-/// request fail the field, and the kernel is not called with them.
-struct PureGuard<K>(K);
+/// How the arguments of a field, made by name, become what its kernel reads.
+pub(crate) trait Reads: Send + Sync {
+    /// Gives a field of a plan its arguments as the kernel reads them: the ones that stand
+    /// for every request, or how they are made for one.
+    fn give<'p>(&self, field: FieldRef<'p>, recipe: ArgumentRecipe) -> FieldRef<'p>;
+}
 
-impl<K: PureKernel> PureKernel for PureGuard<K> {
-    fn row_type(&self) -> RowType {
-        self.0.row_type()
-    }
+/// Reads an `A` from the arguments by name.
+struct Reader<A>(fn(&ArgumentSet) -> Result<A, String>);
 
-    fn child_type(&self) -> Option<RowType> {
-        self.0.child_type()
-    }
-
-    fn describe(&self, manifest: &mut Manifest) {
-        self.0.describe(manifest);
-        manifest.args::<ArgumentSet>();
-    }
-
-    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
-        match cx.args::<ArgumentSet>().failure() {
-            Some(failure) => out.fail(failure),
-            None => self.0.resolve(row, cx, out),
+impl<A: Any + Send + Sync> Reads for Reader<A> {
+    fn give<'p>(&self, field: FieldRef<'p>, recipe: ArgumentRecipe) -> FieldRef<'p> {
+        let read = self.0;
+        // Arguments that are the same for every request are read once, here. If they are
+        // refused, they are refused for every request, which a recipe says when it is asked.
+        match recipe.constant().map(|set| read(&set)) {
+            Some(Ok(arguments)) => field.args(arguments),
+            _ => field.args_from(Read { recipe, read }),
         }
     }
 }
 
-/// The same for an effect kernel: the field fails for every row of the frame.
-struct EffectGuard<K>(K);
+/// The recipe for arguments that a kernel reads as an `A`: made by name, then read.
+struct Read<A> {
+    recipe: ArgumentRecipe,
+    read: fn(&ArgumentSet) -> Result<A, String>,
+}
 
-impl<K: EffectKernel> EffectKernel for EffectGuard<K> {
-    fn parent(&self) -> Option<RowType> {
-        self.0.parent()
-    }
-
-    fn child(&self) -> Option<RowType> {
-        self.0.child()
-    }
+impl<A: Any + Send + Sync> Recipe for Read<A> {
+    type Args = A;
 
     fn describe(&self, manifest: &mut Manifest) {
-        self.0.describe(manifest);
-        manifest.args::<ArgumentSet>();
+        self.recipe.describe(manifest);
     }
 
-    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
-        match cx.args::<ArgumentSet>().failure() {
-            Some(failure) => {
-                for row in 0..frame.len() {
-                    // Whether the failure travels up is the engine's to follow.
-                    let _ = frame.at(row).fail(failure);
-                }
-            }
-            None => self.0.start(frame, cx),
-        }
+    fn make(&self, context: &Context) -> Result<A, Failure> {
+        (self.read)(&self.recipe.make(context)?).map_err(Failure::from)
     }
 }

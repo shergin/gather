@@ -236,6 +236,46 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
     assert_eq!(missed, []);
 }
 
+/// And what comes of arguments that cannot be made. A case in twenty or so has a recipe that fails, so
+/// more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_field_without_arguments() {
+    use Point::*;
+    let refuses = |bytes: &[u8]| Case::read(bytes).model.positions.iter().flat_map(|position| &position.fields).any(|field| field.refuses.is_some());
+    let cover = run_cases_that(6, refuses);
+    let points = [
+        RecipeRefuses,
+        RefusedPure,
+        RefusedStored,
+        RefusedEffect,
+        RefusedTypedPure,
+        RefusedTypedEach,
+        RefusedTypedBatch,
+        RefusedTypedLoad,
+        RefusedTypedGet,
+        RefusedNonNull,
+        RefusedProvides,
+        RefusedUnwanted,
+        RefusedByProvided,
+        RefusedNotAsked,
+        UnmadeAsked,
+        RefusedNeeds,
+        RefusedNeedFailed,
+        RefusedNeeded,
+        RefusedCost,
+        RefusedRows,
+        RefusedLater,
+        RefusedSerial,
+        RefusedOnce,
+        RefusedLacks,
+        RefusedCut,
+        KeptRecipe,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
 /// And what costs points. A case in five or so has a budget of them, so more cases are looked at.
 #[test]
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]

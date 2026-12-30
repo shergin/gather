@@ -17,7 +17,7 @@ use crate::json::write_json_str;
 use crate::kernel::{KernelId, KernelSet, Manifest, Requirement};
 use crate::row::{Row, RowType};
 use crate::scope::Context;
-use crate::sink::{Cur, Seg};
+use crate::sink::{Cur, Failure, Seg};
 use crate::ty::Ty;
 
 /// A position of a plan. It belongs to the plan it was made for; using it with another
@@ -269,9 +269,17 @@ pub struct Plan {
 ///
 /// A plan is shared by every request that runs it, so it cannot hold the arguments
 /// themselves. It holds the recipe. The arguments are made from it once per scope, the first
-/// time the field's kernel asks for them, and stand until the scope ends, so a resolver may
-/// return a borrow of them. What a recipe reads of a request, its variables above all, it
+/// time the field is resolved there (for a field that an effect provides: when that effect
+/// starts, if the request wants the field), and stand until the scope ends, so a resolver
+/// may return a borrow of them. What a recipe reads of a request, its variables above all, it
 /// reads from the context.
+///
+/// Arguments cannot always be made: a variable is null where the argument has no null, or
+/// what was given is not what the field can read. The recipe then says why, and the field
+/// fails with that for every object of the scope: its kernel is not called, and an effect
+/// is not charged for. An effect answers the fields it provides in the same call, so it
+/// fails whole, at its own field and at each of those, if its own arguments cannot be
+/// made, or those of any field it provides that the request wants.
 pub trait Recipe: Any + Send + Sync {
     /// The arguments, as the field's kernel reads them.
     type Args: Any + Send + Sync;
@@ -282,14 +290,14 @@ pub trait Recipe: Any + Send + Sync {
         let _ = manifest;
     }
 
-    /// Makes the arguments for one request.
-    fn make(&self, context: &Context) -> Self::Args;
+    /// Makes the arguments for one request, or says why they cannot be made for it.
+    fn make(&self, context: &Context) -> Result<Self::Args, Failure>;
 }
 
 /// A recipe with the type of its arguments erased.
 pub(crate) trait Makes: Send + Sync {
     fn describe(&self, manifest: &mut Manifest);
-    fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync>;
+    fn make(&self, context: &Context) -> Result<Box<dyn Any + Send + Sync>, Failure>;
 }
 
 impl<R: Recipe> Makes for R {
@@ -297,8 +305,8 @@ impl<R: Recipe> Makes for R {
         Recipe::describe(self, manifest);
     }
 
-    fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync> {
-        Box::new(Recipe::make(self, context))
+    fn make(&self, context: &Context) -> Result<Box<dyn Any + Send + Sync>, Failure> {
+        Ok(Box::new(Recipe::make(self, context)?))
     }
 }
 

@@ -135,6 +135,9 @@ pub struct Field {
     pub doomed: Option<Failing>,
     pub links: Links,
     pub argument: Option<Argument>,
+    /// If the argument is a variable: its recipe fails for a request whose variable leaves this when
+    /// it is divided by 2. `None` for a recipe that never fails.
+    pub refuses: Option<i64>,
     /// How many points the plan says that the field costs for every parent, if an effect resolves it.
     pub cost: u32,
     /// How many points for every parent a kernel of the checker charges by itself, or its batcher.
@@ -518,6 +521,23 @@ impl Model {
         }
     }
 
+    /// Says which recipes fail, and for which variables. This is read last of all: whether any does,
+    /// and eight decisions that the fields share in turns.
+    pub fn read_recipes(&mut self, choices: &mut Choices<'_>) {
+        if !choices.odds(150) {
+            return;
+        }
+        let decisions = [(); 8].map(|()| choices.byte());
+        let positions = Arc::get_mut(&mut self.positions).expect("the model was just made");
+        for (index, field) in positions.iter_mut().flat_map(|position| &mut position.fields).enumerate() {
+            let decision = i64::from(decisions[index % decisions.len()] % 4);
+            if decision < 2 && matches!(field.argument, Some(Argument::Variable(_))) {
+                hit(Point::RecipeRefuses);
+                field.refuses = Some(decision);
+            }
+        }
+    }
+
     /// Whether anything has a cost.
     pub fn has_costs(&self) -> bool {
         self.loads != [0; 2] || self.positions.iter().flat_map(|position| &position.fields).any(|field| field.cost > 0 || field.own > 0)
@@ -656,6 +676,37 @@ impl Model {
     /// The argument that `field` of `position` has in the request.
     pub fn argument(&self, position: usize, field: usize) -> Option<i64> {
         self.positions[position].fields[field].argument.map(|argument| argument.of(&self.variables))
+    }
+
+    /// What the recipe of `field` of `position` fails with for the request, if it does.
+    pub fn refusal(&self, position: usize, field: usize) -> Option<Failing> {
+        reference::no_arguments(self.positions[position].fields[field].refuses, self.argument(position, field)?)
+    }
+
+    /// The field whose recipe fails `field` of `position` for the whole request, if one does: that of
+    /// the effect that reports it, which may be its own, or else the first that the same effect
+    /// provides and the request wants.
+    pub fn refusing(&self, position: usize, field: usize) -> Option<usize> {
+        let planned = &self.positions[position];
+        let leader = planned.leader(field);
+        if self.refusal(position, leader).is_some() {
+            return Some(leader);
+        }
+        let first = (0..planned.fields.len()).filter(|other| planned.fields[*other].links.provided_by == Some(leader) && self.refusal(position, *other).is_some());
+        let mut first = first.peekable();
+        first.peek()?;
+        let work = planned.work(|when| when.holds(self.conditions));
+        first.find(|other| work.runs[*other])
+    }
+
+    /// What `field` of `position` fails with for every object of the request, for want of arguments.
+    pub fn unmade(&self, position: usize, field: usize) -> Option<Failing> {
+        self.refusal(position, self.refusing(position, field)?)
+    }
+
+    /// By position and field: the field whose recipe fails it, if one does.
+    pub fn all_refusing(&self) -> Vec<Vec<Option<usize>>> {
+        self.positions.iter().enumerate().map(|(index, position)| (0..position.fields.len()).map(|field| self.refusing(index, field)).collect()).collect()
     }
 }
 
@@ -890,7 +941,7 @@ impl Reader<'_, '_> {
             }
         }
         let doomed = self.choices.odds(self.rates.error / 4).then(|| self.failing());
-        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, cost: 0, own: 0, seen: Seen::default() }
+        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, refuses: None, cost: 0, own: 0, seen: Seen::default() }
     }
 
     /// A position for the objects of a field: a new one, or one that other fields have.
@@ -1292,6 +1343,9 @@ impl fmt::Display for Model {
                     None => {}
                     Some(Argument::Constant(argument)) => write!(f, ", with the argument {argument}")?,
                     Some(Argument::Variable(index)) => write!(f, ", with variable {index}")?,
+                }
+                if let Some(rest) = field.refuses {
+                    write!(f, ", which its recipe refuses if it is {}", if rest == 0 { "even" } else { "odd" })?;
                 }
                 if field.cost > 0 {
                     write!(f, ", costs {}", field.cost)?;

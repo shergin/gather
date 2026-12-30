@@ -47,12 +47,14 @@ pub trait Resource: Any + Send + Sync {}
 /// A plan gives a field its arguments in one of two ways, and the resolver cannot tell
 /// which. `.args(value)` gives the same arguments to every request. `.args_from(recipe)`
 /// gives a [`Recipe`](crate::Recipe): plain data kept with the plan, from which the arguments
-/// are made for each request, once, when the field first asks for them. What the recipe
-/// reads of a request, its variables above all, it finds in the context.
+/// are made for each request, once, when the field is first resolved. What the recipe
+/// reads of a request, its variables above all, it finds in the context. A recipe that
+/// cannot make them for a request says why, and the field fails with that: the resolver is
+/// not called.
 ///
 /// ```
 /// use futures::executor::block_on;
-/// use gather::{Args, Context, Manifest, Operation, Recipe, Request, Ty};
+/// use gather::{Args, Context, Failure, Manifest, Operation, Recipe, Request, Ty};
 ///
 /// struct Shop { prices: Vec<i64> }
 /// struct First(usize);
@@ -70,8 +72,8 @@ pub trait Resource: Any + Send + Sync {}
 ///         manifest.context::<Variables>();
 ///     }
 ///
-///     fn make(&self, context: &Context) -> First {
-///         First(context.get::<Variables>().expect("checked before the request ran").first)
+///     fn make(&self, context: &Context) -> Result<First, Failure> {
+///         Ok(First(context.get::<Variables>().expect("checked before the request ran").first))
 ///     }
 /// }
 ///

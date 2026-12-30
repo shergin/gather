@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::kernel::Batcher;
 use crate::owners::{KeptId, OwnerSet};
+use crate::sink::Failure;
 use crate::tasks::Signal;
 
 /// Values that are constant for a request and that kernels read by type: the application's
@@ -110,25 +111,30 @@ impl Shared {
 }
 
 /// The arguments that were made for a scope: each by its field's recipe, from the request,
-/// the first time a kernel asked for them. Nothing is set up for a scope that asks for none.
+/// the first time its field was resolved. Nothing is set up for a scope that resolves no
+/// such field.
 pub(crate) struct Made {
     /// How many fields of the plan have a recipe.
     cells: usize,
     made: OnceLock<Box<[Cell]>>,
 }
 
-/// The arguments of one field, once they are made.
-type Cell = OnceLock<Box<dyn Any + Send + Sync>>;
+/// The arguments of one field, once they are made, or why they could not be.
+type Cell = OnceLock<Result<Box<dyn Any + Send + Sync>, Failure>>;
 
 impl Made {
     pub(crate) const fn new(cells: usize) -> Self {
         Made { cells, made: OnceLock::new() }
     }
 
-    /// The arguments in `cell`, made by `make` if this is the first time they are asked for.
-    pub(crate) fn get(&self, cell: usize, make: impl FnOnce() -> Box<dyn Any + Send + Sync>) -> &(dyn Any + Send + Sync) {
+    /// The arguments in `cell`, made by `make` if this is the first time they are asked for,
+    /// or why they could not be made.
+    pub(crate) fn get(&self, cell: usize, make: impl FnOnce() -> Result<Box<dyn Any + Send + Sync>, Failure>) -> Result<&(dyn Any + Send + Sync), &Failure> {
         let made = self.made.get_or_init(|| (0..self.cells).map(|_| OnceLock::new()).collect());
-        &**made[cell].get_or_init(make)
+        match made[cell].get_or_init(make) {
+            Ok(args) => Ok(&**args),
+            Err(failure) => Err(failure),
+        }
     }
 }
 

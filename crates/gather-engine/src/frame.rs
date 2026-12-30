@@ -349,6 +349,13 @@ impl<'s> Frame<'_, 's> {
         }
     }
 
+    /// Fails every row of the frame with `failure`, at the field this frame reports.
+    pub(crate) fn fail_all(&mut self, failure: &Failure) {
+        for row in 0..self.len() {
+            let _ = self.at(row).fail(failure.clone());
+        }
+    }
+
     /// Whether nothing has been reported for row `index` yet.
     pub(crate) fn unset(&self, index: usize) -> bool {
         self.core.store.slot(self.number(index), self.field().col).value == Value::Unset

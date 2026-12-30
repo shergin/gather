@@ -14,7 +14,7 @@ pub fn ty(kind: Kind, marks: &str) -> Type {
 
 /// A position with the fields `f0`, `f1` and so on, each emitted once.
 pub fn position(fields: &[(Type, Option<usize>)]) -> Position {
-    let field = |(index, (ty, child)): (usize, &(Type, Option<usize>))| Field { key: format!("f{index}"), ty: ty.clone(), children: child.iter().copied().collect(), special: false, shared: false, doomed: None, links: Links::default(), argument: None, cost: 0, own: 0, seen: Seen::default() };
+    let field = |(index, (ty, child)): (usize, &(Type, Option<usize>))| Field { key: format!("f{index}"), ty: ty.clone(), children: child.iter().copied().collect(), special: false, shared: false, doomed: None, links: Links::default(), argument: None, refuses: None, cost: 0, own: 0, seen: Seen::default() };
     Position {
         fields: fields.iter().enumerate().map(field).collect(),
         entries: (0..fields.len()).map(|field| Entry { field, when: Some(Condition::ALWAYS), adds: true }).collect(),

@@ -444,7 +444,7 @@ impl Rendering {
                     None => maker.kernel(handles[index], &spec),
                 };
                 hit(Point::RefArtifact);
-                let mut added = give_arguments(added, spec, field.argument).artifact(Address(index, entry.field));
+                let mut added = give_arguments(added, spec, field).artifact(Address(index, entry.field));
                 if field.cost > 0 && field.links.provided_by.is_none() && way.mode != Mode::Pure {
                     hit(Point::RefCost);
                     added = added.cost(field.cost);
@@ -684,6 +684,39 @@ impl Spec {
 
     fn name(&self) -> String {
         format!("field {} of position {}", self.field, self.position)
+    }
+
+    /// Notes for what field a recipe fails.
+    fn count_refused(&self, run: &Run) {
+        let position = &run.model().positions[self.position];
+        let leader = position.leader(self.field);
+        let field = &position.fields[leader];
+        hit(match (self.way.typed, self.way.mode) {
+            _ if leader != self.field => Point::RefusedByProvided,
+            (true, Mode::Pure) => Point::RefusedTypedPure,
+            (true, Mode::TypedBatch) => Point::RefusedTypedBatch,
+            (true, Mode::TypedLoad) => Point::RefusedTypedLoad,
+            (true, Mode::TypedGet) => Point::RefusedTypedGet,
+            (true, _) => Point::RefusedTypedEach,
+            (false, Mode::Pure) if self.stored => Point::RefusedStored,
+            (false, Mode::Pure) => Point::RefusedPure,
+            (false, _) => Point::RefusedEffect,
+        });
+        let is_effect = leader != self.field || self.way.mode != Mode::Pure;
+        let failed = |need: &usize| run.model().catalog.iter().any(|node| node.position == self.position && reference::need(run.model(), node, *need, false) == Need::Failed);
+        for (holds, point) in [
+            (field.ty.non_null[0], Point::RefusedNonNull),
+            (field.links.provides, Point::RefusedProvides),
+            (field.links.provides && !run.work[self.position].runs[leader], Point::RefusedUnwanted),
+            (!field.links.needs.is_empty(), Point::RefusedNeeds),
+            (field.links.needs.iter().any(failed), Point::RefusedNeedFailed),
+            (field.links.needed, Point::RefusedNeeded),
+            (is_effect && field.cost > 0, Point::RefusedCost),
+        ] {
+            if holds {
+                hit(point);
+            }
+        }
     }
 
     /// The run, after checks of what the kernel is told about its field.
@@ -1116,6 +1149,8 @@ impl Deref for Given {
 struct FromVariable {
     spec: Known,
     variable: usize,
+    /// The variables that it makes no arguments from, as [`Field::refuses`] says.
+    refuses: Option<i64>,
 }
 
 impl Recipe for FromVariable {
@@ -1126,12 +1161,17 @@ impl Recipe for FromVariable {
         manifest.context::<Shared>();
     }
 
-    fn make(&self, context: &Context) -> Given {
+    fn make(&self, context: &Context) -> Result<Given, Failure> {
         let run = &*context.get::<Shared>().expect("it was checked before the request ran").0;
         let variables = &context.get::<Variables>().expect("it was checked before the request ran").0;
-        // A resolver of the typed crate finds its arguments made when it is called.
-        let scope = run.makes_arguments(self.spec.position, self.spec.field, self.spec.way.typed);
-        Given { spec: self.spec.clone(), argument: Some(variables[self.variable]), made: Some(Making { scope, run: std::ptr::from_ref(run).addr(), _token: run.token() }) }
+        let argument = variables[self.variable];
+        let failing = reference::no_arguments(self.refuses, argument);
+        let scope = run.makes_arguments(self.spec.position, self.spec.field, self.spec.stored, failing.is_some());
+        if let Some(failing) = failing {
+            self.spec.count_refused(run);
+            return Err(run.failure(&failing, Point::KeptRecipe));
+        }
+        Ok(Given { spec: self.spec.clone(), argument: Some(argument), made: Some(Making { scope, run: std::ptr::from_ref(run).addr(), _token: run.token() }) })
     }
 }
 
@@ -1141,13 +1181,14 @@ struct Mistyped;
 impl Recipe for Mistyped {
     type Args = Stranger;
 
-    fn make(&self, _: &Context) -> Stranger {
-        Stranger
+    fn make(&self, _: &Context) -> Result<Stranger, Failure> {
+        Ok(Stranger)
     }
 }
 
 /// Gives `field` its arguments. In some renderings it is given others before, which must not count.
-fn give_arguments(field: FieldRef<'_>, spec: Known, argument: Option<Argument>) -> FieldRef<'_> {
+fn give_arguments<'b>(field: FieldRef<'b>, spec: Known, planned: &Field) -> FieldRef<'b> {
+    let argument = planned.argument;
     let replaces = argument.is_some() && spec.way.form & 0x10 != 0;
     if replaces {
         hit(Point::ArgumentReplaced);
@@ -1157,11 +1198,11 @@ fn give_arguments(field: FieldRef<'_>, spec: Known, argument: Option<Argument>) 
         Some(Argument::Variable(variable)) => {
             hit(Point::RefArgsFrom);
             let field = if replaces { field.args(constant(None)) } else { field };
-            field.args_from(FromVariable { spec, variable })
+            field.args_from(FromVariable { spec, variable, refuses: planned.refuses })
         }
         Some(Argument::Constant(argument)) => {
             hit(Point::RefArgs);
-            let field = if replaces { field.args_from(FromVariable { spec: spec.clone(), variable: 0 }) } else { field };
+            let field = if replaces { field.args_from(FromVariable { spec: spec.clone(), variable: 0, refuses: None }) } else { field };
             field.args(constant(Some(argument)))
         }
         None => {
@@ -1178,6 +1219,13 @@ fn given<'r>(run: &Run, cx: FieldCx<'r>) -> &'r Given {
     let given = cx.args::<Given>();
     given.check(run);
     given
+}
+
+/// Whether `frame` is of a provided field that the request does not want and whose arguments cannot be
+/// made. Its effect runs, and must not ask for them.
+fn lacks_arguments(run: &Run, frame: &Frame<'_, '_>) -> bool {
+    let Address(position, field) = *frame.cx().artifact::<Address>();
+    !frame.wanted() && run.model().refusal(position, field).is_some()
 }
 
 impl Given {
@@ -1465,6 +1513,13 @@ fn answer<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     for index in 0..spec.provides {
         hit(Point::FrameProvided);
         let mut other = frame.provided(index);
+        if lacks_arguments(run, &other) {
+            hit(Point::RefusedNotAsked);
+            if run.makes(Blunder::Unmade) {
+                other.cx().args::<Given>();
+            }
+            continue;
+        }
         let filled = given(run, other.cx());
         filled.check_cx(run, other.cx());
         if filled.runs != other.wanted() {
@@ -1660,7 +1715,11 @@ impl EffectKernel for EffectField {
                 run.reported(own.field, obj);
                 own.hands(run, obj, |_| false);
                 for index in 0..spec.provides {
-                    let other = given(run, frame.provided(index).cx());
+                    let other = frame.provided(index);
+                    if lacks_arguments(run, &other) {
+                        continue;
+                    }
+                    let other = given(run, other.cx());
                     run.reported(other.field, obj);
                     other.hands(run, obj, |_| false);
                 }

@@ -600,9 +600,11 @@ impl<'a> Planner<'a> {
         if cost != 0 {
             field = field.cost(cost);
         }
-        field = match recipe.constant() {
-            Some(arguments) => field.args(arguments),
-            None => field.args_from(recipe),
+        field = match (self.map.reader(definition.id()), recipe.constant()) {
+            // A kernel that reads its arguments as a type of its own is given that.
+            (Some(reader), _) => reader.give(field, recipe),
+            (None, Some(arguments)) => field.args(arguments),
+            (None, None) => field.args_from(recipe),
         };
         // A field of introspection lends its objects from the rows the map keeps for them.
         if let Some(rows) = self.map.introspection().filter(|_| written.is_meta() || parent.is_built_in()) {

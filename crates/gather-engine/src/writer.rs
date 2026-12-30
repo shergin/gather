@@ -117,7 +117,15 @@ impl Walk<'_> {
         sink.mark = start;
         let field = &position.fields[usize::from(entry.field)];
         match field.kind {
-            FieldKind::Pure(kernel) if !field.stored => self.kernels.pure_at(kernel).resolve(row, FieldCx { field, env: self.env }, Yield::write(sink, self, field)),
+            FieldKind::Pure(kernel) if !field.stored => {
+                let cx = FieldCx { field, env: self.env };
+                match cx.failed() {
+                    // Arguments that could not be made for this request fail the field, and
+                    // its kernel is not called.
+                    Some(failure) => Yield::write(sink, self, field).fail(failure.clone()),
+                    None => self.kernels.pure_at(kernel).resolve(row, cx, Yield::write(sink, self, field)),
+                }
+            }
             _ => self.stored(sink, field, stored),
         }?;
         // A kernel that returned without a value and without a violation.

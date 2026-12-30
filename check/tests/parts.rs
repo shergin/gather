@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Argument, Condition, Entry, Failing, Kind, Mistake, Model, Outcome, Text, Via};
+use gather_check::model::{Argument, Condition, Entry, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
 use gather_check::reference::{self, Failed, execute, execute_with};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
@@ -353,6 +353,68 @@ fn an_argument_changes_what_a_field_yields() {
     check_reference(&model, r##"{"f0":[3,2.5,"a#2",true,null],"f1":null,"f2":{},"f3":{}}"##, &[("x#-5", &[key("f1")])]);
     let other = model.with_other_variables().expect("a field takes a variable");
     check_reference(&other, r##"{"f0":[4,3.5,"a#3",false,null],"f1":null,"f2":null,"f3":{}}"##, &[("x#-5", &[key("f1")]), ("no objects under 3", &[key("f2")])]);
+}
+
+/// An effect whose arguments cannot be made fails at its own field and at the one it provides, whatever
+/// becomes of what it needs, and an effect that needs it fails for that. The next request gets its values.
+#[test]
+fn a_field_without_arguments_fails_for_every_object() {
+    let int = || (ty(Kind::Int, "?"), None);
+    let mut row = position(&[int(), int(), int(), int(), (ty(Kind::Int, "!"), None)]);
+    row.fields[1].links = Links { needs: vec![0], provides: true, needed: true, ..Links::default() };
+    row.fields[1].argument = Some(Argument::Variable(1));
+    row.fields[1].refuses = Some(0);
+    row.fields[2].links.provided_by = Some(1);
+    row.fields[3].links.needs = vec![2];
+    let fields = || vec![(Outcome::Int(1), vec![]), (Outcome::Int(2), vec![]), (Outcome::Int(3), vec![]), (Outcome::Int(4), vec![]), (Outcome::Int(5), vec![])];
+    let mut broken = fields();
+    broken[0].0 = error("x");
+    let data = object(0, vec![(Outcome::List(vec![Outcome::Object(0), Outcome::Object(1)]), vec![object(1, fields()), object(1, broken)])]);
+    let mut model = model(vec![position(&[(ty(Kind::Object, "??"), Some(1))]), row], 0, data);
+    model.variables = [0, 6, 0, 0];
+    let at = |index, field: &str| vec![key("f0"), PathStep::Index(index), key(field)];
+    let (none, needs) = ("no arguments from 6", "`f3` could not be resolved because `f2` failed");
+    let nulls = r#""f1":null,"f2":null,"f3":null,"f4":5}"#;
+    check_reference(
+        &model,
+        &format!(r#"{{"f0":[{{"f0":1,{nulls},{{"f0":null,{nulls}]}}"#),
+        &[(none, &at(0, "f1")), (none, &at(0, "f2")), (needs, &at(0, "f3")), ("x", &at(1, "f0")), (none, &at(1, "f1")), (none, &at(1, "f2")), (needs, &at(1, "f3"))],
+    );
+    let other = model.with_other_variables().expect("a field takes a variable");
+    let failed = "`f1` could not be resolved because `f0` failed";
+    check_reference(
+        &other,
+        &format!(r#"{{"f0":[{{"f0":1,"f1":9,"f2":3,"f3":4,"f4":5}},{{"f0":null,{nulls}]}}"#),
+        &[("x", &at(1, "f0")), (failed, &at(1, "f1")), ("`f2` could not be resolved because `f0` failed", &at(1, "f2")), (needs, &at(1, "f3"))],
+    );
+}
+
+/// The recipe of a provided field fails the whole effect if the request wants the field, and nothing if
+/// it does not. That of the effect's own field comes first.
+#[test]
+fn a_provided_field_without_arguments_fails_its_effect() {
+    let int = || (ty(Kind::Int, "?"), None);
+    let mut root = position(&[int(), int(), int()]);
+    root.fields[0].links.provides = true;
+    for (field, variable) in [(0, 0), (1, 1), (2, 2)] {
+        root.fields[field].links.provided_by = (field > 0).then_some(0);
+        root.fields[field].argument = Some(Argument::Variable(variable));
+        root.fields[field].refuses = Some(1);
+    }
+    root.entries[1].when = Some(Condition { always: false, any_of: 1 });
+    let data = object(0, vec![(Outcome::Int(1), vec![]), (Outcome::Int(1), vec![]), (Outcome::Int(1), vec![])]);
+    let mut model = model(vec![root], 0, data);
+    let every = |message: &'static str, fields: &[&str]| fields.iter().map(|field| (message, vec![key(field)])).collect::<Vec<_>>();
+    for (conditions, variables, data, errors) in [
+        (0, [2, 3, 4, 0], r#"{"f0":3,"f2":5}"#, vec![]),
+        (1, [2, 3, 5, 0], r#"{"f0":null,"f1":null,"f2":null}"#, every("no arguments from 3", &["f0", "f1", "f2"])),
+        (0, [2, 3, 5, 0], r#"{"f0":null,"f2":null}"#, every("no arguments from 5", &["f0", "f2"])),
+        (1, [7, 3, 5, 0], r#"{"f0":null,"f1":null,"f2":null}"#, every("no arguments from 7", &["f0", "f1", "f2"])),
+    ] {
+        (model.conditions, model.variables) = (conditions, variables);
+        let errors: Vec<(&str, &[PathStep])> = errors.iter().map(|(message, path)| (*message, &**path)).collect();
+        check_reference(&model, data, &errors);
+    }
 }
 
 /// What runs follows from what is selected, what needs it and what it provides.

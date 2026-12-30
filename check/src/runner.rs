@@ -66,6 +66,8 @@ impl Case {
                 rendering.load(&model, &decisions, turn);
             }
         }
+        // And which recipes fail at the very end.
+        model.read_recipes(&mut choices);
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
     }
 }
@@ -151,6 +153,9 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
         if let (0, Some((model, expected))) = (index, &other) {
             // Another request for the same plan, between two that have the first one's variables.
             hit(Point::OtherVariables);
+            if case.model.all_refusing() != model.all_refusing() {
+                hit(Point::RefusedOnce);
+            }
             let answer = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
             judge(expected, answer)?;
         }
@@ -162,11 +167,20 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
             let answer = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
             judge(&reference::execute_with(&case.model, &overrides), answer)?;
         }
-        if let (0, Some(blunder)) = (index, case.blunder) {
+        let unmade = may_ask_unmade(&case.model).then_some(Blunder::Unmade);
+        for blunder in [case.blunder, unmade].into_iter().flatten().filter(|_| index == 0) {
             run_blunder(&case.model, rendering, &built, Manner { blunder: Some(blunder), ..manner })?;
         }
     }
     Ok(())
+}
+
+/// Whether an effect may run that provides a field without arguments which the request does not want.
+fn may_ask_unmade(model: &Model) -> bool {
+    model.positions.iter().enumerate().any(|(index, position)| {
+        let work = position.work(|when| when.holds(model.conditions));
+        (0..position.fields.len()).any(|field| position.leader(field) != field && !work.runs[field] && work.starts[position.leader(field)] && model.refusal(index, field).is_some())
+    })
 }
 
 /// Runs a request that has limits. `unlimited` is what it answers without, and `full` how many points it
@@ -246,9 +260,10 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
     }
     let positions = 0..model.positions.len();
     let stored: Vec<Vec<bool>> = positions.map(|position| (0..model.positions[position].fields.len()).map(|field| rendering.is_stored(model, position, field)).collect()).collect();
+    let (opaque, made) = (rendering.opaque(model), run.made_arguments());
     let expected = run.with_meter(|meter, _| {
         let expect = |account| {
-            let seen = Seen { meter, account, serial: manner.serial, model, rendering, stored: &stored, response };
+            let seen = Seen { meter, account, serial: manner.serial, model, rendering, stored: &stored, opaque: &opaque, made: &made, response };
             reference::execute_within(model, &seen, manner.serial, budget.bytes)
         };
         accounts(meter, run.is_stopped_elsewhere()).into_iter().map(expect).collect::<Vec<_>>()
@@ -311,7 +326,11 @@ fn run_blunder(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner:
     }
     match run_in(model, rendering, built, manner, None, &mut made, &mut HashMap::new()) {
         Err(Fault { class: Class::Panic, text }) if made && text.contains(blunder.message()) => {
-            hit(if blunder == Blunder::Variables { Point::LackedVariables } else { Point::Blunder });
+            hit(match blunder {
+                Blunder::Variables => Point::LackedVariables,
+                Blunder::Unmade => Point::UnmadeAsked,
+                _ => Point::Blunder,
+            });
             Ok(())
         }
         Err(fault) => Err(fault),

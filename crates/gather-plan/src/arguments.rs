@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
-use gather_engine::{Context, Manifest, Recipe};
+use gather_engine::{Context, Failure, Manifest, Recipe};
 use gather_schema::{Schema, Shape, TypeRef, Value};
 
 use crate::operation::Input;
@@ -16,7 +16,8 @@ use crate::variables::VariableSet;
 ///
 /// A kernel reads them from what it is told of its field:
 /// `cx.args::<ArgumentSet>().get("first")`. Every field of a plan has a set, an empty one if
-/// the field takes no arguments.
+/// the field takes no arguments. A kernel is not called for a request that its arguments
+/// could not be made for: the field fails first, with what was wrong.
 ///
 /// An argument is in the set if the operation gives it a value, null included, or if the
 /// schema has a default for it. One that is in neither way has no value.
@@ -26,9 +27,6 @@ pub struct ArgumentSet {
     names: Arc<[Box<str>]>,
     /// What each has, beside its name.
     values: Box<[Option<Arc<Value>>]>,
-    /// Why the arguments could not be made for this request. A kernel never sees such a
-    /// set: its field fails before the kernel is called.
-    failure: Option<Box<str>>,
 }
 
 impl ArgumentSet {
@@ -42,10 +40,6 @@ impl ArgumentSet {
     /// Every argument that has a value, in the order the schema defines them.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> + '_ {
         self.names.iter().zip(&self.values).filter_map(|(name, value)| Some((&**name, &**value.as_ref()?)))
-    }
-
-    pub(crate) fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
     }
 }
 
@@ -82,35 +76,33 @@ pub(crate) struct ArgumentRecipe {
 }
 
 impl ArgumentRecipe {
-    /// The arguments, if no request can change them.
+    /// The arguments, if no request can change them: every one of them is the same for
+    /// every request, and can be made.
     pub(crate) fn constant(&self) -> Option<ArgumentSet> {
-        let constant = self.sources.iter().all(|source| matches!(source, Source::Constant(_) | Source::Missing(_)));
-        constant.then(|| self.make_from(&VariableSet::EMPTY))
+        let constant = self.sources.iter().all(|source| matches!(source, Source::Constant(_)));
+        constant.then(|| self.make_from(&VariableSet::EMPTY).ok()).flatten()
     }
 
-    fn make_from(&self, variables: &VariableSet) -> ArgumentSet {
-        let mut failure = None;
-        let mut fail = |name: &str, problem: fmt::Arguments<'_>| {
-            failure.get_or_insert_with(|| format!("argument `{name}`: {problem}").into_boxed_str());
-            None
-        };
+    /// Makes the arguments for a request with these variables, or says why they cannot be
+    /// made for it: the first thing wrong, with the name of the argument.
+    fn make_from(&self, variables: &VariableSet) -> Result<ArgumentSet, String> {
+        let wrong = |name: &str, problem: fmt::Arguments<'_>| format!("argument `{name}`: {problem}");
         let values = self.names.iter().zip(&self.sources).map(|(argument, source)| match source {
-            Source::Constant(value) => value.clone(),
+            Source::Constant(value) => Ok(value.clone()),
             Source::Variable { name, default, non_null } => match (variables.shared(name), non_null) {
-                (Some(value), Some(ty)) if value.is_null() => fail(argument, format_args!("variable `${name}` is null, and `{ty}` cannot be null")),
-                (Some(value), _) => Some(value.clone()),
-                (None, _) if default.is_some() => default.clone(),
-                (None, Some(ty)) => fail(argument, format_args!("variable `${name}` has no value, and `{ty}` cannot be null")),
-                (None, None) => None,
+                (Some(value), Some(ty)) if value.is_null() => Err(wrong(argument, format_args!("variable `${name}` is null, and `{ty}` cannot be null"))),
+                (Some(value), _) => Ok(Some(value.clone())),
+                (None, _) if default.is_some() => Ok(default.clone()),
+                (None, Some(ty)) => Err(wrong(argument, format_args!("variable `${name}` has no value, and `{ty}` cannot be null"))),
+                (None, None) => Ok(None),
             },
             Source::Mixed { value, ty } => match self.schema.coerce(&**value, *ty, &|name| variables.get(name)) {
-                Ok(made) => made.map(Arc::new),
-                Err(mismatch) => fail(argument, format_args!("{}", mismatch.problem)),
+                Ok(made) => Ok(made.map(Arc::new)),
+                Err(mismatch) => Err(wrong(argument, format_args!("{}", mismatch.problem))),
             },
-            Source::Missing(ty) => fail(argument, format_args!("no value is given, and `{ty}` cannot be null")),
+            Source::Missing(ty) => Err(wrong(argument, format_args!("no value is given, and `{ty}` cannot be null"))),
         });
-        let values = values.collect();
-        ArgumentSet { names: self.names.clone(), values, failure }
+        Ok(ArgumentSet { names: self.names.clone(), values: values.collect::<Result<_, _>>()? })
     }
 }
 
@@ -121,10 +113,10 @@ impl Recipe for ArgumentRecipe {
         manifest.context::<VariableSet>();
     }
 
-    fn make(&self, context: &Context) -> ArgumentSet {
+    fn make(&self, context: &Context) -> Result<ArgumentSet, Failure> {
         // A request is not run without its variables: the engine has checked that they are
         // there.
-        self.make_from(context.get::<VariableSet>().unwrap_or(&VariableSet::EMPTY))
+        self.make_from(context.get::<VariableSet>().unwrap_or(&VariableSet::EMPTY)).map_err(Failure::from)
     }
 }
 

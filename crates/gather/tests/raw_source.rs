@@ -607,7 +607,8 @@ fn a_selection_the_source_does_not_cover_is_not_claimed() {
     assert_eq!(refused.unwrap_err(), "posts.likes is not in the database");
 }
 
-/// Arguments are constants of the plan. What a request brings has to come as a context value.
+/// The statement is made when the plan is built and holds no value of a request, so the kernel
+/// reads the variable from the context when it runs.
 #[test]
 fn a_variable_is_read_from_the_context() {
     let (op, database) = (users(How::AtOnce, First::Variable, [f("id")]), database());

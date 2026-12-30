@@ -58,9 +58,9 @@ impl Recipe for FromVariable {
         manifest.context::<Variables>();
     }
 
-    fn make(&self, context: &Context) -> Times {
+    fn make(&self, context: &Context) -> Result<Times, Failure> {
         let variables = context.get::<Variables>().expect("it was checked before the request ran");
-        Times { by: variables.0[self.index], _token: self.made.token() }
+        Ok(Times { by: variables.0[self.index], _token: self.made.token() })
     }
 }
 
@@ -259,7 +259,7 @@ fn an_effect_reads_those_of_a_field_it_provides() {
     assert_eq!((own.made.get(), provided.made.get()), (vec![1], vec![1]));
 }
 
-/// The first to ask is a future on another thread, or several at a time.
+/// Several futures on other threads read them at a time.
 #[test]
 fn futures_on_other_threads_read_them() {
     let recipe = FromVariable::default();
@@ -342,10 +342,10 @@ fn they_are_made_once_however_many_ask() {
     assert_eq!(recipes.map(|recipe| recipe.made.get()), [[1], [1], [1]]);
 }
 
-/// Neither a field that is not included, nor one without objects, nor one whose kernel does not
-/// ask has its arguments made.
+/// Neither a field that is not included nor one without objects has its arguments made. Any other
+/// has, also one whose kernel does not ask for them.
 #[test]
-fn they_are_not_made_for_a_field_that_does_not_ask() {
+fn they_are_made_for_a_field_that_is_resolved_and_for_no_other() {
     let recipes = [(); 5].map(|()| FromVariable::default());
     let [skipped, skipped_effect, silent, silent_effect, asks] = &recipes;
     let (ready, at) = rows_plan(|schema, row| {
@@ -359,10 +359,10 @@ fn they_are_not_made_for_a_field_that_does_not_ask() {
     check(&ready.run_with(at, &root([]), Request::new(&context)), r#"{"rows":[]}"#, &[]);
     assert_eq!(recipes.each_ref().map(FromVariable::count), [0, 0, 0, 0, 0]);
     check(&ready.run_with(at, &root([1]), Request::new(&context)), r#"{"rows":[{"silent":1,"silentEffect":1,"asks":5}]}"#, &[]);
-    assert_eq!(recipes.each_ref().map(FromVariable::count), [0, 0, 0, 0, 1]);
+    assert_eq!(recipes.each_ref().map(FromVariable::count), [0, 0, 1, 1, 1]);
     let response = ready.run_with(at, &root([1]), Request::new(&context).condition(0));
     check(&response, r#"{"rows":[{"skipped":5,"skippedEffect":5,"silent":1,"silentEffect":1,"asks":5}]}"#, &[]);
-    assert_eq!(recipes.each_ref().map(FromVariable::count), [1, 1, 0, 0, 2]);
+    assert_eq!(recipes.each_ref().map(FromVariable::count), [1, 1, 2, 2, 2]);
 }
 
 /// Three root fields lead to one position whose field has a recipe. Two of them get there.
@@ -403,10 +403,11 @@ fn they_are_dropped_when_the_scope_ends() {
     for key in ["one", "two"] {
         let made = recipe.made.clone();
         let kernel = effect(move |frame, cx| {
-            let (before, made) = (made.get(), made.clone());
-            // Nothing of the root field before is left.
-            assert!(before.iter().all(|drops| *drops == 1), "{before:?}");
-            cx.args::<Times>();
+            let (so_far, made) = (made.get(), made.clone());
+            // This field's own are there before its kernel is called, and nothing of the root
+            // field before is left.
+            let (own, before) = so_far.split_last().expect("they are made before the kernel is called");
+            assert!(*own == 0 && before.iter().all(|drops| *drops == 1), "{so_far:?}");
             frame.once(yield_times(2), move |frame, ()| {
                 write_all(frame, cx);
                 assert_eq!(made.get().last(), Some(&0));
@@ -492,7 +493,7 @@ fn the_last_arguments_given_to_a_field_stand() {
 
 // ---- What is refused --------------------------------------------------------------------
 
-/// The panic is raised by the call, for a plan that would not ask for the arguments as well.
+/// The panic is raised by the call, also for a request that would not have the arguments made.
 #[test]
 #[should_panic(expected = "the request has no context value of type `arguments::Variables`, which field `f` needs")]
 fn a_context_value_that_a_recipe_lacks_is_refused_before_anything_runs() {
@@ -553,8 +554,8 @@ struct Text;
 impl Recipe for Text {
     type Args = String;
 
-    fn make(&self, _: &Context) -> String {
-        "text".into()
+    fn make(&self, _: &Context) -> Result<String, Failure> {
+        Ok("text".into())
     }
 }
 
