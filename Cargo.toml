@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gather-syntax", "crates/gather-engine", "crates/gather", "benches", "check"]
+members = ["crates/gather-syntax", "crates/gather-schema", "crates/gather-engine", "crates/gather", "benches", "check"]
 
 [workspace.package]
 version = "0.0.1"

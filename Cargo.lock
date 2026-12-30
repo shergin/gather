@@ -167,6 +167,13 @@ name = "gather-engine"
 version = "0.0.1"
 
 [[package]]
+name = "gather-schema"
+version = "0.0.1"
+dependencies = [
+ "gather-syntax",
+]
+
+[[package]]
 name = "gather-syntax"
 version = "0.0.1"
 
