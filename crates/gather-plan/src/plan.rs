@@ -53,6 +53,8 @@ pub struct OperationPlan {
     variables: Box<[VariableDefinition]>,
     /// The plan's condition number `n` holds for a request if everything in entry `n` does.
     conditions: Box<[Box<[Literal]>]>,
+    /// How much work it took to make.
+    work: usize,
 }
 
 impl OperationPlan {
@@ -73,6 +75,12 @@ impl OperationPlan {
     /// The position the operation starts at.
     pub fn root(&self) -> Pos {
         self.root
+    }
+
+    /// How much work planning took, in the units of [`Budget::work`]: a measure of how large
+    /// the plan is, for what keeps plans and has room for only so much.
+    pub fn work(&self) -> usize {
+        self.work
     }
 
     /// Runs the operation for one request: against `root`, an object of the type the
@@ -168,7 +176,9 @@ impl KernelMap {
     ///
     /// The error is of the operation, for this version of the planner or for the engine:
     ///
-    /// - a subscription, and the fields `__schema` and `__type`, are not planned yet;
+    /// - a subscription is not planned yet;
+    /// - `__schema` or `__type` is selected, and the map was told that its schema does not
+    ///   answer for itself;
     /// - `@skip` and `@include` are given variables in more than 63 combinations;
     /// - objects and lists nest deeper in the response than [`Plan::MAX_DEPTH`], a type has
     ///   more than 7 list wrappers, or one object has more than 65535 fields;
@@ -203,8 +213,9 @@ impl KernelMap {
             locate(std::slice::from_mut(&mut error), operation.set.source());
             error
         })?;
-        let Planner { builder, conjunctions, conditions, .. } = planner;
+        let Planner { builder, conjunctions, conditions, work, .. } = planner;
         Ok(OperationPlan {
+            work: budget.work - work,
             plan: builder.build(),
             root,
             operation: operation.operation_type(),
@@ -481,10 +492,15 @@ impl<'a> Planner<'a> {
         // The field as the object's own type has it: that is whose kernel runs, and whose
         // arguments and defaults count.
         let (definition, kernel, cost) = if written.is_meta() {
-            if written.id() != schema.meta_field(MetaField::Typename).id() {
-                return Err(Error::new(format!("field `{}` is not planned yet: this version does not answer introspection", written.name())).at(at));
-            }
-            let kernel = self.map.typename(object).ok_or_else(|| Error::new(format!("type `{}` has no rows in the kernel map", parent.name())).at(at))?;
+            let is = |meta: MetaField| written.id() == schema.meta_field(meta).id();
+            let kernel = match (is(MetaField::Typename), self.map.entries()) {
+                (true, _) => self.map.typename(object).ok_or_else(|| Error::new(format!("type `{}` has no rows in the kernel map", parent.name())).at(at))?,
+                (false, Some([schema, ty])) => match is(MetaField::Schema) {
+                    true => schema,
+                    false => ty,
+                },
+                (false, None) => return Err(Error::new(format!("field `{}` is not answered: this schema does not answer for itself", written.name())).at(at)),
+            };
             (written, kernel, 0)
         } else {
             let own = parent.field(written.name()).ok_or_else(|| Error::new(format!("type `{}` has no field `{}`", parent.name(), written.name())).at(at))?;
@@ -536,6 +552,10 @@ impl<'a> Planner<'a> {
             Some(arguments) => field.args(arguments),
             None => field.args_from(recipe),
         };
+        // A field of introspection lends its objects from the rows the map keeps for them.
+        if let Some(rows) = self.map.introspection().filter(|_| written.is_meta() || parent.is_built_in()) {
+            field = field.artifact(rows.clone());
+        }
         if under != 0 {
             field = field.when(when);
         }

@@ -69,7 +69,7 @@ fn random_documents_are_planned_and_executed() {
             let [(_, Ok(pure)), (_, Ok(_))] = &plans else {
                 let [(_, Err(error)), (_, Err(other))] = plans else { panic!("seed {seed} is planned for one map and not for the other:\n{text}") };
                 assert_eq!(error, other);
-                let known = error.message().contains("does not answer introspection") || operation.operation_type() == OperationType::Subscription && error.message().contains("a subscription is not planned yet");
+                let known = operation.operation_type() == OperationType::Subscription && error.message().contains("a subscription is not planned yet");
                 assert!(known && error.location().is_some(), "seed {seed}: {error}\n{text}");
                 *tally.entry("refused").or_default() += 1;
                 continue;

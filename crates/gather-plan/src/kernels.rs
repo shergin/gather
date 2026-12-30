@@ -9,6 +9,7 @@ use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
 
 use crate::arguments::ArgumentSet;
 use crate::error::{Error, ErrorList};
+use crate::introspection::{self, Introspection};
 
 /// The number the engine knows an object type by. A kernel that yields objects for a field
 /// of an interface or a union says with it which type each object is of:
@@ -37,7 +38,9 @@ pub(crate) struct Entry {
 /// given for the fields of object types only. A field selected through an interface is
 /// resolved by the kernel of the object type that each object turns out to be of.
 ///
-/// `__typename` needs no kernel: the map answers it for every object type.
+/// `__typename` needs no kernel: the map answers it for every object type. So it does
+/// `__schema` and `__type`, and every field of the types of introspection, from the schema
+/// itself ([`KernelMapBuilder::introspection`] turns that off).
 pub struct KernelMap {
     schema: Arc<Schema>,
     kernels: KernelSet,
@@ -47,6 +50,10 @@ pub struct KernelMap {
     rows: Box<[Option<RowType>]>,
     /// By the number of a type, for object types: the kernel that answers `__typename`.
     typenames: Box<[Option<KernelId>]>,
+    /// The kernels that answer `__schema` and `__type` on the query type, and the rows that
+    /// they and the kernels of the types of introspection lend their objects from. `None`
+    /// if the schema is not to answer for itself.
+    introspection: Option<([KernelId; 2], Arc<Introspection>)>,
 }
 
 impl KernelMap {
@@ -60,7 +67,7 @@ impl KernelMap {
             }
             own[field.id().index()] = true;
         }
-        KernelMapBuilder {
+        let mut builder = KernelMapBuilder {
             schema,
             kernels: KernelSet::new(),
             fields: vec![None; own.len()],
@@ -68,8 +75,18 @@ impl KernelMap {
             said: Vec::new(),
             rows: vec![None; types],
             typenames: vec![None; types],
+            entries: None,
+            introspection: true,
             errors: Vec::new(),
+        };
+        // The types of introspection have their rows and their kernels from the start.
+        for (name, rows) in introspection::row_types() {
+            if let Some(ty) = builder.schema.type_named(name).map(|ty| ty.id()) {
+                builder.give_rows(ty, rows, name);
+            }
         }
+        introspection::install(&mut builder);
+        builder
     }
 
     /// The schema this is the code of.
@@ -93,6 +110,17 @@ impl KernelMap {
     pub(crate) fn typename(&self, object: TypeId) -> Option<KernelId> {
         self.typenames.get(object.index()).copied().flatten()
     }
+
+    /// The kernels that answer `__schema` and `__type`, in that order, if the schema answers
+    /// for itself.
+    pub(crate) fn entries(&self) -> Option<[KernelId; 2]> {
+        self.introspection.as_ref().map(|(entries, _)| *entries)
+    }
+
+    /// What every field of introspection is given as its artifact.
+    pub(crate) fn introspection(&self) -> Option<&Arc<Introspection>> {
+        self.introspection.as_ref().map(|(_, rows)| rows)
+    }
 }
 
 /// The object types that a kernel map has code for: all but the ones every schema has for
@@ -114,6 +142,10 @@ pub struct KernelMapBuilder {
     said: Vec<(FieldId, Says)>,
     rows: Vec<Option<RowType>>,
     typenames: Vec<Option<KernelId>>,
+    /// The kernels that answer `__schema` and `__type`, once the query type has its rows.
+    entries: Option<[KernelId; 2]>,
+    /// Whether the schema is to answer for itself.
+    introspection: bool,
     errors: Vec<Error>,
 }
 
@@ -144,9 +176,30 @@ impl KernelMapBuilder {
             self.errors.push(Error::new(format!("type `{}` is given its rows twice", ty.name())));
             return self;
         }
-        let rows = RowType::of::<R>();
+        self.give_rows(object, RowType::of::<R>(), ty.name());
+        // A query starts into introspection from an object of the query type.
+        if object == schema.query_type().id() {
+            let (schema, ty) = introspection::entries::<R>();
+            self.entries = Some([self.kernels.pure(schema), self.kernels.pure(PureGuard(ty))]);
+        }
+        self
+    }
+
+    fn give_rows(&mut self, object: TypeId, rows: RowType, name: &str) {
         self.rows[object.index()] = Some(rows);
-        self.typenames[object.index()] = Some(self.kernels.pure(Typename { rows, name: ty.name().into() }));
+        self.typenames[object.index()] = Some(self.kernels.pure(Typename { rows, name: name.into() }));
+    }
+
+    /// Says whether the schema answers for itself: the fields `__schema` and `__type`. It
+    /// does unless this says not, and an operation that selects one of them is then refused
+    /// when it is planned. `__typename` is answered either way.
+    ///
+    /// What a schema says of itself can be far longer than the question: types refer to
+    /// each other, and a query can follow them round. The fields of introspection cost a
+    /// request no points, so what bounds such an answer is the request's bound on the bytes
+    /// of its response.
+    pub fn introspection(&mut self, answered: bool) -> &mut Self {
+        self.introspection = answered;
         self
     }
 
@@ -259,7 +312,22 @@ impl KernelMapBuilder {
         if !self.errors.is_empty() {
             return Err(ErrorList::new(self.errors));
         }
-        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), rows: self.rows.into(), typenames: self.typenames.into() })
+        // The query type has its rows, or the map would not be built.
+        let introspection = self.entries.filter(|_| self.introspection).map(|entries| (entries, Arc::new(Introspection::new(schema.clone()))));
+        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), rows: self.rows.into(), typenames: self.typenames.into(), introspection })
+    }
+}
+
+impl introspection::Install for KernelMapBuilder {
+    fn install(&mut self, ty: &str, field: &str, kernel: impl PureKernel + 'static) {
+        // Every schema has the types of introspection, with these fields.
+        let Some(field) = self.schema.type_named(ty).and_then(|ty| ty.field(field)) else { return };
+        let (index, guarded) = (field.id().index(), !field.arguments().is_empty());
+        if self.fields.len() <= index {
+            self.fields.resize(index + 1, None);
+        }
+        let kernel = if guarded { self.kernels.pure(PureGuard(kernel)) } else { self.kernels.pure(kernel) };
+        self.fields[index] = Some(Entry { kernel, effect: false, cost: 0 });
     }
 }
 

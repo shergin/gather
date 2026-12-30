@@ -153,6 +153,9 @@ impl Kit {
             pure.rows::<Thing>(ty.id());
             effect.rows::<Thing>(ty.id());
             names.push(format!("{}.__typename", ty.name()));
+            if ty.id() == schema.query_type().id() {
+                names.extend(["__schema", "__type"].map(|field| format!("{}.{field}", ty.name())));
+            }
         }
         for field in objects().flat_map(|ty| ty.fields()) {
             let name = format!("{}.{}", field.parent().name(), field.name());
@@ -164,7 +167,22 @@ impl Kit {
         }
         assert!(special.is_empty(), "the schema has no {:?}", special.keys());
         let [pure, effect] = [pure, effect].map(|map| map.build().unwrap_or_else(|errors| panic!("{errors}")));
-        Kit { schema, pure, effect, answers, names }
+        let mut kit = Kit { schema, pure, effect, answers, names };
+        // A map has kernels of its own before those it is given.
+        let first = format!("{}.__typename", kit.schema.query_type().name());
+        let first = kit.names.iter().position(|name| *name == first).expect("the query type has its name");
+        let own = kit.number("{ __typename }") - first;
+        kit.names.splice(0..0, (0..own).map(|number| format!("K{number}")));
+        kit
+    }
+
+    /// The number of the kernel that resolves the first field `text` selects, which is pure.
+    #[track_caller]
+    pub fn number(&self, text: &str) -> usize {
+        let plan = self.plan(text).to_string();
+        let (_, rest) = plan.split_once("  pure K").expect("a field has a pure kernel");
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..end].parse().expect("a kernel has a number")
     }
 
     /// The type named `name`.

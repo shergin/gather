@@ -31,6 +31,7 @@
 //! | `merge` | whether the fields that share a key can be merged |
 //! | `operation` | the bound operations: tables, and the readers that walk them |
 //! | `kernels` | the code of a schema: a kernel for each field, a row type for each object type |
+//! | `introspection` | the kernels every schema has: it answers questions about itself |
 //! | `plan` | the planner, and a plan with what a request needs to run it |
 //! | `variables` | the variables of a request, made into values of their types |
 //! | `arguments` | the arguments of a field, and how a plan makes them for a request |
@@ -45,6 +46,7 @@ struct Readme;
 mod arguments;
 mod bind;
 mod error;
+mod introspection;
 mod json;
 mod kernels;
 mod merge;
@@ -54,6 +56,8 @@ mod variables;
 
 pub use arguments::ArgumentSet;
 pub use error::{Budget, Error, ErrorList};
+// What of the syntax shows in this crate's own interface.
+pub use gather_syntax::{Location, OperationType, Span};
 pub use kernels::{KernelMap, KernelMapBuilder, object_id};
 pub use operation::{Argument, Condition, Directive, Field, Fragment, Input, Operation, OperationSet, Selection, SelectionSet, VariableDefinition};
 pub use plan::OperationPlan;

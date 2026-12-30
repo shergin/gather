@@ -542,9 +542,12 @@ fn a_plan_prints() {
     let kit = Kit::new("type Query { user: User } type User { name: String! age: Int }");
     let plan = kit.plan("query ($a: Boolean!, $b: Boolean!) { user { name age @include(if: $a) @skip(if: $b) } }");
     let [query, user] = ["Query", "User"].map(|name| object_id(kit.ty(name)).0);
-    // The map has a kernel for `__typename` of each of the two types ahead of its own.
+    // The map has kernels of its own ahead of the three it is given.
+    let first = kit.number("{ user { name } }");
     let expected = format!(
-        "P0 object {query} rows planner::plan_kit::Thing\n  user: Object  pure K2 -> P1\nP1 object {user} rows planner::plan_kit::Thing\n  name: String!  pure K3\n  age: Int  pure K4  if c0\nc0: $a & !$b\n"
+        "P0 object {query} rows planner::plan_kit::Thing\n  user: Object  pure K{first} -> P1\nP1 object {user} rows planner::plan_kit::Thing\n  name: String!  pure K{}\n  age: Int  pure K{}  if c0\nc0: $a & !$b\n",
+        first + 1,
+        first + 2
     );
     assert_eq!(plan.to_string(), expected);
     // The engine's plan knows nothing of what the conditions ask.
@@ -1102,10 +1105,6 @@ fn a_budget_of_work() {
 fn what_is_not_planned_yet() {
     let kit = Kit::new("type Query { a: Int } type Subscription { a: Int }");
     refuses_in(&kit, "subscription S { a }", "subscription", "a subscription is not planned yet: this version runs queries and mutations");
-    refuses_in(&kit, "{ a x: __schema { types { name } } }", "x: __schema", "field `__schema` is not planned yet: this version does not answer introspection");
-    refuses_in(&kit, "{ a ... { __type(name: \"Query\") { name } } }", "__type", "field `__type` is not planned yet: this version does not answer introspection");
-    // It does not matter where the request never asks for it.
-    answers_in(&kit, "{ a __schema @skip(if: true) { types { name } } }", r#"{"a":1}"#);
 }
 
 // ---- An operation plan ------------------------------------------------------------------
