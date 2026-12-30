@@ -167,6 +167,14 @@ name = "gather-engine"
 version = "0.0.1"
 
 [[package]]
+name = "gather-plan"
+version = "0.0.1"
+dependencies = [
+ "gather-schema",
+ "gather-syntax",
+]
+
+[[package]]
 name = "gather-schema"
 version = "0.0.1"
 dependencies = [

@@ -1,0 +1,19 @@
+[package]
+name = "gather-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graphql", "validation"]
+categories = ["web-programming"]
+description = "Binding for Gather: the operations of a GraphQL document, checked against a schema and resolved to it."
+readme = "README.md"
+
+[dependencies]
+# Published together with the crates below it, whose interfaces still change.
+gather-syntax = { version = "=0.0.1", path = "../gather-syntax" }
+gather-schema = { version = "=0.0.1", path = "../gather-schema" }
+
+[lints]
+workspace = true
