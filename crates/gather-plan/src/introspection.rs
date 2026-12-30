@@ -226,11 +226,48 @@ pub(crate) trait Install {
     fn install(&mut self, ty: &str, field: &str, kernel: impl PureKernel + 'static);
 }
 
+/// A kernel of introspection on rows that it does not read: one of the two fields that a
+/// query starts with. What its rows are is a value and not a type, so that there is one of
+/// these whatever the rows of a query type are.
+struct Entry<F> {
+    answer: F,
+    reads: RowType,
+    yields: RowType,
+}
+
+impl<F> PureKernel for Entry<F>
+where
+    F: for<'a> Fn(&'a Introspection, FieldCx<'a>, Yield<'_, 'a>) -> Flow + Send + Sync,
+{
+    fn row_type(&self) -> RowType {
+        self.reads
+    }
+
+    fn child_type(&self) -> Option<RowType> {
+        Some(self.yields)
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.artifact::<Arc<Introspection>>();
+    }
+
+    fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        (self.answer)(cx.artifact::<Arc<Introspection>>(), cx, out)
+    }
+}
+
+fn entry<F>(reads: RowType, yields: RowType, answer: F) -> impl PureKernel + 'static
+where
+    F: for<'a> Fn(&'a Introspection, FieldCx<'a>, Yield<'_, 'a>) -> Flow + Send + Sync + 'static,
+{
+    Entry { answer, reads, yields }
+}
+
 /// The kernels of the two fields of introspection that a query starts with, for a query type
-/// whose rows are of type `R`: `__schema` and `__type`.
-pub(crate) fn entries<R: Any>() -> (impl PureKernel + 'static, impl PureKernel + 'static) {
-    let schema = rows::<R, SchemaNode, _>(|tables, _, _, out| out.one(&tables.root));
-    let ty = rows::<R, TypeNode, _>(|tables, _, cx, out| {
+/// whose rows are `reads`: `__schema` and `__type`.
+pub(crate) fn entries(reads: RowType) -> (impl PureKernel + 'static, impl PureKernel + 'static) {
+    let schema = entry(reads, RowType::of::<SchemaNode>(), |tables, _, out| out.one(&tables.root));
+    let ty = entry(reads, RowType::of::<TypeNode>(), |tables, cx, out| {
         let name = cx.args::<ArgumentSet>().get("name").and_then(Value::as_str);
         match name.and_then(|name| tables.schema.type_named(name)).filter(|ty| tables.listed[ty.id().index()]) {
             Some(ty) => out.one(tables.named(ty.id())),

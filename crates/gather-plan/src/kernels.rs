@@ -166,6 +166,11 @@ impl KernelMapBuilder {
     /// Says that the objects of object type `object` are rows of Rust type `R`: what the
     /// kernels of its fields read, and what a kernel yields for a field of that type.
     pub fn rows<R: Any>(&mut self, object: TypeId) -> &mut Self {
+        // Nothing here depends on `R` but what it is the rows of: the rest is compiled once.
+        self.rows_of(object, RowType::of::<R>())
+    }
+
+    fn rows_of(&mut self, object: TypeId, rows: RowType) -> &mut Self {
         let schema = self.schema.clone();
         let ty = (object.index() < self.rows.len()).then(|| schema.type_definition(object));
         let Some(ty) = ty.filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in()) else {
@@ -176,10 +181,10 @@ impl KernelMapBuilder {
             self.errors.push(Error::new(format!("type `{}` is given its rows twice", ty.name())));
             return self;
         }
-        self.give_rows(object, RowType::of::<R>(), ty.name());
+        self.give_rows(object, rows, ty.name());
         // A query starts into introspection from an object of the query type.
         if object == schema.query_type().id() {
-            let (schema, ty) = introspection::entries::<R>();
+            let (schema, ty) = introspection::entries(rows);
             self.entries = Some([self.kernels.pure(schema), self.kernels.pure(PureGuard(ty))]);
         }
         self
