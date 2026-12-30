@@ -59,9 +59,11 @@ introspection.
 
 ## What it does not do
 
-- It does not execute anything, and it has no resolvers, for introspection or for anything else.
+- It does not execute anything.
 - It does not validate operations against the schema.
-- The meta-fields `__typename`, `__schema` and `__type` are not in its tables.
+- It has no resolvers, for introspection or for anything else. The meta-fields `__typename`,
+  `__schema` and `__type` are fields of the schema that no type lists: `TypeDefinition::selects`
+  finds them.
 - A schema does not change once it is built.
 - The values of a custom scalar are not checked: only the code of the scalar knows what they are.
 

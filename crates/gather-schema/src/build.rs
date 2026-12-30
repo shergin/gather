@@ -13,7 +13,7 @@ use gather_syntax::{DirectiveLocation, OperationType, Span, TypeKind};
 use crate::builtin;
 use crate::error::{Error, ErrorList, locate};
 use crate::schema::*;
-use crate::ty::{DirectiveId, TypeId, TypeRef};
+use crate::ty::{DirectiveId, FieldId, TypeId, TypeRef};
 use crate::validate;
 use crate::value::Value;
 
@@ -604,6 +604,7 @@ impl Assembler {
             type_names,
             directive_names,
             roots: [None; 3],
+            meta: [FieldId(0); 3],
             description: meta.description,
             schema_directives: Run::default(),
         };
@@ -640,8 +641,36 @@ impl Assembler {
             }
             assembler.origins.roots[index] = origin;
         }
+        assembler.meta_fields();
         let Assembler { schema, origins, errors, sources } = assembler;
         Assembled { schema, origins, errors, sources }
+    }
+
+    /// Puts the meta-fields of introspection on record, after the fields of every type.
+    fn meta_fields(&mut self) {
+        let named = |schema: &Schema, name: &str| schema.type_names.get(name).copied().unwrap_or(TypeId::STRING);
+        let parent = self.schema.roots[0].unwrap_or(TypeId::STRING);
+        let fields = [
+            ("__typename", TypeRef::new(TypeId::STRING).non_null(), None),
+            ("__schema", TypeRef::new(named(&self.schema, "__Schema")).non_null(), None),
+            ("__type", TypeRef::new(named(&self.schema, "__Type")), Some(("name", TypeRef::new(TypeId::STRING).non_null()))),
+        ];
+        for (index, (name, ty, argument)) in fields.into_iter().enumerate() {
+            let argument = argument.map(|(name, ty)| InputEntry { name: name.into(), ty, default: None, meta: Meta::default() });
+            let (arguments, by_name) = self.inputs(argument.into_iter().collect());
+            self.schema.meta[index] = FieldId::new(self.schema.fields.len());
+            self.origins.fields.push(None);
+            self.schema.fields.push(FieldRecord {
+                name: name.into(),
+                parent,
+                description: None,
+                directives: Run::default(),
+                deprecation: None,
+                ty,
+                arguments,
+                by_name,
+            });
+        }
     }
 
     fn applied(&mut self, applied: Vec<AppliedEntry>) -> Run {
@@ -815,6 +844,7 @@ impl Assembler {
             values,
             inputs,
             by_name,
+            possible_sorted: Run::default(),
             one_of,
             specified_by,
         });
@@ -849,6 +879,14 @@ impl Assembler {
                 let possible = self.type_list(objects);
                 self.schema.types[index].possible = possible;
             }
+        }
+        // The possible types of each abstract type once more, sorted, for finding one.
+        for index in 0..self.schema.types.len() {
+            let possible = self.schema.types[index].possible;
+            let start = self.schema.sorted.len();
+            self.schema.sorted.extend(possible.iter().map(|at| self.schema.type_lists[at as usize].0));
+            self.schema.sorted[start..].sort_unstable();
+            self.schema.types[index].possible_sorted = Run::new(start, self.schema.sorted.len());
         }
     }
 }

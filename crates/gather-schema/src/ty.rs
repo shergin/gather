@@ -123,6 +123,14 @@ impl TypeRef {
         level >= 64 || self.non_null >> level & 1 == 0
     }
 
+    /// Whether a variable of type `variable` may stand where this type is expected: whether
+    /// it is the same type, or one that is non-null where this one need not be.
+    pub const fn takes(self, variable: TypeRef) -> bool {
+        // Every level of the variable has to be non-null where this one is, and beyond that
+        // the two have to be the same.
+        self.named.0 == variable.named.0 && self.depth == variable.depth && self.non_null & !variable.non_null == 0
+    }
+
     /// Whether `other` has the same list wrappers, null and non-null at the same levels,
     /// whatever its named type is.
     pub(crate) const fn same_wrappers(self, other: TypeRef) -> bool {

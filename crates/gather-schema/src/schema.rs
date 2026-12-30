@@ -63,6 +63,8 @@ pub(crate) struct TypeRecord {
     pub(crate) inputs: Run,
     /// The fields, values or input fields, whichever the kind has, sorted by name.
     pub(crate) by_name: Run,
+    /// The possible types again, sorted by number, for finding one.
+    pub(crate) possible_sorted: Run,
     pub(crate) one_of: bool,
     pub(crate) specified_by: Option<Box<str>>,
 }
@@ -173,15 +175,30 @@ pub struct Schema {
     /// Lists of types: first every type once, in order, then the interfaces of each type and
     /// the possible types of each abstract one.
     pub(crate) type_lists: Vec<TypeId>,
-    /// Children sorted by name, as numbers in the table of their kind.
+    /// Children sorted by name, as numbers in the table of their kind; and the possible types
+    /// of each abstract type sorted by number.
     pub(crate) sorted: Vec<u32>,
     pub(crate) type_names: HashMap<Box<str>, TypeId>,
     pub(crate) directive_names: HashMap<Box<str>, DirectiveId>,
     /// The root types, in the order of query, mutation, subscription.
     pub(crate) roots: [Option<TypeId>; 3],
+    /// The meta-fields of introspection, in the order of [`MetaField`]. They stand after the
+    /// fields of every type, in no type's run.
+    pub(crate) meta: [FieldId; 3],
     pub(crate) description: Option<Box<str>>,
     /// The directives applied to the schema itself.
     pub(crate) schema_directives: Run,
+}
+
+/// A field of introspection that no type lists and a selection can still name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetaField {
+    /// `__typename: String!`, in any object, interface or union type.
+    Typename,
+    /// `__schema: __Schema!`, in the query type.
+    Schema,
+    /// `__type(name: String!): __Type`, in the query type.
+    Type,
 }
 
 pub(crate) fn root_index(operation: OperationType) -> usize {
@@ -288,6 +305,12 @@ impl Schema {
     pub fn query_type(&self) -> TypeDefinition<'_> {
         let id = self.roots[0].expect("a schema that was built has a query type");
         TypeDefinition { schema: self, id }
+    }
+
+    /// One of the meta-fields of introspection. They are in no type's fields; a selection
+    /// finds them through [`TypeDefinition::selects`].
+    pub fn meta_field(&self, field: MetaField) -> FieldDefinition<'_> {
+        FieldDefinition { schema: self, id: self.meta[field as usize].0 }
     }
 
     /// `ty` as the language writes it: `[User!]!`.
@@ -554,7 +577,8 @@ impl<'a> TypeDefinition<'a> {
     /// Whether an object of type `object` may stand where this type is declared: whether it
     /// is this type, or one of its possible types.
     pub fn is_possible(self, object: TypeId) -> bool {
-        self.id == object || self.possible_types().iter().any(|possible| possible.id == object)
+        let sorted = self.record().possible_sorted;
+        self.id == object || self.schema.sorted[sorted.start as usize..sorted.end as usize].binary_search(&object.0).is_ok()
     }
 
     /// The fields of an object or interface type.
@@ -569,6 +593,20 @@ impl<'a> TypeDefinition<'a> {
             return None;
         }
         self.schema.field_named(record.by_name, name)
+    }
+
+    /// The field that a selection of `name` in this type refers to: one of the type's
+    /// fields, or a meta-field of introspection where it can be selected. `__typename` can
+    /// be in any object, interface or union type, `__schema` and `__type` in the query type.
+    pub fn selects(self, name: &str) -> Option<FieldDefinition<'a>> {
+        let schema = self.schema;
+        let meta = |field| Some(schema.meta_field(field));
+        match name {
+            "__typename" if self.is_composite() => meta(MetaField::Typename),
+            "__schema" if schema.roots[0] == Some(self.id) => meta(MetaField::Schema),
+            "__type" if schema.roots[0] == Some(self.id) => meta(MetaField::Type),
+            _ => self.field(name),
+        }
     }
 
     /// The values of an enum.
@@ -704,7 +742,13 @@ reader! {
 }
 
 impl<'a> FieldDefinition<'a> {
-    /// The type the field belongs to.
+    /// Whether this is a meta-field of introspection, which no type lists.
+    pub fn is_meta(self) -> bool {
+        self.schema.meta.contains(&self.id())
+    }
+
+    /// The type the field belongs to. For a meta-field that is the query type, where all of
+    /// them can be selected.
     pub fn parent(self) -> TypeDefinition<'a> {
         TypeDefinition { schema: self.schema, id: self.record().parent }
     }

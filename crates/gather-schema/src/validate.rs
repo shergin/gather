@@ -295,85 +295,10 @@ impl<'a> Checker<'a> {
             self.error(origin, format!("{what} cannot be written in the language: {problem}"));
         } else if value.depth() > Value::MAX_DEPTH {
             self.error(origin, format!("{what} nests deeper than {} levels", Value::MAX_DEPTH));
-        } else if let Err(problem) = self.fits(value, ty) {
+        } else if let Err(mismatch) = self.schema.fits(value, ty, false, &mut |_| Err("a variable cannot stand in a constant".to_owned())) {
+            let problem = mismatch.problem;
             self.error(origin, format!("{what} is `{value}`, which is not a value of `{}`: {problem}", self.schema.written(ty)));
         }
-    }
-
-    /// Whether `value` is one of type `ty`, by the rules for coercing input; if not, why.
-    fn fits(&self, value: &Value, ty: TypeRef) -> Result<(), String> {
-        if matches!(value, Value::Null) {
-            return match ty.is_nullable() {
-                true => Ok(()),
-                false => Err(format!("`{}` cannot be null", self.schema.written(ty))),
-            };
-        }
-        if let Some(item) = ty.item() {
-            return match value {
-                Value::List(items) => items.iter().try_for_each(|value| self.fits(value, item)),
-                // One value where a list is expected is a list of that one.
-                single => self.fits(single, item),
-            };
-        }
-        let record = self.record(ty.named());
-        let named = self.schema.type_definition(ty.named());
-        if !record.defined {
-            return Ok(());
-        }
-        match (record.kind, value) {
-            (TypeKind::Scalar, _) => self.fits_scalar(value, named),
-            (TypeKind::Enum, Value::Enum(name)) => match named.value(name) {
-                Some(_) => Ok(()),
-                None => Err(format!("`{}` has no value `{name}`", record.name)),
-            },
-            (TypeKind::InputObject, Value::Object(fields)) => self.fits_object(fields, named),
-            (TypeKind::Enum | TypeKind::InputObject, other) => {
-                Err(format!("{} is not a value of `{}`, {}", other.describe(), record.name, article(record.kind)))
-            }
-            // What no value can be given for is said where the type is used.
-            _ => Ok(()),
-        }
-    }
-
-    fn fits_scalar(&self, value: &Value, scalar: TypeDefinition<'a>) -> Result<(), String> {
-        match (scalar.id(), value) {
-            (TypeId::INT, Value::Int(text)) => match text.parse::<i32>() {
-                Ok(_) => Ok(()),
-                Err(_) => Err(format!("`{text}` is not an integer of 32 bits")),
-            },
-            (TypeId::FLOAT, Value::Int(text) | Value::Float(text)) => match text.parse::<f64>() {
-                Ok(number) if number.is_finite() => Ok(()),
-                _ => Err(format!("`{text}` is not a finite number")),
-            },
-            (TypeId::STRING, Value::String(_)) | (TypeId::BOOLEAN, Value::Boolean(_)) => Ok(()),
-            (TypeId::ID, Value::String(_) | Value::Int(_)) => Ok(()),
-            (TypeId::INT | TypeId::FLOAT | TypeId::STRING | TypeId::BOOLEAN | TypeId::ID, other) => {
-                Err(format!("{} is not a value of `{}`", other.describe(), scalar.name()))
-            }
-            // A custom scalar reads what it likes, and only its own code knows what that is.
-            _ => Ok(()),
-        }
-    }
-
-    fn fits_object(&self, fields: &[(Box<str>, Value)], object: TypeDefinition<'a>) -> Result<(), String> {
-        let mut given: Vec<&str> = Vec::with_capacity(fields.len());
-        for (name, value) in fields {
-            if given.contains(&&**name) {
-                return Err(format!("field `{name}` is given twice"));
-            }
-            given.push(name);
-            let Some(field) = object.input_field(name) else {
-                return Err(format!("`{}` has no field `{name}`", object.name()));
-            };
-            self.fits(value, field.ty()).map_err(|problem| format!("in field `{name}`, {problem}"))?;
-        }
-        if let Some(missing) = object.input_fields().iter().find(|field| field.is_required() && !given.contains(&field.name())) {
-            return Err(format!("field `{}` of `{}` is required", missing.name(), object.name()));
-        }
-        if object.is_one_of() && (fields.len() != 1 || matches!(fields[0].1, Value::Null)) {
-            return Err(format!("`{}` takes exactly one field, which is not null", object.name()));
-        }
-        Ok(())
     }
 
     // -----------------------------------------------------------------------------------

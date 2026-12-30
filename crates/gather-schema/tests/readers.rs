@@ -478,6 +478,70 @@ fn the_outermost_level() {
     assert_eq!(HashSet::from([inner, inner.or_null(), inner.non_null()]).len(), 2);
 }
 
+/// Whether a variable of one type may stand where another is expected, as the specification
+/// says it: `AreTypesCompatible(variableType, locationType)`, clause by clause.
+fn are_types_compatible(variable: TypeRef, location: TypeRef) -> bool {
+    if !location.is_nullable() {
+        return !variable.is_nullable() && are_types_compatible(variable.or_null(), location.or_null());
+    }
+    if !variable.is_nullable() {
+        return are_types_compatible(variable.or_null(), location);
+    }
+    match (location.item(), variable.item()) {
+        (Some(location), Some(variable)) => are_types_compatible(variable, location),
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => variable == location,
+    }
+}
+
+/// A location takes a variable of the same type, or of one that is non-null where the
+/// location need not be, at any level.
+#[test]
+fn types_that_take_a_variable() {
+    let int = TypeRef::new(TypeId::INT);
+    let expected = [
+        // The location, the variable, and whether the one takes the other.
+        (int, int, true),
+        (int, int.non_null(), true),
+        (int.non_null(), int, false),
+        (int.non_null(), int.non_null(), true),
+        (int, TypeRef::new(TypeId::FLOAT), false),
+        (TypeRef::new(TypeId::ID), TypeRef::new(TypeId::STRING).non_null(), false),
+        (int.list(), int, false),
+        (int, int.list(), false),
+        (int.list().list(), int.list(), false),
+        (int.list(), int.list().non_null(), true),
+        (int.list().non_null(), int.list(), false),
+        (int.list(), int.non_null().list(), true),
+        (int.non_null().list(), int.list(), false),
+        (int.non_null().list(), int.list().non_null(), false),
+        (int.non_null().list().non_null(), int.non_null().list().non_null(), true),
+    ];
+    for (location, variable, takes) in expected {
+        assert_eq!(location.takes(variable), takes, "{variable:?} for {location:?}");
+        assert_eq!(are_types_compatible(variable, location), takes, "{variable:?} for {location:?}, by the specification");
+    }
+
+    // Every type of two names, up to three lists deep, against every other.
+    let mut types: Vec<TypeRef> = Vec::new();
+    let mut level: Vec<TypeRef> = [TypeId::INT, TypeId::ID].into_iter().map(TypeRef::new).flat_map(|ty| [ty, ty.non_null()]).collect();
+    for _ in 0..=3 {
+        types.extend(&level);
+        level = level.iter().map(|ty| ty.list()).flat_map(|ty| [ty, ty.non_null()]).collect();
+    }
+    assert_eq!(types.len(), 2 * (2 + 4 + 8 + 16));
+    for &location in &types {
+        for &variable in &types {
+            assert_eq!(location.takes(variable), are_types_compatible(variable, location), "{variable:?} for {location:?}");
+        }
+    }
+
+    // The innermost level of the deepest type counts as every other does.
+    let deepest = |inner: TypeRef| (0..TypeRef::MAX_DEPTH).fold(inner, |ty, _| ty.list());
+    assert!(deepest(int).takes(deepest(int.non_null())));
+    assert!(!deepest(int.non_null()).takes(deepest(int)));
+}
+
 /// A type may have 63 list wrappers, each level nullable or not, and no more.
 #[test]
 fn the_deepest_type() {
@@ -894,10 +958,77 @@ fn the_introspection_types() {
         assert_eq!((ty.kind(), ty.is_built_in()), (TypeKind::Enum, true), "{name}");
         assert_eq!(words(ty.values().iter().map(EnumValueDefinition::name)), expected, "{name}");
     }
-    // The meta-fields are not fields of the query type.
-    for name in ["__typename", "__schema", "__type"] {
-        assert!(schema.query_type().field(name).is_none(), "{name}");
+}
+
+// ---------------------------------------------------------------------------------------
+// Meta-fields
+// ---------------------------------------------------------------------------------------
+
+const META_FIELDS: [(MetaField, &str); 3] = [(MetaField::Typename, "__typename"), (MetaField::Schema, "__schema"), (MetaField::Type, "__type")];
+
+/// The meta-fields have the types and the argument the specification gives, and are read as
+/// any field is.
+#[test]
+fn meta_fields() {
+    let schema = read(&format!("schema {{ query: User }} {KINDS}"));
+    let expected = [("String!", ""), ("__Schema!", ""), ("__Type", "name:String!")];
+    for ((meta, name), (ty, arguments)) in META_FIELDS.into_iter().zip(expected) {
+        let field = schema.meta_field(meta);
+        assert_eq!((field.name(), schema.written(field.ty()).to_string().as_str()), (name, ty));
+        assert_eq!(inputs(&schema, field.arguments()), arguments, "{name}");
+        assert!(field.is_meta(), "{name}");
+        assert_eq!(field.parent().name(), "User", "{name} belongs to the query type");
+        assert!(field.directives().is_empty() && !field.is_deprecated() && field.description().is_none(), "{name}");
+        assert_eq!((schema.field(field.id()).id(), schema.field(field.id()).name()), (field.id(), name));
+        assert!(schema.field(field.id()).is_meta(), "{name}");
     }
+    let argument = schema.meta_field(MetaField::Type).argument("name").unwrap();
+    assert!(argument.is_required());
+    assert_eq!(schema.input_value(argument.id()).name(), "name");
+    assert!(schema.meta_field(MetaField::Typename).argument("name").is_none());
+}
+
+/// No type lists a meta-field or finds it by name, and none is printed. Their numbers follow
+/// those of every type's fields.
+#[test]
+fn meta_fields_are_of_no_type() {
+    let schema = read(KINDS);
+    let mut count = 0;
+    for ty in schema.types() {
+        for field in ty.fields() {
+            assert!(!field.is_meta() && !field.name().starts_with("__"), "{field:?} of {}", ty.name());
+            count += 1;
+        }
+        for (_, name) in META_FIELDS {
+            assert!(ty.field(name).is_none(), "{name} of {}", ty.name());
+        }
+    }
+    let ids = META_FIELDS.map(|(meta, _)| schema.meta_field(meta).id().index());
+    assert_eq!(ids, [count, count + 1, count + 2]);
+    assert!(!schema.to_string().contains("__"), "{schema}");
+}
+
+/// A selection finds a type's own fields, `__typename` in any object, interface or union, and
+/// `__schema` and `__type` in the query type alone.
+#[test]
+fn what_a_selection_finds() {
+    // The query type is not the one named `Query`, and there is another root type.
+    let schema = read(&format!("schema {{ query: User mutation: Stray }} {KINDS}"));
+    for ty in schema.types() {
+        let composite = matches!(ty.kind(), TypeKind::Object | TypeKind::Interface | TypeKind::Union);
+        for (meta, name) in META_FIELDS {
+            let selected = if meta == MetaField::Typename { composite } else { ty.name() == "User" };
+            let expected = selected.then(|| schema.meta_field(meta).id());
+            assert_eq!(ty.selects(name).map(FieldDefinition::id), expected, "{name} in {}", ty.name());
+        }
+        for field in ty.fields() {
+            assert_eq!(ty.selects(field.name()).map(FieldDefinition::id), Some(field.id()), "{field:?} in {}", ty.name());
+        }
+        for name in ["__Schema", "__types", "_typename", "typename", "RED", "text", ""] {
+            assert!(ty.selects(name).is_none(), "{name:?} in {}", ty.name());
+        }
+    }
+    assert!(ty(&schema, "Node").selects("name").is_none(), "a field of another type");
 }
 
 // ---------------------------------------------------------------------------------------

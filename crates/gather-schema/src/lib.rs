@@ -43,6 +43,7 @@
 //! | `validate` | the checks: what the specification asks of a schema |
 //! | `print` | writing a schema in the language of a type system |
 //! | `value` | constant values: defaults, and the arguments of applied directives |
+//! | `input` | the rules for input, once, for every form a value comes in |
 //! | `ty` | numbers for the things of a schema, and a type where it is referred to |
 //! | `builtin` | what every schema has: the specification's own definitions |
 //! | `error` | what is wrong with a schema: every reason, together |
@@ -55,6 +56,7 @@ struct Readme;
 mod build;
 mod builtin;
 mod error;
+mod input;
 mod print;
 mod schema;
 mod sdl;
@@ -66,8 +68,10 @@ pub use build::{AppliedDraft, DirectiveDraft, EnumValueDraft, FieldDraft, InputV
 pub use error::{Error, ErrorList};
 // What of the syntax shows in this crate's own interface.
 pub use gather_syntax::{DirectiveLocation, Document, Location, OperationType, Span, TypeKind};
+pub use input::{Input, Mismatch, Shape, Usage};
 pub use schema::{
-    Argument, Directive, DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition, Item, Iter, List, Schema, TypeDefinition,
+    Argument, Directive, DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition, Item, Iter, List, MetaField, Schema,
+    TypeDefinition,
 };
 pub use ty::{DirectiveId, EnumValueId, FieldId, InputValueId, TypeId, TypeRef};
 pub use value::Value;

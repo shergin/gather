@@ -62,20 +62,6 @@ impl Value {
         })
     }
 
-    /// What a message calls a value of this kind.
-    pub(crate) fn describe(&self) -> &'static str {
-        match self {
-            Value::Null => "null",
-            Value::Int(_) => "an integer",
-            Value::Float(_) => "a number",
-            Value::String(_) => "a string",
-            Value::Boolean(_) => "a boolean",
-            Value::Enum(_) => "an enum value",
-            Value::List(_) => "a list",
-            Value::Object(_) => "an object",
-        }
-    }
-
     /// How deep the value nests: 0 for a value that is not a list or an object, 1 for a
     /// list of such values or an empty one.
     pub(crate) fn depth(&self) -> usize {
