@@ -15,9 +15,9 @@ use std::collections::{HashMap, HashSet};
 use gather_schema::{
     DirectiveId, DirectiveLocation, InputValueDefinition, List, OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef, Value,
 };
-use gather_syntax::{self as syntax, Definition, Document, Span, ValueKind};
+use gather_syntax::{self as syntax, Definition, Document, Location, Span, ValueKind};
 
-use crate::error::{Budget, Error, ErrorList, locate};
+use crate::error::{Budget, Error, ErrorList, locate, locate_places};
 use crate::merge;
 use crate::operation::*;
 
@@ -60,8 +60,11 @@ pub(crate) fn bind(schema: &Schema, document: &Document, budget: Budget) -> Resu
     if binder.exhausted {
         binder.error(Error::new("the document asks for more work to check than its budget allows"));
     }
-    let Binder { out, mut errors, .. } = binder;
+    let Binder { mut out, mut errors, .. } = binder;
     if errors.is_empty() {
+        // What is wrong with a request's variables is said of where they are defined, when
+        // the text may be gone.
+        locate_places(out.variables.iter_mut().map(|variable| &mut variable.place).collect(), &out.source);
         return Ok(out);
     }
     locate(&mut errors, &out.source);
@@ -318,7 +321,7 @@ impl<'a> Binder<'a> {
                 Value::of(value)
             });
             if first {
-                self.out.variables.push(VariableDefinition { name: name.as_str().into(), ty, default, span: variable.span() });
+                self.out.variables.push(VariableDefinition { name: name.as_str().into(), ty, default, place: (variable.span(), Location { line: 1, column: 1 }) });
             }
         }
         Run::new(start, self.out.variables.len())

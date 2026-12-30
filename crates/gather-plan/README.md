@@ -1,12 +1,14 @@
 # gather-plan
 
-Binding for [Gather](https://github.com/shergin/gather), a GraphQL engine for Rust: a document,
-checked against a schema by every validation rule of the specification, and resolved to it.
+Binding and planning for [Gather](https://github.com/shergin/gather), a GraphQL engine for Rust: a
+document, checked against a schema by every validation rule of the specification and resolved to it,
+and its operations made into plans that the engine runs.
 
-`gather-syntax` reads a document, and `gather-schema` holds a schema. This crate puts the two
-together. It follows the September 2026 edition of the GraphQL specification. The planner, which
-will turn a bound operation into a plan for the engine, is not in it yet, and the engine crates of
-Gather do not use it yet.
+`gather-syntax` reads a document, `gather-schema` holds a schema, and `gather-engine` runs a plan.
+This crate is what is between them. It follows the September 2026 edition of the GraphQL
+specification. The `gather` crate, the typed layer for writing resolvers, does not use it yet.
+
+## Binding
 
 ```rust
 use gather_plan::{Budget, Input, OperationSet, Selection};
@@ -42,8 +44,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## What it does
-
 - **Check.** A document is checked by every validation rule of the specification before its
   operations are handed out, so an `OperationSet` that exists is valid for its schema. All errors
   come back together, and one about the text says where in it.
@@ -51,25 +51,156 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   the type it is written in: in an interface, the interface's.
 - **Keep the shape.** Selections, arguments and directives stay in the order they are written, and
   values stay as they are written. A fragment that is spread in several places is one selection set.
-- **Bound.** `OperationSet::bind` takes a `Budget` of work and of errors. A small document can ask
-  for much work, by spreading fragments in fragments. Give a budget for documents that come from
-  outside. Fields nest at most 128 levels deep in every document.
+  Nothing is merged and no value is coerced: that is checked to be possible here, and done when an
+  operation is planned.
+
+## Planning and executing
+
+```rust
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use gather_engine::{Context, FieldCx, Flow, PureKernel, Request, Row, RowType, Yield};
+use gather_plan::{ArgumentSet, Budget, KernelMap, OperationSet, VariableSet};
+use gather_schema::Schema;
+
+struct World {
+    users: Vec<User>,
+}
+
+struct User {
+    name: String,
+}
+
+/// Resolves `Query.user`.
+struct UserById;
+
+impl PureKernel for UserById {
+    fn row_type(&self) -> RowType {
+        RowType::of::<World>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        let id = cx.args::<ArgumentSet>().get("id").and_then(|id| id.as_str());
+        let user = id.and_then(|id| row.get::<World>().users.get(id.parse::<usize>().ok()?));
+        match user {
+            Some(user) => out.one(user),
+            None => out.null(),
+        }
+    }
+}
+
+/// Resolves `User.name`.
+struct UserName;
+
+impl PureKernel for UserName {
+    fn row_type(&self) -> RowType {
+        RowType::of::<User>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        out.leaf(|sink| sink.str(&row.get::<User>().name))
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let schema: Arc<Schema> = Arc::new("type Query { user(id: ID!): User } type User { name: String! }".parse()?);
+
+    // The code of the schema, made once.
+    let query = schema.type_named("Query").unwrap();
+    let user = schema.type_named("User").unwrap();
+    let mut map = KernelMap::builder(schema.clone());
+    map.rows::<World>(query.id()).rows::<User>(user.id());
+    map.pure(query.field("user").unwrap().id(), UserById);
+    map.pure(user.field("name").unwrap().id(), UserName);
+    let map = map.build()?;
+
+    // The plan of an operation, made once for a document. It does not need the document after.
+    let document = "query ($id: ID!, $brief: Boolean = false) {
+        user(id: $id) { __typename @skip(if: $brief) name }
+    }"
+    .parse()?;
+    let set = OperationSet::bind(&schema, &document, Budget::UNLIMITED)?;
+    let plan = map.plan(set.operation(None)?, Budget::UNLIMITED)?;
+
+    // A request brings its variables.
+    let world = World { users: vec![User { name: "Ada".to_owned() }, User { name: "Bob".to_owned() }] };
+    let context = Context::new();
+    for (json, data) in [
+        (r#"{ "id": 1 }"#, r#"{"user":{"__typename":"User","name":"Bob"}}"#),
+        (r#"{ "id": "0", "brief": true }"#, r#"{"user":{"name":"Ada"}}"#),
+    ] {
+        let variables = VariableSet::read(&schema, plan.variables(), json)?;
+        let response = pin!(plan.execute(&map, &world, variables, Request::new(&context)));
+        // With pure kernels alone there is nothing to wait for. Otherwise, any executor will do.
+        let Poll::Ready(response) = response.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+        assert_eq!(String::from_utf8(response.data)?, data);
+        assert!(response.errors.is_empty());
+    }
+
+    // What is wrong with a request's variables is known before anything runs.
+    let errors = VariableSet::read(&schema, plan.variables(), "{}").unwrap_err();
+    assert_eq!(errors[0].message(), "variable `$id` of type `ID!` is given no value");
+    Ok(())
+}
+```
+
+**A kernel map** is the code of a schema. For every object type it has the Rust type that its
+objects are rows of, and for every field of an object type the kernel that resolves it: a
+`PureKernel` or an `EffectKernel` of `gather-engine`. `KernelMapBuilder::build` checks it whole, and
+says everything that is missing or does not fit. A field that is selected through an interface is
+resolved by the kernel of the object's own type. A kernel that yields objects for a field of an
+interface or a union says of which type each is, with `object_id`. `__typename` needs no kernel.
+
+**A plan** says what the engine is to do for one operation. It has a position for each object type
+that can appear at each place in the response, with the fields that are selected there, in the order
+of the response: fragments are gone into, and selections of one field are merged. The same
+selections for the same type are one position. `@skip` and `@include` with constants are settled in
+the plan. With variables they are conditions, which each request settles. A plan prints as text, one
+line for each field, with what its conditions ask.
+
+**Variables** are read from the JSON text of a request (`VariableSet::read`), or taken from values
+that are read already (`VariableSet::coerce`), and made into values of their types. Every error
+comes back, before anything runs. A variable with no value is not the same as one that is null. One
+that is null where `@skip` or `@include` asks for it is not true: it does not skip, and it does not
+include.
+
+**Arguments** are what a kernel reads as an `ArgumentSet`: values of the types the schema gives
+them, with the defaults of the object's own field filled in. Those that depend on no variable are
+made with the plan, and the others in each request, when the field is first reached. If an argument
+that cannot be null comes out null or without a value, the field fails and its kernel is not called.
+
+**Executing** a plan answers with the engine's `Response`: the JSON text of `data`, and the errors
+with their paths. The fields of a mutation's root run one after another. `Request` has the context,
+the budget and the deadline of a request, as `gather-engine` documents them.
+
+## Bounds
+
+A small document can ask for much work, by spreading fragments in fragments and by selecting through
+types that many object types can be. `OperationSet::bind` and `KernelMap::plan` each take a
+`Budget`. Give one for documents that come from outside. Work is counted in selections and, in
+planning, in positions, with more for long combinations of conditions. In every document, fields
+nest at most 128 levels deep.
 
 ## What it does not do
 
-- It reads no variable values. A document is bound once, for every request that sends it.
-- It does not execute anything.
-- It does not coerce values. It checks that they can be coerced: an integer given for a `Float` is
-  still an integer.
-- It does not merge fields or open fragments. It checks that the fields can be merged.
+- Subscriptions are bound and not planned.
+- Introspection is not answered: an operation that selects `__schema` or `__type` is not planned.
+- `@skip` and `@include` can be given variables in at most 63 combinations in one operation.
+- Objects and lists nest at most 128 levels deep in a response, a type has at most 7 list wrappers,
+  and one object has at most 65535 fields. An operation that goes beyond any of these is refused
+  when it is planned.
 - The values of a custom scalar are not checked: only the code of the scalar knows what they are.
+- Kernels are written by hand against `gather-engine`. There is no typed layer over them here.
 
 ## Status
 
 This is an early release, and the API will change.
 
-The crate needs Rust 1.86 or later. It has no `unsafe` code, and its only dependencies are
-`gather-syntax` and `gather-schema`, the parser and the type system of the same project.
+The crate needs Rust 1.86 or later. It has no `unsafe` code. Its dependencies are the parser, the
+type system and the engine of the same project, and `hifijson`, which reads the JSON of variables.
 
 ## License
 

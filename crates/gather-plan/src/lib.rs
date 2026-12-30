@@ -1,12 +1,27 @@
-//! Binding for Gather: a GraphQL document meets a schema.
+//! Binding and planning for Gather: a GraphQL document meets a schema, and then the code
+//! that resolves it.
 //!
-//! [`OperationSet::bind`] takes a document, as `gather-syntax` reads it, and a schema, as
-//! `gather-schema` holds it. It checks the document by every validation rule of the
-//! specification and resolves every name in it, and returns the document's operations with
-//! fields as numbers of the schema, or everything that is wrong ([`ErrorList`]).
+//! **Binding.** [`OperationSet::bind`] takes a document, as `gather-syntax` reads it, and a
+//! schema, as `gather-schema` holds it. It checks the document by every validation rule of
+//! the specification and resolves every name in it, and returns the document's operations
+//! with fields as numbers of the schema, or everything that is wrong ([`ErrorList`]). What
+//! comes out is still shaped as it was written: selection sets of fields and fragments.
 //!
-//! What comes out is still shaped as it was written: selection sets of fields and
-//! fragments. It reads no variable values, so it is made once for a document.
+//! **Planning.** A [`KernelMap`] is the code of a schema: a kernel of `gather-engine` for
+//! each field of each object type. [`KernelMap::plan`] makes of a bound operation an
+//! [`OperationPlan`]: for every object type at every place in the response, the fields
+//! selected there and the kernels that resolve them, as the engine executes it.
+//!
+//! Neither reads anything of a request, so both are done once for a document and serve
+//! every request that sends it. What a request brings is its variables
+//! ([`VariableSet`]), which are checked and made into values before anything runs, and
+//! from which the arguments of each field are made ([`ArgumentSet`]).
+//!
+//! ```text
+//! text --parse--> Document --bind--> OperationSet --plan--> OperationPlan --execute--> Response
+//!                             ^                      ^                        ^
+//!                           Schema               KernelMap               VariableSet
+//! ```
 //!
 //! The parts, each a module with one job:
 //!
@@ -15,17 +30,31 @@
 //! | `bind` | the walk that checks a document and puts what is right of it on record |
 //! | `merge` | whether the fields that share a key can be merged |
 //! | `operation` | the bound operations: tables, and the readers that walk them |
-//! | `error` | what is wrong with a document for a schema, and what binding may use |
+//! | `kernels` | the code of a schema: a kernel for each field, a row type for each object type |
+//! | `plan` | the planner, and a plan with what a request needs to run it |
+//! | `variables` | the variables of a request, made into values of their types |
+//! | `arguments` | the arguments of a field, and how a plan makes them for a request |
+//! | `json` | the JSON that a request gives its variables in |
+//! | `error` | what is wrong, and what binding and planning may use |
 
 /// The readme's example, so that it is compiled and run with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod arguments;
 mod bind;
 mod error;
+mod json;
+mod kernels;
 mod merge;
 mod operation;
+mod plan;
+mod variables;
 
+pub use arguments::ArgumentSet;
 pub use error::{Budget, Error, ErrorList};
+pub use kernels::{KernelMap, KernelMapBuilder, object_id};
 pub use operation::{Argument, Condition, Directive, Field, Fragment, Input, Operation, OperationSet, Selection, SelectionSet, VariableDefinition};
+pub use plan::OperationPlan;
+pub use variables::VariableSet;

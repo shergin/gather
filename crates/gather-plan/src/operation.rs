@@ -9,7 +9,7 @@
 use std::fmt;
 
 use gather_schema::{DirectiveId, FieldId, InputValueId, OperationType, Schema, TypeId, TypeRef, Value};
-use gather_syntax::{Document, Span};
+use gather_syntax::{Document, Location, Span};
 
 use crate::error::{Budget, Error, ErrorList};
 
@@ -26,7 +26,7 @@ impl Run {
         Run { start: start as u32, end: end as u32 }
     }
 
-    fn range(self) -> std::ops::Range<usize> {
+    pub(crate) fn range(self) -> std::ops::Range<usize> {
         self.start as usize..self.end as usize
     }
 }
@@ -171,7 +171,8 @@ pub struct VariableDefinition {
     pub(crate) name: Box<str>,
     pub(crate) ty: TypeRef,
     pub(crate) default: Option<Value>,
-    pub(crate) span: Span,
+    /// The definition in the text, and where it starts.
+    pub(crate) place: (Span, Location),
 }
 
 impl VariableDefinition {
@@ -192,7 +193,12 @@ impl VariableDefinition {
 
     /// The definition in the source text.
     pub fn span(&self) -> Span {
-        self.span
+        self.place.0
+    }
+
+    /// Where the definition starts in the source text.
+    pub fn location(&self) -> Location {
+        self.place.1
     }
 }
 
@@ -287,7 +293,7 @@ impl fmt::Debug for OperationSet {
 /// One operation of a bound document.
 #[derive(Clone, Copy)]
 pub struct Operation<'a> {
-    set: &'a OperationSet,
+    pub(crate) set: &'a OperationSet,
     id: usize,
 }
 

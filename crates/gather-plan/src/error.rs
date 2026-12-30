@@ -5,11 +5,12 @@ use std::ops::Deref;
 
 use gather_syntax::{Location, Span};
 
-/// One thing that is wrong with a document, for the schema it was bound to.
+/// One thing that is wrong with a document for the schema it was bound to, with a request
+/// for an operation of it, or with the code that is given for a schema.
 ///
-/// An error of a document says where in its text it is. An error that is about a request and
-/// not about the text, such as an operation that the document does not have, says nothing
-/// of a place.
+/// An error of a document says where in its text it is, and so does an error of a request's
+/// variables: where the variable is defined. An error that is not about the text, such as an
+/// operation that the document does not have, says nothing of a place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     message: String,
@@ -36,6 +37,13 @@ impl Error {
     /// for all errors together ([`locate`]).
     pub(crate) fn at(mut self, span: Span) -> Error {
         self.place = Some((span, Location { line: 1, column: 1 }));
+        self
+    }
+
+    /// Says which part of the text the error is about, where its line and column are known
+    /// already.
+    pub(crate) fn placed(mut self, span: Span, location: Location) -> Error {
+        self.place = Some((span, location));
         self
     }
 
@@ -69,7 +77,11 @@ impl std::error::Error for Error {}
 
 /// Finds the line and column of every error, in one walk through the text.
 pub(crate) fn locate(errors: &mut [Error], source: &str) {
-    let mut places: Vec<&mut (Span, Location)> = errors.iter_mut().filter_map(|error| error.place.as_mut()).collect();
+    locate_places(errors.iter_mut().filter_map(|error| error.place.as_mut()).collect(), source);
+}
+
+/// Finds the line and column of where each span starts, in one walk through the text.
+pub(crate) fn locate_places(mut places: Vec<&mut (Span, Location)>, source: &str) {
     places.sort_by_key(|(span, _)| span.start);
     let bytes = source.as_bytes();
     let (mut at, mut location) = (0, Location { line: 1, column: 1 });
@@ -93,8 +105,9 @@ pub(crate) fn locate(errors: &mut [Error], source: &str) {
     }
 }
 
-/// Everything that is wrong with a document for a schema, in the order it was found. There
-/// is at least one error in it. It reads as a slice of them.
+/// Everything that is wrong, with a document for a schema or with what else was checked
+/// whole, in the order it was found. There is at least one error in it. It reads as a slice
+/// of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorList {
     errors: Vec<Error>,
@@ -148,8 +161,8 @@ impl fmt::Display for ErrorList {
 
 impl std::error::Error for ErrorList {}
 
-/// What binding a document may use. A document that would use more is refused, with an
-/// error that says so.
+/// What binding a document, or planning an operation of it, may use. A document that would
+/// use more is refused, with an error that says so.
 ///
 /// There is no bound unless one is given: `Budget { work: 100_000, ..Budget::UNLIMITED }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +170,10 @@ pub struct Budget {
     /// How much there may be to look at: every selection where it is written, and again for
     /// every merged selection set it is compared in and for every operation that reaches it.
     /// A document can be small and ask for much, by spreading one fragment in many places.
+    /// Planning looks at every selection once for each position it is selected in, and
+    /// counts every position it makes or finds again ([`KernelMap::plan`] says what else).
+    ///
+    /// [`KernelMap::plan`]: crate::KernelMap::plan
     ///
     /// Merging in particular can ask for work that doubles with each level of a document
     /// built for that, a few kilobytes long. With no bound it is done: give one for any

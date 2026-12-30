@@ -1,0 +1,346 @@
+//! The code of a schema: the kernel that resolves each field of each object type, and the
+//! Rust type that each object type's objects are rows of.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use gather_engine::{EffectKernel, FieldCx, Flow, Frame, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
+
+use crate::arguments::ArgumentSet;
+use crate::error::{Error, ErrorList};
+
+/// The number the engine knows an object type by. A kernel that yields objects for a field
+/// of an interface or a union says with it which type each object is of:
+/// `Object::from(row).of(object_id(user))`.
+pub fn object_id(object: TypeId) -> ObjectId {
+    // A schema numbers its types in 32 bits.
+    ObjectId(object.index() as u32)
+}
+
+/// What a kernel map has for one field.
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub(crate) kernel: KernelId,
+    /// Whether the kernel is an effect.
+    pub(crate) effect: bool,
+    /// What the field costs, if its kernel is an effect.
+    pub(crate) cost: u32,
+}
+
+/// The code of a schema, kept beside it: for every field of every object type the kernel
+/// that resolves it, and for every object type the Rust type its objects are rows of. A
+/// plan is made from an operation and this ([`KernelMap::plan`]).
+///
+/// A kernel is the engine's: a [`PureKernel`] or an [`EffectKernel`], written by hand or
+/// made by a layer above. It reads its field's arguments as an [`ArgumentSet`]. Kernels are
+/// given for the fields of object types only. A field selected through an interface is
+/// resolved by the kernel of the object type that each object turns out to be of.
+///
+/// `__typename` needs no kernel: the map answers it for every object type.
+pub struct KernelMap {
+    schema: Arc<Schema>,
+    kernels: KernelSet,
+    /// By the number of a field.
+    fields: Box<[Option<Entry>]>,
+    /// By the number of a type, for object types.
+    rows: Box<[Option<RowType>]>,
+    /// By the number of a type, for object types: the kernel that answers `__typename`.
+    typenames: Box<[Option<KernelId>]>,
+}
+
+impl KernelMap {
+    pub fn builder(schema: Arc<Schema>) -> KernelMapBuilder {
+        let types = schema.types().len();
+        // Which numbers are those of fields that take a kernel.
+        let mut own = Vec::new();
+        for field in resolved(&schema).flat_map(|ty| ty.fields()) {
+            if own.len() <= field.id().index() {
+                own.resize(field.id().index() + 1, false);
+            }
+            own[field.id().index()] = true;
+        }
+        KernelMapBuilder {
+            schema,
+            kernels: KernelSet::new(),
+            fields: vec![None; own.len()],
+            own,
+            said: Vec::new(),
+            rows: vec![None; types],
+            typenames: vec![None; types],
+            errors: Vec::new(),
+        }
+    }
+
+    /// The schema this is the code of.
+    pub fn schema(&self) -> &Arc<Schema> {
+        &self.schema
+    }
+
+    /// The kernels, as the engine takes them when it executes a plan.
+    pub fn kernels(&self) -> &KernelSet {
+        &self.kernels
+    }
+
+    pub(crate) fn field(&self, field: FieldId) -> Option<Entry> {
+        self.fields.get(field.index()).copied().flatten()
+    }
+
+    pub(crate) fn rows(&self, object: TypeId) -> Option<RowType> {
+        self.rows.get(object.index()).copied().flatten()
+    }
+
+    pub(crate) fn typename(&self, object: TypeId) -> Option<KernelId> {
+        self.typenames.get(object.index()).copied().flatten()
+    }
+}
+
+/// The object types that a kernel map has code for: all but the ones every schema has for
+/// introspection.
+fn resolved(schema: &Schema) -> impl Iterator<Item = TypeDefinition<'_>> {
+    schema.types().iter().filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in())
+}
+
+/// A [`KernelMap`] while it is put together. What is wrong with it is said when it is
+/// built, all at once.
+pub struct KernelMapBuilder {
+    schema: Arc<Schema>,
+    kernels: KernelSet,
+    fields: Vec<Option<Entry>>,
+    /// By the number of a field: whether it is a field of an object type that takes a
+    /// kernel.
+    own: Vec<bool>,
+    /// What each kernel said of itself, to be checked when every type has its rows.
+    said: Vec<(FieldId, Says)>,
+    rows: Vec<Option<RowType>>,
+    typenames: Vec<Option<KernelId>>,
+    errors: Vec<Error>,
+}
+
+/// What a kernel says of itself, read before it is put away.
+struct Says {
+    /// The row type it reads, if it says.
+    reads: Option<RowType>,
+    /// The row type of the objects it yields, if they are of one.
+    yields: Option<RowType>,
+}
+
+impl KernelMapBuilder {
+    /// The schema the map is for.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Says that the objects of object type `object` are rows of Rust type `R`: what the
+    /// kernels of its fields read, and what a kernel yields for a field of that type.
+    pub fn rows<R: Any>(&mut self, object: TypeId) -> &mut Self {
+        let schema = self.schema.clone();
+        let ty = (object.index() < self.rows.len()).then(|| schema.type_definition(object));
+        let Some(ty) = ty.filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in()) else {
+            self.errors.push(Error::new("rows are given for something that is not an object type of the schema"));
+            return self;
+        };
+        if self.rows[object.index()].is_some() {
+            self.errors.push(Error::new(format!("type `{}` is given its rows twice", ty.name())));
+            return self;
+        }
+        let rows = RowType::of::<R>();
+        self.rows[object.index()] = Some(rows);
+        self.typenames[object.index()] = Some(self.kernels.pure(Typename { rows, name: ty.name().into() }));
+        self
+    }
+
+    /// Gives `field`, a field of an object type, the pure kernel that resolves it.
+    pub fn pure(&mut self, field: FieldId, kernel: impl PureKernel + 'static) -> &mut Self {
+        let says = Says { reads: Some(kernel.row_type()), yields: kernel.child_type() };
+        if let Some(takes_arguments) = self.admit(field, says) {
+            let kernel = if takes_arguments { self.kernels.pure(PureGuard(kernel)) } else { self.kernels.pure(kernel) };
+            self.fields[field.index()] = Some(Entry { kernel, effect: false, cost: 0 });
+        }
+        self
+    }
+
+    /// Gives `field`, a field of an object type, the effect kernel that resolves it.
+    pub fn effect(&mut self, field: FieldId, kernel: impl EffectKernel + 'static) -> &mut Self {
+        let says = Says { reads: kernel.parent(), yields: kernel.child() };
+        if let Some(takes_arguments) = self.admit(field, says) {
+            let kernel = if takes_arguments { self.kernels.effect(EffectGuard(kernel)) } else { self.kernels.effect(kernel) };
+            self.fields[field.index()] = Some(Entry { kernel, effect: true, cost: 0 });
+        }
+        self
+    }
+
+    /// Says what `field` costs, in the points of a request's budget, for every object it is
+    /// resolved for. For a field whose kernel is an effect, given before this.
+    ///
+    /// The engine charges a field before it starts it, so the cost is charged also where the
+    /// field then fails for its arguments and its kernel is not called.
+    pub fn cost(&mut self, field: FieldId, points: u32) -> &mut Self {
+        match self.fields.get_mut(field.index()).and_then(Option::as_mut) {
+            Some(entry) if entry.effect => entry.cost = points,
+            Some(_) => {
+                let message = format!("field `{}` is not resolved by an effect, and only an effect has a cost", self.name(field));
+                self.errors.push(Error::new(message));
+            }
+            None => self.errors.push(Error::new("a cost is given for a field that has no kernel yet")),
+        }
+        self
+    }
+
+    /// `Type.field`, for a message.
+    fn name(&self, field: FieldId) -> String {
+        let field = self.schema.field(field);
+        format!("{}.{}", field.parent().name(), field.name())
+    }
+
+    /// Checks that `field` can be given a kernel that says this of itself, as far as that
+    /// can be told before every type has its rows. Returns whether the field takes
+    /// arguments, or `None` if it cannot be given the kernel.
+    fn admit(&mut self, field: FieldId, says: Says) -> Option<bool> {
+        if !self.own.get(field.index()).is_some_and(|own| *own) {
+            self.errors.push(Error::new("a kernel is given for something that is not a field of an object type of the schema"));
+            return None;
+        }
+        if self.fields[field.index()].is_some() {
+            let message = format!("field `{}` is given a kernel twice", self.name(field));
+            self.errors.push(Error::new(message));
+            return None;
+        }
+        self.said.push((field, says));
+        Some(!self.schema.field(field).arguments().is_empty())
+    }
+
+    /// Checks the map whole, and hands it out: every object type has its rows and every
+    /// field of one its kernel, each kernel reads the rows of the type its field is of, and
+    /// one that says what rows it yields yields those of the type its field returns.
+    pub fn build(mut self) -> Result<KernelMap, ErrorList> {
+        let schema = self.schema.clone();
+        for ty in resolved(&schema) {
+            if self.rows[ty.id().index()].is_none() {
+                self.errors.push(Error::new(format!("type `{}` is given no rows", ty.name())));
+            }
+            for field in ty.fields() {
+                if self.fields[field.id().index()].is_none() {
+                    self.errors.push(Error::new(format!("field `{}.{}` is given no kernel", ty.name(), field.name())));
+                }
+            }
+        }
+        for (field, says) in std::mem::take(&mut self.said) {
+            let definition = schema.field(field);
+            let name = self.name(field);
+            let parent = self.rows[definition.parent().id().index()];
+            if let (Some(reads), Some(rows)) = (says.reads, parent) {
+                if reads != rows {
+                    let message = format!("the kernel of field `{name}` reads rows of type `{}`, and `{}` has rows of type `{}`", reads.name(), definition.parent().name(), rows.name());
+                    self.errors.push(Error::new(message));
+                }
+            }
+            let Some(yields) = says.yields else { continue };
+            let returns = schema.type_definition(definition.ty().named());
+            if !returns.is_composite() {
+                let message = format!("the kernel of field `{name}` yields objects, and the field is of type `{}`, which has none", returns.name());
+                self.errors.push(Error::new(message));
+                continue;
+            }
+            if objects_of(returns).next().is_none() {
+                let message = format!("the kernel of field `{name}` yields objects, and no object type is of type `{}`", returns.name());
+                self.errors.push(Error::new(message));
+            }
+            for object in objects_of(returns) {
+                match self.rows[object.id().index()] {
+                    Some(rows) if rows != yields => {
+                        let message = format!("the kernel of field `{name}` yields rows of type `{}`, and `{}` has rows of type `{}`", yields.name(), object.name(), rows.name());
+                        self.errors.push(Error::new(message));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.errors.is_empty() {
+            return Err(ErrorList::new(self.errors));
+        }
+        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), rows: self.rows.into(), typenames: self.typenames.into() })
+    }
+}
+
+/// The object types that an object of type `ty` can be of: the type itself, or the possible
+/// types of an interface or a union.
+pub(crate) fn objects_of(ty: TypeDefinition<'_>) -> impl Iterator<Item = TypeDefinition<'_>> {
+    let (itself, possible) = match ty.kind() {
+        TypeKind::Object => (Some(ty), None),
+        _ => (None, Some(ty.possible_types().iter())),
+    };
+    itself.into_iter().chain(possible.into_iter().flatten())
+}
+
+/// Answers `__typename` for the objects of one type.
+struct Typename {
+    rows: RowType,
+    name: Box<str>,
+}
+
+impl PureKernel for Typename {
+    fn row_type(&self) -> RowType {
+        self.rows
+    }
+
+    fn resolve<'a>(&self, _: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        out.leaf(|sink| sink.str(&self.name))
+    }
+}
+
+/// A pure kernel of a field that takes arguments. Arguments that could not be made for a
+/// request fail the field, and the kernel is not called with them.
+struct PureGuard<K>(K);
+
+impl<K: PureKernel> PureKernel for PureGuard<K> {
+    fn row_type(&self) -> RowType {
+        self.0.row_type()
+    }
+
+    fn child_type(&self) -> Option<RowType> {
+        self.0.child_type()
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
+        manifest.args::<ArgumentSet>();
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        match cx.args::<ArgumentSet>().failure() {
+            Some(failure) => out.fail(failure),
+            None => self.0.resolve(row, cx, out),
+        }
+    }
+}
+
+/// The same for an effect kernel: the field fails for every row of the frame.
+struct EffectGuard<K>(K);
+
+impl<K: EffectKernel> EffectKernel for EffectGuard<K> {
+    fn parent(&self) -> Option<RowType> {
+        self.0.parent()
+    }
+
+    fn child(&self) -> Option<RowType> {
+        self.0.child()
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
+        manifest.args::<ArgumentSet>();
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        match cx.args::<ArgumentSet>().failure() {
+            Some(failure) => {
+                for row in 0..frame.len() {
+                    // Whether the failure travels up is the engine's to follow.
+                    let _ = frame.at(row).fail(failure);
+                }
+            }
+            None => self.0.start(frame, cx),
+        }
+    }
+}

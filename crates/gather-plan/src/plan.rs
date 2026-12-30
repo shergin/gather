@@ -1,0 +1,645 @@
+//! Planning: an operation and the code of its schema, made into a plan that the engine
+//! runs.
+//!
+//! A plan has a position for every place in the response where objects of one object type
+//! appear under one merged selection. The planner does when a plan is made what the
+//! specification's `CollectFields` does while a request runs: for an object type and the
+//! selection sets that apply to its objects, it works out which fields are selected, in
+//! which order, with the fragments that apply to the type gone into. What it cannot know
+//! then, the values that `@skip` and `@include` are given in variables, it leaves as
+//! conditions for a request to settle.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gather_engine::{FieldId as PlanField, Plan, PlanBuilder, Pos, Request, Response, Row, Ty, When, execute, execute_serial};
+use gather_schema::{FieldDefinition, InputValueDefinition, InputValueId, MetaField, OperationType, Schema, TypeId, TypeKind, TypeRef, Value};
+use gather_syntax::Span;
+
+use crate::arguments::{ArgumentRecipe, ArgumentSet, Source};
+use crate::error::{Budget, Error, locate};
+use crate::kernels::{KernelMap, object_id, objects_of};
+use crate::operation::{Condition, FieldRecord, Input, Operation, OperationSet, SelectionRecord, VariableDefinition};
+use crate::variables::VariableSet;
+
+/// One thing that a condition asks of a request: that a variable is true, or that it is
+/// false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Literal {
+    /// The variable, by its number among those the operation defines.
+    variable: u32,
+    /// What it has to be.
+    holds: bool,
+}
+
+/// What the engine is to do for one operation, with what a request needs to run it: the
+/// variables the operation defines, and what each of the plan's conditions asks of them.
+///
+/// It is made once for an operation ([`KernelMap::plan`]) and serves every request that
+/// runs the operation: it holds nothing of a request. It does not need the document it was
+/// made from, which can be let go.
+///
+/// A request brings its variables ([`VariableSet`]), made for [`variables`], and an object
+/// to start at: one of the type the operation starts at, as the kernel map has its rows.
+///
+/// [`variables`]: OperationPlan::variables
+pub struct OperationPlan {
+    plan: Plan,
+    root: Pos,
+    operation: OperationType,
+    variables: Box<[VariableDefinition]>,
+    /// The plan's condition number `n` holds for a request if everything in entry `n` does.
+    conditions: Box<[Box<[Literal]>]>,
+}
+
+impl OperationPlan {
+    /// The variables the operation defines: what a request's [`VariableSet`] is made for.
+    pub fn variables(&self) -> &[VariableDefinition] {
+        &self.variables
+    }
+
+    pub fn operation_type(&self) -> OperationType {
+        self.operation
+    }
+
+    /// The plan, as the engine has it.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The position the operation starts at.
+    pub fn root(&self) -> Pos {
+        self.root
+    }
+
+    /// Runs the operation for one request: against `root`, an object of the type the
+    /// operation starts at, with `variables` and with what `request` says of the context,
+    /// the budget and the rest. A query is executed as the engine executes
+    /// ([`execute`](gather_engine::execute)), a mutation one field of the root after
+    /// another ([`execute_serial`](gather_engine::execute_serial)).
+    ///
+    /// `kernels` is the map the plan was made from, and `variables` a set made for
+    /// [`variables`](OperationPlan::variables). The variables are put into the request's
+    /// context, where the plan's fields find them. What `request` says of conditions is
+    /// replaced by what the variables say: `@skip` and `@include` go by whether the variable
+    /// they are given is true, and one that is null is not, as the specification has it. (A
+    /// variable of type `Boolean` with a default can be given for them, and a request may
+    /// still say that it is null.)
+    ///
+    /// # Panics
+    ///
+    /// If `root` is not a row of the type that the kernel map has for the type the
+    /// operation starts at, or `kernels` is not the map the plan was made from. The future
+    /// panics, when it is first polled: nothing is looked at before.
+    pub fn execute<'a>(&'a self, kernels: &'a KernelMap, root: impl Into<Row<'a>>, variables: VariableSet, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+        let conditions = self.conditions(&variables);
+        let root = root.into();
+        async move {
+            let context = request.context.clone().with(variables);
+            let mut inner = Request::new(&context).budget(request.budget);
+            inner.conditions = conditions;
+            if let Some(stop) = request.stop {
+                inner = inner.stop(stop);
+            }
+            if let Some(observer) = request.observer {
+                inner = inner.observer(observer);
+            }
+            if request.patient {
+                inner = inner.patient();
+            }
+            match self.operation {
+                OperationType::Mutation => execute_serial(kernels.kernels(), &self.plan, self.root, root, inner).await,
+                _ => execute(kernels.kernels(), &self.plan, self.root, root, inner).await,
+            }
+        }
+    }
+
+    /// Which of the plan's conditions hold for a request with these variables, as the bits
+    /// the engine takes.
+    fn conditions(&self, variables: &VariableSet) -> u64 {
+        // What `@skip` and `@include` ask is whether a variable is true. One that is null,
+        // or has no value, is not.
+        let is_true = |literal: &Literal| variables.get(self.variables[literal.variable as usize].name()).and_then(Value::as_bool) == Some(true);
+        let holds = |literals: &[Literal]| literals.iter().all(|literal| is_true(literal) == literal.holds);
+        (0..self.conditions.len()).filter(|bit| holds(&self.conditions[*bit])).fold(0, |bits, bit| bits | 1 << bit)
+    }
+}
+
+/// The engine's plan, and under it what each condition asks: `c0: $wide & !$brief`.
+impl fmt::Display for OperationPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.plan.fmt(f)?;
+        for (bit, literals) in self.conditions.iter().enumerate() {
+            write!(f, "c{bit}:")?;
+            for (number, literal) in literals.iter().enumerate() {
+                let (and, not) = (if number > 0 { " &" } else { "" }, if literal.holds { "" } else { "!" });
+                write!(f, "{and} {not}${}", self.variables[literal.variable as usize].name())?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for OperationPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperationPlan").field("operation", &self.operation).field("positions", &self.plan.positions()).field("conditions", &self.conditions.len()).finish_non_exhaustive()
+    }
+}
+
+impl KernelMap {
+    /// Makes the plan of `operation`, which was bound to this map's schema.
+    ///
+    /// A plan has a position for each object type that can appear at each place in the
+    /// response: a field of an interface or a union has one for every object type that the
+    /// type can be, each with the fields that are selected for that type. Selections that
+    /// apply together are merged, and the same selections for the same type are one
+    /// position wherever they come up.
+    ///
+    /// A document can be small and its plan large, by spreading fragments in many places
+    /// and by selecting through types that many object types can be. `budget.work` bounds
+    /// the work of making it: a unit for every selection looked at, each again for every
+    /// position it is selected in, and for every position made or found again, with more
+    /// for what grows with the document in other ways (long lists of selection sets under
+    /// one field, long combinations of `@skip` and `@include`).
+    ///
+    /// The error is of the operation, for this version of the planner or for the engine:
+    ///
+    /// - a subscription, and the fields `__schema` and `__type`, are not planned yet;
+    /// - `@skip` and `@include` are given variables in more than 63 combinations;
+    /// - objects and lists nest deeper in the response than [`Plan::MAX_DEPTH`], a type has
+    ///   more than 7 list wrappers, or one object has more than 65535 fields;
+    /// - the budget is spent.
+    ///
+    /// # Panics
+    ///
+    /// If a kernel asks for something of a plan that this planner does not give: arguments
+    /// of another type than [`ArgumentSet`], or an artifact.
+    pub fn plan(&self, operation: Operation<'_>, budget: Budget) -> Result<OperationPlan, Error> {
+        let mut planner = Planner {
+            map: self,
+            schema: self.schema(),
+            set: operation.set,
+            variables: operation.variables().iter().enumerate().map(|(number, variable)| (variable.name(), number as u32)).collect(),
+            builder: PlanBuilder::new(),
+            work: budget.work,
+            conjunctions: vec![Rc::default()],
+            known: HashMap::from([(Rc::default(), 0)]),
+            bits: vec![None],
+            conditions: Vec::new(),
+            positions: HashMap::new(),
+            constants: HashMap::new(),
+            mixed: HashMap::new(),
+            defaults: HashMap::new(),
+        };
+        let planned = match operation.operation_type() {
+            OperationType::Subscription => Err(Error::new("a subscription is not planned yet: this version runs queries and mutations").at(operation.span())),
+            _ => planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span()),
+        };
+        let (root, _) = planned.map_err(|mut error| {
+            locate(std::slice::from_mut(&mut error), operation.set.source());
+            error
+        })?;
+        let Planner { builder, conjunctions, conditions, .. } = planner;
+        Ok(OperationPlan {
+            plan: builder.build(),
+            root,
+            operation: operation.operation_type(),
+            variables: operation.variables().into(),
+            conditions: conditions.iter().map(|conjunction| conjunctions[*conjunction as usize].iter().copied().collect()).collect(),
+        })
+    }
+}
+
+/// The selections of one field of a position: every selection of it that applies, in the
+/// order they are met, each with the condition it is selected under.
+struct Group<'a> {
+    key: &'a str,
+    nodes: Vec<(&'a FieldRecord, u32)>,
+}
+
+/// What a position is for: an object type, and the selection sets that apply to its
+/// objects, each with the combination it applies under.
+type Selected = (TypeId, Box<[(u32, u32)]>);
+
+struct Planner<'a> {
+    map: &'a KernelMap,
+    schema: &'a Schema,
+    set: &'a OperationSet,
+    /// The number of each variable among those the operation defines, by its name.
+    variables: HashMap<&'a str, u32>,
+    builder: PlanBuilder,
+    /// How much of the budget's work is left.
+    work: usize,
+    /// Every combination of `@skip` and `@include` that was met, each once, as what it asks
+    /// of the variables, in order. Number 0 asks nothing, and always holds.
+    conjunctions: Vec<Rc<[Literal]>>,
+    known: HashMap<Rc<[Literal]>, u32>,
+    /// The number the engine knows a combination by, if a field is selected under it.
+    bits: Vec<Option<u32>>,
+    /// The combination that each of the engine's numbers stands for.
+    conditions: Vec<u32>,
+    /// The position made for each thing a position is for, and how many levels of objects
+    /// and lists there are from one of its objects down.
+    positions: HashMap<Selected, (Pos, usize)>,
+    /// What was made of each constant that the operation writes for an argument, by the
+    /// argument's number in the operation's table: made once, in however many positions its
+    /// selection comes up.
+    constants: HashMap<usize, Option<Arc<Value>>>,
+    /// Likewise each value that is written with variables in it, as it is written.
+    mixed: HashMap<usize, Arc<Input>>,
+    /// What was made of the default of each argument of the schema.
+    defaults: HashMap<InputValueId, Option<Arc<Value>>>,
+}
+
+impl<'a> Planner<'a> {
+    /// Takes `work` units from the budget, for work that is about to be done.
+    fn charge(&mut self, work: usize, at: Span) -> Result<(), Error> {
+        match self.work.checked_sub(work) {
+            Some(left) => {
+                self.work = left;
+                Ok(())
+            }
+            None => Err(Error::new("the operation asks for more work to plan than its budget allows").at(at)),
+        }
+    }
+
+    /// The number of the combination that asks `literals`. `None` if it asks a variable to
+    /// be both true and false, which never holds.
+    fn conjunction(&mut self, mut literals: Vec<Literal>) -> Option<u32> {
+        literals.sort_unstable();
+        literals.dedup();
+        // The two things that can be asked of one variable are side by side.
+        if literals.windows(2).any(|pair| pair[0].variable == pair[1].variable) {
+            return None;
+        }
+        if let Some(known) = self.known.get(&literals[..]) {
+            return Some(*known);
+        }
+        let number = self.conjunctions.len() as u32;
+        let literals: Rc<[Literal]> = literals.into();
+        self.conjunctions.push(literals.clone());
+        self.known.insert(literals, number);
+        self.bits.push(None);
+        Some(number)
+    }
+
+    /// Combination `under` with what a selection's own `@skip` and `@include` ask. `None`
+    /// if the selection is never included.
+    fn and(&mut self, under: u32, skip: Option<&Condition>, include: Option<&Condition>, at: Span) -> Result<Option<u32>, Error> {
+        let mut literals = Vec::new();
+        for (condition, holds) in [(skip, false), (include, true)] {
+            match condition {
+                None => {}
+                Some(Condition::Constant(value)) if *value == holds => {}
+                Some(Condition::Constant(_)) => return Ok(None),
+                Some(Condition::Variable(name)) => {
+                    let variable = self.variables.get(&**name).copied();
+                    let variable = variable.ok_or_else(|| Error::new(format!("variable `${name}` is not defined by the operation")).at(at))?;
+                    literals.push(Literal { variable, holds });
+                }
+            }
+        }
+        if literals.is_empty() {
+            return Ok(Some(under));
+        }
+        // A combination is written out whole, so a long one is that much work.
+        self.charge(self.conjunctions[under as usize].len(), at)?;
+        literals.extend_from_slice(&self.conjunctions[under as usize]);
+        Ok(self.conjunction(literals))
+    }
+
+    /// Whether combination `weak` holds whenever `strong` does: whether it asks nothing
+    /// that `strong` does not.
+    fn implies(&self, strong: u32, weak: u32) -> bool {
+        let strong = &self.conjunctions[strong as usize];
+        self.conjunctions[weak as usize].iter().all(|literal| strong.binary_search(literal).is_ok())
+    }
+
+    /// The engine's condition for a combination.
+    fn when(&mut self, conjunction: u32, at: Span) -> Result<When, Error> {
+        if conjunction == 0 {
+            return Ok(When::ALWAYS);
+        }
+        if let Some(bit) = self.bits[conjunction as usize] {
+            return Ok(When::bit(bit));
+        }
+        let bit = self.conditions.len() as u32;
+        if bit >= 63 {
+            return Err(Error::new("the operation gives variables to `@skip` and `@include` in more than 63 combinations, which is as many as a plan has room for").at(at));
+        }
+        self.conditions.push(conjunction);
+        self.bits[conjunction as usize] = Some(bit);
+        Ok(When::bit(bit))
+    }
+
+    /// Takes out of the conditions of `sets` what all of them ask. The objects these sets
+    /// are for are there only if one of the sets applies, and then that much holds.
+    fn strip(&mut self, sets: &mut [(u32, u32)], at: Span) -> Result<(), Error> {
+        // Nothing is asked by all if one asks nothing, which is the usual case.
+        if sets.iter().any(|&(_, conjunction)| conjunction == 0) {
+            return Ok(());
+        }
+        let Some(&(_, first)) = sets.first() else { return Ok(()) };
+        // Every combination is read through, and written again without what is shared.
+        let asked: usize = sets.iter().map(|&(_, conjunction)| self.conjunctions[conjunction as usize].len()).sum();
+        self.charge(asked, at)?;
+        let mut common = self.conjunctions[first as usize].to_vec();
+        for &(_, conjunction) in sets.iter() {
+            let asks = &self.conjunctions[conjunction as usize];
+            common.retain(|literal| asks.binary_search(literal).is_ok());
+        }
+        if common.is_empty() {
+            return Ok(());
+        }
+        for (_, conjunction) in sets.iter_mut() {
+            let rest = self.conjunctions[*conjunction as usize].iter().filter(|literal| common.binary_search(literal).is_err()).copied().collect();
+            // What is left of a combination that can hold can hold.
+            *conjunction = self.conjunction(rest).unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    fn fits(&self, levels: usize, at: Span) -> Result<(), Error> {
+        if levels > Plan::MAX_DEPTH {
+            return Err(Error::new(format!("objects and lists nest deeper in the response than {} levels", Plan::MAX_DEPTH)).at(at));
+        }
+        Ok(())
+    }
+
+    /// The position for objects of type `object` under `sets`: selection sets that apply to
+    /// them, each with the combination it applies under. The objects lie `depth` levels of
+    /// objects and lists below the root. Also returns how many levels there are from one
+    /// of the objects down, the object included.
+    fn position(&mut self, object: TypeId, sets: Vec<(u32, u32)>, depth: usize, at: Span) -> Result<(Pos, usize), Error> {
+        // A position is work, made or found again: a field of a type that many object types
+        // can be asks for many, with nothing selected as well. What it is for is as long as
+        // it is to look up.
+        self.charge(1 + sets.len(), at)?;
+        let key = (object, sets.into_boxed_slice());
+        if let Some(&(pos, levels)) = self.positions.get(&key) {
+            self.fits(depth + levels, at)?;
+            return Ok((pos, levels));
+        }
+        // An object is a level, whatever is selected of it.
+        self.fits(depth + 1, at)?;
+        let set = self.set;
+
+        // What is selected: the fields, each with every selection of it, and where each
+        // selection stands among the others.
+        let mut groups: Vec<Group<'a>> = Vec::new();
+        let mut by_key: HashMap<&'a str, usize> = HashMap::new();
+        let mut occurrences: Vec<(usize, u32, Span)> = Vec::new();
+        // The combinations each fragment's selection set was gone into under.
+        let mut visited: HashMap<u32, Vec<u32>> = HashMap::new();
+        // An explicit stack: fragments spread fragments as deep as a document likes.
+        let mut open = Vec::new();
+        for &(top, under) in key.1.iter() {
+            open.push((set.sets[top as usize].selections.range(), under));
+            while let Some((rest, under)) = open.last_mut() {
+                let under = *under;
+                let Some(index) = rest.next() else {
+                    open.pop();
+                    continue;
+                };
+                self.charge(1, at)?;
+                match &set.selections[index] {
+                    SelectionRecord::Field(field) => {
+                        let Some(under) = self.and(under, field.skip.as_ref(), field.include.as_ref(), field.span)? else { continue };
+                        let group = *by_key.entry(&field.key).or_insert_with(|| {
+                            groups.push(Group { key: &field.key, nodes: Vec::new() });
+                            groups.len() - 1
+                        });
+                        groups[group].nodes.push((field, under));
+                        occurrences.push((group, under, field.span));
+                    }
+                    SelectionRecord::Fragment(fragment) => {
+                        let Some(under) = self.and(under, fragment.skip.as_ref(), fragment.include.as_ref(), fragment.span)? else { continue };
+                        if fragment.on != object && !self.schema.type_definition(fragment.on).is_possible(object) {
+                            continue;
+                        }
+                        // Gone into before under a combination that holds whenever this
+                        // one does, its fields are there already, and ahead of here.
+                        let before = visited.entry(fragment.set).or_default();
+                        self.charge(before.len(), fragment.span)?;
+                        if before.iter().any(|earlier| self.implies(under, *earlier)) {
+                            continue;
+                        }
+                        before.push(under);
+                        open.push((set.sets[fragment.set as usize].selections.range(), under));
+                    }
+                }
+            }
+        }
+        if groups.len() > usize::from(u16::MAX) {
+            return Err(Error::new(format!("an object of the response has {} fields, and a plan has room for {}", groups.len(), u16::MAX)).at(at));
+        }
+
+        let name = self.schema.type_definition(object).name();
+        let rows = self.map.rows(object).ok_or_else(|| Error::new(format!("type `{name}` has no rows in the kernel map")).at(at))?;
+        let pos = self.builder.position(object_id(object), rows);
+        let mut levels = 1;
+        // The field each group was made, with the combinations it is emitted under so far.
+        let mut made: Vec<Option<(PlanField, Vec<u32>)>> = groups.iter().map(|_| None).collect();
+        for (group, under, span) in occurrences {
+            match &mut made[group] {
+                Some((field, emitted)) => {
+                    // Where an earlier selection of the field is included whenever this one
+                    // is, this one is never where the field is emitted. There are no more
+                    // earlier ones to look through than a plan has conditions.
+                    if emitted.iter().any(|earlier| self.implies(under, *earlier)) {
+                        continue;
+                    }
+                    emitted.push(under);
+                    let when = self.when(under, span)?;
+                    self.builder.also(*field, when);
+                }
+                none => {
+                    let (field, below) = self.field(pos, object, &groups[group], under, depth)?;
+                    levels = levels.max(below);
+                    *none = Some((field, vec![under]));
+                }
+            }
+        }
+        self.positions.insert(key, (pos, levels));
+        Ok((pos, levels))
+    }
+
+    /// Adds to position `pos`, of objects of type `object` that lie `depth` levels down,
+    /// the field that `group` selects, first under combination `under`. Also returns how
+    /// many levels of objects and lists there are from one of those objects down through
+    /// this field.
+    fn field(&mut self, pos: Pos, object: TypeId, group: &Group<'a>, under: u32, depth: usize) -> Result<(PlanField, usize), Error> {
+        let schema = self.schema;
+        let first = group.nodes[0].0;
+        let at = first.span;
+        let written = schema.field(first.definition);
+        let parent = schema.type_definition(object);
+        // The field as the object's own type has it: that is whose kernel runs, and whose
+        // arguments and defaults count.
+        let (definition, kernel, cost) = if written.is_meta() {
+            if written.id() != schema.meta_field(MetaField::Typename).id() {
+                return Err(Error::new(format!("field `{}` is not planned yet: this version does not answer introspection", written.name())).at(at));
+            }
+            let kernel = self.map.typename(object).ok_or_else(|| Error::new(format!("type `{}` has no rows in the kernel map", parent.name())).at(at))?;
+            (written, kernel, 0)
+        } else {
+            let own = parent.field(written.name()).ok_or_else(|| Error::new(format!("type `{}` has no field `{}`", parent.name(), written.name())).at(at))?;
+            let entry = self.map.field(own.id()).ok_or_else(|| Error::new(format!("field `{}.{}` has no kernel", parent.name(), own.name())).at(at))?;
+            (own, entry.kernel, entry.cost)
+        };
+        let ty = definition.ty();
+        let declared = self.declared(ty, definition, at)?;
+        let recipe = self.arguments(definition, first)?;
+
+        let lists = usize::from(ty.depth());
+        let mut below = 1 + lists;
+        self.fits(depth + below, at)?;
+        let returns = schema.type_definition(ty.named());
+        let mut children = Vec::new();
+        if returns.is_composite() {
+            // What is selected of the field's objects: what each selection of the field
+            // selects, under the combination that selection is under.
+            let mut sets: Vec<(u32, u32)> = Vec::new();
+            // The combinations each set is there under already: one that holds whenever
+            // another does adds nothing.
+            let mut there: HashMap<u32, Vec<u32>> = HashMap::new();
+            for &(node, under) in &group.nodes {
+                let Some(inner) = node.set else { continue };
+                let before = there.entry(inner).or_default();
+                self.charge(before.len(), node.span)?;
+                if !before.iter().any(|earlier| self.implies(under, *earlier)) {
+                    before.push(under);
+                    sets.push((inner, under));
+                }
+            }
+            self.strip(&mut sets, at)?;
+            for object in objects_of(returns) {
+                let (child, levels) = self.position(object.id(), sets.clone(), depth + 1 + lists, at)?;
+                children.push(child);
+                below = below.max(1 + lists + levels);
+            }
+        }
+
+        let when = self.when(under, at)?;
+        let mut field = self.builder.field(self.map.kernels(), pos, group.key, declared, kernel);
+        for child in children {
+            field = field.child(child);
+        }
+        if cost != 0 {
+            field = field.cost(cost);
+        }
+        field = match recipe.constant() {
+            Some(arguments) => field.args(arguments),
+            None => field.args_from(recipe),
+        };
+        if under != 0 {
+            field = field.when(when);
+        }
+        Ok((field.id(), below))
+    }
+
+    /// The type of a field as the engine declares it.
+    fn declared(&self, ty: TypeRef, field: FieldDefinition<'_>, at: Span) -> Result<Ty, Error> {
+        let named = self.schema.type_definition(ty.named());
+        let mut declared = match (named.kind(), ty.named()) {
+            (TypeKind::Object | TypeKind::Interface | TypeKind::Union, _) => Ty::OBJECT,
+            (TypeKind::Scalar, TypeId::INT) => Ty::INT,
+            (TypeKind::Scalar, TypeId::FLOAT) => Ty::FLOAT,
+            (TypeKind::Scalar, TypeId::STRING) => Ty::STRING,
+            (TypeKind::Scalar, TypeId::BOOLEAN) => Ty::BOOLEAN,
+            (TypeKind::Scalar, TypeId::ID) => Ty::ID,
+            // What a custom scalar or an enum is written as is its kernel's to say.
+            _ => Ty::SCALAR,
+        };
+        if ty.depth() > 7 {
+            let message = format!("field `{}` is of type `{}`, and a plan takes a type with at most 7 list wrappers", field.name(), self.schema.written(ty));
+            return Err(Error::new(message).at(at));
+        }
+        // From the named type outwards.
+        for level in (0..=ty.depth()).rev() {
+            if !ty.nullable(level) {
+                declared = declared.non_null();
+            }
+            if level > 0 {
+                declared = declared.list();
+            }
+        }
+        Ok(declared)
+    }
+
+    /// How the arguments of `definition` are made, as selection `node` gives them.
+    fn arguments(&mut self, definition: FieldDefinition<'_>, node: &FieldRecord) -> Result<ArgumentRecipe, Error> {
+        let schema = self.schema;
+        let set = self.set;
+        let mut sources = Vec::with_capacity(definition.arguments().len());
+        for argument in definition.arguments() {
+            let ty = argument.ty();
+            // The selection may be written for an interface, whose argument is another
+            // record of the schema with the same name.
+            let given = node.arguments.range().find(|index| schema.input_value(set.arguments[*index].definition).name() == argument.name());
+            sources.push(match given.map(|index| (index, &set.arguments[index].value)) {
+                None => match self.default(definition, argument, node.span)? {
+                    None if !ty.is_nullable() => Source::Missing(schema.written(ty).to_string().into()),
+                    default => Source::Constant(default),
+                },
+                Some((_, Input::Variable(name))) => {
+                    let non_null = (!ty.is_nullable()).then(|| schema.written(ty).to_string().into());
+                    Source::Variable { name: name.clone(), default: self.default(definition, argument, node.span)?, non_null }
+                }
+                // What was made of it before is looked up first: to see what a value is, it
+                // is read through, and it may be long.
+                Some((index, value)) => match (self.constants.get(&index), self.mixed.get(&index)) {
+                    (Some(made), _) => Source::Constant(made.clone()),
+                    (None, Some(value)) => Source::Mixed { value: value.clone(), ty },
+                    (None, None) if value.has_variable() => {
+                        let value = Arc::new(value.clone());
+                        self.mixed.insert(index, value.clone());
+                        Source::Mixed { value, ty }
+                    }
+                    (None, None) => {
+                        let wrong = |mismatch: gather_schema::Mismatch<&Input>| {
+                            let (name, field, ty) = (argument.name(), definition.name(), schema.written(ty));
+                            Error::new(format!("what is given for argument `{name}` of field `{field}` is not a value of `{ty}`: {}", mismatch.problem)).at(node.span)
+                        };
+                        let made = schema.coerce(value, ty, &|_| None).map_err(wrong)?.map(Arc::new);
+                        self.constants.insert(index, made.clone());
+                        Source::Constant(made)
+                    }
+                },
+            });
+        }
+        let names = definition.arguments().iter().map(|argument| argument.name().into()).collect();
+        Ok(ArgumentRecipe { schema: self.map.schema().clone(), names, sources: sources.into() })
+    }
+
+    /// The default of `argument`, an argument of `field`, as it is made.
+    fn default(&mut self, field: FieldDefinition<'_>, argument: InputValueDefinition<'_>, at: Span) -> Result<Option<Arc<Value>>, Error> {
+        if let Some(made) = self.defaults.get(&argument.id()) {
+            return Ok(made.clone());
+        }
+        let made = match argument.default_value() {
+            None => None,
+            Some(default) => {
+                let wrong = |mismatch: gather_schema::Mismatch<&Value>| {
+                    let (name, field, ty) = (argument.name(), field.name(), self.schema.written(argument.ty()));
+                    Error::new(format!("the default of argument `{name}` of field `{field}` is not a value of `{ty}`: {}", mismatch.problem)).at(at)
+                };
+                self.schema.coerce(default, argument.ty(), &|_| None).map_err(wrong)?.map(Arc::new)
+            }
+        };
+        self.defaults.insert(argument.id(), made.clone());
+        Ok(made)
+    }
+}
+
+// What a kernel reads has to be there for the engine to hand over.
+const _: fn() = || {
+    fn shared<T: Send + Sync + 'static>() {}
+    shared::<ArgumentSet>();
+    shared::<VariableSet>();
+    shared::<OperationPlan>();
+};

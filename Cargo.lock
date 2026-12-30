@@ -170,8 +170,10 @@ version = "0.0.1"
 name = "gather-plan"
 version = "0.0.1"
 dependencies = [
+ "gather-engine",
  "gather-schema",
  "gather-syntax",
+ "hifijson",
 ]
 
 [[package]]
@@ -184,6 +186,12 @@ dependencies = [
 [[package]]
 name = "gather-syntax"
 version = "0.0.1"
+
+[[package]]
+name = "hifijson"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a9dfcf92104a9752d8dbac1879032a51873d7cebcf7e4cb2bdd0513e069440f"
 
 [[package]]
 name = "itoa"
