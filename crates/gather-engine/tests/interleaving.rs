@@ -88,7 +88,7 @@ fn two_sides() -> Plan2 {
     let twice = schema.effect(left, "twice", Ty::INT, twice).id();
     schema.plan.needs(twice, id);
     schema.effect(right, "id", Ty::INT, frame_ids(&rights, |r: &Right| r.0));
-    Plan2 { ready: schema.finish(), query, left, right, lefts, rights }
+    Plan2 { ready: schema.build(), query, left, right, lefts, rights }
 }
 
 fn expected(ids: &[i64]) -> String {
@@ -165,7 +165,7 @@ fn one_effect_that_files_alternately() {
     schema.effect(right, "r", Ty::INT, frame_ids(&rights, |r: &Right| r.0));
     schema.effect(leaf_at, "n", Ty::INT, frame_ids(&leaves, |l: &Leaf| l.0));
     let (root, _) = root(&[1, 2]);
-    let (response, frames) = schema.finish().run_observed(query, &root);
+    let (response, frames) = schema.build().run_observed(query, &root);
     let expected = concat!(
         r#"{"parents":[{"both":[{"l":11},{"r":11},{"l":12},{"r":12}],"leaves":[{"n":101}]},"#,
         r#"{"both":[{"l":21},{"r":21},{"l":22},{"r":22}],"leaves":[{"n":201},{"n":202}]}]}"#

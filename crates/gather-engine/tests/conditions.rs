@@ -39,7 +39,7 @@ fn a_field_is_emitted_at_its_first_included_occurrence_and_runs_once() {
         let field = a(&mut schema, query, effectful).when(When::bit(0)).id();
         b(&mut schema, query);
         schema.plan.also(field, When::ALWAYS);
-        let ready = schema.finish();
+        let ready = schema.build();
         for (conditions, expected) in [(&[][..], r#"{"b":2,"a":1}"#), (&[0], r#"{"a":1,"b":2}"#)] {
             let row = Row { log: Log::default() };
             check(&ready.run_with(query, &row, when(conditions)), expected, &[]);
@@ -57,7 +57,7 @@ fn a_field_with_no_included_occurrence_does_not_run() {
         let field = a(&mut schema, query, effectful).when(When::bit(0)).id();
         b(&mut schema, query);
         schema.plan.also(field, When::bit(62));
-        let ready = schema.finish();
+        let ready = schema.build();
         for (conditions, expected, runs) in [
             (&[][..], r#"{"b":2}"#, 0),
             (&[0], r#"{"a":1,"b":2}"#, 1),
@@ -76,7 +76,7 @@ fn an_object_whose_fields_are_all_excluded_is_empty() {
     let mut schema = Schema::new();
     let query = schema.position::<Row>();
     let _ = a(&mut schema, query, true).when(When::bit(0));
-    check(&schema.finish().run(query, &Row { log: Log::default() }), "{}", &[]);
+    check(&schema.build().run(query, &Row { log: Log::default() }), "{}", &[]);
 }
 
 /// `{ row @include(if: $x) { a }  b  row { a } }`: a gathered field with two occurrences.
@@ -89,7 +89,7 @@ fn a_gathered_field_with_two_occurrences_runs_once() {
     schema.pure(query, "b", Ty::INT, leaf(|_: &Root, s| s.int(2)));
     schema.plan.also(field, When::ALWAYS);
     let _ = a(&mut schema, row, true);
-    let ready = schema.finish();
+    let ready = schema.build();
     for (conditions, expected) in [(&[][..], r#"{"b":2,"row":{"a":1}}"#), (&[0], r#"{"row":{"a":1},"b":2}"#)] {
         let root = Root(Row { log: Log::default() });
         check(&ready.run_with(query, &root, when(conditions)), expected, &[]);
@@ -105,7 +105,7 @@ fn an_excluded_field_opens_no_frame_below_it() {
     let (query, row) = (schema.position::<Root>(), schema.position::<Row>());
     let _ = schema.pure(query, "row", Ty::OBJECT, object(|r: &Root| &r.0)).child(row).when(When::bit(0));
     let _ = a(&mut schema, row, true);
-    let (ready, root, frames) = (schema.finish(), Root(Row { log: Log::default() }), Frames::default());
+    let (ready, root, frames) = (schema.build(), Root(Row { log: Log::default() }), Frames::default());
     check(&ready.run_with(query, &root, Request::default().observer(&frames)), "{}", &[]);
     assert_eq!((frames.at(row), root.0.log.get()), (vec![], vec![]));
 }
@@ -130,7 +130,7 @@ fn product_plan(fields: impl FnOnce(&mut Schema, Pos)) -> (Ready, Pos) {
     let (query, product) = (schema.position::<Products>(), schema.position::<Product>());
     schema.pure(query, "products", Ty::OBJECT.list(), list(|r: &Products| &r.0[..])).child(product);
     fields(&mut schema, product);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 /// Product 1 weighs 10, product 2 fails, product 3 has no weight.

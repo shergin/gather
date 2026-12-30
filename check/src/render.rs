@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather::{At, Builder, Prepared};
+use gather::{At, Operation, OperationBuilder};
 use gather_engine::*;
 
 use crate::choices::Choices;
@@ -354,7 +354,7 @@ impl Rendering {
     }
 
     fn build_with(&self, model: &Model, mistyped: Option<(usize, usize)>) -> Built {
-        let mut maker = if self.builder { Maker::Typed(Builder::new()) } else { Maker::Plain(Kernels::new(), PlanBuilder::new()) };
+        let mut maker = if self.builder { Maker::Typed(Operation::builder()) } else { Maker::Plain(KernelSet::new(), PlanBuilder::new()) };
         let count = model.positions.len();
         let places: Vec<Handle> = (0..count).map(|place| maker.position(ObjectId(self.place(place) as u32))).collect();
         let handles: Vec<Handle> = (0..count).map(|position| places[self.place(position)]).collect();
@@ -426,7 +426,7 @@ impl Rendering {
                 }
             }
         }
-        Built { made: maker.finish(), root: handles[model.root] }
+        Built { made: maker.build(), root: handles[model.root] }
     }
 }
 
@@ -435,8 +435,8 @@ type Handle = (Pos, Option<At<Obj>>);
 
 /// What a plan is built with: the engine's builder, or the typed crate's.
 enum Maker {
-    Plain(Kernels, PlanBuilder),
-    Typed(Builder),
+    Plain(KernelSet, PlanBuilder),
+    Typed(OperationBuilder),
 }
 
 impl Maker {
@@ -522,23 +522,23 @@ impl Maker {
         }
     }
 
-    fn finish(self) -> Made {
+    fn build(self) -> Made {
         match self {
             Maker::Plain(kernels, plan) => {
-                hit(Point::PlanFinish);
-                Made::Plain(kernels, plan.finish())
+                hit(Point::PlanBuild);
+                Made::Plain(kernels, plan.build())
             }
             Maker::Typed(builder) => {
-                hit(Point::BuilderFinish);
-                Made::Typed(builder.finish())
+                hit(Point::BuilderBuild);
+                Made::Typed(builder.build())
             }
         }
     }
 }
 
 enum Made {
-    Plain(Kernels, Plan),
-    Typed(Prepared),
+    Plain(KernelSet, Plan),
+    Typed(Operation),
 }
 
 /// The future of a request.
@@ -554,9 +554,9 @@ impl Built {
     pub fn plan(&self) -> &Plan {
         match &self.made {
             Made::Plain(_, plan) => plan,
-            Made::Typed(prepared) => {
-                hit(Point::PreparedPlan);
-                prepared.plan()
+            Made::Typed(operation) => {
+                hit(Point::OperationPlan);
+                operation.plan()
             }
         }
     }
@@ -567,16 +567,16 @@ impl Built {
         match &self.made {
             Made::Plain(kernels, plan) if serial => Box::pin(execute_serial(kernels, plan, pos, root, request)),
             Made::Plain(kernels, plan) => Box::pin(execute(kernels, plan, pos, root, request)),
-            Made::Typed(prepared) => {
-                hit(Point::PreparedCheck);
-                prepared.check(&request).expect("the request brings what the resolvers take");
+            Made::Typed(operation) => {
+                hit(Point::OperationCheck);
+                operation.check(&request).expect("the request brings what the resolvers take");
                 let at = at.expect("the builder made the position");
                 if serial {
-                    hit(Point::PreparedExecuteSerial);
-                    Box::pin(prepared.execute_serial(at, root, request))
+                    hit(Point::OperationExecuteSerial);
+                    Box::pin(operation.execute_serial(at, root, request))
                 } else {
-                    hit(Point::PreparedExecute);
-                    Box::pin(prepared.execute(at, root, request))
+                    hit(Point::OperationExecute);
+                    Box::pin(operation.execute(at, root, request))
                 }
             }
         }
@@ -618,10 +618,10 @@ pub(crate) struct Spec {
 pub(crate) type Known = Arc<Spec>;
 
 impl Spec {
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Shared>();
-        needs.args::<Given>();
-        needs.artifact::<Address>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Shared>();
+        manifest.args::<Given>();
+        manifest.artifact::<Address>();
     }
 
     fn child_type(&self) -> Option<RowType> {
@@ -1040,9 +1040,9 @@ struct FromVariable {
 impl Recipe for FromVariable {
     type Args = Given;
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Variables>();
-        needs.context::<Shared>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Variables>();
+        manifest.context::<Shared>();
     }
 
     fn make(&self, context: &Context) -> Given {
@@ -1489,7 +1489,7 @@ fn blunder(run: &Run, frame: &mut Frame<'_, '_>) {
     }
 }
 
-// ---- Kernels ----------------------------------------------------------------------------
+// ---- Kernels ------------------------------------------------------------------------------
 
 struct PureField(Known);
 
@@ -1502,8 +1502,8 @@ impl PureKernel for PureField {
         self.0.child_type()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        self.0.describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
     }
 
     fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
@@ -1536,8 +1536,8 @@ impl EffectKernel for EffectField {
         self.0.child_type()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        self.0.describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        self.0.describe(manifest);
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {

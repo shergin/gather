@@ -36,7 +36,7 @@ fn feed(ty: Ty, below: bool, kernel: impl EffectKernel + 'static) -> (Response, 
         schema.pure(post, "id", Ty::INT, leaf(|p: &Post, s| s.int(p.id)));
         schema.pure(photo, "url", Ty::STRING, leaf(|p: &Photo, s| s.str(p.url)));
     }
-    let (response, frames) = schema.finish().run_observed(query, &Root);
+    let (response, frames) = schema.build().run_observed(query, &Root);
     (response, [frames.at(post), frames.at(photo)])
 }
 
@@ -123,7 +123,7 @@ fn items_of_several_rows_do_not_mix() {
     });
     schema.effect(row, "items", Ty::OBJECT.list(), items).child(item);
     schema.effect(item, "id", Ty::INT, effect_leaf(|p: &Post, s| s.int(p.id)));
-    let response = schema.finish().run(query, &Rows([1, 2].map(|id| Post { id }).into()));
+    let response = schema.build().run(query, &Rows([1, 2].map(|id| Post { id }).into()));
     let errors = [r#"end of 1 @ ["rows",0,"items",1]"#, r#"end of 2 @ ["rows",1,"items",2]"#];
     check(&response, r#"{"rows":[{"items":[{"id":1},null]},{"items":[{"id":2},{"id":2},null]}]}"#, &errors);
 }
@@ -173,7 +173,7 @@ fn pets(effect_it: bool, below: bool) -> Response {
     } else {
         schema.pure(dog, "bark", Ty::STRING, leaf(|p: &Pet, s| s.str(p.name)));
     }
-    schema.finish().run(query, &Pets(vec![Pet { name: "a", cat: true }, Pet { name: "b", cat: false }, Pet { name: "bird", cat: false }]))
+    schema.build().run(query, &Pets(vec![Pet { name: "a", cat: true }, Pet { name: "b", cat: false }, Pet { name: "bird", cat: false }]))
 }
 
 #[test]

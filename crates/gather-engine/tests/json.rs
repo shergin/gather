@@ -207,7 +207,7 @@ fn strings_in_a_response() {
         let (mut texts, mut inside) = (texts.clone(), inside.clone());
         texts.rotate_left(turn);
         inside.rotate_left(turn);
-        let response = schema.finish().run(query, &Text(texts.into()));
+        let response = schema.build().run(query, &Text(texts.into()));
         let first = format!("\"{}\"", inside[0]);
         let all = format!("[{}]", inside.map(|text| format!("\"{text}\"")).join(","));
         check(&response, &format!(r#"{{"first":{first},"firstStored":{first},"all":{all},"allStored":{all}}}"#), &[]);
@@ -221,7 +221,7 @@ fn run_key(key: &str) -> Response {
     let (query, inner) = (schema.position::<Text>(), schema.position::<Text>());
     schema.pure(query, key, Ty::OBJECT, object(|t: &Text| t)).child(inner);
     schema.pure(inner, key, Ty::INT, leaf(|_: &Text, s| s.error("failed")));
-    schema.finish().run(query, &Text(Vec::new()))
+    schema.build().run(query, &Text(Vec::new()))
 }
 
 #[test]

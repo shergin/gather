@@ -106,7 +106,7 @@ pub enum Blunder {
     /// A request without the variables that a field takes one of.
     Variables,
     /// A recipe that makes arguments of another type than the kernel reads. It is refused when
-    /// the plan is finished.
+    /// the plan is built.
     Recipe,
 }
 

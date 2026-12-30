@@ -37,7 +37,7 @@ fn post_position(schema: &mut Schema) -> Pos {
 /// Runs the plan with one poll and checks that no frame was opened.
 #[track_caller]
 fn check_written(schema: Schema, at: Pos, root: &User, expected: &str) {
-    let (ready, frames) = (schema.finish(), Frames::default());
+    let (ready, frames) = (schema.build(), Frames::default());
     let Poll::Ready(response) = Stepped::new(ready.execute(at, root, Request::default().observer(&frames))).poll() else {
         panic!("a pure plan is ready on its first poll");
     };
@@ -130,6 +130,6 @@ fn a_pure_field_reads_its_arguments_and_the_context() {
     schema.pure(at, "hi", Ty::STRING, pure_fn(|_: &User, cx, out| out.leaf(|s| s.str(cx.context::<Greeting>().0))));
     schema.pure(at, "key", Ty::STRING, pure_fn(|_: &User, cx, out| out.leaf(|s| s.str(cx.key()))));
     let context = Context::new().with(Greeting("hello"));
-    let response = schema.finish().run_with(at, &user(), Request::new(&context));
+    let response = schema.build().run_with(at, &user(), Request::new(&context));
     check(&response, r#"{"x":21,"hi":"hello","key":"key"}"#, &[]);
 }

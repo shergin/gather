@@ -72,7 +72,7 @@ impl Mutation {
     fn run(self, conditions: &[u32]) -> (Response, i64) {
         let context = Context::new().with(Counter::default());
         let request = conditions.iter().fold(Request::new(&context), |request, bit| request.condition(*bit));
-        let response = block_on(self.schema.finish().execute_serial(self.query, &Root, request));
+        let response = block_on(self.schema.build().execute_serial(self.query, &Root, request));
         (response, context.get::<Counter>().unwrap().0.load(SeqCst))
     }
 }
@@ -100,7 +100,7 @@ fn a_query_writes_after_every_field_is_resolved() {
     mutation.add("b", Ty::OBJECT, 2);
     let context = Context::new().with(Counter::default());
     let (query, log) = (mutation.query, mutation.log.clone());
-    let response = mutation.schema.finish().run_with(query, &Root, Request::new(&context));
+    let response = mutation.schema.build().run_with(query, &Root, Request::new(&context));
     check(&response, r#"{"a":{"total":3},"b":{"total":3}}"#, &[]);
     assert_eq!(log.get(), [1, 2, -1, -2, 100, 200]);
 }
@@ -120,7 +120,7 @@ fn a_waiting_field_holds_back_the_next() {
         });
         schema.effect(query, &format!("f{name}"), Ty::INT, wait);
     }
-    let ready = schema.finish();
+    let ready = schema.build();
     let mut request = Stepped::new(ready.execute_serial(query, &Root, Request::default()));
     request.expect_parked();
     // The second event comes too early to start anything.
@@ -278,7 +278,7 @@ fn each_root_field_has_a_scope_of_its_own() {
         });
         schema.effect(query, key, Ty::INT, ask);
     }
-    let ready = schema.finish();
+    let ready = schema.build();
     let response = block_on(ready.execute_serial(query, &Root, Request::default()));
     check(&response, r#"{"a":1,"b":1}"#, &[]);
     assert_eq!(*made.0.lock().unwrap(), ["made", "dropped", "made", "dropped"]);
@@ -295,7 +295,7 @@ fn a_frame_of_the_root_is_opened_per_stored_field() {
     mutation.schema.pure(mutation.query, "pure", Ty::INT, leaf(|_: &Root, s| s.int(5)));
     mutation.add("b", Ty::OBJECT, 2);
     let (query, payload) = (mutation.query, mutation.payload);
-    let (ready, context, frames) = (mutation.schema.finish(), Context::new().with(Counter::default()), Frames::default());
+    let (ready, context, frames) = (mutation.schema.build(), Context::new().with(Counter::default()), Frames::default());
     let response = block_on(ready.execute_serial(query, &Root, Request::new(&context).observer(&frames)));
     check(&response, r#"{"a":{"total":1,"id":1},"pure":5,"b":{"total":3,"id":2}}"#, &[]);
     assert_eq!((frames.at(query), frames.at(payload)), (vec![1, 1], vec![1, 1]));
@@ -329,7 +329,7 @@ fn a_pure_plan_never_waits() {
     let query = schema.position::<Root>();
     schema.pure(query, "a", Ty::INT, leaf(|_: &Root, s| s.int(1)));
     schema.pure(query, "b", Ty::INT.non_null(), leaf(|_: &Root, s| s.int(2)));
-    let ready = schema.finish();
+    let ready = schema.build();
     let mut request = Stepped::new(ready.execute_serial(query, &Root, Request::default()));
     let std::task::Poll::Ready(response) = request.poll() else { panic!("nothing to wait for") };
     check(&response, r#"{"a":1,"b":2}"#, &[]);
@@ -351,7 +351,7 @@ fn dropping_a_serial_request_drops_every_value_once() {
         });
         schema.effect(query, &format!("f{name}"), Ty::INT, wait);
     }
-    let ready = schema.finish();
+    let ready = schema.build();
     let mut request = Stepped::new(ready.execute_serial(query, &Root, Request::default()));
     request.expect_parked();
     gate.open(1);
@@ -366,7 +366,7 @@ fn dropping_a_serial_request_drops_every_value_once() {
 /// The message with which `execute_serial` panics when it is called. It is never polled.
 #[track_caller]
 fn refusal(schema: Schema, at: Pos) -> String {
-    let ready = schema.finish();
+    let ready = schema.build();
     let called = catch_unwind(AssertUnwindSafe(|| drop(ready.execute_serial(at, &Root, Request::default()))));
     // What is refused as a mutation is a good query.
     drop(ready.execute(at, &Root, Request::default()));
@@ -421,7 +421,7 @@ fn a_mistaken_call_is_refused_like_one_of_execute() {
     let mut schema = Schema::new();
     let query = schema.position::<Root>();
     schema.pure(query, "a", Ty::INT, leaf(|_: &Root, s| s.int(1)));
-    let ready = schema.finish();
+    let ready = schema.build();
     let foreign = Schema::new().position::<Root>();
     let message = |call: &dyn Fn()| {
         let panic = catch_unwind(AssertUnwindSafe(call)).expect_err("the call was accepted");

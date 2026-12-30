@@ -3,13 +3,13 @@
 //! This crate runs a [`Plan`]: what to do for one operation, as plain data. It knows nothing
 //! of Rust types that back a schema, of resolvers as a user writes them, or of documents.
 //! User code reaches it as *kernels* ([`PureKernel`], [`EffectKernel`]) kept in a
-//! [`Kernels`] table.
+//! [`KernelSet`].
 //!
 //! The model:
 //!
-//! * **Resolve.** Effects (anything that may suspend or wants its parents together) run
-//!   once per *frame*: the objects that arrived together at one position. Their results are
-//!   stored.
+//! * **Resolve.** Effects run once per *frame*: the objects that arrived together at one
+//!   position. Their results are stored. An effect is any field that may suspend or wants
+//!   its parents together; the word means "runs once per frame", not "has side effects".
 //! * **Write.** Pure fields run when the writer reaches them, straight into the response.
 //!
 //! A field's result is stored if something other than the writer needs it, or if it cannot
@@ -53,7 +53,7 @@ mod writer;
 
 pub use exec::{Error, Observer, PathStep, Request, Response, execute, execute_serial};
 pub use frame::{Encoded, Frame, Items, Needed, Object, Raw, RowId, Scope, Target, Yield};
-pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, Kernels, Need, Needs, PureKernel};
+pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, Need, PureKernel};
 pub use owners::{KeptId, Owners};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};

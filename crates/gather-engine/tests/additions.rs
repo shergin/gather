@@ -33,7 +33,7 @@ fn things(fields: impl FnOnce(&mut Schema, Pos)) -> (Ready, Pos) {
     let (query, thing) = (schema.position::<Root>(), schema.position::<Thing>());
     schema.pure(query, "things", Ty::OBJECT.list(), list(|r: &Root| &r.things[..])).child(thing);
     fields(&mut schema, thing);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 /// Runs `{ things { v tail } }` with `v` resolved by `resolve`, in place and stored, and
@@ -96,7 +96,7 @@ fn the_value_added_last_is_the_one_a_kernel_reads() {
     let query = schema.position::<Thing>();
     schema.pure(query, "pure", Ty::STRING, pure_fn(|_: &Thing, cx, out| out.leaf(|s| s.str(cx.context::<Viewer>().0))));
     schema.effect(query, "effect", Ty::STRING, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.str(cx.context::<Viewer>().0)))));
-    let ready = schema.finish();
+    let ready = schema.build();
     let first = Context::new().with(Viewer("a"));
     let second = first.clone().with(Viewer("b"));
     let third = second.clone().with(Shared(Mutex::new(0))).with(Viewer("c"));
@@ -110,9 +110,9 @@ fn the_value_added_last_is_the_one_a_kernel_reads() {
 fn a_plan_says_what_a_context_lacks() {
     struct Reads;
     impl EffectKernel for Reads {
-        fn describe(&self, needs: &mut Needs) {
-            needs.context::<Viewer>();
-            needs.context_as::<Shared>("service");
+        fn describe(&self, manifest: &mut Manifest) {
+            manifest.context::<Viewer>();
+            manifest.context_as::<Shared>("service");
         }
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
             let _ = frame.at(0).null();
@@ -122,7 +122,7 @@ fn a_plan_says_what_a_context_lacks() {
     let query = schema.position::<Thing>();
     schema.effect(query, "first", Ty::INT, Reads);
     schema.effect(query, "second", Ty::INT, Reads);
-    let ready = schema.finish();
+    let ready = schema.build();
     let (empty, some) = (Context::new(), Context::new().with(Viewer("a")));
     assert_eq!(ready.plan.lacking(&empty).unwrap(), "the request has no context value of type `additions::Viewer`, which field `first` needs");
     let lacking = "the request has no service `additions::Shared`, which field `first` needs";
@@ -147,7 +147,7 @@ fn a_root_is_given_by_reference_or_erased() {
         } else {
             schema.pure(query, "id", Ty::INT, id());
         }
-        let Ready { kernels, plan } = schema.finish();
+        let Ready { kernels, plan } = schema.build();
         let (thing, boxed): (Thing, Box<dyn AnyRow>) = (Thing { id: 1 }, Box::new(Thing { id: 2 }));
         let request = Request::default();
         check(&block_on(execute(&kernels, &plan, query, &thing, request)), r#"{"id":1}"#, &[]);
@@ -176,7 +176,7 @@ fn run_erased_root_of_another_type(serial: bool) {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     schema.pure(query, "id", Ty::INT, id());
-    let Ready { kernels, plan } = schema.finish();
+    let Ready { kernels, plan } = schema.build();
     let other: Box<dyn AnyRow> = Box::new(root(&[]));
     if serial {
         drop(execute_serial(&kernels, &plan, query, &*other, Request::default()));
@@ -234,45 +234,45 @@ fn effects(keys: &[&str], provides: &[(&str, &str)], needs: &[(&str, &str)]) -> 
 #[test]
 #[should_panic(expected = "effects of one position need each other: `b` needs `a`, which waits for `b`")]
 fn two_effects_that_need_each_other_panic() {
-    effects(&["a", "b"], &[], &[("a", "b"), ("b", "a")]).0.finish();
+    effects(&["a", "b"], &[], &[("a", "b"), ("b", "a")]).0.build();
 }
 
 #[test]
 #[should_panic(expected = "effects of one position need each other: `c` needs `a`, which waits for `c`")]
 fn a_cycle_of_three_panics() {
-    effects(&["a", "b", "c"], &[], &[("a", "b"), ("b", "c"), ("c", "a")]).0.finish();
+    effects(&["a", "b", "c"], &[], &[("a", "b"), ("b", "c"), ("c", "a")]).0.build();
 }
 
 /// The cycle is found behind an effect that is not part of it.
 #[test]
 #[should_panic(expected = "effects of one position need each other: `c` needs `b`, which waits for `c`")]
 fn a_cycle_that_another_effect_leads_to_panics() {
-    effects(&["a", "b", "c"], &[], &[("a", "b"), ("b", "c"), ("c", "b")]).0.finish();
+    effects(&["a", "b", "c"], &[], &[("a", "b"), ("b", "c"), ("c", "b")]).0.build();
 }
 
 #[test]
 #[should_panic(expected = "effects of one position need each other: `b` needs `p`, which waits for `b`")]
 fn a_cycle_through_a_provided_field_panics() {
-    effects(&["a", "b"], &[("a", "p")], &[("a", "b"), ("b", "p")]).0.finish();
+    effects(&["a", "b"], &[("a", "p")], &[("a", "b"), ("b", "p")]).0.build();
 }
 
 #[test]
 #[should_panic(expected = "effects of one position need each other: `a` needs `p`, which waits for `a`")]
 fn an_effect_that_needs_what_it_provides_panics() {
-    effects(&["a"], &[("a", "p")], &[("a", "p")]).0.finish();
+    effects(&["a"], &[("a", "p")], &[("a", "p")]).0.build();
 }
 
 #[test]
 #[should_panic(expected = "effects of one position need each other: `a` needs `a`, which waits for `a`")]
 fn an_effect_that_needs_itself_panics() {
-    effects(&["a"], &[], &[("a", "a")]).0.finish();
+    effects(&["a"], &[], &[("a", "a")]).0.build();
 }
 
 /// Each starts after what it needs, whatever the order of the fields.
 #[test]
 fn a_chain_of_needs_runs() {
     let (schema, query, log) = effects(&["a", "b", "c"], &[], &[("a", "b"), ("b", "c")]);
-    check(&schema.finish().run(query, &Thing { id: 1 }), r#"{"a":0,"b":1,"c":2}"#, &[]);
+    check(&schema.build().run(query, &Thing { id: 1 }), r#"{"a":0,"b":1,"c":2}"#, &[]);
     assert_eq!(log.get(), [2, 1, 0]);
 }
 
@@ -280,7 +280,7 @@ fn a_chain_of_needs_runs() {
 #[test]
 fn needs_that_meet_again_run() {
     let (schema, query, log) = effects(&["a", "b", "c", "d"], &[("d", "p")], &[("a", "b"), ("a", "c"), ("b", "p"), ("c", "d")]);
-    check(&schema.finish().run(query, &Thing { id: 1 }), r#"{"a":0,"b":1,"c":2,"d":3,"p":103}"#, &[]);
+    check(&schema.build().run(query, &Thing { id: 1 }), r#"{"a":0,"b":1,"c":2,"d":3,"p":103}"#, &[]);
     let log = log.get();
     assert_eq!((log.len(), log[0], log[3]), (4, 3, 0));
 }
@@ -358,7 +358,7 @@ fn a_provided_frame_leads_to_its_siblings() {
     let own = schema.effect(query, "own", Ty::STRING, own).id();
     schema.plan.provided(query, "p", Ty::STRING, own);
     schema.plan.provided(query, "q", Ty::STRING, own);
-    check(&schema.finish().run(query, &Thing { id: 1 }), r#"{"own":null,"p":"p","q":"q"}"#, &[]);
+    check(&schema.build().run(query, &Thing { id: 1 }), r#"{"own":null,"p":"p","q":"q"}"#, &[]);
 }
 
 /// Collects targets, and reads what each field was planned with once everything has arrived.
@@ -403,7 +403,7 @@ fn a_batcher_reads_what_each_field_was_planned_with() {
     schema.effect(query, "a", Ty::STRING, waits(0)).args(1i64).artifact("x");
     let b = schema.effect(thing, "b", Ty::STRING.non_null(), waits(1)).args(2i64).artifact("y").id();
     schema.plan.provided(thing, "p", Ty::ID, b).args(3i64).artifact("z");
-    let (ready, context) = (schema.finish(), Context::new().with(Viewer("ada")));
+    let (ready, context) = (schema.build(), Context::new().with(Viewer("ada")));
     for (bit, holds) in [(4, true), (5, false)] {
         let response = ready.run_with(query, &root(&[1, 2]), Request::new(&context).condition(bit));
         let thing = format!(r#"{{"b":"b String! 2 y ada {holds}","p":"p ID 3 z ada {holds}"}}"#);
@@ -502,7 +502,7 @@ fn each(ty: Ty, by_effect: bool, below: bool, ids: &[i64]) -> (Response, Vec<usi
     } else {
         schema.pure(thing, "id", Ty::INT, id());
     }
-    let (response, frames) = schema.finish().run_observed(query, &root(ids));
+    let (response, frames) = schema.build().run_observed(query, &root(ids));
     (response, frames.at(thing))
 }
 
@@ -739,7 +739,7 @@ fn an_artifact_is_read_beside_the_arguments() {
         schema.plan.field(&schema.kernels, query, key, Ty::STRING, kernel).artifact(Statement(columns)).args(limit);
     }
     schema.pure(query, "plain", Ty::INT, id());
-    let ready = schema.finish();
+    let ready = schema.build();
     let data = r#"{"a":"x limit 1","b":"x+y limit 2","c":"z limit 3","d":" limit 4","plain":1}"#;
     check(&ready.run(query, &Thing { id: 1 }), data, &[]);
     let display = ready.plan.to_string();
@@ -751,7 +751,7 @@ fn read_artifact(describe: impl FnOnce(FieldRef<'_>)) {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     describe(schema.effect(query, "v", Ty::INT, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.int(cx.artifact::<Statement>().0.len() as i64))))));
-    schema.finish().run(query, &Thing { id: 1 });
+    schema.build().run(query, &Thing { id: 1 });
 }
 
 #[test]
@@ -771,8 +771,8 @@ fn an_artifact_of_another_type_panics() {
 fn declared_artifact(describe: impl FnOnce(FieldRef<'_>)) {
     struct Compiled;
     impl EffectKernel for Compiled {
-        fn describe(&self, needs: &mut Needs) {
-            needs.artifact::<Statement>();
+        fn describe(&self, manifest: &mut Manifest) {
+            manifest.artifact::<Statement>();
         }
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
             let _ = frame.at(0).leaf(|s| s.int(cx.artifact::<Statement>().0.len() as i64));
@@ -781,7 +781,7 @@ fn declared_artifact(describe: impl FnOnce(FieldRef<'_>)) {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     describe(schema.effect(query, "v", Ty::INT, Compiled));
-    let ready = schema.finish();
+    let ready = schema.build();
     check(&ready.run(query, &Thing { id: 1 }), r#"{"v":1}"#, &[]);
 }
 
@@ -792,13 +792,13 @@ fn a_declared_artifact_that_is_there() {
 
 #[test]
 #[should_panic(expected = "field `v` reads an artifact of type `additions::Statement` and was given none")]
-fn a_declared_artifact_that_is_missing_panics_at_finish() {
+fn a_declared_artifact_that_is_missing_panics_at_build() {
     declared_artifact(|field| _ = field.args(Statement(vec!["x"])));
 }
 
 #[test]
 #[should_panic(expected = "field `v` reads an artifact of type `additions::Statement` and was given `i64`")]
-fn a_declared_artifact_of_another_type_panics_at_finish() {
+fn a_declared_artifact_of_another_type_panics_at_build() {
     declared_artifact(|field| _ = field.artifact(1i64));
 }
 
@@ -810,7 +810,7 @@ fn an_artifact_lives_as_long_as_the_plan() {
     let mut schema = Schema::new();
     let query = schema.position::<Thing>();
     schema.effect(query, "v", Ty::INT, effect(|frame, cx| drop(frame.at(0).leaf(|s| s.int(*cx.artifact::<Held>().0.downcast_ref().unwrap()))))).artifact(Held(value.clone()));
-    let ready = schema.finish();
+    let ready = schema.build();
     for _ in 0..2 {
         check(&ready.run(query, &Thing { id: 1 }), r#"{"v":1}"#, &[]);
     }

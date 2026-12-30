@@ -29,7 +29,7 @@ fn run_me(me_ty: Ty, fields: impl FnOnce(&mut Schema, Pos)) -> Response {
     schema.pure(query, "me", me_ty, object(|r: &Root| &r.me)).child(me);
     schema.pure(me, "name", Ty::STRING, leaf(|_: &Me, s| s.str("A")));
     fields(&mut schema, me);
-    schema.finish().run(query, &root())
+    schema.build().run(query, &root())
 }
 
 type Write = fn(&Me, &mut Sink) -> Flow;

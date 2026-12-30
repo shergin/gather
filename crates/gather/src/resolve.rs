@@ -69,9 +69,9 @@
 //! A closure that returns a borrow of its argument, as it is:
 //!
 //! ```compile_fail
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { name: String }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let user = b.position::<User>();
 //! b.field(user, "name", Ty::STRING, |u: &User| &u.name);
 //! ```
@@ -79,10 +79,10 @@
 //! A resolver for rows of another type:
 //!
 //! ```compile_fail,E0277
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { id: i64 }
 //! # struct Post { id: i64 }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let post = b.position::<Post>();
 //! b.field(post, "id", Ty::INT, |u: &User| u.id);
 //! ```
@@ -91,31 +91,31 @@
 //! are sent to, or a list where the field declares one object:
 //!
 //! ```compile_fail,E0277
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { posts: Vec<Post> }
 //! # struct Post { id: i64 }
 //! # impl User { fn posts(&self) -> &[Post] { &self.posts } }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let user = b.position::<User>();
 //! b.field(user, "posts", Ty::INT, User::posts);
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { posts: Vec<Post> }
 //! # struct Post { id: i64 }
 //! # impl User { fn posts(&self) -> &[Post] { &self.posts } }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let user = b.position::<User>();
 //! b.field(user, "posts", user.list(), User::posts);
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { posts: Vec<Post> }
 //! # struct Post { id: i64 }
 //! # impl User { fn posts(&self) -> &[Post] { &self.posts } }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let (user, post) = (b.position::<User>(), b.position::<Post>());
 //! b.field(user, "posts", post.object(), User::posts);
 //! ```
@@ -124,17 +124,17 @@
 //! while it runs:
 //!
 //! ```compile_fail,E0277
-//! # use gather::{Builder, Ty};
+//! # use gather::{Operation, Ty};
 //! # struct User { id: i64 }
 //! async fn ids(users: &[&User]) -> Vec<i64> { users.iter().map(|u| u.id).collect() }
-//! # let mut b = Builder::new();
+//! # let mut b = Operation::builder();
 //! # let user = b.position::<User>();
 //! b.field(user, "id", Ty::INT, ids);
 //! ```
 
 use std::marker::PhantomData;
 
-use gather_engine::{self as engine, AnyRow, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Kernel, Needs, ObjectId, PureKernel, Row, RowType, Yield};
+use gather_engine::{self as engine, AnyRow, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Kernel, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
 
 use crate::load::{Load, LoadField, Loader};
 use crate::output::Output;
@@ -558,8 +558,8 @@ where
         K::child()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        Params::describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        Params::describe(manifest);
     }
 
     #[inline]
@@ -603,8 +603,8 @@ where
         K::child()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        Params::describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        Params::describe(manifest);
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -653,8 +653,8 @@ where
         K::child()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        Params::describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        Params::describe(manifest);
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {

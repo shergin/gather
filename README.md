@@ -23,7 +23,7 @@ Gather runs a plan in two phases.
 | Position | A place in the response where objects of one object type appear under one merged selection, with the fields selected there. |
 | Frame | The objects that arrived together at one position. |
 | Pure field | A synchronous function of one object. |
-| Effect | Anything that may suspend or wants its parents together: an `async` resolver, a batch, a load. |
+| Effect | A field that runs once per frame, because it may suspend or wants its parents together: an `async` resolver, a batch, a load. The word does not mean a side effect: most effects only read. |
 
 A field's result is stored if something other than the writer needs it, or if it cannot be computed
 when the writer arrives. The result of an effect is always stored. Everything else is computed in
@@ -38,7 +38,7 @@ loader, are released when the driver has nothing else to run. There are no timer
 
 ```rust
 use futures::executor::block_on;
-use gather::{Builder, Request, Ty, by_ref};
+use gather::{Operation, Request, Ty, by_ref};
 
 struct User { id: i64, name: String, posts: Vec<Post> }
 struct Post { title: String, author_id: i64 }
@@ -48,18 +48,18 @@ impl User {
     async fn karma(&self) -> i64 { 42 }
 }
 
-let mut b = Builder::new();
+let mut b = Operation::builder();
 let (user, post) = (b.position::<User>(), b.position::<Post>());
 b.field(user, "id", Ty::INT, |u: &User| u.id);
 b.field(user, "name", Ty::STRING, by_ref(|u: &User| &u.name));
 b.field(user, "posts", post.list(), User::posts);
 b.field(user, "karma", Ty::INT, User::karma);
 b.field(post, "title", Ty::STRING, by_ref(|p: &Post| &p.title));
-let prepared = b.finish();
+let operation = b.build();
 
 let posts = vec![Post { title: "Notes".into(), author_id: 1 }];
 let ada = User { id: 1, name: "Ada".into(), posts };
-let response = block_on(prepared.execute(user, &ada, Request::default()));
+let response = block_on(operation.execute(user, &ada, Request::default()));
 assert_eq!(response.data, br#"{"id":1,"name":"Ada","posts":[{"title":"Notes"}],"karma":42}"#);
 assert!(response.errors.is_empty());
 ```
@@ -69,10 +69,10 @@ read from its signature; nothing else marks it. `by_ref` is needed only for a cl
 borrow of its argument.
 
 `block_on` comes from the `futures` crate, which the libraries do not depend on. The future is not
-tied to a runtime. A finished plan can be run any number of times. `execute_serial` runs it as a
+tied to a runtime. An operation can be run any number of times. `execute_serial` runs it as a
 mutation does, one root field after another.
 
-The snippets below add fields to the same builder, before `finish`.
+The snippets below add fields to the same builder, before `build`.
 
 ### A batch
 
@@ -191,7 +191,7 @@ use gather::Context;
 
 let users = UserById { names: HashMap::from([(1, "Ada".into())]) };
 let context = Context::new().with(users).with(Cdn { host: "cdn.example".into() });
-let response = block_on(prepared.execute(user, &ada, Request::new(&context)));
+let response = block_on(operation.execute(user, &ada, Request::new(&context)));
 ```
 
 A value or loader that a resolver takes as a parameter and the request does not bring is a panic
@@ -206,7 +206,7 @@ makes them from the context. They are made once per request, or per root field o
 `execute_serial`, when the field first asks for them. The resolver takes `Args<A>` either way.
 
 ```rust
-use gather::{Args, Needs, Recipe};
+use gather::{Args, Manifest, Recipe};
 
 struct Size { px: i64 }
 struct Variables { size: i64 }
@@ -217,8 +217,8 @@ struct PxFromSize;
 impl Recipe for PxFromSize {
     type Args = Size;
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Variables>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Variables>();
     }
 
     fn make(&self, context: &Context) -> Size {

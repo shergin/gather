@@ -29,20 +29,20 @@ pub fn check(response: &Response, data: &str, errors: &[&str]) {
     assert_eq!(found_errors, errors);
 }
 
-/// A prepared operation with its root position.
+/// An operation with its root position.
 pub struct Op<R> {
-    pub prepared: Prepared,
+    pub operation: Operation,
     pub at: At<R>,
 }
 
 impl<R: AnyRow> Op<R> {
-    pub fn new(b: Builder, at: At<R>) -> Self {
-        Op { prepared: b.finish(), at }
+    pub fn new(b: OperationBuilder, at: At<R>) -> Self {
+        Op { operation: b.build(), at }
     }
 
     #[track_caller]
     pub fn start<'a>(&'a self, root: &'a R, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
-        self.prepared.execute(self.at, root, request)
+        self.operation.execute(self.at, root, request)
     }
 
     #[track_caller]
@@ -58,7 +58,7 @@ impl<R: AnyRow> Op<R> {
     /// Runs the operation as a mutation.
     #[track_caller]
     pub fn run_serial(&self, root: &R, request: Request<'_>) -> Response {
-        block_on(self.prepared.execute_serial(self.at, root, request))
+        block_on(self.operation.execute_serial(self.at, root, request))
     }
 
     /// The request as a task that the test polls.

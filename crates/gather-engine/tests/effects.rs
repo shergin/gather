@@ -38,7 +38,7 @@ fn items_plan(fields: impl FnOnce(&mut Schema, Pos)) -> (Ready, Pos, Pos) {
     let (query, item) = (schema.position::<Root>(), schema.position::<Item>());
     schema.pure(query, "items", Ty::OBJECT.list(), list(|r: &Root| &r.items[..])).child(item);
     fields(&mut schema, item);
-    (schema.finish(), query, item)
+    (schema.build(), query, item)
 }
 
 /// `id`, as an effect that logs every row it runs for.
@@ -342,7 +342,7 @@ fn a_pure_list_above_an_effect_is_gathered_into_one_frame() {
 /// One kernel, two plans: it writes in place where nothing below it is stored.
 #[test]
 fn the_same_pure_kernel_writes_in_place_when_nothing_below_is_stored() {
-    let mut kernels = Kernels::new();
+    let mut kernels = KernelSet::new();
     let items = kernels.pure(list(|r: &Root| &r.items[..]));
     let pure_id = kernels.pure(leaf(|item: &Item, s| s.int(item.id)));
     let effect_id = kernels.effect(logged_id());
@@ -352,7 +352,7 @@ fn the_same_pure_kernel_writes_in_place_when_nothing_below_is_stored() {
         let item = plan.position(ObjectId(1), RowType::of::<Item>());
         plan.field(&kernels, query, "items", Ty::OBJECT.list(), items).child(item);
         plan.field(&kernels, item, "id", Ty::INT, id);
-        let (plan, frames, root) = (plan.finish(), Frames::default(), root([1, 2]));
+        let (plan, frames, root) = (plan.build(), Frames::default(), root([1, 2]));
         let response = block_on(execute(&kernels, &plan, query, &root, Request::default().observer(&frames)));
         check(&response, r#"{"items":[{"id":1},{"id":2}]}"#, &[]);
         assert_eq!(frames.at(item), if gathered { vec![2] } else { vec![] });

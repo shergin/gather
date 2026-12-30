@@ -69,7 +69,7 @@ impl Typed for Entity {
     }
 }
 
-fn position(b: &mut Builder, typename: &str) -> At<Entity> {
+fn position(b: &mut OperationBuilder, typename: &str) -> At<Entity> {
     b.position_of(object(typename))
 }
 
@@ -256,8 +256,8 @@ struct RootFetch {
 }
 
 impl EffectKernel for RootFetch {
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Supergraph>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Supergraph>();
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -370,8 +370,8 @@ impl EffectKernel for Fetch {
         Some(RowType::of::<Entity>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Supergraph>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Supergraph>();
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -535,7 +535,7 @@ fn run(op: &Op<Entity>, supergraph: &Supergraph, conditions: &[u32]) -> Ran {
 }
 
 /// `topProducts` from *products*, and the position of its objects.
-fn top_products(b: &mut Builder, root: At<Entity>) -> At<Entity> {
+fn top_products(b: &mut OperationBuilder, root: At<Entity>) -> At<Entity> {
     let product = position(b, "Product");
     b.field(root, "topProducts", product.list(), TOP_PRODUCTS);
     product
@@ -566,7 +566,7 @@ struct Main {
 ///   me { name reviews { author { name } product { name } } } }
 /// ```
 fn main_plan() -> Main {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = top_products(&mut b, root);
     let [review, author, authored, me, mine, my_author, my_product] =
@@ -689,7 +689,7 @@ fn author(review: &Entity, users: Loads<UserById>) -> Load<UserById> {
 /// `author` loaded: the loaded user takes the place of the reference.
 #[test]
 fn a_loader_merges_across_positions_and_replaces_the_object() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = top_products(&mut b, root);
     let [me, review, mine, user, my_user] = ["User", "Review", "Review", "User", "User"].map(|typename| position(&mut b, typename));
@@ -723,7 +723,7 @@ fn a_loader_merges_across_positions_and_replaces_the_object() {
 
 /// `me { reviews { product { .. } } }`: products of which only the key is known. Returns the
 /// position of the products.
-fn my_products(b: &mut Builder, root: At<Entity>) -> At<Entity> {
+fn my_products(b: &mut OperationBuilder, root: At<Entity>) -> At<Entity> {
     let [me, review, product] = ["User", "Review", "Product"].map(|typename| position(b, typename));
     b.field(root, "me", me.object(), ME);
     b.field(me, "reviews", review.list(), fetch("reviews", "User"));
@@ -736,7 +736,7 @@ const ESTIMATE_LATE: Fetch = Fetch { requires: &[Required::Need("price", 0), Req
 /// `product { price @include(if: $c0) shippingEstimate @include(if: $c1) }`: the estimate
 /// needs `price` and `weight`, which another fetch provides. `weight` is never selected.
 fn estimate_plan(estimate: Ty) -> Op<Entity> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let price = b.field(product, "price", Ty::INT, fetch("products", "Product").providing(1)).when(When::bit(0)).id();
@@ -809,7 +809,7 @@ fn a_late_key_is_carried_to_a_shared_position_by_a_new_row() {
             }
         }
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let dimensions = position(&mut b, "Dimensions");
@@ -830,7 +830,7 @@ fn a_late_key_is_carried_to_a_shared_position_by_a_new_row() {
 #[test]
 fn a_fetch_asks_for_the_fields_that_are_wanted() {
     for (merged, anchored) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let root = position(&mut b, "Query");
         let [me, review, author] = ["User", "Review", "User"].map(|typename| position(&mut b, typename));
         b.field(root, "me", me.object(), ME);
@@ -871,7 +871,7 @@ struct Shared {
 }
 
 fn shared_plan(size: Ty, weight: Ty) -> Shared {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let dimensions = position(&mut b, "Dimensions");
@@ -912,7 +912,7 @@ fn a_subgraph_that_fails_leaves_the_other_half_of_a_value_type() {
 
 /// `topProducts { name reviews { body } shippingEstimate }`
 fn failing_plan(reviews_non_null: bool) -> Op<Entity> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = top_products(&mut b, root);
     let review = position(&mut b, "Review");
@@ -973,7 +973,7 @@ fn a_required_field_that_failed_fails_the_dependent() {
 /// two that is wanted fails at its own place.
 #[test]
 fn a_required_field_that_failed_fails_everything_the_dependent_provides() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let dimensions = position(&mut b, "Dimensions");
@@ -1027,7 +1027,7 @@ fn the_frame_of_a_provided_field_reads_the_needs_of_its_effect() {
             });
         }
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = my_products(&mut b, root);
     let price = b.field(product, "price", Ty::INT, fetch("products", "Product")).hidden().id();
@@ -1055,7 +1055,7 @@ fn the_frame_of_a_provided_field_finds_the_fields_of_its_effect() {
             let _ = again.at(0).null();
         }
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let first = b.field(root, "first", Ty::INT, Pair).id();
     b.provided(root, "second", Ty::INT, first);
@@ -1069,14 +1069,14 @@ fn fetches_that_need_each_other_are_refused() {
     /// these needs which. `name` provides `upc`, which is number 3.
     #[track_caller]
     fn refused(needs: &[(usize, usize)]) -> String {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let root = position(&mut b, "Query");
         let product = top_products(&mut b, root);
         let [name, sku, price] = ["name", "sku", "price"].map(|key| b.field(product, key, Ty::STRING, fetch("products", "Product")).id());
         let upc = b.provided(product, "upc", Ty::ID, name).id();
         let fields = [name, sku, price, upc];
         needs.iter().for_each(|(effect, needed)| b.needs(fields[*effect], fields[*needed]));
-        let panic = catch_unwind(AssertUnwindSafe(|| b.finish())).err().expect("the plan is accepted");
+        let panic = catch_unwind(AssertUnwindSafe(|| b.build())).err().expect("the plan is accepted");
         *panic.downcast::<String>().unwrap()
     }
     let message = |effect, needed| format!("effects of one position need each other: `{effect}` needs `{needed}`, which waits for `{effect}`");
@@ -1102,9 +1102,9 @@ impl EffectKernel for PagedReviews {
         Some(RowType::of::<Entity>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Supergraph>();
-        needs.args::<Page>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Supergraph>();
+        manifest.args::<Page>();
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -1168,7 +1168,7 @@ impl Batcher for Pages {
 /// ```
 #[test]
 fn a_batcher_reads_arguments_and_conditions_when_it_is_released() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let (product, mine) = (top_products(&mut b, root), my_products(&mut b, root));
     let [review, my_review, author] = ["Review", "Review", "User"].map(|typename| position(&mut b, typename));
@@ -1216,8 +1216,8 @@ impl EffectKernel for Complete {
         Some(RowType::of::<Entity>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Supergraph>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Supergraph>();
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -1243,10 +1243,10 @@ impl EffectKernel for Complete {
 }
 
 /// `{ topProducts { reviews { author { .. } } } }` with two selections: two plans over one
-/// kernel table, each with the request that was compiled for it.
+/// kernel set, each with the request that was compiled for it.
 #[test]
 fn a_compiled_request_is_kept_with_the_plan() {
-    let mut kernels = Kernels::new();
+    let mut kernels = KernelSet::new();
     let (top, reviews, complete) = (kernels.effect(TOP_PRODUCTS), kernels.effect(fetch("reviews", "Product")), kernels.effect(Complete));
     let get = ["name", "email"].map(|key| (key, kernels.pure(Get(key))));
     let plan = |selected: &[usize]| {
@@ -1259,7 +1259,7 @@ fn a_compiled_request_is_kept_with_the_plan() {
         for at in selected {
             b.field(&kernels, user, get[*at].0, Ty::STRING, get[*at].1);
         }
-        (b.finish(), root)
+        (b.build(), root)
     };
     let plans = [
         (plan(&[0]), "accounts User[1, 2]{name}", [r#"{"name":"Ada"}"#, r#"{"name":"Alan"}"#]),
@@ -1285,7 +1285,7 @@ fn a_compiled_request_is_kept_with_the_plan() {
 /// `topProducts { name reviews @include(if: $c0) { author { name @include(if: $c1) } } }`
 #[test]
 fn an_excluded_fetch_is_not_made_nor_are_those_below_it() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = top_products(&mut b, root);
     let [review, author] = ["Review", "User"].map(|typename| position(&mut b, typename));
@@ -1320,7 +1320,7 @@ fn an_excluded_fetch_is_not_made_nor_are_those_below_it() {
 /// types, each completed by the subgraph that has it.
 #[test]
 fn references_of_several_types_go_to_the_subgraph_of_each() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let (product, user) = (position(&mut b, "Product"), position(&mut b, "User"));
     b.field(root, "latest", any_of([product, user]).list(), LATEST);

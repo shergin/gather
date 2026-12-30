@@ -33,12 +33,12 @@ fn denied(code: i64) -> Failure {
 }
 
 /// Runs `{ users { <fields> } }` over users 1, 2 and 3.
-fn users(fields: impl FnOnce(&mut Builder, At<User>)) -> Response {
-    let mut b = Builder::new();
+fn users(fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> Response {
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", user.list(), by_ref(|root: &Root| &root.users));
     fields(&mut b, user);
-    run(&b.finish(), query, &Root { users: [1, 2, 3].map(|id| User { id }).into() })
+    run(&b.build(), query, &Root { users: [1, 2, 3].map(|id| User { id }).into() })
 }
 
 /// The codes of the values that the errors keep. All of the errors are a kernel's.
@@ -76,7 +76,7 @@ fn an_object_that_fails_keeps_its_value() {
     fn me(user: &User) -> Result<&User, Failure> {
         if user.id == 2 { Err(denied(2)) } else { Ok(user) }
     }
-    fn plan(b: &mut Builder, field: impl FnOnce(&mut Builder, At<User>)) {
+    fn plan(b: &mut OperationBuilder, field: impl FnOnce(&mut OperationBuilder, At<User>)) {
         let me = b.position::<User>();
         b.field(me, "id", Ty::INT, |user: &User| user.id);
         field(b, me);
@@ -98,12 +98,12 @@ fn an_item_that_fails_keeps_its_value() {
     async fn both_later(pair: &Pair) -> Vec<Result<&User, Failure>> {
         both(pair)
     }
-    let run = |add: fn(&mut Builder, At<Pair>, At<User>)| {
-        let mut b = Builder::new();
+    let run = |add: fn(&mut OperationBuilder, At<Pair>, At<User>)| {
+        let mut b = Operation::builder();
         let (query, user) = (b.position::<Pair>(), b.position::<User>());
         b.field(user, "id", Ty::INT, |user: &User| user.id);
         add(&mut b, query, user);
-        run(&b.finish(), query, &Pair([1, 2].map(|id| User { id })))
+        run(&b.build(), query, &Pair([1, 2].map(|id| User { id })))
     };
     let pure = run(|b, query, user| _ = b.field(query, "both", user.list(), both));
     let awaited = run(|b, query, user| _ = b.field(query, "both", user.list(), both_later));
@@ -183,7 +183,7 @@ async fn get(tree: &Tree, loads: Loads<'_, Lookup>) -> Result<i64, Failure> {
 /// Runs `{ trees { load { id } get trees { load { id } get } } }`: two frames that ask for the same
 /// keys, the second when the first has its answers.
 fn trees(root: &Tree) -> Response {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, one, two, found) = (b.position::<Tree>(), b.position::<Tree>(), b.position::<Tree>(), b.position::<User>());
     b.field(found, "id", Ty::INT, |user: &User| user.id);
     b.field(query, "trees", one.list(), by_ref(|tree: &Tree| &tree.below));
@@ -196,7 +196,7 @@ fn trees(root: &Tree) -> Response {
     }
     b.field(one, "trees", two.list(), below);
     let context = Context::new().with(Lookup);
-    block_on(b.finish().execute(query, root, Request::new(&context)))
+    block_on(b.build().execute(query, root, Request::new(&context)))
 }
 
 /// Everybody who asked for the key has the error with the one value: by a load as data and by an
@@ -235,7 +235,7 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     async fn wait(user: &User, loads: Loads<'_, Broken>) -> Result<i64, Failure> {
         loads.get(user.id).await.map(|_| 0)
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, found) = (b.position::<User>(), b.position::<User>());
     b.field(query, "one", found.object(), |user: &User, loads: Loads<Broken>| -> Load<Broken> { loads.one(user.id) });
     b.field(query, "get", Ty::INT, wait);
@@ -243,7 +243,7 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     b.field(query, "denied", found.object(), |_: &User, loads: Loads<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });
     b.field(found, "id", Ty::INT, |user: &User| user.id);
     let context = Context::new().with(Broken);
-    let response = block_on(b.finish().execute(query, &User { id: 1 }, Request::new(&context)));
+    let response = block_on(b.build().execute(query, &User { id: 1 }, Request::new(&context)));
     let errors = [r#"down @ ["one"]"#, r#"down @ ["get"]"#, r#"no key @ ["no_key"]"#, r#"denied with 3 @ ["denied"]"#];
     check(&response, r#"{"one":null,"get":null,"no_key":null,"denied":null}"#, &errors);
     let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<Denied>())).collect();

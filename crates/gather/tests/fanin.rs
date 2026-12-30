@@ -64,7 +64,7 @@ impl EffectKernel for Feed {
 }
 
 struct Mixed {
-    built: Prepared,
+    built: Operation,
     query: At<Root>,
     item: [Pos; 3],
     user: At<User>,
@@ -73,7 +73,7 @@ struct Mixed {
 /// `{ feed { ... on Post { id owner { hello } } ... on Photo { url owner { hello } } ... on
 /// Event { owner { hello } } } }`, every `owner` leading to one `User` position.
 fn mixed(items: Ty, unplanned: bool) -> Mixed {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Root>();
     let (post, photo, event) = (b.position_of::<Post>(POST), b.position_of::<Photo>(PHOTO), b.position_of::<Event>(EVENT));
     let user = b.position::<User>();
@@ -84,7 +84,7 @@ fn mixed(items: Ty, unplanned: bool) -> Mixed {
     b.field(photo, "owner", user.object(), |p: &Photo, users: Loads<UserById>| users.one(p.owner));
     b.field(event, "owner", user.object(), |e: &Event, users: Loads<UserById>| users.one(e.owner));
     b.field(user, "hello", Ty::STRING, hello);
-    Mixed { built: b.finish(), query, item: [post.pos(), photo.pos(), event.pos()], user }
+    Mixed { built: b.build(), query, item: [post.pos(), photo.pos(), event.pos()], user }
 }
 
 #[test]
@@ -123,13 +123,13 @@ fn an_object_of_an_unplanned_type_fails_its_item() {
 /// frames without columns.
 #[test]
 fn a_mixed_list_without_effects_below_is_filed_in_frames() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post, photo, event) = (b.position::<Root>(), b.position_of::<Post>(POST), b.position_of::<Photo>(PHOTO), b.position_of::<Event>(EVENT));
     b.field(query, "feed", Ty::OBJECT.list(), Feed { unplanned: false }).child(post.pos()).child(photo.pos()).child(event.pos());
     b.field(post, "id", Ty::INT, |p: &Post| p.id);
     b.field(photo, "url", Ty::STRING, |p: &Photo| p.url.to_owned());
     b.field(event, "owner", Ty::INT, |e: &Event| e.owner);
-    let built = b.finish();
+    let built = b.build();
     let (response, frames) = run_counted(&built, query, &Root::default(), &Context::new(), 0);
     check(&response, r#"{"feed":[{"id":1},{"url":"p"},{"owner":7},null,{"url":"q"}]}"#, &[]);
     // The root's frame, then one per item type: the list is reported in one go, so the objects
@@ -156,7 +156,7 @@ async fn photo_owner(p: &Photo) -> User {
 /// only yields: the frame is not opened before both have reported.
 #[test]
 fn two_parent_types_feed_one_frame() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post, photo, user) = (b.position::<Pair>(), b.position::<Post>(), b.position::<Photo>(), b.position::<User>());
     b.field(query, "post", post.object(), by_ref(|p: &Pair| &p.post));
     b.field(query, "photo", photo.object(), by_ref(|p: &Pair| &p.photo));
@@ -164,7 +164,7 @@ fn two_parent_types_feed_one_frame() {
     b.field(photo, "owner", user.object(), photo_owner);
     b.field(user, "name", Ty::STRING, user_name);
     b.field(user, "hello", Ty::STRING, hello);
-    let built = b.finish();
+    let built = b.build();
     let ran = Ran::default();
     let pair = Pair { post: Post { id: 0, owner: 1 }, photo: Photo { url: "", owner: 2 } };
     let (response, frames) = run_counted(&built, query, &pair, &Context::new().with(ran.clone()), 0);

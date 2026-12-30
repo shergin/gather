@@ -54,7 +54,7 @@ fn rows_that_refer_to_one_filed_child_share_its_effect() {
     });
     schema.effect(post, "owner", Ty::OBJECT, owner.on::<Post>().yields::<User>()).child(user);
     schema.effect(user, "id", Ty::INT, logged_id(&log));
-    let (response, frames) = schema.finish().run_observed(query, &root());
+    let (response, frames) = schema.build().run_observed(query, &root());
     check(&response, r#"{"posts":[{"owner":{"id":7}},{"owner":{"id":8}},{"owner":{"id":7}}]}"#, &[]);
     assert_eq!(log.get(), [7, 8]);
     assert_eq!(frames.at(user), [2]);
@@ -90,7 +90,7 @@ fn two_parent_positions_feed_one_frame() {
             schema.effect(at, "owner", Ty::OBJECT, owner).child(user);
         }
         schema.effect(user, "id", Ty::INT, logged_id(&log));
-        let (response, frames) = schema.finish().run_observed(query, &root());
+        let (response, frames) = schema.build().run_observed(query, &root());
         let expected = r#"{"posts":[{"owner":{"id":7}},{"owner":{"id":8}},{"owner":{"id":7}}],"photo":{"owner":{"id":9}}}"#;
         check(&response, expected, &[]);
         assert_eq!(frames.at(user), [4]);
@@ -131,7 +131,7 @@ fn lists_that_share_an_item_file_it_once() {
     });
     schema.effect(post, "readers", Ty::OBJECT.list(), readers.on::<Post>().yields::<User>()).child(user);
     schema.effect(user, "id", Ty::INT, logged_id(&log));
-    let (response, frames) = schema.finish().run_observed(query, &root());
+    let (response, frames) = schema.build().run_observed(query, &root());
     let expected = concat!(
         r#"{"posts":[{"readers":[{"id":50},{"id":7},null]},{"readers":[{"id":50},{"id":8},null]},"#,
         r#"{"readers":[{"id":50},{"id":7},null,{"id":50}]}]}"#
@@ -157,7 +157,7 @@ fn an_error_below_a_shared_item_is_reported_at_every_place() {
     schema.effect(post, "readers", Ty::OBJECT.list(), readers).child(user);
     schema.effect(user, "id", Ty::INT.non_null(), effect_leaf(|_: &User, s| s.error("boom")));
     let errors = [0, 1, 2].map(|post| format!(r#"boom @ ["posts",{post},"readers",0,"id"]"#));
-    let response = schema.finish().run(query, &root());
+    let response = schema.build().run(query, &root());
     check(&response, r#"{"posts":[{"readers":[null]},{"readers":[null]},{"readers":[null]}]}"#, &errors.each_ref().map(String::as_str));
 }
 
@@ -179,7 +179,7 @@ fn run_abstract(ty: Ty, v: impl EffectKernel + 'static) -> (Response, [Vec<i64>;
         s.int(t.id)
     });
     schema.effect(tag, "tag", Ty::INT, tag_id);
-    let (response, frames) = schema.finish().run_observed(query, &root());
+    let (response, frames) = schema.build().run_observed(query, &root());
     (response, [users.get(), tags.get()], [frames.at(user), frames.at(tag)])
 }
 

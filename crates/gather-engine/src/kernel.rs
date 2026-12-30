@@ -8,10 +8,14 @@
 //! * An [`EffectKernel`] may suspend or wants its parents together. It runs once per
 //!   frame, in the resolve phase, and reports a result for each row, at once or later.
 //!
+//! "Effect" names when a field runs, not what it does: once per frame, and not once per
+//! object as the writer passes. It does not mean a side effect. A field that only reads,
+//! from a database or another service, is the usual effect.
+//!
 //! A [`Batcher`] is the third thing user code can be: something that collects requests from
 //! many frames and is released when nothing else can run. A loader's queue is one.
 //!
-//! Kernels are kept in a [`Kernels`] table and named by [`KernelId`], so that a plan is
+//! Kernels are kept in a [`KernelSet`] and named by [`KernelId`], so that a plan is
 //! plain data.
 
 use std::any::{Any, TypeId, type_name};
@@ -40,16 +44,19 @@ pub trait PureKernel: Send + Sync {
 
     /// Records what the kernel needs from a request, so that it is checked before anything
     /// runs.
-    fn describe(&self, needs: &mut Needs) {
-        let _ = needs;
+    fn describe(&self, manifest: &mut Manifest) {
+        let _ = manifest;
     }
 
     /// Resolves the field for one object and hands the result to `out`.
     fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow;
 }
 
-/// A field with an effect, erased. `start` runs once for all the rows of a frame and
-/// reports through the frame, at once or from a task it spawns.
+/// A field that is an effect, erased: one that runs once per frame. `start` runs once for
+/// all the rows of a frame and reports through the frame, at once or from a task it spawns.
+///
+/// An effect is not a side effect. The word says that the field is resolved for a frame at
+/// a time, because it may suspend or wants its parents together; most effects only read.
 pub trait EffectKernel: Send + Sync {
     /// The row type this kernel reads, if it reads one.
     fn parent(&self) -> Option<RowType> {
@@ -62,8 +69,8 @@ pub trait EffectKernel: Send + Sync {
     }
 
     /// Records what the kernel needs from a request.
-    fn describe(&self, needs: &mut Needs) {
-        let _ = needs;
+    fn describe(&self, manifest: &mut Manifest) {
+        let _ = manifest;
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>);
@@ -95,7 +102,7 @@ pub enum Kernel {
     Effect(Box<dyn EffectKernel>),
 }
 
-/// A kernel in a [`Kernels`] table.
+/// A kernel in a [`KernelSet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelId {
     pub(crate) table: u32,
@@ -104,22 +111,22 @@ pub struct KernelId {
 }
 
 /// The code of a schema: its kernels, by number. Plans refer to them and hold none.
-pub struct Kernels {
+pub struct KernelSet {
     id: u32,
     pure: Vec<Box<dyn PureKernel>>,
     effects: Vec<Box<dyn EffectKernel>>,
 }
 
-impl Default for Kernels {
+impl Default for KernelSet {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Kernels {
+impl KernelSet {
     pub fn new() -> Self {
         static TABLES: AtomicU32 = AtomicU32::new(1);
-        Kernels { id: TABLES.fetch_add(1, Relaxed), pure: Vec::new(), effects: Vec::new() }
+        KernelSet { id: TABLES.fetch_add(1, Relaxed), pure: Vec::new(), effects: Vec::new() }
     }
 
     pub fn add(&mut self, kernel: Kernel) -> KernelId {
@@ -176,7 +183,7 @@ impl Need {
 
 /// What one kernel needs from a request, recorded when a plan is built.
 #[derive(Default)]
-pub struct Needs {
+pub struct Manifest {
     /// Context values that every request must bring.
     pub(crate) context: Vec<Need>,
     /// The type of the field's arguments.
@@ -185,7 +192,7 @@ pub struct Needs {
     pub(crate) artifact: Option<Need>,
 }
 
-impl Needs {
+impl Manifest {
     /// A context value of type `T`.
     pub fn context<T: Any>(&mut self) {
         self.context.push(Need::of::<T>("context value of type"));
@@ -207,7 +214,7 @@ impl Needs {
     }
 }
 
-impl Needs {
+impl Manifest {
     /// An artifact of type `T`, kept with the plan for this field
     /// ([`FieldRef::artifact`](crate::FieldRef::artifact)).
     pub fn artifact<T: Any>(&mut self) {

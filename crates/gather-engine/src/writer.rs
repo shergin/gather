@@ -3,7 +3,7 @@
 //! nullability and error paths are applied here and nowhere else.
 
 use crate::frame::{Items, Object, What, Yield};
-use crate::kernel::{FieldCx, Kernels};
+use crate::kernel::{FieldCx, KernelSet};
 use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
 use crate::row::{AnyRow, Row};
 use crate::scope::Env;
@@ -15,7 +15,7 @@ use crate::ty::Ty;
 /// changes is the sink, which is handed along.
 pub(crate) struct Walk<'w> {
     pub(crate) plan: &'w Plan,
-    pub(crate) kernels: &'w Kernels,
+    pub(crate) kernels: &'w KernelSet,
     pub(crate) env: &'w Env<'w>,
     /// What the resolve phase stored. `None` for a plan in which nothing is stored.
     pub(crate) store: Option<&'w Store<'w>>,

@@ -142,7 +142,7 @@ fn run_blunder(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner:
                 Ok(())
             }
             Err(fault) => Err(fault),
-            Ok(true) => Err(Fault { class: Class::Blunder, text: "a plan was finished with a recipe for arguments that its kernel does not read".to_owned() }),
+            Ok(true) => Err(Fault { class: Class::Blunder, text: "a plan was built with a recipe for arguments that its kernel does not read".to_owned() }),
             Ok(false) => Ok(()),
         };
     }

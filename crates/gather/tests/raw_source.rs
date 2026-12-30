@@ -419,12 +419,12 @@ impl<P: 'static> EffectKernel for Source<P> {
         Some(RowType::of::<P>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.artifact::<Statement>();
-        needs.context::<Database>();
-        needs.context::<Variables>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.artifact::<Statement>();
+        manifest.context::<Database>();
+        manifest.context::<Variables>();
         if self.paged {
-            needs.args::<Page>();
+            manifest.args::<Page>();
         }
     }
 
@@ -523,15 +523,15 @@ fn person_key(person: &Person) -> Option<i64> {
 
 /// `{ users(first) { <fields> } }`, all of it claimed.
 fn users(how: How, first: First, fields: impl IntoIterator<Item = Selected>) -> Op<Query> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     b.field(query, "users", LIST, source(how, |_: &Query| None)).artifact(Statement::root("users", first, fields).unwrap());
     Op::new(b, query)
 }
 
 /// `{ people { <fields> } }`, `people` pure.
-fn people(ty: impl FnOnce(At<Person>) -> ListTy<ObjectTy<Person>>, fields: impl FnOnce(&mut Builder, At<Person>)) -> Op<Team> {
-    let mut b = Builder::new();
+fn people(ty: impl FnOnce(At<Person>) -> ListTy<ObjectTy<Person>>, fields: impl FnOnce(&mut OperationBuilder, At<Person>)) -> Op<Team> {
+    let mut b = Operation::builder();
     let (query, person) = (b.position::<Team>(), b.position::<Person>());
     b.field(query, "people", ty(person), by_ref(|team: &Team| &team.people));
     fields(&mut b, person);
@@ -571,7 +571,7 @@ fn one_statement_delivers_a_whole_tree() {
     check(&response, TREE, &[]);
     database.check_log(&[(TREE_STATEMENT, 1)]);
     // There is no position below the root for a frame to open at.
-    assert_eq!(op.prepared.plan().positions(), 1);
+    assert_eq!(op.operation.plan().positions(), 1);
     assert_eq!(frames.at(op.at), [1]);
 }
 
@@ -587,13 +587,13 @@ fn a_plan_with_an_artifact_runs_again() {
 /// The artifact belongs to the plan: one kernel, which knows no selection, serves two plans.
 #[test]
 fn one_kernel_serves_plans_with_different_artifacts() {
-    let mut kernels = Kernels::new();
+    let mut kernels = KernelSet::new();
     let kernel = kernels.effect(source(How::AtOnce, |_: &Query| None));
     let run = |fields: Vec<Selected>| {
         let mut plan = PlanBuilder::new();
         let query = plan.position(ObjectId(0), RowType::of::<Query>());
         plan.field(&kernels, query, "users", LIST, kernel).artifact(Statement::root("users", First::Of(1), fields).unwrap());
-        let plan = plan.finish();
+        let plan = plan.build();
         let context = database().context();
         text(&block_on(gather::engine::execute(&kernels, &plan, query, &Query, Request::new(&context)))).0
     };
@@ -625,7 +625,7 @@ fn a_field_has_arguments_and_an_artifact() {
         (How::AtOnce, &[("select id from users limit 1", 1), ("select id from users limit 2", 1), ("select id from users limit 1", 1)][..]),
         (How::Merged, &[("select id from users limit 1", 2), ("select id from users limit 2", 1)]),
     ] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let query = b.position::<Query>();
         for (key, first) in [("a", 1), ("b", 2), ("c", 1)] {
             b.field(query, key, LIST, paged(how)).args(Page { first }).artifact(Statement::root("users", First::All, [f("id")]).unwrap());
@@ -633,32 +633,32 @@ fn a_field_has_arguments_and_an_artifact() {
         let (op, database) = (Op::new(b, query), database());
         check(&run_if(&op, &Query, &database, 0), r#"{"a":[{"id":1}],"b":[{"id":1},{"id":2}],"c":[{"id":1}]}"#, &[]);
         database.check_log(statements);
-        assert_eq!(op.prepared.plan().to_string().matches("  artifact").count(), 3);
+        assert_eq!(op.operation.plan().to_string().matches("  artifact").count(), 3);
     }
 }
 
 #[test]
 #[should_panic(expected = "field `users` takes arguments of type `raw_source::Page` and was given none")]
 fn an_artifact_does_not_stand_in_for_arguments() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     b.field(query, "users", LIST, paged(How::AtOnce)).artifact(Statement::root("users", First::All, [f("id")]).unwrap());
-    b.finish();
+    b.build();
 }
 
-/// A field whose statement was forgotten is found when the plan is finished.
+/// A field whose statement was forgotten is found when the plan is built.
 #[test]
 #[should_panic(expected = "field `users` reads an artifact of type `raw_source::Statement` and was given none")]
 fn a_source_without_a_statement_is_refused() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     b.field(query, "users", LIST, source(How::AtOnce, |_: &Query| None));
-    b.finish();
+    b.build();
 }
 
 #[test]
 fn a_serial_operation_runs_one_statement_per_root_field() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     for (key, table) in [("a", "users"), ("b", "posts")] {
         b.field(query, key, LIST, source(How::Merged, |_: &Query| None)).artifact(Statement::root(table, First::Of(1), [f("id")]).unwrap());
@@ -674,9 +674,9 @@ fn a_serial_operation_runs_one_statement_per_root_field() {
 fn one_call_fills_sibling_fields() {
     struct Both;
     impl EffectKernel for Both {
-        fn describe(&self, needs: &mut Needs) {
-            needs.artifact::<Statement>();
-            needs.context::<Database>();
+        fn describe(&self, manifest: &mut Manifest) {
+            manifest.artifact::<Statement>();
+            manifest.context::<Database>();
         }
         fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
             let database = cx.context::<Database>();
@@ -693,7 +693,7 @@ fn one_call_fills_sibling_fields() {
             }
         }
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     let statement = |table| Statement::root(table, First::Of(1), [f("id")]).unwrap();
     let users = b.field(query, "users", LIST, Both).artifact(statement("users")).when(When::bit(0)).id();
@@ -754,7 +754,7 @@ fn a_field_selected_twice_stands_where_it_is_first_included() {
 /// The claimed field itself is the engine's: it is not started if the request excludes it.
 #[test]
 fn a_claimed_field_under_a_condition_runs_no_statement_without_it() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Query>();
     let statement = Statement::root("users", First::Of(1), [f("id")]).unwrap();
     b.field(query, "users", LIST, source(How::Merged, |_: &Query| None)).artifact(statement).when(When::bit(3));
@@ -777,7 +777,7 @@ fn null_objects_and_empty_lists() {
     let op = people_with_posts(At::list, LIST);
     let expected = r#"{"people":[{"posts":null},{"posts":[]},{"posts":[]}]}"#;
     check(&run_if(&op, &team([0, 3, 7]), &database(), 0), expected, &[]);
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Person>();
     b.field(query, "author", Ty::OBJECT, source(How::AtOnce, person_key)).artifact(Statement::related("posts", "author", [f("name")]).unwrap());
     let op = Op::new(b, query);
@@ -926,7 +926,7 @@ fn a_value_and_its_error_are_reported_together() {
     let missing = &[r#"part of it is missing @ ["v",1]"#][..];
     let cases = [(r#"{"v":null}"#, &[r#"failed @ ["v"]"#][..]), (r#"{"v":[]}"#, &[]), (r#"{"v":[1,null]}"#, missing), (r#"{"v":[1,2]}"#, &[]), (r#"{"v":[1,null]}"#, missing)];
     for (case, (data, errors)) in cases.into_iter().enumerate() {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let query = b.position::<Query>();
         b.field(query, "v", LIST, Reports(case));
         check(&Op::new(b, query).run(&Query), data, errors);
@@ -1114,7 +1114,7 @@ async fn slow_name(person: &Person) -> String {
 #[test]
 fn siblings_keep_their_order() {
     for how in [How::AtOnce, How::Later, How::Merged] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let query = b.position::<Person>();
         b.field(query, "before", Ty::INT, person_id);
         b.field(query, "slow", Ty::STRING, slow_name);
@@ -1180,7 +1180,7 @@ fn lead_and_people(lead_posts: Vec<Selected>, people_posts: Vec<Selected>) -> Op
         WakeSelf(3).await;
         Person { id: team.people[0].id }
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, leading, person) = (b.position::<Team>(), b.position::<Person>(), b.position::<Person>());
     b.field(query, "lead", leading.object(), lead);
     b.field(query, "people", person.list(), by_ref(|team: &Team| &team.people));
@@ -1211,7 +1211,7 @@ fn positions_at_different_depths_make_one_statement() {
         near: Person,
         far: Box<Team>,
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, near, far, person) = (b.position::<Pair>(), b.position::<Person>(), b.position::<Team>(), b.position::<Person>());
     b.field(query, "near", near.object(), by_ref(|pair: &Pair| &pair.near));
     b.field(query, "far", far.object(), by_ref(|pair: &Pair| &*pair.far));
@@ -1273,8 +1273,8 @@ impl EffectKernel for PostRows {
         Some(RowType::of::<PostRow>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Database>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Database>();
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -1302,7 +1302,7 @@ fn rows_leave_other_fields_to_other_resolvers() {
         post.id * 100
     }
     for by_hand in [true, false] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, person, post) = (b.position::<Team>(), b.position::<Person>(), b.position::<PostRow>());
         b.field(query, "people", person.list(), by_ref(|team: &Team| &team.people));
         if by_hand {

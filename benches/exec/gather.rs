@@ -10,24 +10,24 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use gather::{At, Builder, Context, EffectKernel, FieldCx, Frame, List, Loaded, Loader, Loads, Object, ObjectId, Prepared, Request, Resolver, RowType, Ty, by_ref};
+use gather::{At, Context, EffectKernel, FieldCx, Frame, List, Loaded, Loader, Loads, Object, ObjectId, Operation, OperationBuilder, Request, Resolver, RowType, Ty, by_ref};
 
 use crate::data::*;
 use crate::driver_scenarios::{Comment, Entry, EventEntry, FeedRoot, PhotoEntry, PostEntry, Timed, TimedRoot, TwoRoot, timed_score};
 use crate::{Case, case, clock};
 
-/// A finished plan and its root position, whose rows are `R`.
-type Plan<R> = (&'static Prepared, At<R>);
+/// An operation and its root position, whose rows are `R`.
+type Plan<R> = (&'static Operation, At<R>);
 
-fn finish<R>(b: Builder, query: At<R>) -> Plan<R> {
-    (Box::leak(Box::new(b.finish())), query)
+fn finish<R>(b: OperationBuilder, query: At<R>) -> Plan<R> {
+    (Box::leak(Box::new(b.build())), query)
 }
 
-fn run<R: Copy + Send + Sync + 'static>(executor: &'static str, root: R, (prepared, query): Plan<R>) -> Case {
+fn run<R: Copy + Send + Sync + 'static>(executor: &'static str, root: R, (operation, query): Plan<R>) -> Case {
     let request = Request::new(loaders());
     case(executor, move || {
         let root = black_box(root);
-        let response = crate::block_on(prepared.execute(query, &root, request));
+        let response = crate::block_on(operation.execute(query, &root, request));
         assert!(response.errors.is_empty());
         response.data
     })
@@ -35,7 +35,7 @@ fn run<R: Copy + Send + Sync + 'static>(executor: &'static str, root: R, (prepar
 
 // ---- flat, async-leaf -------------------------------------------------------------------
 
-fn item_fields(b: &mut Builder, item: At<Item>) {
+fn item_fields(b: &mut OperationBuilder, item: At<Item>) {
     b.field(item, "id", Ty::INT, |i: &Item| i.id);
     b.field(item, "a", Ty::INT, |i: &Item| i.a);
     b.field(item, "b", Ty::INT, |i: &Item| i.b);
@@ -45,7 +45,7 @@ fn item_fields(b: &mut Builder, item: At<Item>) {
 }
 
 pub fn flat(root: Root) -> Vec<Case> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item) = (b.position(), b.position());
     b.field(query, "items", item.list(), |r: &Root| r.items);
     item_fields(&mut b, item);
@@ -53,7 +53,7 @@ pub fn flat(root: Root) -> Vec<Case> {
 }
 
 pub fn async_leaf(root: Root) -> Vec<Case> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item) = (b.position(), b.position());
     b.field(query, "items", item.list(), |r: &Root| r.items);
     item_fields(&mut b, item);
@@ -63,14 +63,14 @@ pub fn async_leaf(root: Root) -> Vec<Case> {
 
 // ---- nested-pure, async-list, async-list-yield ------------------------------------------
 
-fn post_fields(b: &mut Builder, post: At<Post>) {
+fn post_fields(b: &mut OperationBuilder, post: At<Post>) {
     b.field(post, "id", Ty::INT, |p: &Post| p.id);
     b.field(post, "title", Ty::STRING, by_ref(|p: &Post| &p.title));
 }
 
 /// `users` is pure, `posts` is the given resolver over `User` rows.
 fn posts_plan<Form>(posts: impl Resolver<User, List<Object<Post>>, Form>) -> Plan<Root> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user, post) = (b.position(), b.position(), b.position());
     b.field(query, "users", user.list(), |r: &Root| r.users);
     b.field(user, "id", Ty::INT, |u: &User| u.id);
@@ -141,14 +141,14 @@ fn loaders() -> &'static Context {
     LOADERS.get_or_init(|| Context::new().with(AuthorById).with(AuthorByIdUnshared).with(NodeById))
 }
 
-fn author_fields(b: &mut Builder, author: At<Author>) {
+fn author_fields(b: &mut OperationBuilder, author: At<Author>) {
     b.field(author, "id", Ty::INT, |a: &Author| a.id);
     b.field(author, "name", Ty::STRING, by_ref(|a: &Author| &a.name));
 }
 
 /// `posts` is pure, `author` is the given resolver over `Post` rows.
 fn author_plan<Form>(author_of: impl Resolver<Post, Object<Author>, Form>) -> Plan<Root> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post, author) = (b.position(), b.position(), b.position());
     b.field(query, "posts", post.list(), |r: &Root| r.posts);
     post_fields(&mut b, post);
@@ -167,7 +167,7 @@ pub fn load(root: Root) -> Vec<Case> {
 // ---- deep-single ------------------------------------------------------------------------
 
 pub fn deep_pure(root: Root) -> Vec<Case> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position();
     let links: Vec<At<Link>> = (0..DEPTH).map(|_| b.position()).collect();
     b.field(query, "chain", links[0].object(), |r: &Root| r.chain);
@@ -187,7 +187,7 @@ fn chain_plan<First, Next, N>(first: impl Resolver<Root, Object<Node>, First>, n
 where
     N: Resolver<Node, Object<Node>, Next>,
 {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position();
     let nodes: Vec<At<Node>> = (0..DEPTH).map(|_| b.position()).collect();
     b.field(query, "chain", nodes[0].object(), first);
@@ -214,17 +214,17 @@ pub fn deep_async(root: Root) -> Vec<Case> {
 // ---- staggered, staggered-each ----------------------------------------------------------
 
 pub fn staggered(root: TimedRoot) -> Case {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item) = (b.position(), b.position());
     b.field(query, "items", item.list(), |r: &TimedRoot| r.items);
     b.field(item, "id", Ty::INT, |i: &Timed| i.id);
     b.field(item, "name", Ty::STRING, by_ref(|i: &Timed| &i.name));
     b.field(item, "score", Ty::INT, timed_score);
-    let (prepared, query) = finish(b, query);
+    let (operation, query) = finish(b, query);
     // As `run`, on the clock and without a context.
     case("gather", move || {
         let root = black_box(root);
-        let response = clock::block_on(prepared.execute(query, &root, Request::default()));
+        let response = clock::block_on(operation.execute(query, &root, Request::default()));
         assert!(response.errors.is_empty());
         response.data
     })
@@ -260,7 +260,7 @@ impl EffectKernel for Feed {
 }
 
 pub fn mixed(root: FeedRoot) -> Case {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position();
     let (post, photo, event) = (b.position_of(POST), b.position_of(PHOTO), b.position_of(EVENT));
     let author = b.position();
@@ -283,7 +283,7 @@ pub fn mixed(root: FeedRoot) -> Case {
 /// `shared`: both `author` fields yield objects of one position, so that a common author is
 /// one row. Otherwise each has its own.
 fn two_plan(shared: bool) -> Plan<TwoRoot> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post, comment) = (b.position(), b.position(), b.position());
     let post_author = b.position();
     author_fields(&mut b, post_author);

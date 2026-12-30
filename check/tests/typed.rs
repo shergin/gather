@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use gather::engine::Context;
-use gather::{Builder, Load, Loaded, Loader, Loads, Request, Response, Ty};
+use gather::{Load, Loaded, Loader, Loads, Operation, Request, Response, Ty};
 use gather_check::choices::Rng;
 use gather_check::json::{Value, parse};
 
@@ -48,14 +48,14 @@ fn now(future: impl Future<Output = Response>) -> Response {
 /// queue compares them or hashes them.
 #[test]
 fn one_loader_feeds_two_positions() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, row, left, right) = (b.position::<Root>(), b.position::<Row>(), b.position::<Item>(), b.position::<Item>());
     b.field(root, "rows", row.list(), |root: &Root| -> Vec<Row> { root.0.iter().map(|row| Row { ..*row }).collect() });
     b.field(row, "left", left.object(), |row: &Row, items: Loads<Items>| -> Load<Items> { items.one(row.left) });
     b.field(row, "right", right.object(), |row: &Row, items: Loads<Items>| -> Load<Items> { items.one(row.right) });
     b.field(left, "id", Ty::INT, async |item: &Item| item.id as i64);
     b.field(right, "twice", Ty::INT, |item: &Item| 2 * item.id as i64);
-    let prepared = b.finish();
+    let operation = b.build();
     let mut rng = Rng::new(1);
     for _ in 0..if cfg!(miri) { 5 } else { 500 } {
         let keys = 1 + rng.below(30);
@@ -65,7 +65,7 @@ fn one_loader_feeds_two_positions() {
         let expected = Value::Object(vec![("rows".into(), Value::List(expected.collect()))]);
         let mut asked: Vec<usize> = rows.iter().flat_map(|row| [row.left, row.right]).collect();
         let context = Context::new().with(Items::default());
-        let response = now(prepared.execute(root, &Root(rows), Request::new(&context)));
+        let response = now(operation.execute(root, &Root(rows), Request::new(&context)));
         assert_eq!(parse(&response.data), Ok(expected));
         assert!(response.errors.is_empty());
         // One call, with every key once.

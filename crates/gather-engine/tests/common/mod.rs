@@ -205,7 +205,7 @@ impl Frames {
     }
 }
 
-// ---- Kernels from closures --------------------------------------------------------------
+// ---- Kernels from closures ----------------------------------------------------------------
 
 pub struct PureFn<P, F> {
     child: Option<RowType>,
@@ -341,10 +341,10 @@ pub fn effect_leaf<P: Any>(f: impl Fn(&P, &mut Sink) -> Flow + Send + Sync + 'st
 
 // ---- Plans ------------------------------------------------------------------------------
 
-/// A kernel table and a plan, built together.
+/// A kernel set and a plan, built together.
 #[derive(Default)]
 pub struct Schema {
-    pub kernels: Kernels,
+    pub kernels: KernelSet,
     pub plan: PlanBuilder,
     objects: u32,
 }
@@ -372,13 +372,13 @@ impl Schema {
         self.plan.field(&self.kernels, at, key, ty, kernel)
     }
 
-    pub fn finish(self) -> Ready {
-        Ready { plan: self.plan.finish(), kernels: self.kernels }
+    pub fn build(self) -> Ready {
+        Ready { plan: self.plan.build(), kernels: self.kernels }
     }
 }
 
 pub struct Ready {
-    pub kernels: Kernels,
+    pub kernels: KernelSet,
     pub plan: Plan,
 }
 

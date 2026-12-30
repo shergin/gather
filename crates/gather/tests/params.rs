@@ -102,17 +102,17 @@ impl Loader for UserById {
 
 /// The plan of `{ users { <fields> } }` over [`USERS`].
 #[track_caller]
-fn users_plan(fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root>) {
-    let mut b = Builder::new();
+fn users_plan(fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (Operation, At<Root>) {
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", user.list(), |_: &Root| -> &'static [User] { &USERS });
     fields(&mut b, user);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
 /// Runs `{ users { <fields> } }`. The text of the list, and each error as `message @ path`.
 #[track_caller]
-fn run(context: &Context, fields: impl FnOnce(&mut Builder, At<User>)) -> (String, Vec<String>) {
+fn run(context: &Context, fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (String, Vec<String>) {
     let (built, query) = users_plan(fields);
     let response = block_on(built.execute(query, &Root, Request::new(context)));
     let errors = response.errors.iter().map(|e| format!("{} @ {}", e.message, e.path_json())).collect();
@@ -123,14 +123,14 @@ fn run(context: &Context, fields: impl FnOnce(&mut Builder, At<User>)) -> (Strin
 
 /// The same with [`context`], and without errors.
 #[track_caller]
-fn users(fields: impl FnOnce(&mut Builder, At<User>)) -> String {
+fn users(fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> String {
     let (text, errors) = run(&context(), fields);
     assert_eq!(errors, [""; 0]);
     text
 }
 
 /// A position for posts with their title and, if `framed`, an effect.
-fn post_position(b: &mut Builder, framed: bool) -> At<Post> {
+fn post_position(b: &mut OperationBuilder, framed: bool) -> At<Post> {
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, by_ref(|p: &Post| &p.title));
     if framed {
@@ -140,7 +140,7 @@ fn post_position(b: &mut Builder, framed: bool) -> At<Post> {
 }
 
 /// A position for users with their name and, if `framed`, an effect.
-fn person_position(b: &mut Builder, framed: bool) -> At<User> {
+fn person_position(b: &mut OperationBuilder, framed: bool) -> At<User> {
     let person = b.position::<User>();
     b.field(person, "name", Ty::STRING, by_ref(|u: &User| &u.name));
     if framed {
@@ -478,7 +478,7 @@ fn parameters_without_any_effect() {
 
 /// The message with which `execute` panics when it is called. Its future is never polled.
 #[track_caller]
-fn refusal(built: &Prepared, at: At<Root>) -> String {
+fn refusal(built: &Operation, at: At<Root>) -> String {
     let context = Context::new();
     let called = catch_unwind(AssertUnwindSafe(|| drop(built.execute(at, &Root, Request::new(&context)))));
     message(called.expect_err("`execute` accepted the request"))
@@ -532,19 +532,19 @@ fn sized(u: &User, Args(size): Args<Size>) -> i64 {
 #[test]
 #[should_panic(expected = "field `sized` takes arguments of type `params::Size` and was given none")]
 fn missing_arguments_are_reported_by_finish() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let user = b.position::<User>();
     b.field(user, "sized", Ty::INT, sized);
-    b.finish();
+    b.build();
 }
 
 #[test]
 #[should_panic(expected = "field `sized` takes arguments of type `params::Size` and was given `params::First`")]
 fn arguments_of_another_type_are_reported_by_finish() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let user = b.position::<User>();
     b.field(user, "sized", Ty::INT, sized).args(First(1));
-    b.finish();
+    b.build();
 }
 
 #[test]
@@ -554,7 +554,7 @@ fn two_types_of_arguments_are_reported_when_the_field_is_added() {
         u.id * size.px + first.0 as i64
     }
 
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let user = b.position::<User>();
     b.field(user, "both", Ty::INT, both);
 }

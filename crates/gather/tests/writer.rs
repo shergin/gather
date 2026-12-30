@@ -30,13 +30,13 @@ fn me_name(me: &Me) -> &str {
 }
 
 /// `{ me { name <fields> } }`, all nullable.
-fn me_plan(fields: impl FnOnce(&mut Builder, At<Me>)) -> (Prepared, At<Root>) {
-    let mut b = Builder::new();
+fn me_plan(fields: impl FnOnce(&mut OperationBuilder, At<Me>)) -> (Operation, At<Root>) {
+    let mut b = Operation::builder();
     let (query, me) = (b.position::<Root>(), b.position::<Me>());
     b.field(query, "me", me.object(), by_ref(|r: &Root| &r.me));
     b.field(me, "name", Ty::STRING, me_name);
     fields(&mut b, me);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
 fn friend_id(f: &Friend) -> Result<i64, String> {
@@ -55,7 +55,7 @@ type MakeList = fn(ObjectTy<Friend>) -> ListTy<ObjectTy<Friend>>;
 /// Every way a list of friends reaches the writer: walked in place, gathered into a frame,
 /// yielded by an effect into a frame without columns, and into one with a column. `friends`
 /// makes the declared type of the list from the object type.
-fn friends_plans(friends: MakeList) -> Vec<(Prepared, At<Root>)> {
+fn friends_plans(friends: MakeList) -> Vec<(Operation, At<Root>)> {
     let mut plans = Vec::new();
     for stored_list in [false, true] {
         for stored_id in [false, true] {

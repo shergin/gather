@@ -20,7 +20,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::exec::{Observer, Request};
 use crate::frame::{Frame, Scope, Target, Yield};
-use crate::kernel::{FieldCx, Kernels};
+use crate::kernel::{FieldCx, KernelSet};
 use crate::owners::Owners;
 use crate::plan::{FieldKind, Plan, Pos};
 use crate::row::{AnyRow, Row, RowType};
@@ -32,7 +32,7 @@ use crate::tasks::{Entry, Node, Task, Tasks};
 /// or a batcher can reach, through a [`Frame`] or a [`Scope`].
 pub(crate) struct Core<'s> {
     pub(crate) plan: &'s Plan,
-    pub(crate) kernels: &'s Kernels,
+    pub(crate) kernels: &'s KernelSet,
     pub(crate) env: &'s Env<'s>,
     pub(crate) owners: &'s Owners,
     /// The request's true conditions.
@@ -106,7 +106,7 @@ pub(crate) struct Driver<'s> {
 impl<'s> Driver<'s> {
     pub(crate) fn new(
         plan: &'s Plan,
-        kernels: &'s Kernels,
+        kernels: &'s KernelSet,
         env: &'s Env<'s>,
         shared: &'s Shared,
         owners: &'s Owners,

@@ -44,12 +44,12 @@ impl<T: 'static> EffectKernel for Look<T> {
 /// Makes a frame of `items` and checks that its rows are those very objects.
 #[track_caller]
 fn check_frame<T: Send + Sync + 'static>(items: Vec<T>) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item) = (b.position::<List<T>>(), b.position::<T>());
     b.field(query, "items", item.list(), by_ref(|list: &List<T>| &list.0));
     b.field(item, "look", Ty::INT, Look::<T>(std::marker::PhantomData));
     let (root, context) = (List(items), Context::new().with(Seen(Mutex::default())));
-    let response = run_with(&b.finish(), query, &root, &context, 0);
+    let response = run_with(&b.build(), query, &root, &context, 0);
     let looks = vec![r#"{"look":null}"#; root.0.len()].join(",");
     check(&response, &format!(r#"{{"items":[{looks}]}}"#), &[]);
     let expected: Vec<usize> = root.0.iter().map(|item| std::ptr::from_ref(item).addr()).collect();
@@ -116,13 +116,13 @@ impl PureKernel for Lead {
 #[test]
 fn a_leaf_kernel_written_by_hand() {
     for framed in [false, true] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let at = b.position::<User>();
         b.field(at, "name", Ty::STRING, Name);
         if framed {
             b.field(at, "hello", Ty::STRING, hello);
         }
-        let (response, frames) = run_counted(&b.finish(), at, &user(1), &Context::new().with(Ran::default()), 0);
+        let (response, frames) = run_counted(&b.build(), at, &user(1), &Context::new().with(Ran::default()), 0);
         check(&response, if framed { r#"{"name":"u1","hello":"hi 1"}"# } else { r#"{"name":"u1"}"# }, &[]);
         assert_eq!(frames.iter().sum::<usize>(), usize::from(framed));
     }
@@ -132,7 +132,7 @@ fn a_leaf_kernel_written_by_hand() {
 #[test]
 fn an_object_kernel_written_by_hand() {
     for framed in [false, true] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, team, lead) = (b.position::<Query>(), b.position::<Team>(), b.position::<User>());
         b.field(query, "teams", team.list(), by_ref(|q: &Query| &q.teams));
         b.field(team, "lead", lead.object(), Lead);
@@ -141,7 +141,7 @@ fn an_object_kernel_written_by_hand() {
             b.field(lead, "hello", Ty::STRING, hello);
         }
         let (root, ran) = (Query { teams: [1, 2].map(|id| Team { lead: user(id) }).into() }, Ran::default());
-        let response = run_with(&b.finish(), query, &root, &Context::new().with(ran.clone()), 0);
+        let response = run_with(&b.build(), query, &root, &Context::new().with(ran.clone()), 0);
         let data = if framed {
             r#"{"teams":[{"lead":{"name":"u1","hello":"hi 1"}},{"lead":{"name":"u2","hello":"hi 2"}}]}"#
         } else {

@@ -45,7 +45,7 @@ fn check_everywhere(ty: Ty, types: &[ObjectId], give: Give, data: &str, errors: 
                 schema.pure(child, "id", Ty::INT, leaf(|item: &Item, s| s.int(item.id)));
             }
         }
-        let response = schema.finish().run(query, &root());
+        let response = schema.build().run(query, &root());
         let found: Vec<String> = response.errors.iter().map(|error| format!("{} @ {}", error.message, error.path_json())).collect();
         let how = format!("effect {by_effect}, effect below {below}");
         assert_eq!((std::str::from_utf8(&response.data).unwrap(), found), (data, errors.iter().map(|error| error.to_string()).collect()), "{how}");
@@ -606,7 +606,7 @@ fn a_filed_row_goes_anywhere_among_new_ones() {
             s.int(item.id)
         });
         schema.effect(item, "id", Ty::INT, id);
-        let (ready, root, frames) = (schema.finish(), root(), Frames::default());
+        let (ready, root, frames) = (schema.build(), root(), Frames::default());
         let response = ready.run_with(query, &root, Request::default().observer(&frames));
         let expected: Vec<String> = ids.split(',').map(|id| format!(r#"{{"id":{id}}}"#)).collect();
         check(&response, &format!(r#"{{"v":[{}]}}"#, expected.join(",")), &[]);
@@ -711,7 +711,7 @@ fn run_provided(conditions: &[u32], fill: impl for<'d, 's> Fn(&mut Frame<'d, 's>
         s.int(item.id)
     });
     schema.effect(item, "id", Ty::INT, id);
-    let (ready, root, frames) = (schema.finish(), root(), Frames::default());
+    let (ready, root, frames) = (schema.build(), root(), Frames::default());
     let request = conditions.iter().fold(Request::default().observer(&frames), |request, bit| request.condition(*bit));
     let response = ready.run_with(query, &root, request);
     let opened = frames.at(item);
@@ -802,7 +802,7 @@ fn objects_at_a_needed_leaf_are_a_failure() {
             format!(r#"the resolver returned {what} where the field is declared as `Int` @ ["needed"]"#),
             r#"`reader` could not be resolved because `needed` failed @ ["reader"]"#.to_owned(),
         ];
-        check(&schema.finish().run(query, &root()), r#"{"needed":null,"reader":null}"#, &errors.each_ref().map(String::as_str));
+        check(&schema.build().run(query, &root()), r#"{"needed":null,"reader":null}"#, &errors.each_ref().map(String::as_str));
     }
 }
 
@@ -833,7 +833,7 @@ fn a_needed_list_of_leaves_is_a_value() {
             });
             let reader = schema.effect(query, "reader", Ty::INT, reader).id();
             schema.plan.needs(reader, needed);
-            let response = schema.finish().run(query, &root());
+            let response = schema.build().run(query, &root());
             match value {
                 Some(value) => check(&response, &format!(r#"{{"needed":{value},"reader":1}}"#), &[]),
                 None => check(
@@ -876,6 +876,6 @@ fn a_failed_need_fails_the_row_before_the_effect_starts() {
         schema.plan.needs(own, needed);
     }
     let errors = ["own", "other"].map(|key| format!(r#"`{key}` could not be resolved because `second` failed @ ["{key}"]"#));
-    check(&schema.finish().run(query, &root()), r#"{"own":null,"other":null}"#, &errors.each_ref().map(String::as_str));
+    check(&schema.build().run(query, &root()), r#"{"own":null,"other":null}"#, &errors.each_ref().map(String::as_str));
     assert_eq!(starts.get(), [1], "the effect starts all the same");
 }

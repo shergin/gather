@@ -54,8 +54,8 @@ impl FromVariable {
 impl Recipe for FromVariable {
     type Args = Times;
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Variables>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Variables>();
     }
 
     fn make(&self, context: &Context) -> Times {
@@ -101,7 +101,7 @@ fn rows_plan(fields: impl FnOnce(&mut Schema, Pos)) -> (Ready, Pos) {
     let (query, row) = (schema.position::<Root>(), schema.position::<Row>());
     schema.pure(query, "rows", Ty::OBJECT.list(), list(|root: &Root| &root.0)).child(row);
     fields(&mut schema, row);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 // ---- Who reads them ---------------------------------------------------------------------
@@ -232,7 +232,7 @@ fn a_pure_kernel_gathered_above_an_effect_reads_them() {
     let (query, row) = (schema.position::<Root>(), schema.position::<Row>());
     schema.pure(query, "rows", Ty::OBJECT.list(), multiples()).child(row).args_from(outer.clone());
     schema.effect(row, "f", Ty::INT, times_at_once()).args_from(inner.clone());
-    let ready = schema.finish();
+    let ready = schema.build();
     for (values, data) in [([2, 10], r#"{"rows":[{"f":20},{"f":40}]}"#), ([3, 1], r#"{"rows":[{"f":3}]}"#)] {
         check(&ready.run_with(query, &root(1..=4), Request::new(&variables(&values))), data, &[]);
     }
@@ -326,7 +326,7 @@ fn they_are_made_once_however_many_ask() {
     schema.pure(row, "a", Ty::INT, pure_times()).args_from(recipes[0].clone());
     schema.effect(row, "b", Ty::INT, times_at_once()).args_from(recipes[1].clone());
     schema.effect(row, "c", Ty::INT, times_from_a_batcher()).args_from(recipes[2].clone());
-    let ready = schema.finish();
+    let ready = schema.build();
     let (gate, root, frames) = (Gate::new(), root(1..=9), Frames::default());
     let context = variables(&[1, 2, 3]).with(gate.clone());
     let mut request = Stepped::new(ready.execute(query, &root, Request::new(&context).observer(&frames)));
@@ -381,7 +381,7 @@ fn each_root_field_of_a_serial_operation_has_its_own() {
         } else {
             schema.pure(row, "f", Ty::INT, pure_times()).args_from(recipe.clone());
         }
-        let ready = schema.finish();
+        let ready = schema.build();
         let (root, context) = (root(1..=2), variables(&[10]));
         let data = r#"{"one":[{"f":10},{"f":20}],"two":[{"f":10},{"f":20}],"none":[]}"#;
         check(&block_on(ready.execute_serial(query, &root, Request::new(&context))), data, &[]);
@@ -414,7 +414,7 @@ fn they_are_dropped_when_the_scope_ends() {
         });
         schema.effect(query, key, Ty::INT, kernel).args_from(recipe.clone());
     }
-    let ready = schema.finish();
+    let ready = schema.build();
     let context = variables(&[10]);
     check(&block_on(ready.execute_serial(query, &Row { id: 1 }, Request::new(&context))), r#"{"one":10,"two":10}"#, &[]);
     assert_eq!(recipe.made.get(), [1, 1]);
@@ -457,7 +457,7 @@ fn a_borrow_of_them_may_be_yielded() {
     let kernel = effect(|frame, cx: FieldCx<'_>| _ = frame.at(0).one(cx.args::<Times>()));
     schema.effect(query, "times", Ty::OBJECT, kernel).child(times).args_from(recipe.clone());
     schema.pure(times, "by", Ty::INT, leaf(|times: &Times, s| s.int(times.by)));
-    let ready = schema.finish();
+    let ready = schema.build();
     check(&ready.run_with(query, &root([]), Request::new(&variables(&[7]))), r#"{"times":{"by":7}}"#, &[]);
     assert_eq!(recipe.made.get(), [1]);
 }
@@ -538,8 +538,8 @@ impl PureKernel for Declares {
         RowType::of::<Row>()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.args::<Times>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.args::<Times>();
     }
 
     fn resolve<'a>(&self, row: gather_engine::Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
@@ -560,7 +560,7 @@ impl Recipe for Text {
 
 #[test]
 #[should_panic(expected = "field `f` takes arguments of type `arguments::Times` and was given `alloc::string::String`")]
-fn a_recipe_for_arguments_of_another_type_is_refused_when_the_plan_is_finished() {
+fn a_recipe_for_arguments_of_another_type_is_refused_when_the_plan_is_built() {
     rows_plan(|schema, row| _ = schema.pure(row, "f", Ty::INT, Declares).args_from(Text));
 }
 

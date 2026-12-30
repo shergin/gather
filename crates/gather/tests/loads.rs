@@ -45,8 +45,8 @@ async fn author_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<S
 }
 
 /// `{ posts { <fields> } }`
-fn posts_plan(fields: impl FnOnce(&mut Builder, At<Post>)) -> Op<Root> {
-    let mut b = Builder::new();
+fn posts_plan(fields: impl FnOnce(&mut OperationBuilder, At<Post>)) -> Op<Root> {
+    let mut b = Operation::builder();
     let (query, post) = (b.position::<Root>(), b.position::<Post>());
     b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
     fields(&mut b, post);
@@ -54,7 +54,7 @@ fn posts_plan(fields: impl FnOnce(&mut Builder, At<Post>)) -> Op<Root> {
 }
 
 /// A position for users with their name and, if `framed`, an effect.
-fn user_position(b: &mut Builder, framed: bool) -> At<User> {
+fn user_position(b: &mut OperationBuilder, framed: bool) -> At<User> {
     let user = b.position::<User>();
     b.field(user, "name", Ty::STRING, user_name);
     if framed {
@@ -248,7 +248,7 @@ fn an_unshared_loader_sees_every_key_and_gives_every_parent_its_own_row() {
 #[test]
 fn keys_from_two_positions_travel_in_one_call() {
     for framed in [false, true] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, post, photo) = (b.position::<Root>(), b.position::<Post>(), b.position::<Photo>());
         b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
         b.field(query, "photos", photo.list(), by_ref(|r: &Root| &r.photos[..]));
@@ -343,7 +343,7 @@ fn feeds(gate: &Arc<Gate>, authors: &[&[i64]]) -> Feeds {
 
 /// `{ feeds { posts { author { name [hello] } } } }`
 fn feeds_plan(framed: bool) -> (Op<Feeds>, At<User>) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, feed, post) = (b.position::<Feeds>(), b.position::<Feed>(), b.position::<Post>());
     let user = user_position(&mut b, framed);
     b.field(query, "feeds", feed.list(), by_ref(|r: &Feeds| &r.0[..]));
@@ -601,7 +601,7 @@ fn a_load_as_data_of_an_awaited_key_does_not_wait() {
 /// whichever fields refer to it, and effects below it run once.
 #[test]
 fn many_frames_that_reach_one_loader_share_its_rows() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post, photo) = (b.position::<Root>(), b.position::<Post>(), b.position::<Photo>());
     let user = user_position(&mut b, true);
     b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
@@ -934,7 +934,7 @@ fn random_waves() {
         let user = users.get(post.author.unwrap()).await?.unwrap();
         Ok(users.get(user.id + 1).await?.unwrap().name.clone())
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, feed, post) = (b.position::<Feeds>(), b.position::<Feed>(), b.position::<Post>());
     let user = user_position(&mut b, true);
     b.field(query, "feeds", feed.list(), by_ref(|r: &Feeds| &r.0[..]));

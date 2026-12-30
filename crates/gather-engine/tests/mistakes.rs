@@ -29,7 +29,7 @@ fn users_position() -> (Schema, Pos) {
 fn a_root_of_the_wrong_type_panics_when_execute_is_called() {
     let (mut schema, at) = users_position();
     schema.pure(at, "id", Ty::INT, user_id());
-    let ready = schema.finish();
+    let ready = schema.build();
     drop(ready.execute(at, &Post, Request::default()));
 }
 
@@ -65,7 +65,7 @@ fn yields_users(ty: Ty, yield_users: impl EffectKernel + 'static) {
     let (mut schema, at) = users_position();
     let posts = schema.position::<Post>();
     schema.effect(at, "posts", ty, yield_users).child(posts);
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn an_effect_that_reads_its_row_as_another_type_panics() {
         frame.row(0).get::<Post>();
     });
     schema.effect(at, "x", Ty::INT, lies);
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 /// Declares one row type and reads another.
@@ -139,7 +139,7 @@ impl PureKernel for Lies {
 fn a_pure_kernel_that_reads_its_row_as_another_type_panics() {
     let (mut schema, at) = users_position();
     schema.pure(at, "x", Ty::INT, Lies);
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 /// A pure kernel that declares no child type, written in place: the wrong object is found by
@@ -151,7 +151,7 @@ fn a_wrong_object_written_in_place_panics() {
     let child = schema.position::<User>();
     schema.pure(at, "x", Ty::OBJECT, pure_fn(|_: &User, _, out| owned(out, Post))).child(child);
     schema.pure(child, "id", Ty::INT, user_id());
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn a_wrong_object_written_in_place_panics() {
 fn a_row_past_the_end_of_the_frame_panics() {
     let (mut schema, at) = users_position();
     schema.effect(at, "x", Ty::INT, effect(|frame, _| drop(frame.at(1).null())));
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 // ---- Context and arguments --------------------------------------------------------------
@@ -174,8 +174,8 @@ impl PureKernel for NeedsContext {
         RowType::of::<User>()
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Database>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Database>();
     }
 
     fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
@@ -187,9 +187,9 @@ impl PureKernel for NeedsContext {
 struct NeedsArgs;
 
 impl EffectKernel for NeedsArgs {
-    fn describe(&self, needs: &mut Needs) {
-        needs.args::<Limit>();
-        needs.context_as::<Database>("loader");
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.args::<Limit>();
+        manifest.context_as::<Database>("loader");
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
@@ -203,7 +203,7 @@ impl EffectKernel for NeedsArgs {
 fn a_missing_context_value_panics_when_execute_is_called() {
     let (mut schema, at) = users_position();
     schema.pure(at, "db", Ty::BOOLEAN, NeedsContext);
-    let ready = schema.finish();
+    let ready = schema.build();
     drop(ready.execute(at, &User { id: 1 }, Request::default()));
 }
 
@@ -212,7 +212,7 @@ fn a_missing_context_value_panics_when_execute_is_called() {
 fn a_missing_context_value_is_called_what_the_kernel_calls_it() {
     let (mut schema, at) = users_position();
     schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(Limit);
-    let ready = schema.finish();
+    let ready = schema.build();
     drop(ready.execute(at, &User { id: 1 }, Request::default()));
 }
 
@@ -222,24 +222,24 @@ fn a_request_that_brings_what_is_needed_runs() {
     schema.pure(at, "db", Ty::BOOLEAN, NeedsContext);
     schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(Limit);
     let context = Context::new().with(Database);
-    let response = schema.finish().run_with(at, &User { id: 1 }, Request::new(&context));
+    let response = schema.build().run_with(at, &User { id: 1 }, Request::new(&context));
     check(&response, r#"{"db":true,"limited":true}"#, &[]);
 }
 
 #[test]
 #[should_panic(expected = "field `limited` takes arguments of type `mistakes::Limit` and was given `i32`")]
-fn arguments_of_the_wrong_type_panic_at_finish() {
+fn arguments_of_the_wrong_type_panic_at_build() {
     let (mut schema, at) = users_position();
     schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs).args(1i32);
-    schema.finish();
+    schema.build();
 }
 
 #[test]
 #[should_panic(expected = "field `limited` takes arguments of type `mistakes::Limit` and was given none")]
-fn missing_arguments_panic_at_finish() {
+fn missing_arguments_panic_at_build() {
     let (mut schema, at) = users_position();
     schema.effect(at, "limited", Ty::BOOLEAN, NeedsArgs);
-    schema.finish();
+    schema.build();
 }
 
 #[test]
@@ -250,17 +250,17 @@ fn undeclared_arguments_panic_when_they_are_read() {
         cx.args::<Limit>();
         out.null()
     }));
-    schema.finish().run(at, &User { id: 1 });
+    schema.build().run(at, &User { id: 1 });
 }
 
 // ---- The shape of a plan ----------------------------------------------------------------
 
 #[test]
 #[should_panic(expected = "field `self` yields objects but has no child position")]
-fn a_field_of_objects_without_a_child_position_panics_at_finish() {
+fn a_field_of_objects_without_a_child_position_panics_at_build() {
     let (mut schema, at) = users_position();
     schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u));
-    schema.finish();
+    schema.build();
 }
 
 #[test]
@@ -272,18 +272,18 @@ fn two_child_positions_of_one_object_type_panic() {
 
 #[test]
 #[should_panic(expected = "positions form a cycle")]
-fn a_cycle_of_pure_fields_panics_at_finish() {
+fn a_cycle_of_pure_fields_panics_at_build() {
     let (mut schema, at) = users_position();
     schema.pure(at, "self", Ty::OBJECT, object(|u: &User| u)).child(at);
-    schema.finish();
+    schema.build();
 }
 
 #[test]
 #[should_panic(expected = "positions form a cycle")]
-fn a_cycle_through_an_effect_panics_at_finish() {
+fn a_cycle_through_an_effect_panics_at_build() {
     let (mut schema, at) = users_position();
     schema.effect(at, "self", Ty::OBJECT, effect(|frame, _| drop(frame.at(0).null()))).child(at);
-    schema.finish();
+    schema.build();
 }
 
 #[test]
@@ -298,18 +298,18 @@ fn needing_a_pure_field_panics() {
 #[test]
 #[should_panic(expected = "the kernel belongs to another table")]
 fn a_kernel_of_another_table_panics() {
-    let kernel = Kernels::new().pure(user_id());
+    let kernel = KernelSet::new().pure(user_id());
     let (mut schema, at) = users_position();
     schema.plan.field(&schema.kernels, at, "id", Ty::INT, kernel);
 }
 
 #[test]
-#[should_panic(expected = "the plan was built against another kernel table")]
+#[should_panic(expected = "the plan was built against another kernel set")]
 fn a_plan_run_with_another_table_panics() {
     let (mut schema, at) = users_position();
     schema.pure(at, "id", Ty::INT, user_id());
-    let ready = schema.finish();
-    drop(execute(&Kernels::new(), &ready.plan, at, &User { id: 1 }, Request::default()));
+    let ready = schema.build();
+    drop(execute(&KernelSet::new(), &ready.plan, at, &User { id: 1 }, Request::default()));
 }
 
 /// `needs` and `provided` make a hidden field useful, `when` does not.
@@ -357,8 +357,8 @@ fn a_position_or_field_of_another_plan_panics_wherever_it_is_used() {
         ("also", field, |mut here, other| here.schema.plan.also(other.first, When::ALWAYS)),
         ("needs of", field, |mut here, other| here.schema.plan.needs(other.first, here.second)),
         ("needs", field, |mut here, other| here.schema.plan.needs(here.first, other.second)),
-        ("execute", position, |here, other| drop(here.schema.finish().execute(other.at, &User { id: 1 }, Request::default()))),
-        ("execute_serial", position, |here, other| drop(here.schema.finish().execute_serial(other.at, &User { id: 1 }, Request::default()))),
+        ("execute", position, |here, other| drop(here.schema.build().execute(other.at, &User { id: 1 }, Request::default()))),
+        ("execute_serial", position, |here, other| drop(here.schema.build().execute_serial(other.at, &User { id: 1 }, Request::default()))),
     ];
     for (name, expected, mistake) in uses {
         let panic = std::panic::catch_unwind(|| mistake(two(), two())).expect_err(name);

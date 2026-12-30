@@ -34,19 +34,19 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 #[track_caller]
-pub fn run<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R) -> Response {
+pub fn run<R: Send + Sync + 'static>(built: &Operation, at: At<R>, root: &R) -> Response {
     block_on(built.execute(at, root, Request::default()))
 }
 
 /// Runs with context values and conditions, given as bits.
 #[track_caller]
-pub fn run_with<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R, context: &Context, conditions: u64) -> Response {
+pub fn run_with<R: Send + Sync + 'static>(built: &Operation, at: At<R>, root: &R, context: &Context, conditions: u64) -> Response {
     run_counted(built, at, root, context, conditions).0
 }
 
 /// The same, and the number of frames opened at each position.
 #[track_caller]
-pub fn run_counted<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R, context: &Context, conditions: u64) -> (Response, Vec<usize>) {
+pub fn run_counted<R: Send + Sync + 'static>(built: &Operation, at: At<R>, root: &R, context: &Context, conditions: u64) -> (Response, Vec<usize>) {
     let frames = Frames(Mutex::new(vec![0; built.plan().positions()]));
     let request = Request { conditions, ..Request::new(context).observer(&frames) };
     let response = block_on(built.execute(at, root, request));

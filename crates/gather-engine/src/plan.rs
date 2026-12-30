@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::json::write_json_str;
-use crate::kernel::{KernelId, Kernels, Need, Needs};
+use crate::kernel::{KernelId, KernelSet, Manifest, Need};
 use crate::row::{Row, RowType};
 use crate::scope::Context;
 use crate::sink::{Cur, Seg};
@@ -191,7 +191,7 @@ pub(crate) struct Position {
     /// While the plan is built: every occurrence of a field, in selection order, with its
     /// condition.
     occurrences: Vec<(u16, When)>,
-    /// Once the plan is finished: the emission list.
+    /// Once the plan is built: the emission list.
     pub(crate) entries: Vec<Entry>,
     /// Fields the resolve phase runs on every frame: effects, and stored pure fields.
     pub(crate) work: Vec<u16>,
@@ -242,7 +242,7 @@ pub struct Plan {
     pub(crate) keys: Vec<Box<str>>,
     /// Tells this plan from another.
     id: u32,
-    /// The kernel table the plan was built against.
+    /// The kernel set the plan was built against.
     kernels: u32,
     /// The context values that kernels and recipes need, each with the first field that
     /// needs it.
@@ -265,8 +265,8 @@ pub trait Recipe: Any + Send + Sync {
 
     /// Records what the recipe reads from a request, so that it is checked before anything
     /// runs.
-    fn describe(&self, needs: &mut Needs) {
-        let _ = needs;
+    fn describe(&self, manifest: &mut Manifest) {
+        let _ = manifest;
     }
 
     /// Makes the arguments for one request.
@@ -275,13 +275,13 @@ pub trait Recipe: Any + Send + Sync {
 
 /// A recipe with the type of its arguments erased.
 pub(crate) trait Makes: Send + Sync {
-    fn describe(&self, needs: &mut Needs);
+    fn describe(&self, manifest: &mut Manifest);
     fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync>;
 }
 
 impl<R: Recipe> Makes for R {
-    fn describe(&self, needs: &mut Needs) {
-        Recipe::describe(self, needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        Recipe::describe(self, manifest);
     }
 
     fn make(&self, context: &Context) -> Box<dyn Any + Send + Sync> {
@@ -357,8 +357,8 @@ impl Plan {
     /// brings every context value the plan's kernels need. Once per request, before anything
     /// runs.
     #[track_caller]
-    pub(crate) fn check(&self, kernels: &Kernels, context: &Context) {
-        assert!(self.kernels == 0 || self.kernels == kernels.id(), "the plan was built against another kernel table");
+    pub(crate) fn check(&self, kernels: &KernelSet, context: &Context) {
+        assert!(self.kernels == 0 || self.kernels == kernels.id(), "the plan was built against another kernel set");
         if let Some(lacking) = self.lacking(context) {
             panic!("{lacking}");
         }
@@ -422,34 +422,34 @@ impl PlanBuilder {
     /// A field of objects is then given the position its objects go to, with
     /// [`FieldRef::child`].
     #[track_caller]
-    pub fn field(&mut self, kernels: &Kernels, at: Pos, key: &str, ty: Ty, kernel: KernelId) -> FieldRef<'_> {
+    pub fn field(&mut self, kernels: &KernelSet, at: Pos, key: &str, ty: Ty, kernel: KernelId) -> FieldRef<'_> {
         self.plan.own(at);
         assert!(kernel.table == kernels.id(), "the kernel belongs to another table");
-        assert!(self.plan.kernels == 0 || self.plan.kernels == kernels.id(), "a plan refers to one kernel table");
+        assert!(self.plan.kernels == 0 || self.plan.kernels == kernels.id(), "a plan refers to one kernel set");
         self.plan.kernels = kernels.id();
-        let mut needs = Needs::default();
+        let mut manifest = Manifest::default();
         let (kind, child_type) = if kernel.effect {
             let effect = kernels.effect_at(kernel.index);
             if let Some(parent) = effect.parent() {
                 self.plan.positions[at.index()].bind(parent, "reads");
             }
-            effect.describe(&mut needs);
+            effect.describe(&mut manifest);
             (FieldKind::Effect(kernel.index), effect.child())
         } else {
             let pure = kernels.pure_at(kernel.index);
             self.plan.positions[at.index()].bind(pure.row_type(), "reads");
-            pure.describe(&mut needs);
+            pure.describe(&mut manifest);
             (FieldKind::Pure(kernel.index), pure.child_type())
         };
-        for need in needs.context {
+        for need in manifest.context {
             if !self.plan.needs.iter().any(|(known, _)| known.id == need.id) {
                 self.plan.needs.push((need, key.into()));
             }
         }
         let id = self.add(at, key, ty, kind);
         let field = self.field_mut(id);
-        field.wants_args = needs.args;
-        field.wants_artifact = needs.artifact;
+        field.wants_args = manifest.args;
+        field.wants_artifact = manifest.artifact;
         field.child_type = child_type;
         FieldRef { builder: self, id }
     }
@@ -534,7 +534,7 @@ impl PlanBuilder {
     /// Completes the plan: decides what is stored, lays out the columns, and fixes the
     /// emission lists.
     #[track_caller]
-    pub fn finish(mut self) -> Plan {
+    pub fn build(mut self) -> Plan {
         let positions = &mut self.plan.positions;
         for position in positions.iter() {
             for field in &position.fields {
@@ -637,9 +637,9 @@ impl PlanBuilder {
             let Some((recipe, cell)) = &mut field.recipe else { continue };
             *cell = *cells;
             *cells += 1;
-            let mut needs = Needs::default();
-            recipe.describe(&mut needs);
-            for need in needs.context {
+            let mut manifest = Manifest::default();
+            recipe.describe(&mut manifest);
+            for need in manifest.context {
                 if !known.iter().any(|(other, _)| other.id == need.id) {
                     known.push((need, field.name.clone()));
                 }
@@ -758,7 +758,7 @@ impl FieldRef<'_> {
     pub fn args_from<R: Recipe>(mut self, recipe: R) -> Self {
         let field = self.field();
         field.args = None;
-        // `finish` numbers the cell, when it is known which recipes stand.
+        // `build` numbers the cell, when it is known which recipes stand.
         field.recipe = Some((Box::new(recipe), 0));
         field.given_args = Some(Need::of::<R::Args>("arguments of type"));
         self

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::driver::Driver;
 use crate::json::write_json_str;
-use crate::kernel::Kernels;
+use crate::kernel::KernelSet;
 use crate::owners::Owners;
 use crate::plan::{FieldKind, Plan, Pos, When};
 use crate::row::Row;
@@ -200,7 +200,7 @@ fn respond(plan: &Plan, sink: Sink) -> Response {
 /// wrapped in `tokio::task::unconstrained`. A request whose frames have more than about a
 /// hundred objects, each waiting for a Tokio channel or timer, belongs in that wrapper.
 #[track_caller]
-pub fn execute<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+pub fn execute<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
     plan.check(kernels, request.context);
     plan.own(at);
@@ -208,7 +208,7 @@ pub fn execute<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Int
     run(kernels, plan, at, root, request)
 }
 
-async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
+async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
     let mut sink = Sink::new(256);
     if !plan.pos(at).stored {
@@ -246,7 +246,7 @@ async fn run<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, r
 /// The root fields must stand alone: one that needs another, provides another or is
 /// provided by another cannot be resolved by itself, and such a plan is refused here.
 #[track_caller]
-pub fn execute_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
+pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
     plan.check(kernels, request.context);
     plan.own(at);
@@ -258,7 +258,7 @@ pub fn execute_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: i
     run_serial(kernels, plan, at, root, request)
 }
 
-async fn run_serial<'a>(kernels: &'a Kernels, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
+async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
     let position = plan.pos(at);
     let mut sink = Sink::new(256);

@@ -14,7 +14,7 @@
 //!
 //! Each parameter type works in two phases. `describe` runs when a plan is built and records
 //! what the resolver needs, so that a missing context value or loader is reported when a
-//! request starts, and arguments of the wrong type when the plan is finished, never from
+//! request starts, and arguments of the wrong type when the plan is built, never from
 //! inside a resolver. `fetch` runs per call.
 //!
 //! The second half of this module is the function shapes: the helper traits that say "a
@@ -24,7 +24,7 @@
 use std::any::Any;
 use std::future::Future;
 
-use gather_engine::{FieldCx, Needs};
+use gather_engine::{FieldCx, Manifest};
 
 use crate::load::{Loader, Loads};
 
@@ -52,7 +52,7 @@ pub trait Resource: Any + Send + Sync {}
 ///
 /// ```
 /// use futures::executor::block_on;
-/// use gather::{Args, Builder, Context, Needs, Recipe, Request, Ty};
+/// use gather::{Args, Context, Manifest, Operation, Recipe, Request, Ty};
 ///
 /// struct Shop { prices: Vec<i64> }
 /// struct First(usize);
@@ -66,8 +66,8 @@ pub trait Resource: Any + Send + Sync {}
 /// impl Recipe for FirstFromVariable {
 ///     type Args = First;
 ///
-///     fn describe(&self, needs: &mut Needs) {
-///         needs.context::<Variables>();
+///     fn describe(&self, manifest: &mut Manifest) {
+///         manifest.context::<Variables>();
 ///     }
 ///
 ///     fn make(&self, context: &Context) -> First {
@@ -79,15 +79,15 @@ pub trait Resource: Any + Send + Sync {}
 ///     shop.prices.iter().take(*first).copied().collect()
 /// }
 ///
-/// let mut b = Builder::new();
+/// let mut b = Operation::builder();
 /// let shop = b.position::<Shop>();
 /// b.field(shop, "prices", Ty::INT.list(), prices).args_from(FirstFromVariable);
-/// let prepared = b.finish();
+/// let operation = b.build();
 ///
 /// let root = Shop { prices: vec![3, 5, 8] };
 /// for (first, expected) in [(1, "[3]"), (2, "[3,5]")] {
 ///     let context = Context::new().with(Variables { first });
-///     let response = block_on(prepared.execute(shop, &root, Request::new(&context)));
+///     let response = block_on(operation.execute(shop, &root, Request::new(&context)));
 ///     assert_eq!(response.data, format!(r#"{{"prices":{expected}}}"#).into_bytes());
 /// }
 /// ```
@@ -101,7 +101,7 @@ pub trait Param {
     type Item<'a>;
 
     /// Records, when a plan is built, what the parameter needs.
-    fn describe(needs: &mut Needs);
+    fn describe(manifest: &mut Manifest);
 
     /// The parameter's value for one call.
     fn fetch<'a>(cx: FieldCx<'a>) -> Self::Item<'a>;
@@ -110,7 +110,7 @@ pub trait Param {
 impl Param for FieldCx<'_> {
     type Item<'a> = FieldCx<'a>;
 
-    fn describe(_: &mut Needs) {}
+    fn describe(_: &mut Manifest) {}
 
     #[inline]
     fn fetch<'a>(cx: FieldCx<'a>) -> FieldCx<'a> {
@@ -121,8 +121,8 @@ impl Param for FieldCx<'_> {
 impl<T: Resource> Param for &T {
     type Item<'a> = &'a T;
 
-    fn describe(needs: &mut Needs) {
-        needs.context::<T>();
+    fn describe(manifest: &mut Manifest) {
+        manifest.context::<T>();
     }
 
     #[inline]
@@ -134,8 +134,8 @@ impl<T: Resource> Param for &T {
 impl<A: Any> Param for Args<'_, A> {
     type Item<'a> = Args<'a, A>;
 
-    fn describe(needs: &mut Needs) {
-        needs.args::<A>();
+    fn describe(manifest: &mut Manifest) {
+        manifest.args::<A>();
     }
 
     #[inline]
@@ -147,8 +147,8 @@ impl<A: Any> Param for Args<'_, A> {
 impl<L: Loader> Param for Loads<'_, L> {
     type Item<'a> = Loads<'a, L>;
 
-    fn describe(needs: &mut Needs) {
-        needs.context_as::<L>("loader");
+    fn describe(manifest: &mut Manifest) {
+        manifest.context_as::<L>("loader");
     }
 
     #[inline]
@@ -159,7 +159,7 @@ impl<L: Loader> Param for Loads<'_, L> {
 
 /// The parameters of a resolver, as a tuple of [`Param`]s.
 pub trait ParamList {
-    fn describe(needs: &mut Needs);
+    fn describe(manifest: &mut Manifest);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -204,9 +204,9 @@ macro_rules! shapes {
         impl<F, P0, R, $($X,)*> Takes<(P0, $($X,)*)> for F where F: Fn(P0, $($X),*) -> R {}
 
         impl<$($X: Param,)*> ParamList for ($($X,)*) {
-            fn describe(needs: &mut Needs) {
-                let _ = &needs;
-                $($X::describe(needs);)*
+            fn describe(manifest: &mut Manifest) {
+                let _ = &manifest;
+                $($X::describe(manifest);)*
             }
         }
 

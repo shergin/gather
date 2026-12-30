@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gather::engine::{FieldCx, FieldRef, Flow, ObjectId, Sink};
-use gather::{Args, At, Builder, Declared, Failure, Json, Load, Loaded, Loader, Loads, Output, OutputRef, Resource, Typed, any_of};
+use gather::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Loads, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
 use gather::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
@@ -231,7 +231,7 @@ const PLAIN: &str = "the field has a value for every object";
 /// same type: a pure one, an `async` one per object, and two batches.
 macro_rules! resolvers {
     ($add:ident, $kind:ty, $ret:ty, |$spec:ident, $run:ident, $obj:ident| $value:expr) => {
-        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
             fn read<'a>($spec: &'a Given, $run: &'a Run, $obj: &'a Obj) -> $ret {
                 $value
             }
@@ -372,7 +372,7 @@ resolvers!(any_rows_or_error, List<List<OneOf<Obj>>>, Result<Option<Vec<Row<'a>>
 
 /// Adds `field` with a resolver of the kind that its way names. `children` are the positions of
 /// its objects.
-pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'b> {
+pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'b> {
     let non_null = &field.ty.non_null;
     let form = spec.way.form;
     // Whether a null and a failure have to be told, and which of the two are.
@@ -632,7 +632,7 @@ async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: 
 
 macro_rules! add_loads {
     ($add:ident, $kind:ty) => {
-        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
             match (spec.way.mode, spec.way.form >> 7) {
                 (Mode::TypedLoad, 0) => builder.field(at, &spec.key, ty, load::<true>),
                 (Mode::TypedLoad, _) => builder.field(at, &spec.key, ty, load::<false>),

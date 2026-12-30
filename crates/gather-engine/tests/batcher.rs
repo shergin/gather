@@ -106,7 +106,7 @@ fn two_positions(left: impl EffectKernel + 'static, right: impl EffectKernel + '
     schema.pure(query, "right", Ty::OBJECT.list(), list(|r: &Root| &r.right[..])).child(at_right);
     schema.effect(at_left, "name", Ty::STRING, left);
     schema.effect(at_right, "name", Ty::STRING, right);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn a_batcher_used_in_the_write_phase_panics() {
         out.leaf(|s| s.int(1))
     });
     schema.pure(query, "pure", Ty::INT, pure);
-    schema.finish().run(query, &Row { id: 1 });
+    schema.build().run(query, &Row { id: 1 });
 }
 
 /// The same in a plan where nothing is stored.
@@ -238,5 +238,5 @@ fn a_batcher_used_in_a_pure_plan_panics() {
         out.leaf(|s| s.int(1))
     });
     schema.pure(query, "pure", Ty::INT, pure);
-    schema.finish().run(query, &Row { id: 1 });
+    schema.build().run(query, &Row { id: 1 });
 }

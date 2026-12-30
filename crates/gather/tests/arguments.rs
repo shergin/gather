@@ -53,8 +53,8 @@ impl FromVariable {
 impl Recipe for FromVariable {
     type Args = Times;
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context::<Variables>();
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Variables>();
     }
 
     fn make(&self, context: &Context) -> Times {
@@ -64,8 +64,8 @@ impl Recipe for FromVariable {
 }
 
 /// `{ rows { <fields> } }`
-fn rows_plan(fields: impl FnOnce(&mut Builder, At<Row>)) -> Op<Root> {
-    let mut b = Builder::new();
+fn rows_plan(fields: impl FnOnce(&mut OperationBuilder, At<Row>)) -> Op<Root> {
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<Root>(), b.position::<Row>());
     b.field(query, "rows", row.list(), by_ref(|r: &Root| &r.0[..]));
     fields(&mut b, row);
@@ -74,7 +74,7 @@ fn rows_plan(fields: impl FnOnce(&mut Builder, At<Row>)) -> Op<Root> {
 
 /// Runs `{ rows { f } }` for two requests, where `f` is the id times the argument.
 #[track_caller]
-fn check_times(add: impl FnOnce(&mut Builder, At<Row>, FromVariable)) {
+fn check_times(add: impl FnOnce(&mut OperationBuilder, At<Row>, FromVariable)) {
     let recipe = FromVariable::default();
     let op = rows_plan(|b, row| add(b, row, recipe.clone()));
     for (request, (by, data)) in [(10, r#"{"rows":[{"f":10},{"f":20}]}"#), (-1, r#"{"rows":[{"f":-1},{"f":-2}]}"#)].into_iter().enumerate() {
@@ -182,7 +182,7 @@ fn each_root_field_of_a_serial_operation_has_its_own() {
         root.0.iter().map(|row| row.id * times.by).sum()
     }
     let recipe = FromVariable::default();
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<Root>(), b.position::<Row>());
     b.field(query, "sum", Ty::INT, sum).args_from(recipe.clone());
     for key in ["one", "two"] {
@@ -205,8 +205,8 @@ const LACKING: &str = "the request has no context value of type `arguments::Vari
 #[test]
 fn a_prepared_operation_says_what_its_recipes_lack() {
     let op = rows_plan(|b, row| _ = b.field(row, "f", Ty::INT, |row: &Row, Args(times): Args<Times>| row.id * times.by).args_from(FromVariable::default()));
-    assert_eq!(op.prepared.check(&Request::default()), Err(LACKING.to_owned()));
-    assert_eq!(op.prepared.check(&Request::new(&context(1))), Ok(()));
+    assert_eq!(op.operation.check(&Request::default()), Err(LACKING.to_owned()));
+    assert_eq!(op.operation.check(&Request::new(&context(1))), Ok(()));
 }
 
 #[test]

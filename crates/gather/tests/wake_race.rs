@@ -94,7 +94,7 @@ fn no_lost_wake() {
         Both(root.0.clone()).await;
         1
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Root>();
     b.field(query, "x", Ty::INT, both);
     let op = Op::new(b, query);
@@ -108,7 +108,7 @@ fn no_lost_wake_of_a_batch() {
         Both(roots[0].0.clone()).await;
         vec![1]
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position::<Root>();
     b.field(query, "x", Ty::INT, both);
     let op = Op::new(b, query);

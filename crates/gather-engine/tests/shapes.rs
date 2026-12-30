@@ -33,7 +33,7 @@ fn both_ways(ty: Ty, write: Write) -> [Response; 2] {
         } else {
             schema.pure(item, "v", ty, leaf(move |_: &Item, s| write(s)));
         }
-        schema.finish().run(query, &root())
+        schema.build().run(query, &root())
     });
     for response in &responses {
         assert!(is_json(&response.data), "not JSON: {}", String::from_utf8_lossy(&response.data));
@@ -211,7 +211,7 @@ fn an_item_that_writes_nothing() {
     check_list(Ty::SCALAR.list(), empty, "[null,null]", &[(error, "0"), (error, "1")]);
 }
 
-// ---- Kernels that lose track of their result --------------------------------------------
+// ---- Kernels that lose track of their result ----------------------------------------------
 
 /// A list that bubbled and whose kernel says all is well. Nothing of the list is left, so the
 /// field has no value, and says so after the original error.
@@ -260,7 +260,7 @@ fn a_pure_kernel_that_yields_nothing() {
         let query = schema.position::<Item>();
         schema.pure(query, "v", ty, pure_fn(|_: &Item, _, _| Ok(())));
         schema.pure(query, "w", Ty::INT, leaf(|_: &Item, s| s.int(1)));
-        let response = schema.finish().run(query, &Item { id: 1 });
+        let response = schema.build().run(query, &Item { id: 1 });
         check(&response, expected, &[r#"the resolver wrote no value @ ["v"]"#]);
     }
 }
@@ -286,7 +286,7 @@ fn a_pure_kernel_that_yields_nothing_is_told_the_same_when_it_is_gathered() {
             } else {
                 schema.pure(child, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
             }
-            let ready = schema.finish();
+            let ready = schema.build();
             assert_eq!(ready.plan.to_string().contains("gathered"), below);
             let first = if ty.depth() == 0 { r#"{"id":1}"# } else { r#"[{"id":1}]"# };
             let second = if ty.nullable(0) { r#"{"v":null}"# } else { "null" };
@@ -313,7 +313,7 @@ fn a_violation_that_a_pure_kernel_swallows() {
         schema.pure(outer, "v", ty, swallow).child(item);
         schema.pure(item, "id", Ty::INT, leaf(|i: &Item, s| s.int(i.id)));
         schema.pure(item, "strict", Ty::INT.non_null(), leaf(|_: &Item, s| s.null()));
-        let response = schema.finish().run(query, &Item { id: 1 });
+        let response = schema.build().run(query, &Item { id: 1 });
         let steps = if in_list { r#""v",0"# } else { r#""v""# };
         let null = format!(r#"a non-null field resolved to null @ ["outer",{steps},"strict"]"#);
         check(&response, r#"{"outer":null,"w":1}"#, &[&null, r#"the resolver wrote no value @ ["outer","v"]"#]);
@@ -364,7 +364,7 @@ fn run_objects(ty: Ty, objects: Objects) -> Response {
     } else {
         schema.effect(child, "x", Ty::INT, effect_leaf(|_: &Item, s| s.int(0)));
     }
-    let ready = schema.finish();
+    let ready = schema.build();
     // Each case is what it says it is.
     assert_eq!(ready.plan.to_string().contains("gathered"), !matches!(objects, Objects::InPlace(_)));
     ready.run(query, &Rows([root(), root()].into()))

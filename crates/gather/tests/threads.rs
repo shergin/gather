@@ -44,7 +44,7 @@ async fn user_after_a_wait(row: &Row, users: Loads<'_, UserById>) -> Result<Stri
 
 /// `{ rows { slow copy { id slow } user } }`
 fn plan() -> Op<Root> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, row, copied) = (b.position::<Root>(), b.position::<Row>(), b.position::<Row>());
     b.field(query, "rows", row.list(), by_ref(|r: &Root| &r.0[..]));
     b.field(row, "slow", Ty::INT, slow);

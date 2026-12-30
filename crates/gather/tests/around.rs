@@ -30,7 +30,7 @@ async fn author(post: &Post, events: &Events, users: Loads<'_, UserById>) -> Res
 
 /// `{ posts { author } }`, with a post for each number.
 fn op_and_root(ids: &[i64]) -> (Op<Root>, Root) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post) = (b.position::<Root>(), b.position::<Post>());
     b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
     b.field(post, "author", Ty::STRING, author);
@@ -118,7 +118,7 @@ fn a_loader_that_was_called_waits_for_nothing() {
     async fn name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<String>, Failure> {
         Ok(users.get(post.id).await?.map(|user| user.name.clone()))
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, post) = (b.position::<Root>(), b.position::<Post>());
     b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
     b.field(post, "id", Ty::INT, number);

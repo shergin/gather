@@ -134,7 +134,7 @@ fn text(response: Response) -> (String, Vec<String>) {
 }
 
 #[track_caller]
-fn run<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R) -> (String, Vec<String>) {
+fn run<R: Send + Sync + 'static>(built: &Operation, at: At<R>, root: &R) -> (String, Vec<String>) {
     text(block_on(built.execute(at, root, Request::default())))
 }
 
@@ -145,24 +145,24 @@ fn check((data, errors): (String, Vec<String>), expected: &str, expected_errors:
 }
 
 /// `{ users { <fields> } }`, with `users` an effect that yields owned rows.
-fn users_plan(fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root>) {
-    let mut b = Builder::new();
+fn users_plan(fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (Operation, At<Root>) {
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", user.list(), users);
     fields(&mut b, user);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
 /// The same with `users` a pure list, declared as `users` makes it from the object type.
-fn pure_users_plan(users: fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, fields: impl FnOnce(&mut Builder, At<User>)) -> (Prepared, At<Root>) {
-    let mut b = Builder::new();
+fn pure_users_plan(users: fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (Operation, At<Root>) {
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", users(user.object()), by_ref(|r: &Root| &r.users[..]));
     fields(&mut b, user);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
-fn post_position(b: &mut Builder) -> At<Post> {
+fn post_position(b: &mut OperationBuilder) -> At<Post> {
     let pos = b.position();
     b.field(pos, "id", Ty::INT, post_id);
     b.field(pos, "title", Ty::STRING, title);
@@ -175,7 +175,7 @@ const STRICT: Ty = Ty::STRING.non_null();
 
 #[test]
 fn leaf_forms_escapes_ints_and_options() {
-    let fields = |b: &mut Builder, user: At<User>| {
+    let fields = |b: &mut OperationBuilder, user: At<User>| {
         b.field(user, "id", Ty::INT, id);
         b.field(user, "name", Ty::STRING, name);
         b.field(user, "nameString", Ty::STRING, name_string);
@@ -205,13 +205,13 @@ fn leaf_forms_escapes_ints_and_options() {
 
 #[test]
 fn list_ref_nested_and_empty() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     let post = post_position(&mut b);
     b.field(query, "users", user.list(), by_ref(|r: &Root| &r.users[..]));
     b.field(user, "id", Ty::INT, id);
     b.field(user, "posts", post.list(), by_ref(|u: &User| u.posts.as_slice()));
-    let built = b.finish();
+    let built = b.build();
     let expected = r#"{"users":[{"id":1,"posts":[{"id":10,"title":"one"},{"id":11,"title":"two"}]},{"id":-2,"posts":[]}]}"#;
     check(run(&built, query, &root()), expected, &[]);
     check(run(&built, query, &Root { users: vec![] }), r#"{"users":[]}"#, &[]);
@@ -219,14 +219,14 @@ fn list_ref_nested_and_empty() {
 
 #[test]
 fn object_ref_and_optional_object() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     let post = post_position(&mut b);
     b.field(query, "first", user.object(), by_ref(|r: &Root| &r.users[0]));
     b.field(query, "last", user.object(), by_ref(|r: &Root| &r.users[1]));
     b.field(user, "id", Ty::INT, id);
     b.field(user, "post", post.object(), first_post);
-    let built = b.finish();
+    let built = b.build();
     let expected = r#"{"first":{"id":1,"post":{"id":10,"title":"one"}},"last":{"id":-2,"post":null}}"#;
     check(run(&built, query, &root()), expected, &[]);
 }
@@ -239,14 +239,14 @@ fn each_list_and_batch_list_agree() {
         r#"{"users":[{"id":1,"posts":[{"id":10,"title":"one"},{"id":11,"title":"two"}],"after":1},"#,
         r#"{"id":-2,"posts":[],"after":-2}]}"#
     );
-    let resolvers: [fn(&mut Builder, At<User>, At<Post>); 4] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>, At<Post>); 4] = [
         |b, user, post| { b.field(user, "posts", post.list(), posts_of); },
         |b, user, post| { b.field(user, "posts", post.list(), posts_of_slow); },
         |b, user, post| { b.field(user, "posts", post.list(), posts_batch); },
         |b, user, post| { b.field(user, "posts", post.list(), posts_batch_slow); },
     ];
     for resolve in resolvers {
-        let fields = |b: &mut Builder, user: At<User>| {
+        let fields = |b: &mut OperationBuilder, user: At<User>| {
             let post = post_position(b);
             b.field(user, "id", Ty::INT, id);
             resolve(b, user, post);
@@ -261,7 +261,7 @@ fn each_list_and_batch_list_agree() {
 
 #[test]
 fn empty_lists_with_effects_below() {
-    let fields = |b: &mut Builder, user: At<User>| {
+    let fields = |b: &mut OperationBuilder, user: At<User>| {
         let post = post_position(b);
         b.field(user, "posts", post.list(), posts_of);
         b.field(post, "shout", Ty::STRING, shout);
@@ -306,13 +306,13 @@ fn each_object_ready_and_yielding() {
     async fn by_id(id: i64) -> User {
         user(id, vec![post(id - 100, "p")])
     }
-    let resolvers: [fn(&mut Builder, At<User>, At<User>); 3] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>, At<User>); 3] = [
         |b, user, to| { b.field(user, "friend", to.object(), friend); },
         |b, user, to| { b.field(user, "friend", to.object(), friend_slow); },
         |b, user, to| { b.field(user, "friend", to.object(), |u: &User| by_id(u.id + 100)); },
     ];
     for resolve in resolvers {
-        let fields = |b: &mut Builder, user: At<User>| {
+        let fields = |b: &mut OperationBuilder, user: At<User>| {
             let (friend, post) = (b.position::<User>(), post_position(b));
             b.field(user, "id", Ty::INT, id);
             resolve(b, user, friend);
@@ -335,12 +335,12 @@ fn each_object_ready_and_yielding() {
 /// The objects have effects of their own, so their position has frames, two levels deep.
 #[test]
 fn effects_below_each_object() {
-    let resolvers: [fn(&mut Builder, At<User>, At<User>); 2] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>, At<User>); 2] = [
         |b, user, to| { b.field(user, "friend", to.object(), friend); },
         |b, user, to| { b.field(user, "friend", to.object(), friend_slow); },
     ];
     for resolve in resolvers {
-        let fields = |b: &mut Builder, user: At<User>| {
+        let fields = |b: &mut OperationBuilder, user: At<User>| {
             let (friend, second, post) = (b.position::<User>(), b.position::<User>(), post_position(b));
             resolve(b, user, friend);
             b.field(friend, "id", Ty::INT, id);
@@ -363,7 +363,7 @@ fn effects_below_each_object() {
 
 #[test]
 fn effect_below_a_pure_list() {
-    let resolvers: [fn(&mut Builder, At<User>); 2] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>); 2] = [
         |b, user| { b.field(user, "greeting", Ty::STRING, greeting); },
         |b, user| { b.field(user, "greeting", Ty::STRING, greeting_slow); },
     ];
@@ -379,7 +379,7 @@ fn effect_below_a_pure_list() {
 
 #[test]
 fn effect_below_a_pure_object() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user, post) = (b.position::<Root>(), b.position::<User>(), b.position::<Post>());
     b.field(query, "first", user.object(), by_ref(|r: &Root| &r.users[0]));
     b.field(query, "last", user.object(), by_ref(|r: &Root| &r.users[1]));
@@ -387,7 +387,7 @@ fn effect_below_a_pure_object() {
     // Two pure levels above the effect; the second is null for the second user.
     b.field(user, "post", post.object(), first_post);
     b.field(post, "shout", Ty::STRING, shout_slow);
-    let built = b.finish();
+    let built = b.build();
     let expected = r#"{"first":{"id":1,"post":{"shout":"ONE"}},"last":{"id":-2,"post":null}}"#;
     check(run(&built, query, &root()), expected, &[]);
 }
@@ -408,7 +408,7 @@ fn children_from_several_runs() {
         r#"{"posts":[{"id":30,"title":"c","shout":"C"}]},"#,
         r#"{"posts":[{"id":40,"title":"d","shout":"D"},{"id":41,"title":"e","shout":"E"},{"id":42,"title":"f","shout":"F"}]}]}"#
     );
-    let resolvers: [fn(&mut Builder, At<User>, At<Post>); 3] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>, At<Post>); 3] = [
         |b, user, post| { b.field(user, "posts", post.list(), posts_of); },
         |b, user, post| { b.field(user, "posts", post.list(), posts_of_slow); },
         |b, user, post| { b.field(user, "posts", post.list(), posts_batch); },
@@ -457,7 +457,7 @@ fn nullable_error_is_null_plus_an_error() {
     fn email(u: &User) -> Result<&str, String> {
         if u.id == 1 { Err("no email".into()) } else { Ok("a@b") }
     }
-    let fields = |b: &mut Builder, user: At<User>| {
+    let fields = |b: &mut OperationBuilder, user: At<User>| {
         b.field(user, "id", Ty::INT, id);
         b.field(user, "email", Ty::STRING, email);
     };
@@ -478,7 +478,7 @@ fn non_null_error_bubbles_to_the_nullable_item() {
         ([1, -2], r#"{"users":[{"id":1,"name":"n"},null]}"#, r#"name missing @ ["users",1,"name"]"#),
         ([-2, 1], r#"{"users":[null,{"id":1,"name":"n"}]}"#, r#"name missing @ ["users",0,"name"]"#),
     ] {
-        let fields = |b: &mut Builder, user: At<User>| {
+        let fields = |b: &mut OperationBuilder, user: At<User>| {
             b.field(user, "id", Ty::INT, id);
             b.field(user, "name", STRICT, strict_name);
         };
@@ -524,7 +524,7 @@ fn each_leaf_error_in_a_nullable_and_in_a_non_null_field() {
         Pause(2).await;
         strict(u).await
     }
-    let resolvers: [fn(&mut Builder, At<User>, Ty); 2] = [
+    let resolvers: [fn(&mut OperationBuilder, At<User>, Ty); 2] = [
         |b, user, ty| { b.field(user, "strict", ty, strict); },
         |b, user, ty| { b.field(user, "strict", ty, strict_slow); },
     ];
@@ -533,7 +533,7 @@ fn each_leaf_error_in_a_nullable_and_in_a_non_null_field() {
             (Ty::INT, r#"{"users":[{"id":1,"strict":1},{"id":-2,"strict":null}]}"#),
             (Ty::INT.non_null(), r#"{"users":[{"id":1,"strict":1},null]}"#),
         ] {
-            let fields = |b: &mut Builder, user: At<User>| {
+            let fields = |b: &mut OperationBuilder, user: At<User>| {
                 b.field(user, "id", Ty::INT, id);
                 resolve(b, user, ty);
             };
@@ -562,7 +562,7 @@ impl Resolver<User, Leaf, ()> for Misplaced {
 #[test]
 #[should_panic(expected = "the position holds rows of type `smoke::User`, the kernel reads `smoke::Post`")]
 fn pure_kernels_of_different_parents_on_one_position_panic() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let pos = b.position::<User>();
     b.field(pos, "name", Ty::STRING, name);
     b.field(pos, "title", Ty::STRING, Misplaced);
@@ -585,7 +585,7 @@ impl EffectKernel for YieldsNumbers {
 }
 
 fn undeclared_rows(stored: bool) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     // The kernel names no child type, so building the plan succeeds; filing the rows must not.
     b.field(query, "user", user.object(), YieldsNumbers);
@@ -593,7 +593,7 @@ fn undeclared_rows(stored: bool) {
     if stored {
         b.field(user, "greeting", Ty::STRING, greeting);
     }
-    run(&b.finish(), query, &root());
+    run(&b.build(), query, &root());
 }
 
 #[test]
@@ -705,12 +705,12 @@ fn gated_root(count: i64, gate: &Arc<Gate>) -> GatedRoot {
     GatedRoot((0..count).map(|id| Gated { id, gate: Arc::clone(gate) }).collect())
 }
 
-fn gated_plan(fields: impl FnOnce(&mut Builder, At<Gated>)) -> (Prepared, At<GatedRoot>) {
-    let mut b = Builder::new();
+fn gated_plan(fields: impl FnOnce(&mut OperationBuilder, At<Gated>)) -> (Operation, At<GatedRoot>) {
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<GatedRoot>(), b.position::<Gated>());
     b.field(query, "rows", row.list(), by_ref(|r: &GatedRoot| &r.0[..]));
     fields(&mut b, row);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
 async fn wait_id(row: &Gated) -> i64 {
@@ -828,11 +828,11 @@ fn dropping_a_parked_request_runs_each_destructor_once() {
         row.gate.wait().await;
         1
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<Guarded>(), b.position::<Guarded>());
     b.field(query, "rows", row.list(), rows);
     b.field(row, "value", Ty::INT, parked);
-    let built = b.finish();
+    let built = b.build();
 
     // Cancel with every future parked, then with one of them finished.
     for finished in [0, 1] {

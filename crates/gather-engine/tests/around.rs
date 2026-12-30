@@ -246,7 +246,7 @@ fn two_lists(items: impl EffectKernel + 'static, others: impl EffectKernel + 'st
     schema.pure(query, "others", Ty::OBJECT.list(), list(|r: &Root| &r.others[..])).child(other);
     schema.effect(item, "x", Ty::INT, items);
     schema.effect(other, "x", Ty::INT, others);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 /// `{ items { child { x } } others { x } }`: each child waits for the event of its parent.
@@ -258,7 +258,7 @@ fn children(x: impl EffectKernel + 'static) -> (Ready, Pos, Pos) {
     schema.effect(item, "child", Ty::OBJECT, object_after()).child(child);
     schema.effect(other, "x", Ty::INT, leaf_after());
     schema.effect(child, "x", Ty::INT, x);
-    (schema.finish(), query, child)
+    (schema.build(), query, child)
 }
 
 fn xs(numbers: &[i64]) -> String {
@@ -344,7 +344,7 @@ fn a_wake_by_the_requests_own_work_is_not_news() {
         // Ready when the batcher has answered for `x`.
         schema.effect(item, "y", Ty::INT, ask_after(-10));
         schema.effect(other, "x", Ty::INT, leaf_after());
-        let ready = schema.finish();
+        let ready = schema.build();
         let (world, root) = (World::default(), root(&[1, 2], &[9]));
         let context = Context::new().with(world.clone());
         let mut request = Turns::new(ready.execute(query, &root, asking(&context, patient)));

@@ -72,8 +72,8 @@ fn rows(ids: impl IntoIterator<Item = i64>, gate: &Arc<Gate>) -> Root {
 }
 
 /// `{ rows { <fields> } }`
-fn rows_plan(fields: impl FnOnce(&mut Builder, At<Row>)) -> Op<Root> {
-    let mut b = Builder::new();
+fn rows_plan(fields: impl FnOnce(&mut OperationBuilder, At<Row>)) -> Op<Root> {
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<Root>(), b.position::<Row>());
     b.field(query, "rows", row.list(), by_ref(|r: &Root| &r.0[..]));
     fields(&mut b, row);

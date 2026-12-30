@@ -42,7 +42,7 @@ impl EffectKernel for YieldsNumbers {
 }
 
 fn yields_numbers(item_by_item: bool, framed: bool) -> Response {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Post>(), b.position::<User>());
     let resolver = YieldsNumbers { item_by_item };
     if item_by_item {
@@ -96,7 +96,7 @@ impl Yielded<Object<User>, how::Lent> for &Number {
 }
 
 fn run_number(framed: bool) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Number>(), b.position::<User>());
     b.field(query, "user", user.object(), by_ref(|n: &Number| n));
     b.field(user, "name", Ty::STRING, user_name);
@@ -132,7 +132,7 @@ impl Resolver<Post, Leaf, ()> for Misplaced {
 #[test]
 #[should_panic(expected = "the position holds rows of type `panics::Post`, the kernel reads `panics::kit::User`")]
 fn a_pure_kernel_on_the_wrong_position_panics() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, post_title);
     b.field(post, "name", Ty::STRING, Misplaced);
@@ -154,7 +154,7 @@ impl EffectKernel for DeclaresUsers {
 #[test]
 #[should_panic(expected = "the position holds rows of type `panics::Post`, the kernel reads `panics::kit::User`")]
 fn an_effect_on_the_wrong_position_panics() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, post_title);
     b.field(post, "hello", Ty::STRING, DeclaresUsers);
@@ -173,7 +173,7 @@ impl EffectKernel for ReadsUsers {
 #[test]
 #[should_panic(expected = "row type mismatch: the row is `panics::Post`, read as `panics::kit::User`")]
 fn an_undeclared_effect_on_the_wrong_position_panics() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, post_title);
     b.field(post, "id", Ty::INT, ReadsUsers);
@@ -197,7 +197,7 @@ impl PureKernel for Liar {
 
 /// Runs the liar on a user, which sits in a frame if a sibling field is an effect.
 fn run_liar(framed: bool) {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let user = b.position::<User>();
     b.field(user, "title", Ty::STRING, Liar);
     if framed {
@@ -240,7 +240,7 @@ impl PureKernel for ListsPosts {
 #[test]
 #[should_panic(expected = "row type mismatch: the row is `panics::Post`, read as `panics::kit::User`")]
 fn a_pure_kernel_that_lies_about_its_child_type_panics() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (post, user) = (b.position::<Post>(), b.position::<User>());
     b.field(post, "users", user.list(), ListsPosts);
     b.field(user, "name", Ty::STRING, user_name);
@@ -265,7 +265,7 @@ impl EffectKernel for ReadsTooFar {
 #[test]
 #[should_panic(expected = "row out of range")]
 fn a_row_past_the_end_panics() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let post = b.position::<Post>();
     b.field(post, "id", Ty::INT, ReadsTooFar);
     Op::new(b, post).run(&Post { title: String::new() });
@@ -280,14 +280,14 @@ fn itself(u: &User) -> &User {
 /// A plan with one position and two effects on it. Two of these are alike in everything but
 /// their identity: the handles of one would do in the other.
 struct Users {
-    b: Builder,
+    b: OperationBuilder,
     user: At<User>,
     first: FieldId,
     second: FieldId,
 }
 
 fn users() -> Users {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let user = b.position::<User>();
     let first = b.field(user, "first", Ty::STRING, hello).id();
     let second = b.field(user, "second", Ty::STRING, hello).id();
@@ -361,14 +361,14 @@ fn a_needed_field_of_another_plan_panics() {
 #[should_panic(expected = "this position belongs to another plan")]
 fn a_root_position_of_another_plan_panics() {
     let op = || {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let user = b.position::<User>();
         b.field(user, "name", Ty::STRING, user_name);
         Op::new(b, user)
     };
     let (here, other) = (op(), op());
     let ada = User { id: 1, name: "Ada".into() };
-    block_on(here.prepared.execute(other.at, &ada, Request::default()));
+    block_on(here.operation.execute(other.at, &ada, Request::default()));
 }
 
 // ---- Requests dropped or panicking midway -----------------------------------------------
@@ -506,7 +506,7 @@ fn value_id(value: &Value) -> i64 {
 
 /// `{ items { wait copy { id } load { id wait } awaited } }`
 fn faulty_plan() -> Op<Query> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item, copy, value) = (b.position::<Query>(), b.position::<Item>(), b.position::<Item>(), b.position::<Value>());
     b.field(query, "items", item.list(), items);
     b.field(item, "wait", Ty::INT, wait_item);
@@ -671,7 +671,7 @@ fn a_misaligned_batch_fails_every_parent_and_drops_its_results() {
         let copy = |item: &&Item| vec![Item { id: 0, shared: item.shared.clone(), _bomb: Bomb(false), _token: item.shared.tally.token("copy") }];
         items.iter().skip(1).map(copy).collect()
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, item, copy) = (b.position::<Query>(), b.position::<Item>(), b.position::<Item>());
     b.field(query, "items", item.list(), items);
     b.field(item, "copies", copy.list(), short);
@@ -690,10 +690,10 @@ fn a_misaligned_batch_fails_every_parent_and_drops_its_results() {
 
 /// Runs `{ users { <field> after } }` over two users. `after` is resolved whatever becomes of
 /// the field.
-fn run_batch(field: impl FnOnce(&mut Builder, At<User>)) -> Response {
+fn run_batch(field: impl FnOnce(&mut OperationBuilder, At<User>)) -> Response {
     struct Query(Vec<User>);
 
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Query>(), b.position::<User>());
     b.field(query, "users", user.list(), by_ref(|q: &Query| &q.0));
     field(&mut b, user);
@@ -791,7 +791,7 @@ fn a_panic_in_a_key_drops_everything_once_and_leaves_the_next_request_alone() {
         loads.get(key.clone()).await.unwrap().is_some()
     }
     for as_data in [false, true] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, row, value) = (b.position::<Root>(), b.position::<Superstitious>(), b.position::<Token>());
         b.field(query, "rows", row.list(), by_ref(|r: &Root| &r.0));
         b.field(value, "ok", Ty::BOOLEAN, |_: &Token| true);

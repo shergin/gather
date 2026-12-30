@@ -63,7 +63,7 @@ fn plan(fails: bool) -> (Ready, Pos) {
     });
     schema.effect(item, "copy", Ty::OBJECT, copies).child(copy);
     schema.effect(copy, "id", Ty::INT, slow_id(fails));
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 const EVENTS: [i64; 4] = [2, 20, 1, 10];
@@ -165,7 +165,7 @@ fn many_kept_values_stay_where_they_are_and_are_dropped_once() {
         frame.once(gate.wait(1), |frame, ()| drop(frame.at(0).null()));
     });
     schema.effect(query, "wait", Ty::INT, wait);
-    let ready = schema.finish();
+    let ready = schema.build();
     let mut dropped = 0;
     for count in if cfg!(miri) { &[8, 9, 73][..] } else { &[8, 9, 72, 73, 600] } {
         let root = Many(*count, Gate::new());
@@ -283,7 +283,7 @@ fn both_plan() -> (Ready, Pos) {
         );
     });
     schema.effect(query, "both", Ty::BOOLEAN, wait);
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 /// Two threads each set a flag and wake the same future, while the request is polled.

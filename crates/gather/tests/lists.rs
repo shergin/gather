@@ -41,8 +41,8 @@ fn root() -> Root {
 /// Runs `{ row { v { id } } }`, with `v` as `field` adds it, and compares `v` and the errors, each
 /// as `message @ steps below v`. If a violation passes `v`, the row is null.
 #[track_caller]
-fn check_field(field: impl FnOnce(&mut Builder, At<Row>, [At<Item>; 2]), value: &str, errors: &[&str]) {
-    let mut b = Builder::new();
+fn check_field(field: impl FnOnce(&mut OperationBuilder, At<Row>, [At<Item>; 2]), value: &str, errors: &[&str]) {
+    let mut b = Operation::builder();
     let (query, row) = (b.position::<Root>(), b.position::<Row>());
     let items = [b.position_of::<Item>(EVEN), b.position_of::<Item>(ODD)];
     b.field(query, "row", row.object(), by_ref(|root: &Root| &root.row));
@@ -56,7 +56,7 @@ fn check_field(field: impl FnOnce(&mut Builder, At<Row>, [At<Item>; 2]), value: 
         format!(r#"{message} @ ["row","v"{}{steps}]"#, if steps.is_empty() { "" } else { "," })
     };
     let errors: Vec<String> = errors.iter().map(located).collect();
-    check(&run(&b.finish(), query, &root()), &expected, &errors.iter().map(String::as_str).collect::<Vec<_>>());
+    check(&run(&b.build(), query, &root()), &expected, &errors.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// Checks a form of result, from each kind of resolver, at a field of type `$ty` made from the

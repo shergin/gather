@@ -14,7 +14,7 @@ This crate runs a plan: what to do for one operation, as plain data. It does so 
 
 The engine knows nothing of the Rust types that back a schema, of resolvers as a user writes them,
 or of GraphQL documents. User code reaches it as *kernels*: resolvers with their types erased, which
-implement `PureKernel` or `EffectKernel` and are kept in a `Kernels` table.
+implement `PureKernel` or `EffectKernel` and are kept in a `KernelSet`.
 
 ## Status
 

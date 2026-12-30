@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Batcher, EffectKernel, ErrorKind, Failure, FieldCx, Frame, KeptId, Needs, Object, ObjectId, Pos, RowId, RowType, Scope, Target};
+use gather_engine::{Batcher, EffectKernel, ErrorKind, Failure, FieldCx, Frame, KeptId, Manifest, Object, ObjectId, Pos, RowId, RowType, Scope, Target};
 
 use crate::param::{Call, ParamList};
 use crate::resolve::Sig;
@@ -502,9 +502,9 @@ where
         Some(RowType::of::<L::Value>())
     }
 
-    fn describe(&self, needs: &mut Needs) {
-        needs.context_as::<L>("loader");
-        Params::describe(needs);
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context_as::<L>("loader");
+        Params::describe(manifest);
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {

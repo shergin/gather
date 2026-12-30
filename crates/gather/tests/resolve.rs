@@ -1,4 +1,4 @@
-//! The forms of resolver that `Builder::field` accepts, one test per form (see the table in
+//! The forms of resolver that `OperationBuilder::field` accepts, one test per form (see the table in
 //! `src/resolve.rs`). Every form goes through the same method, as it is written.
 
 use std::future::poll_fn;
@@ -75,7 +75,7 @@ static THREE_USERS: LazyLock<Vec<User>> = LazyLock::new(|| {
 // ---- Harness ----------------------------------------------------------------------------
 
 /// The data, and each error as `message @ path`.
-fn run<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R, context: &Context) -> (String, Vec<String>) {
+fn run<R: Send + Sync + 'static>(built: &Operation, at: At<R>, root: &R, context: &Context) -> (String, Vec<String>) {
     let response = block_on(built.execute(at, root, Request::new(context)));
     let errors = response.errors.iter().map(|e| format!("{} @ {}", e.message, e.path_json())).collect();
     (String::from_utf8(response.data).unwrap(), errors)
@@ -83,32 +83,32 @@ fn run<R: Send + Sync + 'static>(built: &Prepared, at: At<R>, root: &R, context:
 
 /// Runs `{ users { <fields> } }` over [`USERS`]. The result is the text of the list.
 #[track_caller]
-fn users_with(context: &Context, fields: impl FnOnce(&mut Builder, At<User>)) -> (String, Vec<String>) {
+fn users_with(context: &Context, fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (String, Vec<String>) {
     users_among(&USERS, context, fields)
 }
 
 /// The same over the given users.
 #[track_caller]
-fn users_among(users: &'static [User], context: &Context, fields: impl FnOnce(&mut Builder, At<User>)) -> (String, Vec<String>) {
-    let mut b = Builder::new();
+fn users_among(users: &'static [User], context: &Context, fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> (String, Vec<String>) {
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", user.list(), |r: &Root| r.users);
     fields(&mut b, user);
-    let (text, errors) = run(&b.finish(), query, &Root { users }, context);
+    let (text, errors) = run(&b.build(), query, &Root { users }, context);
     let list = text.strip_prefix(r#"{"users":"#).and_then(|text| text.strip_suffix('}'));
     (list.unwrap_or_else(|| panic!("unexpected data: {text}")).to_owned(), errors)
 }
 
 /// The same without context values, and without errors.
 #[track_caller]
-fn users(fields: impl FnOnce(&mut Builder, At<User>)) -> String {
+fn users(fields: impl FnOnce(&mut OperationBuilder, At<User>)) -> String {
     let (text, errors) = users_with(&Context::new(), fields);
     assert_eq!(errors, [""; 0]);
     text
 }
 
 /// A position for posts with one field, `title`.
-fn titled(b: &mut Builder) -> At<Post> {
+fn titled(b: &mut OperationBuilder) -> At<Post> {
     let post = b.position::<Post>();
     b.field(post, "title", Ty::STRING, Post::title);
     post
@@ -454,11 +454,11 @@ fn list_as_a_vec_reference() {
 
 #[test]
 fn list_from_a_closure_returning_a_static_slice() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     b.field(query, "users", user.list(), |r: &Root| r.users);
     b.field(user, "id", Ty::INT, |u: &User| u.id);
-    let (text, errors) = run(&b.finish(), query, &Root { users: &USERS }, &Context::new());
+    let (text, errors) = run(&b.build(), query, &Root { users: &USERS }, &Context::new());
     assert_eq!(text, r#"{"users":[{"id":1},{"id":2}]}"#);
     assert_eq!(errors, [""; 0]);
 }
@@ -589,7 +589,7 @@ impl User {
 }
 
 /// A position for posts with their title and, if `framed`, an effect.
-fn measured(b: &mut Builder, framed: bool) -> At<Post> {
+fn measured(b: &mut OperationBuilder, framed: bool) -> At<Post> {
     let post = titled(b);
     if framed {
         b.field(post, "length", Ty::INT, Post::length);
@@ -1090,7 +1090,7 @@ fn batch_of_leaves_that_fails() {
 /// Runs `{ users { posts { author { name } } } }`, with `author` declared by `field`. Three
 /// posts have two authors, who are loaded in one call.
 #[track_caller]
-fn check_authors(field: impl FnOnce(&mut Builder, At<Post>, At<User>)) {
+fn check_authors(field: impl FnOnce(&mut OperationBuilder, At<Post>, At<User>)) {
     let loader = UserById::default();
     let calls = Arc::clone(&loader.0);
     let (text, errors) = users_with(&Context::new().with(loader), |b, user| {
@@ -1160,7 +1160,7 @@ fn effect_kernel_by_value() {
 /// in the resolve phase, one frame per position, instead of being written in place.
 #[test]
 fn pure_objects_are_gathered_when_an_effect_is_below() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position::<Root>(), b.position::<User>());
     let (post, pinned) = (titled(&mut b), titled(&mut b));
     b.field(query, "users", user.list(), |r: &Root| r.users);
@@ -1169,7 +1169,7 @@ fn pure_objects_are_gathered_when_an_effect_is_below() {
     b.field(post, "length", Ty::INT, Post::length);
     b.field(pinned, "length", Ty::INT, Post::length);
 
-    let (response, frames) = common::run_counted(&b.finish(), query, &Root { users: &USERS }, &Context::new(), 0);
+    let (response, frames) = common::run_counted(&b.build(), query, &Root { users: &USERS }, &Context::new(), 0);
     assert_eq!(
         String::from_utf8(response.data).unwrap(),
         concat!(

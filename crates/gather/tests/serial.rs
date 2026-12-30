@@ -1,4 +1,4 @@
-//! `Prepared::execute_serial`: a mutation, whose root fields run one after another, each in a
+//! `Operation::execute_serial`: a mutation, whose root fields run one after another, each in a
 //! scope of its own. The engine's tests cover the order of phases; these cover loads, typed
 //! resolvers and the state a mutation leaves.
 
@@ -62,8 +62,8 @@ async fn author_name(post: &Post, users: Loads<'_, UserById>) -> Result<Option<S
     Ok(users.get(post.id).await?.map(|user| user.name.clone()))
 }
 
-fn mutation(fields: impl FnOnce(&mut Builder, At<Mutation>, At<Post>)) -> Op<Mutation> {
-    let mut b = Builder::new();
+fn mutation(fields: impl FnOnce(&mut OperationBuilder, At<Mutation>, At<Post>)) -> Op<Mutation> {
+    let mut b = Operation::builder();
     let (query, post) = (b.position::<Mutation>(), b.position::<Post>());
     b.field(post, "likes", Ty::INT, likes);
     fields(&mut b, query, post);
@@ -208,7 +208,7 @@ fn pure_root_fields_are_written_in_their_turn() {
 /// Refused when the call is made, not when the request is polled.
 #[test]
 fn root_fields_that_depend_on_each_other_are_refused() {
-    type Dependent = fn(&mut Builder, At<Mutation>);
+    type Dependent = fn(&mut OperationBuilder, At<Mutation>);
     let cases: [(&str, Dependent); 2] = [
         ("second", |b, query| {
             let first = b.field(query, "first", Ty::STRING, nothing).id();
@@ -226,7 +226,7 @@ fn root_fields_that_depend_on_each_other_are_refused() {
     for (field, dependent) in cases {
         let op = mutation(|b, query, _| dependent(b, query));
         let (context, _) = context();
-        let call = || drop(op.prepared.execute_serial(op.at, &Mutation, Request::new(&context)));
+        let call = || drop(op.operation.execute_serial(op.at, &Mutation, Request::new(&context)));
         let panic = catch_unwind(AssertUnwindSafe(call)).expect_err("the plan was accepted");
         let message = panic.downcast_ref::<String>().unwrap();
         let expected = format!("root field `{field}` needs, provides or is provided by another field");
@@ -242,5 +242,5 @@ fn a_serial_request_is_send() {
         b.field(query, "like", post.object(), like).args(Id(1));
     });
     let (context, _) = context();
-    assert_send(&op.prepared.execute_serial(op.at, &Mutation, Request::new(&context)));
+    assert_send(&op.operation.execute_serial(op.at, &Mutation, Request::new(&context)));
 }

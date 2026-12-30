@@ -1,4 +1,4 @@
-//! Subscriptions, served from outside the engine: one prepared plan, run once per event.
+//! Subscriptions, served from outside the engine: one operation, run once per event.
 //!
 //! The engine has no notion of a subscription. These tests hold the adapter that makes a stream
 //! of responses from a stream of events ([`responses`]), and check that it needs nothing from
@@ -29,14 +29,14 @@ use kit::*;
 /// asks for a response. An error of the source is the last item. An event is the root object,
 /// or anything that lends one, such as an `Arc` that several subscribers share.
 fn responses<'a, R: AnyRow, V: Borrow<R> + 'a, E: 'a>(
-    prepared: &'a Prepared,
+    operation: &'a Operation,
     at: At<R>,
     events: impl Stream<Item = Result<V, E>> + Unpin + 'a,
     request: Request<'a>,
 ) -> impl Stream<Item = Result<Response, E>> + 'a {
     stream::try_unfold(events, move |mut events| async move {
         let Some(event) = events.try_next().await? else { return Ok(None) };
-        let response = prepared.execute(at, event.borrow(), request).await;
+        let response = operation.execute(at, event.borrow(), request).await;
         Ok(Some((response, events)))
     })
 }
@@ -44,19 +44,19 @@ fn responses<'a, R: AnyRow, V: Borrow<R> + 'a, E: 'a>(
 /// A subscription as a client starts it. What the request lacks is its error, before the source
 /// is opened, and not a panic at the first event.
 fn subscribe<'a, R: AnyRow, S: Stream<Item = Result<R, E>> + Unpin + 'a, E: 'a>(
-    prepared: &'a Prepared,
+    operation: &'a Operation,
     at: At<R>,
     open: impl FnOnce() -> S,
     request: Request<'a>,
 ) -> Result<impl Stream<Item = Result<Response, E>> + 'a, String> {
-    prepared.check(&request)?;
-    Ok(responses(prepared, at, open(), request))
+    operation.check(&request)?;
+    Ok(responses(operation, at, open(), request))
 }
 
 /// The same as [`responses`], where every event also brings a context value of its own, which
 /// `value` makes of it. The event's context is a copy of the shared one with that value on top.
 fn responses_with<'a, R: AnyRow, E: 'a, T: Send + Sync + 'static>(
-    prepared: &'a Prepared,
+    operation: &'a Operation,
     at: At<R>,
     events: impl Stream<Item = Result<R, E>> + Unpin + 'a,
     shared: &'a Context,
@@ -65,7 +65,7 @@ fn responses_with<'a, R: AnyRow, E: 'a, T: Send + Sync + 'static>(
     stream::try_unfold((events, value), move |(mut events, mut value)| async move {
         let Some(event) = events.try_next().await? else { return Ok(None) };
         let context = shared.clone().with(value(&event));
-        let response = prepared.execute(at, &event, Request::new(&context)).await;
+        let response = operation.execute(at, &event, Request::new(&context)).await;
         Ok(Some((response, (events, value))))
     })
 }
@@ -73,7 +73,7 @@ fn responses_with<'a, R: AnyRow, E: 'a, T: Send + Sync + 'static>(
 /// What a server keeps of one subscription field: its plan and the position of its events,
 /// without their type.
 struct Topic {
-    prepared: Prepared,
+    operation: Operation,
     at: Pos,
 }
 
@@ -84,7 +84,7 @@ fn erased_responses<'a, E: Send + 'a>(
 ) -> impl Stream<Item = Result<Response, E>> + Send + 'a {
     stream::try_unfold(events, move |mut events| async move {
         let Some((topic, event)) = events.try_next().await? else { return Ok(None) };
-        let response = engine::execute(topic.prepared.kernels(), topic.prepared.plan(), topic.at, &*event, request).await;
+        let response = engine::execute(topic.operation.kernels(), topic.operation.plan(), topic.at, &*event, request).await;
         Ok(Some((response, events)))
     })
 }
@@ -92,24 +92,24 @@ fn erased_responses<'a, E: Send + 'a>(
 /// The same with nothing borrowed, for a stream that is spawned. A `Request` borrows its
 /// context, so its parts are passed and it is made again for each event.
 fn owned_responses<R: AnyRow, V: Borrow<R> + 'static, E: 'static>(
-    prepared: Arc<Prepared>,
+    operation: Arc<Operation>,
     at: At<R>,
     events: impl Stream<Item = Result<V, E>> + Unpin + 'static,
     context: Arc<Context>,
     conditions: u64,
 ) -> impl Stream<Item = Result<Response, E>> + 'static {
-    stream::try_unfold((events, prepared, context), move |(mut events, prepared, context)| async move {
+    stream::try_unfold((events, operation, context), move |(mut events, operation, context)| async move {
         let Some(event) = events.try_next().await? else { return Ok(None) };
         let request = Request { conditions, ..Request::new(&context) };
-        let response = prepared.execute(at, event.borrow(), request).await;
-        Ok(Some((response, (events, prepared, context))))
+        let response = operation.execute(at, event.borrow(), request).await;
+        Ok(Some((response, (events, operation, context))))
     })
 }
 
 /// The same as a type written by hand, without a combinator. Without `unsafe` or a macro for
 /// pinning, the running event's future needs a box: one per event.
 struct Responses<'a, S, R> {
-    prepared: &'a Prepared,
+    operation: &'a Operation,
     at: At<R>,
     request: Request<'a>,
     /// Absent once the stream has ended.
@@ -131,8 +131,8 @@ impl<R: AnyRow, E, S: Stream<Item = Result<R, E>> + Unpin> Stream for Responses<
             let Some(events) = &mut this.events else { return Poll::Ready(None) };
             match std::task::ready!(events.poll_next_unpin(cx)) {
                 Some(Ok(event)) => {
-                    let (prepared, at, request) = (this.prepared, this.at, this.request);
-                    this.running = Some(Box::pin(async move { prepared.execute(at, &event, request).await }));
+                    let (operation, at, request) = (this.operation, this.at, this.request);
+                    this.running = Some(Box::pin(async move { operation.execute(at, &event, request).await }));
                 }
                 last => {
                     this.events = None;
@@ -248,7 +248,7 @@ async fn byline(event: &Event, authors: Loads<'_, Authors>) -> Result<String, Fa
 /// }
 /// ```
 fn message_added() -> Op<Event> {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, message) = (b.position::<Event>(), b.position::<Event>());
     let (tag, stamped, by) = (b.position::<Tag>(), b.position::<Stamp>(), b.position::<Author>());
     b.field(root, "messageAdded", message.object(), payload);
@@ -353,7 +353,7 @@ fn a_response_per_event_in_order() {
     let (op, world) = (message_added(), World::default());
     let context = world.context();
     let events = [world.event(1, "hello world"), world.event(12, "x"), world.event(3, "a b c")];
-    let all = block_on(responses(&op.prepared, op.at, ready(events), Request::new(&context)).try_collect::<Vec<_>>()).unwrap();
+    let all = block_on(responses(&op.operation, op.at, ready(events), Request::new(&context)).try_collect::<Vec<_>>()).unwrap();
     assert_eq!(all.len(), 3);
     // One in full, so that the helper is not the only witness.
     let first = concat!(
@@ -368,12 +368,12 @@ fn a_response_per_event_in_order() {
 /// A plan that stores nothing runs the writer alone.
 #[test]
 fn pure_fields_only() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = b.position::<i64>();
     b.field(root, "tick", Ty::INT, |n: &i64| *n);
     let op = Op::new(b, root);
     let events = stream::iter((1..4).map(Ok::<i64, String>));
-    let mut stream = Box::pin(responses(&op.prepared, op.at, events, Request::default()));
+    let mut stream = Box::pin(responses(&op.operation, op.at, events, Request::default()));
     for n in 1..4 {
         let Poll::Ready(Some(Ok(response))) = next(&mut stream).poll() else { panic!("not ready on the first poll") };
         check(&response, &format!(r#"{{"tick":{n}}}"#), &[]);
@@ -388,7 +388,7 @@ fn an_empty_stream_and_a_stream_of_one() {
     for count in [0, 1] {
         let events = (0..count).map(|_| world.event(1, "one"));
         let events = events.collect::<Vec<_>>();
-        let mut stream = Box::pin(responses(&op.prepared, op.at, ready(events), Request::new(&context)));
+        let mut stream = Box::pin(responses(&op.operation, op.at, ready(events), Request::new(&context)));
         for _ in 0..count {
             check(&expect_next(&mut stream), &json(1, "one"), &[]);
         }
@@ -404,9 +404,9 @@ fn an_empty_stream_and_a_stream_of_one() {
 fn a_source_that_cannot_fail() {
     let (op, world) = (message_added(), World::default());
     let context = world.context();
-    let (prepared, at, request) = (&op.prepared, op.at, Request::new(&context));
+    let (operation, at, request) = (&op.operation, op.at, Request::new(&context));
     let events = stream::iter([world.event(1, "a"), world.event(2, "b")]);
-    let stream = is_send(events.then(move |event| async move { prepared.execute(at, &event, request).await }));
+    let stream = is_send(events.then(move |event| async move { operation.execute(at, &event, request).await }));
     let all = block_on(stream.collect::<Vec<_>>());
     check(&all[0], &json(1, "a"), &[]);
     check(&all[1], &json(2, "b"), &[]);
@@ -420,7 +420,7 @@ fn a_stream_written_by_hand() {
     let context = world.context();
     let start = |events: Vec<Item>, watch: &Watch| {
         let events = Some(watch.source(stream::iter(events)));
-        is_send(Responses { prepared: &op.prepared, at: op.at, request: Request::new(&context), events, running: None })
+        is_send(Responses { operation: &op.operation, at: op.at, request: Request::new(&context), events, running: None })
     };
     let mut stream = start(vec![Ok(world.event(1, "a")), Ok(world.event(2, "b")), Err("lost".into()), Ok(world.event(3, "c"))], &watch);
     check(&expect_next(&mut stream), &json(1, "a"), &[]);
@@ -449,7 +449,7 @@ fn nothing_is_shared_between_events() {
         assert!(world.tally.drops().iter().all(|drops| *drops == 1), "the event before is not over");
         Ok::<_, String>(world.event(id, "same"))
     }));
-    let mut stream = Box::pin(responses(&op.prepared, op.at, events, Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, events, Request::new(&context)));
     let mut held = Vec::new();
     for (index, id) in [1, 11, 2, 1].into_iter().enumerate() {
         assert_eq!(watch.given(), index, "an event was taken before its response was asked for");
@@ -470,26 +470,26 @@ fn nothing_is_shared_between_events() {
 
 // ---- One plan, many subscribers ---------------------------------------------------------
 
-/// `Prepared` can be shared between threads, and a response stream can be sent to another if
+/// `Operation` can be shared between threads, and a response stream can be sent to another if
 /// its events can.
 #[test]
 fn what_sharing_needs() {
     const fn shared<T: Send + Sync>() {}
     const {
-        shared::<Prepared>();
+        shared::<Operation>();
         shared::<Context>();
         shared::<Request<'static>>();
         shared::<At<Event>>();
     }
     // Generic over the source: this is checked for all of them, when the test is compiled.
     #[allow(dead_code)]
-    fn sent<'a, S, V, E>(prepared: &'a Prepared, at: At<Event>, events: S, request: Request<'a>) -> impl Stream + Send + 'a
+    fn sent<'a, S, V, E>(operation: &'a Operation, at: At<Event>, events: S, request: Request<'a>) -> impl Stream + Send + 'a
     where
         S: Stream<Item = Result<V, E>> + Unpin + Send + 'a,
         V: Borrow<Event> + Send + 'a,
         E: Send + 'a,
     {
-        responses(prepared, at, events, request)
+        responses(operation, at, events, request)
     }
 
     // A source that must stay on its thread works too, and keeps its stream there.
@@ -499,7 +499,7 @@ fn what_sharing_needs() {
         count.set(count.get() + 1);
         Ok::<_, String>(world.event(id, "local"))
     });
-    let all = block_on(responses(&op.prepared, op.at, events, Request::new(&context)).try_collect::<Vec<_>>()).unwrap();
+    let all = block_on(responses(&op.operation, op.at, events, Request::new(&context)).try_collect::<Vec<_>>()).unwrap();
     assert_eq!((all.len(), count.get()), (2, 2));
 }
 
@@ -515,7 +515,7 @@ fn subscribers_interleaved_on_one_thread() {
             let events = [1, 2].map(|round| worlds[n].slow_event(round * 10 + n as i64, "hi"));
             let request = Request::new(&contexts[n]);
             let request = if n == 1 { request } else { request.condition(0) };
-            Box::pin(responses(&op.prepared, op.at, ready(events), request))
+            Box::pin(responses(&op.operation, op.at, ready(events), request))
         })
         .collect();
     for round in [1, 2] {
@@ -546,7 +546,7 @@ fn one_event_for_several_subscribers() {
     for bits in [0, 1] {
         let events = stream::iter([Ok::<_, String>(event.clone())]);
         let request = Request { conditions: bits, ..Request::new(&context) };
-        let mut stream = Box::pin(responses(&op.prepared, op.at, events, request));
+        let mut stream = Box::pin(responses(&op.operation, op.at, events, request));
         check(&expect_next(&mut stream), &if bits == 0 { json(1, "all") } else { json_to(1, "all", "") }, &[]);
     }
     assert_eq!(world.calls.get(), [[1], [1]]);
@@ -568,7 +568,7 @@ fn subscribers_on_several_threads_at_once() {
         event.id
     }
     in_time(|| {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (root, by) = (b.position::<Event>(), b.position::<Author>());
         b.field(root, "met", Ty::INT, meet);
         b.field(root, "author", by.object(), author);
@@ -584,7 +584,7 @@ fn subscribers_on_several_threads_at_once() {
                     let context = world.context();
                     let request = Request { conditions: u64::from(n != 1), ..Request::new(&context) };
                     let events: Vec<_> = (0..ROUNDS).map(|round| world.event(round * 10 + n, "")).collect();
-                    let mut stream = Box::pin(responses(&op.prepared, op.at, ready(events), request));
+                    let mut stream = Box::pin(responses(&op.operation, op.at, ready(events), request));
                     for round in 0..ROUNDS {
                         let to = if n == 1 { String::new() } else { format!(r#","to":"{name}""#) };
                         let expected = format!(r#"{{"met":{},"author":{{"name":"a{n}"}}{to}}}"#, round * 10 + n);
@@ -606,8 +606,8 @@ fn a_stream_that_is_spawned() {
     let (op, world) = (message_added(), World { name: "ada", ..World::default() });
     let (send, events) = mpsc::unbounded::<Item>();
     let stream = {
-        let (prepared, context) = (Arc::new(op.prepared), Arc::new(world.context()));
-        is_send(owned_responses(prepared, op.at, events, context, 1))
+        let (operation, context) = (Arc::new(op.operation), Arc::new(world.context()));
+        is_send(owned_responses(operation, op.at, events, context, 1))
     };
     let consumer = std::thread::spawn(move || block_on(stream.try_collect::<Vec<_>>()));
     for id in [1, 2] {
@@ -628,7 +628,7 @@ fn an_event_from_another_thread_wakes_the_consumer() {
     let (op, world) = (message_added(), World::default());
     let context = world.context();
     let (send, events) = mpsc::unbounded::<Item>();
-    let mut stream = Box::pin(responses(&op.prepared, op.at, events, Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, events, Request::new(&context)));
     for id in [1, 2] {
         let mut task = next(&mut stream);
         task.expect_parked();
@@ -650,7 +650,7 @@ fn events_and_resolvers_woken_while_the_consumer_runs() {
     let context = world.context();
     let (send, events) = mpsc::unbounded::<Item>();
     let count = if cfg!(miri) { 3 } else { 100 };
-    let mut stream = Box::pin(responses(&op.prepared, op.at, events, Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, events, Request::new(&context)));
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for id in 1..=count {
@@ -673,7 +673,7 @@ fn a_slow_resolver_delays_the_response_of_its_event() {
     let (op, world, watch) = (message_added(), World::default(), Watch::default());
     let context = world.context();
     let events = [world.event(1, "a"), world.slow_event(2, "b"), world.event(3, "c")];
-    let mut stream = Box::pin(responses(&op.prepared, op.at, watch.source(ready(events)), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, watch.source(ready(events)), Request::new(&context)));
     let Poll::Ready(Some(Ok(first))) = next(&mut stream).settle() else { panic!("the first event waits for the second") };
     check(&first, &json(1, "a"), &[]);
     let mut task = next(&mut stream);
@@ -692,7 +692,7 @@ fn a_slow_resolver_delays_the_response_of_its_event() {
 fn a_consumer_that_asks_again() {
     let (op, world) = (message_added(), World::default());
     let context = world.context();
-    let mut stream = Box::pin(responses(&op.prepared, op.at, ready([world.slow_event(1, "again")]), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, ready([world.slow_event(1, "again")]), Request::new(&context)));
     next(&mut stream).expect_parked();
     let mut task = next(&mut stream);
     task.expect_parked();
@@ -709,7 +709,7 @@ fn a_source_that_fails_ends_the_stream_with_its_error() {
     let (op, world, watch) = (message_added(), World::default(), Watch::default());
     let context = world.context();
     let events = stream::iter(vec![Ok(world.event(1, "a")), Err("broker lost".to_owned()), Ok(world.event(2, "b"))]);
-    let mut stream = Box::pin(responses(&op.prepared, op.at, watch.source(events), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, watch.source(events), Request::new(&context)));
     check(&expect_next(&mut stream), &json(1, "a"), &[]);
     assert_eq!(block_on(stream.next()).unwrap().err().unwrap(), "broker lost");
     assert!(watch.dropped(), "a source that failed is dropped at once");
@@ -730,7 +730,7 @@ fn subscribe_that_fails_makes_no_stream() {
     }
     async fn serve<'a>(op: &'a Op<Event>, room: i64, context: &'a Context) -> Result<impl Stream<Item = Result<Response, String>> + 'a, String> {
         let events = subscribe(context.get().unwrap(), room).await?;
-        Ok(responses(&op.prepared, op.at, events, Request::new(context)))
+        Ok(responses(&op.operation, op.at, events, Request::new(context)))
     }
     let (op, world) = (message_added(), World::default());
     let context = world.context();
@@ -747,7 +747,7 @@ fn an_event_whose_resolver_fails_does_not_end_the_stream() {
     let (op, world) = (message_added(), World::default());
     let context = world.context();
     let events = [world.event(1, "a"), world.event(2, ""), world.event(3, "c")];
-    let mut stream = Box::pin(responses(&op.prepared, op.at, ready(events), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, ready(events), Request::new(&context)));
     check(&expect_next(&mut stream), &json(1, "a"), &[]);
     check(&expect_next(&mut stream), &json(2, ""), &[r#"nothing to shout @ ["messageAdded","shout"]"#]);
     check(&expect_next(&mut stream), &json(3, "c"), &[]);
@@ -757,13 +757,13 @@ fn an_event_whose_resolver_fails_does_not_end_the_stream() {
 /// The failure takes the whole payload with it, up to `data`.
 #[test]
 fn an_event_without_data_does_not_end_the_stream() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, message) = (b.position::<Event>(), b.position::<Event>());
     b.field(root, "messageAdded", message.object().non_null(), payload);
     b.field(message, "shout", Ty::STRING.non_null(), shout);
     let (op, world) = (Op::new(b, root), World::default());
     let context = world.context();
-    let mut stream = Box::pin(responses(&op.prepared, op.at, ready([world.event(1, ""), world.event(2, "b")]), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, ready([world.event(1, ""), world.event(2, "b")]), Request::new(&context)));
     check(&expect_next(&mut stream), "null", &[r#"nothing to shout @ ["messageAdded","shout"]"#]);
     check(&expect_next(&mut stream), r#"{"messageAdded":{"shout":"B"}}"#, &[]);
 }
@@ -775,7 +775,7 @@ fn a_missing_loader_is_noticed_at_the_first_event() {
     let (op, world, watch) = (message_added(), World::default(), Watch::default());
     let context = Context::new().with(world.clone());
     let (send, events) = mpsc::unbounded::<Item>();
-    let mut stream = Box::pin(responses(&op.prepared, op.at, watch.source(events), Request::new(&context)));
+    let mut stream = Box::pin(responses(&op.operation, op.at, watch.source(events), Request::new(&context)));
     next(&mut stream).expect_parked();
     send.unbounded_send(Ok(world.event(1, "a"))).unwrap();
     let panic = catch_unwind(AssertUnwindSafe(|| next(&mut stream).poll().is_ready())).unwrap_err();
@@ -803,7 +803,7 @@ fn a_subscription_that_lacks_something_is_refused_before_its_source_is_opened() 
     ];
     for (context, message) in &cases {
         let request = Request::new(context);
-        assert_eq!(subscribe(&op.prepared, op.at, open, request).err().unwrap(), *message);
+        assert_eq!(subscribe(&op.operation, op.at, open, request).err().unwrap(), *message);
         let event = World::default().event(1, "a");
         let panic = catch_unwind(AssertUnwindSafe(|| drop(op.start(&event, request)))).unwrap_err();
         assert_eq!(panic.downcast_ref::<String>(), Some(message), "what executing says");
@@ -811,7 +811,7 @@ fn a_subscription_that_lacks_something_is_refused_before_its_source_is_opened() 
     assert_eq!((opened.get(), world.tally.made("event")), (0, 0));
 
     let context = world.context();
-    let mut stream = Box::pin(subscribe(&op.prepared, op.at, open, Request::new(&context)).unwrap());
+    let mut stream = Box::pin(subscribe(&op.operation, op.at, open, Request::new(&context)).unwrap());
     assert_eq!(opened.get(), 1);
     check(&expect_next(&mut stream), &json(1, "a"), &[]);
     assert!(block_on(stream.next()).is_none());
@@ -838,7 +838,7 @@ fn an_event_has_context_values_of_its_own() {
         world.gate.wait(100 + event.id).await;
         sequence.number
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, by) = (b.position::<Event>(), b.position::<Author>());
     b.field(root, "id", Ty::INT, |e: &Event| e.id);
     b.field(root, "sequence", Ty::INT, |_: &Event, sequence: &Sequence| sequence.number);
@@ -854,10 +854,10 @@ fn an_event_has_context_values_of_its_own() {
     let services = world.context().with(Home(AtomicUsize::new(0)));
     // The value that each event replaces must be there for the check: it knows the context's
     // types and nothing of what the adapter will add.
-    let lacking = op.prepared.check(&Request::new(&services)).unwrap_err();
+    let lacking = op.operation.check(&Request::new(&services)).unwrap_err();
     assert!(lacking.contains("Sequence`, which field `sequence` needs"), "{lacking}");
     let shared = services.with(sequence(-1));
-    assert_eq!(op.prepared.check(&Request::new(&shared)), Ok(()));
+    assert_eq!(op.operation.check(&Request::new(&shared)), Ok(()));
     shared.get::<Home>().unwrap().0.store(std::ptr::from_ref(shared.get::<World>().unwrap()).addr(), SeqCst);
 
     let mut count = 0;
@@ -866,7 +866,7 @@ fn an_event_has_context_values_of_its_own() {
         sequence(count)
     };
     let events = ready([7, 5, 7].map(|id| world.event(id, "")));
-    let mut stream = Box::pin(is_send(responses_with(&op.prepared, op.at, events, &shared, number)));
+    let mut stream = Box::pin(is_send(responses_with(&op.operation, op.at, events, &shared, number)));
     for (index, id) in [7, 5, 7].into_iter().enumerate() {
         if index < 2 {
             next(&mut stream).expect_parked();
@@ -894,12 +894,12 @@ struct Removed {
 
 fn topics() -> [Topic; 2] {
     let added = message_added();
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, by) = (b.position::<Removed>(), b.position::<Author>());
     b.field(root, "messageRemoved", Ty::INT, |removed: &Removed| removed.id);
     b.field(root, "author", by.object(), |removed: &Removed, authors: Loads<Authors>| -> Load<Authors> { authors.one(removed.id % 10) });
     b.field(by, "name", Ty::STRING, by_ref(|a: &Author| &a.name));
-    [Topic { prepared: added.prepared, at: added.at.pos() }, Topic { prepared: b.finish(), at: root.pos() }]
+    [Topic { operation: added.operation, at: added.at.pos() }, Topic { operation: b.build(), at: root.pos() }]
 }
 
 /// One stream of responses from events of two types, each executed with the plan of its topic.
@@ -928,7 +928,7 @@ fn an_erased_event_as_a_reference_and_as_a_row() {
     let ([_, removed], world) = (topics(), World::default());
     let (context, expected) = (world.context(), r#"{"messageRemoved":3,"author":{"name":"a3"}}"#);
     let event: Box<dyn AnyRow> = Box::new(Removed { id: 3, _token: world.tally.token("event") });
-    let (kernels, plan, request) = (removed.prepared.kernels(), removed.prepared.plan(), Request::new(&context));
+    let (kernels, plan, request) = (removed.operation.kernels(), removed.operation.plan(), Request::new(&context));
     let row = Row::from(&*event);
     assert!(row.row_type() == RowType::of::<Removed>(), "a topic can be found by the type of an event");
     check(&block_on(engine::execute(kernels, plan, removed.at, &*event, request)), expected, &[]);
@@ -953,7 +953,7 @@ fn an_erased_event_of_the_wrong_type_names_both_types() {
     assert!(world.calls.get().is_empty());
 
     let event: Box<dyn AnyRow> = Box::new(world.event(1, "a"));
-    let boxed = || drop(engine::execute(added.prepared.kernels(), added.prepared.plan(), added.at, &event, Request::new(&context)));
+    let boxed = || drop(engine::execute(added.operation.kernels(), added.operation.plan(), added.at, &event, Request::new(&context)));
     let panic = catch_unwind(AssertUnwindSafe(boxed)).unwrap_err();
     assert_eq!(*panic.downcast_ref::<String>().unwrap(), message(event_type, std::any::type_name::<Box<dyn AnyRow>>()));
     drop((stream, event));
@@ -971,7 +971,7 @@ fn dropping_the_stream_drops_the_execution_and_the_source() {
         let (world, watch) = (World { hold_loads: true, ..World::default() }, Watch::default());
         let context = world.context();
         let (send, events) = mpsc::unbounded::<Item>();
-        let mut stream = Box::pin(responses(&op.prepared, op.at, watch.source(events), Request::new(&context)));
+        let mut stream = Box::pin(responses(&op.operation, op.at, watch.source(events), Request::new(&context)));
         let made = |what| world.tally.made(what);
         if stage >= 1 {
             next(&mut stream).expect_parked();
@@ -1023,7 +1023,7 @@ fn an_execution_in_flight_is_dropped_before_its_source() {
         let _held = Logs("future", root.1.clone());
         std::future::pending().await
     }
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let root = b.position::<Logs>();
     b.field(root, "wait", Ty::INT, wait);
     let (op, log) = (Op::new(b, root), Arc::<Mutex<Vec<_>>>::default());
@@ -1032,7 +1032,7 @@ fn an_execution_in_flight_is_dropped_before_its_source() {
         let _ = &source;
         Ok::<_, String>(Logs("event", made.clone()))
     });
-    let mut stream = Box::pin(responses(&op.prepared, op.at, events, Request::default()));
+    let mut stream = Box::pin(responses(&op.operation, op.at, events, Request::default()));
     next(&mut stream).expect_parked();
     drop(stream);
     assert_eq!(*log.lock().unwrap(), ["future", "event", "source"]);
@@ -1043,7 +1043,7 @@ fn an_execution_in_flight_is_dropped_before_its_source() {
 /// `execute_serial` composes the same way: a scope per root field, for every event.
 #[test]
 fn a_serial_execution_per_event() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, first, second) = (b.position::<Event>(), b.position::<Author>(), b.position::<Author>());
     for (key, at) in [("first", first), ("second", second)] {
         b.field(root, key, at.object(), author);
@@ -1051,9 +1051,9 @@ fn a_serial_execution_per_event() {
     }
     let (op, world) = (Op::new(b, root), World::default());
     let context = world.context();
-    let (prepared, at, request) = (&op.prepared, op.at, Request::new(&context));
+    let (operation, at, request) = (&op.operation, op.at, Request::new(&context));
     let events = stream::iter([world.event(1, ""), world.event(2, "")]);
-    let mut stream = Box::pin(is_send(events.then(move |event| async move { prepared.execute_serial(at, &event, request).await })));
+    let mut stream = Box::pin(is_send(events.then(move |event| async move { operation.execute_serial(at, &event, request).await })));
     for id in [1, 2] {
         let expected = format!(r#"{{"first":{{"name":"a{id}"}},"second":{{"name":"a{id}"}}}}"#);
         check(&block_on(stream.next()).unwrap(), &expected, &[]);

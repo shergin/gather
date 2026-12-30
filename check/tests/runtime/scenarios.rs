@@ -14,7 +14,7 @@ use std::task::{Context as TaskContext, Wake, Waker};
 use std::time::Duration;
 
 use gather::engine::Context;
-use gather::{Builder, Failure, Load, Loaded, Loader, Loads, Request, Resource, Response, Ty};
+use gather::{Failure, Load, Loaded, Loader, Loads, Operation, Request, Resource, Response, Ty};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{unconstrained, yield_now};
@@ -440,7 +440,7 @@ impl Wake for Watch {
 /// Runs the request as a task of `runtime` and checks its answer.
 pub fn run(runtime: &Runtime, scenario: Scenario) -> Outcome {
     let Scenario { before, through, rows, levels, call, beside: company, patient, unconstrained: free } = scenario;
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (root, parent, leaf) = (b.position::<Root>(), b.position::<Item>(), b.position::<Item>());
     b.field(root, "items", parent.list(), Root::items);
     match through {
@@ -464,7 +464,7 @@ pub fn run(runtime: &Runtime, scenario: Scenario) -> Outcome {
     if through == Through::One {
         b.field(leaf, "b", Ty::INT, |item: &Item| item.id);
     }
-    let prepared = b.finish();
+    let operation = b.build();
     let nested = levels == 2 || through == Through::One;
     let parent = |id: usize| match through {
         Through::Below => format!(r#"{{"a":{{"b":{{"c":{id}}}}}}}"#),
@@ -487,7 +487,7 @@ pub fn run(runtime: &Runtime, scenario: Scenario) -> Outcome {
         let log = Arc::clone(&log);
         let request = async move {
             let start = std::time::Instant::now();
-            let mut request = pin!(prepared.execute(root, &data, if patient { Request::new(&context).patient() } else { Request::new(&context) }));
+            let mut request = pin!(operation.execute(root, &data, if patient { Request::new(&context).patient() } else { Request::new(&context) }));
             let (mut turns, mut turning, mut left) = (0, Duration::ZERO, None::<std::time::Instant>);
             let mut watch: Option<(Arc<Watch>, Waker)> = None;
             let response = poll_fn(|cx| {

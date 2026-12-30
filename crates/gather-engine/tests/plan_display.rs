@@ -24,7 +24,7 @@ fn a_plan_prints_one_line_per_position_and_field() {
     let est = schema.effect(user, "est", Ty::INT.non_null(), nothing()).when(When::bit(1)).id();
     schema.plan.needs(est, weight);
     schema.plan.provided(user, "tags", Ty::STRING.list(), est).when(When::NEVER);
-    let plan = schema.finish().plan;
+    let plan = schema.build().plan;
     assert_eq!(plan.positions(), 3);
     let found = lines(&plan);
     let expected = [
@@ -60,7 +60,7 @@ fn a_hidden_field_is_marked() {
         "price: Float effect E2 hidden",
         "total: Int effect E3 needs price",
     ];
-    assert_eq!(lines(&schema.finish().plan), expected);
+    assert_eq!(lines(&schema.build().plan), expected);
 }
 
 #[test]

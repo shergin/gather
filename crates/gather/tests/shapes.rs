@@ -18,15 +18,15 @@ type Wrap = fn(Ty) -> Ty;
 /// Runs `{ row { v w } }`, with `v` as `field` declares it. `v` is null, with one error; if it
 /// is declared non-null, the row is.
 #[track_caller]
-fn check_refused(field: impl Fn(&mut Builder, At<Row>, Wrap), message: &str) {
+fn check_refused(field: impl Fn(&mut OperationBuilder, At<Row>, Wrap), message: &str) {
     let cases: [(Wrap, &str); 2] = [(|ty| ty, r#"{"row":{"v":null,"w":1}}"#), (Ty::non_null, r#"{"row":null}"#)];
     for (wrap, expected) in cases {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, row) = (b.position::<Root>(), b.position::<Row>());
         b.field(query, "row", row.object(), by_ref(|r: &Root| &r.row));
         field(&mut b, row, wrap);
         b.field(row, "w", Ty::INT, |_: &Row| 1);
-        let response = run(&b.finish(), query, &Root { row: Row });
+        let response = run(&b.build(), query, &Root { row: Row });
         // The declared type as the message names it.
         let ty = |ty: &str| if expected.contains("null,") { ty.to_owned() } else { format!("{ty}!") };
         let message = message.replace("{Int}", &ty("Int")).replace("{[Int]}", &ty("[Int]")).replace("{Object}", &ty("Object"));

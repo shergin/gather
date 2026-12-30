@@ -35,13 +35,13 @@ fn two(_: &Row) -> i64 {
 fn key_order_follows_the_first_included_occurrence() {
     for effect in [true, false] {
         // { a @include(if: $x)  b  a }
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let query = b.position();
         let a = if effect { b.field(query, "a", Ty::INT, a_effect) } else { b.field(query, "a", Ty::INT, one) };
         let a = a.when(When::bit(0)).id();
         b.field(query, "b", Ty::INT, two);
         b.also(a, When::ALWAYS);
-        let built = b.finish();
+        let built = b.build();
         for (conditions, expected) in [(0, r#"{"b":2,"a":1}"#), (X, r#"{"a":1,"b":2}"#)] {
             let ran = Calls::default();
             check(&run_with(&built, query, &Row { ran: ran.clone() }, &Context::new(), conditions), expected, &[]);
@@ -54,12 +54,12 @@ fn key_order_follows_the_first_included_occurrence() {
 /// does not run.
 #[test]
 fn two_conditional_occurrences() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position();
     let a = b.field(query, "a", Ty::INT, a_effect).when(When::bit(0)).id();
     b.field(query, "b", Ty::INT, two);
     b.also(a, When::bit(1));
-    let built = b.finish();
+    let built = b.build();
     for (conditions, expected, runs) in
         [(0, r#"{"b":2}"#, 0), (X, r#"{"a":1,"b":2}"#, 1), (Y, r#"{"b":2,"a":1}"#, 1), (X | Y, r#"{"a":1,"b":2}"#, 1)]
     {
@@ -119,12 +119,12 @@ fn products(ids: &[i64]) -> (Products, Calls, Arc<Gate>) {
     (Products(ids.iter().map(row).collect()), ran.clone(), gate.clone())
 }
 
-fn product_plan(fields: impl FnOnce(&mut Builder, At<Product>)) -> (Prepared, At<Products>) {
-    let mut b = Builder::new();
+fn product_plan(fields: impl FnOnce(&mut OperationBuilder, At<Product>)) -> (Operation, At<Products>) {
+    let mut b = Operation::builder();
     let (query, product) = (b.position(), b.position());
     b.field(query, "products", product.list(), by_ref(|r: &Products| &r.0[..]));
     fields(&mut b, product);
-    (b.finish(), query)
+    (b.build(), query)
 }
 
 /// `{ products { weight @include(if: $x)  shippingEstimate } }`, in both orders.
@@ -132,7 +132,7 @@ fn product_plan(fields: impl FnOnce(&mut Builder, At<Product>)) -> (Prepared, At
 fn a_needed_sibling_excluded_by_include_still_runs() {
     for needed_first in [true, false] {
         let (built, query) = product_plan(|b, product| {
-            let selected = |b: &mut Builder| b.field(product, "weight", Ty::INT, weight).when(When::bit(0)).id();
+            let selected = |b: &mut OperationBuilder| b.field(product, "weight", Ty::INT, weight).when(When::bit(0)).id();
             let before = needed_first.then(|| selected(b));
             let estimate = b.field(product, "est", Ty::INT, Estimate).id();
             let needed = before.unwrap_or_else(|| selected(b));
@@ -269,7 +269,7 @@ async fn stamp(_: &People) -> i64 {
 #[test]
 fn an_excluded_effect_does_not_run() {
     for on_list in [false, true] {
-        let mut b = Builder::new();
+        let mut b = Operation::builder();
         let (query, user) = (b.position(), b.position());
         b.field(query, "stamp", Ty::INT, stamp);
         let users = b.field(query, "users", user.list(), by_ref(|r: &People| &r.users[..]));
@@ -279,7 +279,7 @@ fn an_excluded_effect_does_not_run() {
         }
         b.field(user, "name", Ty::STRING, user_name);
         b.field(user, "hello", Ty::STRING, hello).when(When::bit(0));
-        let built = b.finish();
+        let built = b.build();
 
         let ran = Ran::default();
         let context = Context::new().with(ran.clone());
@@ -298,11 +298,11 @@ fn an_excluded_effect_does_not_run() {
 /// With the only effect switched off nothing is waited for: the first poll completes the request.
 #[test]
 fn a_request_whose_effects_are_all_excluded_is_only_written() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let query = b.position();
     b.field(query, "a", Ty::INT, a_effect).when(When::bit(0));
     b.field(query, "b", Ty::INT, two).when(When::bit(1));
-    let built = b.finish();
+    let built = b.build();
     for (conditions, expected) in [(0, "{}"), (Y, r#"{"b":2}"#), (X, r#"{"a":1}"#)] {
         let (row, context) = (Row::default(), Context::new());
         let request = Request { conditions, ..Request::new(&context) };
@@ -317,13 +317,13 @@ fn a_request_whose_effects_are_all_excluded_is_only_written() {
 /// are gathered, in two places.
 #[test]
 fn a_gathered_list_with_two_occurrences() {
-    let mut b = Builder::new();
+    let mut b = Operation::builder();
     let (query, user) = (b.position(), b.position());
     let users = b.field(query, "users", user.list(), by_ref(|r: &People| &r.users[..])).when(When::bit(0)).id();
     b.field(query, "stamp", Ty::INT, stamp);
     b.also(users, When::ALWAYS);
     b.field(user, "hello", Ty::STRING, hello);
-    let built = b.finish();
+    let built = b.build();
     let list = r#""users":[{"hello":"hi 1"},{"hello":"hi 2"}]"#;
     for (conditions, expected) in [(0, format!(r#"{{"stamp":7,{list}}}"#)), (X, format!(r#"{{{list},"stamp":7}}"#))] {
         let ran = Ran::default();

@@ -1,6 +1,6 @@
 //! Plans built from resolvers as they are written.
 //!
-//! [`Builder`] puts a kernel table and a plan together, one field at a time. A position is
+//! [`OperationBuilder`] puts a kernel set and a plan together, one field at a time. A position is
 //! named by an [`At`], which carries the Rust type of its rows, so that a resolver for
 //! another type, or objects sent to a position of another type, do not compile.
 
@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use std::future::Future;
 
-use gather_engine::{AnyRow, FieldId, FieldRef, Kernels, ObjectId, Plan, PlanBuilder, Pos, Request, Response, RowType, Ty, When};
+use gather_engine::{AnyRow, FieldId, FieldRef, KernelSet, ObjectId, Plan, PlanBuilder, Pos, Request, Response, RowType, Ty, When};
 
 use crate::resolve::{Leaf, List, Object, OneOf, Resolver};
 
@@ -52,7 +52,7 @@ impl<P> At<P> {
     }
 }
 
-/// A field's declared type as [`Builder::field`] takes it: a leaf type, or the position of
+/// A field's declared type as [`OperationBuilder::field`] takes it: a leaf type, or the position of
 /// the field's objects, under list and non-null wrappers.
 pub trait Declared {
     /// [`Leaf`], [`Object`], [`OneOf`] or a [`List`].
@@ -158,7 +158,7 @@ pub struct AnyTy<C> {
 
 /// The declared type of a field of an abstract type: one object, nullable, of any of the
 /// object types whose positions are given. The positions were made with
-/// [`Builder::position_of`], each for its object type, and their rows are of one Rust type
+/// [`OperationBuilder::position_of`], each for its object type, and their rows are of one Rust type
 /// that names its own object type ([`Typed`](crate::Typed)).
 pub fn any_of<C>(positions: impl IntoIterator<Item = At<C>>) -> AnyTy<C> {
     AnyTy { ty: Ty::OBJECT, at: positions.into_iter().collect() }
@@ -188,24 +188,14 @@ impl<C> Declared for AnyTy<C> {
     }
 }
 
-/// Builds a kernel table and a plan that refers to it.
-pub struct Builder {
-    kernels: Kernels,
+/// Builds a kernel set and a plan that refers to it.
+pub struct OperationBuilder {
+    kernels: KernelSet,
     plan: PlanBuilder,
     positions: u32,
 }
 
-impl Default for Builder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Builder {
-    pub fn new() -> Self {
-        Builder { kernels: Kernels::new(), plan: PlanBuilder::new(), positions: 0 }
-    }
-
+impl OperationBuilder {
     /// A new position whose rows are `P`, for an object type of its own.
     pub fn position<P: AnyRow>(&mut self) -> At<P> {
         // Object types that the builder numbers itself stay clear of the ones a caller names.
@@ -260,18 +250,23 @@ impl Builder {
 
     /// Completes the plan.
     #[track_caller]
-    pub fn finish(self) -> Prepared {
-        Prepared { kernels: self.kernels, plan: self.plan.finish() }
+    pub fn build(self) -> Operation {
+        Operation { kernels: self.kernels, plan: self.plan.build() }
     }
 }
 
-/// A finished plan with the kernels it refers to: ready to run, any number of times.
-pub struct Prepared {
-    kernels: Kernels,
+/// A plan with the kernels it refers to: ready to run, any number of times.
+pub struct Operation {
+    kernels: KernelSet,
     plan: Plan,
 }
 
-impl Prepared {
+impl Operation {
+    /// A builder with no positions and no fields yet.
+    pub fn builder() -> OperationBuilder {
+        OperationBuilder { kernels: KernelSet::new(), plan: PlanBuilder::new(), positions: 0 }
+    }
+
     /// Executes the plan against `root`, the single object at position `at`.
     ///
     /// A plan in which nothing is stored never creates a store: the writer runs alone, and
@@ -284,16 +279,16 @@ impl Prepared {
     /// The root has the type of the position's rows, or the call does not compile:
     ///
     /// ```compile_fail,E0308
-    /// use gather::{Builder, Request, Ty};
+    /// use gather::{Operation, Request, Ty};
     ///
     /// struct User { id: i64 }
     /// struct Post;
     ///
-    /// let mut b = Builder::new();
+    /// let mut b = Operation::builder();
     /// let user = b.position::<User>();
     /// b.field(user, "id", Ty::INT, |u: &User| u.id);
-    /// let prepared = b.finish();
-    /// drop(prepared.execute(user, &Post, Request::default()));
+    /// let operation = b.build();
+    /// drop(operation.execute(user, &Post, Request::default()));
     /// ```
     #[track_caller]
     pub fn execute<'a, R: AnyRow>(&'a self, at: At<R>, root: &'a R, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
@@ -318,7 +313,7 @@ impl Prepared {
         &self.plan
     }
 
-    pub fn kernels(&self) -> &Kernels {
+    pub fn kernels(&self) -> &KernelSet {
         &self.kernels
     }
 }

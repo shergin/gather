@@ -523,7 +523,7 @@ enum Reads {
 struct Planner<'s> {
     schema: &'s Schema,
     reads: Reads,
-    b: Builder,
+    b: OperationBuilder,
     /// Each position, by the response path that leads to it and its object type.
     positions: Vec<(String, Pos)>,
 }
@@ -753,15 +753,15 @@ impl PureKernel for ReadAny {
 }
 
 struct Planned {
-    built: Prepared,
+    built: Operation,
     root: At<Dynamic>,
     positions: Vec<(String, Pos)>,
 }
 
 fn plan_with(schema: &Schema, selection: &str, reads: Reads) -> Planned {
-    let mut planner = Planner { schema, reads, b: Builder::new(), positions: Vec::new() };
+    let mut planner = Planner { schema, reads, b: Operation::builder(), positions: Vec::new() };
     let root = planner.position("", "Query", &Parser::new(selection).selection());
-    Planned { built: planner.b.finish(), root, positions: planner.positions }
+    Planned { built: planner.b.build(), root, positions: planner.positions }
 }
 
 fn plan(schema: &Schema, selection: &str) -> Planned {
@@ -924,7 +924,7 @@ impl Stats {
 }
 
 /// The typed subtree, written as Rust; what is selected in it is data all the same.
-fn stats(b: &mut Builder, selection: &[Selected]) -> At<Stats> {
+fn stats(b: &mut OperationBuilder, selection: &[Selected]) -> At<Stats> {
     let at = b.position::<Stats>();
     for Selected { key, name, .. } in selection {
         match &**name {
@@ -960,14 +960,14 @@ fn static_above_dynamic_above_static() {
     }
 
     let s = Schema::parse(PLAYERS);
-    let mut p = Planner { schema: &s, reads: Reads::Closures, b: Builder::new(), positions: Vec::new() };
+    let mut p = Planner { schema: &s, reads: Reads::Closures, b: Operation::builder(), positions: Vec::new() };
     let club = p.b.position::<Club>();
     let captain = p.position("captain", "Player", &Parser::new("{ name }").selection());
     let player = p.position("players", "Player", &Parser::new("{ name stats { wins rate } }").selection());
     p.b.field(club, "name", Ty::STRING, Club::name);
     p.b.field(club, "captain", captain.object().non_null(), Club::captain);
     p.b.field(club, "players", player.list(), Club::players);
-    let built = p.b.finish();
+    let built = p.b.build();
 
     let player = |name: &str, stats| s.object("Player", [("name", name.into()), ("stats", stats)]);
     let root = Club {
@@ -1013,13 +1013,13 @@ fn a_union_over_two_rust_types_takes_a_kernel() {
     }
 
     let s = Schema::parse(PLAYERS);
-    let mut p = Planner { schema: &s, reads: Reads::Closures, b: Builder::new(), positions: Vec::new() };
+    let mut p = Planner { schema: &s, reads: Reads::Closures, b: Operation::builder(), positions: Vec::new() };
     let query = p.b.position::<Dynamic>();
     let player = p.position("mixed", "Player", &Parser::new("{ name }").selection());
     let stats = p.b.position_of::<Stats>(STATS);
     p.b.field(stats, "wins", Ty::INT, Stats::wins);
     p.b.field(query, "mixed", Ty::OBJECT.list(), Mixed).child(player.pos()).child(stats.pos());
-    let built = p.b.finish();
+    let built = p.b.build();
     let items = vec![s.object("Player", [("name", "Ada".into())]).into(), Value::Null, native(Stats { wins: 7, games: 9 }), 5.into()];
     let root = s.object("Query", [("mixed", Value::List(items))]);
     let response = block_on(built.execute(query, &root, Request::default()));

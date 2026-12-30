@@ -68,7 +68,7 @@ fn run(way: &str, ty: Ty, types: &[ObjectId], give: Give, root: &Root) -> Respon
             schema.pure(child, "id", Ty::INT, leaf(|item: &Item, s| s.int(item.id)));
         }
     }
-    schema.finish().run(query, root)
+    schema.build().run(query, root)
 }
 
 // ---- Kinds ------------------------------------------------------------------------------
@@ -212,7 +212,7 @@ fn a_field_that_nothing_resolved() {
     let mut schema = Schema::new();
     let query = schema.position::<Root>();
     schema.effect(query, "v", Ty::INT, effect(|_, _| {}));
-    let response = schema.finish().run(query, &root());
+    let response = schema.build().run(query, &root());
     check(&response, r#"{"v":null}"#, &[r#"field `v` was not resolved @ ["v"]"#]);
     assert_eq!(response.errors[0].kind, ErrorKind::Mistake);
 }
@@ -233,7 +233,7 @@ fn a_field_whose_need_failed() {
         let first = schema.effect(query, "first", Ty::INT, effect_leaf(needed)).id();
         let second = schema.effect(query, "second", Ty::INT, effect(|_, _| {})).id();
         schema.plan.needs(second, first);
-        let response = schema.finish().run(query, &root());
+        let response = schema.build().run(query, &root());
         let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source.is_some())).collect();
         assert_eq!(found, [(kind, keeps), (ErrorKind::Failed, false)]);
         assert_eq!(response.errors[1].message, "`second` could not be resolved because `first` failed");
@@ -339,7 +339,7 @@ fn over_items(v: Ty, x: Ty, start: impl for<'d, 's> Fn(&mut Frame<'d, 's>) + Sen
     let (query, item) = (schema.position::<Root>(), schema.position::<Item>());
     schema.pure(query, "v", v, list(|root: &Root| &root.items)).child(item);
     schema.effect(item, "x", x, effect(move |frame, _| start(frame)));
-    (schema.finish(), query)
+    (schema.build(), query)
 }
 
 fn sources(response: &Response) -> Vec<&Source> {
@@ -381,7 +381,7 @@ fn a_row_written_twice_has_its_error_with_its_value_twice() {
     let drops = Drops::default();
     let token = drops.clone();
     schema.effect(item, "x", Ty::INT, effect(move |frame, _| _ = frame.at(0).fail(Failure::of(Denied { code: 1, _token: token.token() }))));
-    let response = schema.finish().run(query, &root());
+    let response = schema.build().run(query, &root());
     check(&response, r#"{"v":[{"x":null},{"x":null}]}"#, &[r#"denied with 1 @ ["v",0,"x"]"#, r#"denied with 1 @ ["v",1,"x"]"#]);
     let [one, other] = sources(&response)[..] else { panic!("both errors keep a value") };
     assert!(Arc::ptr_eq(one, other));
@@ -424,7 +424,7 @@ fn a_value_kept_for_nobody_is_dropped() {
     let own = schema.effect(query, "own", Ty::INT, fill).id();
     schema.plan.provided(query, "other", Ty::INT, own).when(When::bit(0));
     let root = root();
-    let response = schema.finish().run(query, &root);
+    let response = schema.build().run(query, &root);
     check(&response, r#"{"own":1}"#, &[]);
     assert_eq!(root.drops.get(), [1, 1]);
 }
