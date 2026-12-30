@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
-use gather::engine::{FieldCx, FieldRef, Flow, ObjectId, Sink};
+use gather::engine::{Context, FieldCx, FieldRef, Flow, ObjectId, Sink};
 use gather::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
 use gather::{List, Object, OneOf};
 
@@ -404,7 +404,7 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
         }
         let ty = if non_null[marked - 1] { object.list().non_null() } else { object.list() };
         if spec.way.mode == Mode::TypedGet {
-            return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
+            return add_list_load(builder, at, spec, ty);
         }
         if marked == 2 {
             hit(Point::TypedRows);
@@ -456,7 +456,7 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
     }
     let ty = if non_null[marked - 1] { any.list().non_null() } else { any.list() };
     if spec.way.mode == Mode::TypedGet {
-        return if form >> 7 == 0 { builder.field(at, &spec.key, ty, get_list::<true>) } else { builder.field(at, &spec.key, ty, get_list::<false>) };
+        return add_any_list_load(builder, at, spec, ty);
     }
     if marked == 2 {
         hit(Point::TypedRows);
@@ -495,20 +495,21 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
 // ---- Loads ------------------------------------------------------------------------------
 
 /// Looks objects up by their number. `SHARED` is the loader's.
-pub struct ById<const SHARED: bool> {
+pub struct ById<const SHARED: bool, const COST: u32> {
     pub run: Arc<Run>,
     pub wait: Wait,
 }
 
-impl<const SHARED: bool> Loader for ById<SHARED> {
+impl<const SHARED: bool, const COST: u32> Loader for ById<SHARED, COST> {
     type Key = Key;
     type Value = Obj;
 
     const SHARED: bool = SHARED;
+    const COST: u32 = COST;
 
     fn load<'a>(&'a self, keys: &'a [Key]) -> impl Future<Output = Vec<Loaded<Obj>>> + Send + 'a {
         hit(if SHARED { Point::LoaderShared } else { Point::LoaderUnshared });
-        let asks = self.run.loads(SHARED, keys);
+        let asks = self.run.loads(SHARED, COST, keys);
         async move {
             drop(self.run.wait(self.wait).await);
             let answer = |key: &Key| match key {
@@ -550,7 +551,7 @@ fn key_for(spec: &Spec, obj: &Obj, outcome: &Outcome) -> Key {
 }
 
 /// A load as data.
-fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED>> {
+fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED, COST>> {
     hit(Point::TypedLoad);
     let run = &run.0;
     run.started_row(spec.position, spec.field, obj);
@@ -577,7 +578,7 @@ fn load<'a, const SHARED: bool>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED>>, A
 }
 
 /// Awaits what the loader has for `outcome`.
-async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads: Lookup<'a, ById<SHARED>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
+async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, obj: &Obj, loads: Lookup<'a, ById<SHARED, COST>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::LoadsGet);
     let key = key_for(spec, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
@@ -589,11 +590,11 @@ async fn find<'a, const SHARED: bool>(spec: &Given, run: &Run, obj: &Obj, loads:
 }
 
 /// A resolver that awaits one load.
-async fn get<'a, const SHARED: bool>(
+async fn get<'a, const SHARED: bool, const COST: u32>(
     obj: &'a Obj,
     Args(spec): Args<'a, Given>,
     cx: FieldCx<'a>,
-    loads: Lookup<'a, ById<SHARED>>,
+    loads: Lookup<'a, ById<SHARED, COST>>,
     run: &'a Shared,
 ) -> Result<Option<&'a Obj>, Failure> {
     hit(Point::TypedGet);
@@ -614,7 +615,7 @@ async fn get<'a, const SHARED: bool>(
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: Lookup<'a, ById<SHARED>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
+async fn get_list<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, run: &'a Shared, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
     hit(Point::TypedGet);
     let run = &*run.0;
     run.started_row(spec.position, spec.field, obj);
@@ -642,18 +643,65 @@ async fn get_list<'a, const SHARED: bool>(obj: &'a Obj, run: &'a Shared, loads: 
     found
 }
 
+/// Chooses the loader that the field is planned for: `$go::<SHARED, COST>($args)`.
+macro_rules! with_loader {
+    ($spec:expr, $go:ident($($arg:expr),*)) => {
+        match ($spec.way.form >> 7 == 0, $spec.key_cost) {
+            (true, 0) => $go::<true, 0>($($arg),*),
+            (true, 1) => $go::<true, 1>($($arg),*),
+            (true, 3) => $go::<true, 3>($($arg),*),
+            (false, 0) => $go::<false, 0>($($arg),*),
+            (false, 1) => $go::<false, 1>($($arg),*),
+            (false, 3) => $go::<false, 3>($($arg),*),
+            (_, cost) => unreachable!("no loader costs {cost}"),
+        }
+    };
+}
+
+/// Puts the loaders of a request in its context: the shared one and the other, at what a key costs.
+pub fn with_loaders(context: Context, run: &Arc<Run>, waits: [Wait; 2], costs: [u32; 2]) -> Context {
+    fn put<const SHARED: bool>(context: Context, run: &Arc<Run>, wait: Wait, cost: u32) -> Context {
+        let run = run.clone();
+        if cost > 0 {
+            hit(Point::LoaderCost);
+        }
+        match cost {
+            0 => context.with(ById::<SHARED, 0> { run, wait }),
+            1 => context.with(ById::<SHARED, 1> { run, wait }),
+            3 => context.with(ById::<SHARED, 3> { run, wait }),
+            _ => unreachable!("no loader costs {cost}"),
+        }
+    }
+    let context = put::<true>(context, run, waits[0], costs[1]);
+    put::<false>(context, run, waits[1], costs[0])
+}
+
 macro_rules! add_loads {
     ($add:ident, $kind:ty) => {
         fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
-            match (spec.way.mode, spec.way.form >> 7) {
-                (Mode::TypedLoad, 0) => builder.field(at, &spec.key, ty, load::<true>),
-                (Mode::TypedLoad, _) => builder.field(at, &spec.key, ty, load::<false>),
-                (_, 0) => builder.field(at, &spec.key, ty, get::<true>),
-                (_, _) => builder.field(at, &spec.key, ty, get::<false>),
+            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+                match spec.way.mode {
+                    Mode::TypedLoad => builder.field(at, &spec.key, ty, load::<SHARED, COST>),
+                    _ => builder.field(at, &spec.key, ty, get::<SHARED, COST>),
+                }
             }
+            with_loader!(spec, go(builder, at, spec, ty))
+        }
+    };
+}
+
+macro_rules! add_list_loads {
+    ($add:ident, $kind:ty) => {
+        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+                builder.field(at, &spec.key, ty, get_list::<SHARED, COST>)
+            }
+            with_loader!(spec, go(builder, at, spec, ty))
         }
     };
 }
 
 add_loads!(add_load, Object<Obj>);
 add_loads!(add_any_load, OneOf<Obj>);
+add_list_loads!(add_list_load, List<Object<Obj>>);
+add_list_loads!(add_any_list_load, List<OneOf<Obj>>);

@@ -189,10 +189,11 @@ A budget bounds what one request may use:
 ```rust
 use gather::Budget;
 
-let budget = Budget { objects: 10_000, ..Budget::UNLIMITED };
+let budget = Budget { points: 1_000, objects: 10_000, ..Budget::UNLIMITED };
 let request = Request::new(&context).budget(budget);
 ```
 
+- `points` is how much the request's work may cost.
 - `objects` is how many objects the resolve phase may gather. A list that does not fit is not kept in
   part.
 - `bytes` is how long `data` may be.
@@ -200,12 +201,34 @@ let request = Request::new(&context).budget(budget);
 
 There is no bound unless one is given.
 
-`Response::cut` says why the response lacks something, if it does. After a stop, or when the objects
-are spent, each stored field that was not resolved is `null`, or what its type makes of that, with an
-error of kind `Cut`. Pure fields of the objects that did arrive are still computed. A response that is
-too long is not delivered: `data` is `null`, with an error of kind `Cut`. A request that was stopped
-with nothing of its response missing has `None`. In `execute_serial`, no root field runs after the
-one that was cut short.
+Points are what work costs in the terms of the schema. What a point stands for is up to the schema. A
+field that is an effect, such as an `async` resolver, a batch or a load, says what it costs:
+
+```rust
+b.field(user, "postCount", Ty::INT, post_counts).cost(5);
+```
+
+The cost is charged for every parent of a frame, before the resolver is called. A frame is paid for
+whole or not at all: if the request has not that many points left, the resolver is not called for any
+of its parents, and nothing else starts. A field that says nothing is free. A pure field cannot have
+a cost, and giving it one is a panic.
+
+A loader says what a key costs with `const COST: u32`, next to `SHARED`. Every key of a call is
+charged before the call is made, and without the points the call is not made. This comes on top of
+the cost of the field that asked. A batcher or a kernel written by hand charges what it knows its
+work comes to with `engine::Scope::charge`.
+
+`Response::spent` is how many points the request was charged, with or without a bound. It is what a
+rate limiter bills. It is never more than the budget. The engine counts points as the work starts: an
+estimate of what a request will cost, made before it runs, is a planner's job and is not there yet.
+
+`Response::cut` says why the response lacks something, if it does: `Cut::Stop`, `Cut::Points`,
+`Cut::Objects` or `Cut::Bytes`. After a stop, or when the points or the objects are spent, each
+stored field that was not resolved is `null`, or what its type makes of that, with an error of kind
+`Cut`. Pure fields of the objects that did arrive are still computed. A response that is too long is
+not delivered: `data` is `null`, with an error of kind `Cut`. A request that was stopped with nothing
+of its response missing has `None`. In `execute_serial`, the points and the objects are for all root
+fields together, and no root field runs after the one that was cut short.
 
 Some things the engine does not bound. A stop takes effect between polls, so a resolver that does
 not return is not interrupted. A loader is given every key that waits in one call; one that must not
@@ -414,6 +437,7 @@ say nothing about any published library's speed.
 ## Not there yet
 
 - A parser, a schema, validation, and a planner from a document to a plan.
+- An estimate of what a request will cost, made before it runs. That is the planner's job too.
 - Derive macros.
 - HTTP, and the response envelope: `Response` holds the JSON of `data` and a list of errors.
 - A panic policy. A panic in a resolver unwinds through the request.

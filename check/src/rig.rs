@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Budget, ErrorKind, Failure, Response, RowId, Stop};
+use gather_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, Stop};
 
 use crate::cover::{Point, hit};
 use crate::limits::{Halt, Meter, Shape};
-use crate::model::{Failing, Model, Obj, Work};
+use crate::model::{Entry, Failing, Model, Obj, Work};
 use crate::reference::{self, Quiet};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -536,6 +536,8 @@ struct Arguments {
     /// The number of the scope, and its root field.
     scope: usize,
     root: Option<usize>,
+    /// Whether the scope is that of a root field of which nothing was seen yet.
+    unseen: bool,
     /// The fields whose kernels asked for them, by position and field.
     asked: HashSet<(usize, usize)>,
     /// The fields for which some were made, in this scope and in all before.
@@ -778,7 +780,7 @@ impl Run {
         f(&mut calls.meter, calls.arguments.root)
     }
 
-    /// Whether an object was refused.
+    /// Whether objects or points were refused.
     pub fn is_full(&self) -> bool {
         lock(&self.calls).meter.is_full()
     }
@@ -931,6 +933,7 @@ impl Run {
 
     /// A poll of the request ended and left it pending. `woken` says whether it woke itself.
     pub fn pauses(&self, woken: bool) {
+        self.goes_past_a_cut(!woken);
         let mut calls = lock(&self.calls);
         if !calls.turns.yielded.is_empty() {
             drop(calls);
@@ -973,6 +976,7 @@ impl Run {
 
     /// The request, or the scope of a root field, is over.
     pub fn is_over(&self) {
+        self.settles();
         let turns = std::mem::take(&mut lock(&self.calls).turns);
         if turns.around && !self.threaded && !self.may_be_cut() {
             self.fault(Class::Around, "the request went around, and ended with nothing to start".to_owned());
@@ -1120,6 +1124,7 @@ impl Run {
             let calls = &mut *lock(&self.calls);
             let arguments = &mut calls.arguments;
             let another = arguments.root != Some(field);
+            arguments.unseen = false;
             if arguments.root.replace(field).is_some_and(|root| root != field) {
                 let before = arguments.before.union(&arguments.made).copied().collect();
                 *arguments = Arguments { scope: arguments.scope + 1, root: Some(field), before, ..Arguments::default() };
@@ -1290,7 +1295,9 @@ impl Run {
             place.called = vec![0; self.model.positions[position].fields.len()];
             place.tasks = place.called.clone();
         }
-        if place.firsts.contains(&place.called[field]) {
+        let frame = place.firsts.iter().position(|first| *first == place.called[field]);
+        let rows = frame.map(|frame| place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame]);
+        if rows.is_some() {
             *tasks += 1;
             place.tasks[field] = *tasks;
         }
@@ -1298,6 +1305,10 @@ impl Run {
         place.called[field] += 1;
         let expected = place.arrived.get(place.called[field] - 1).copied();
         drop(calls);
+        // The engine charges for the frame before the first of its rows is resolved.
+        if let Some(rows) = rows {
+            self.paid(self.model.positions[position].fields[field].cost, rows, || format!("field {field} of position {position} started"));
+        }
         if !self.opaque[position] && expected != Some(obj.node.id) {
             self.fault(Class::Frames, format!("field {field} of position {position} was resolved for object #{}, and it was the turn of {expected:?}", obj.node.id));
         }
@@ -1337,9 +1348,10 @@ impl Run {
     }
 
     /// A loader is called with `keys`. Returns who asked for them.
-    pub fn loads(&self, shared: bool, keys: &[Key]) -> Vec<Ask> {
+    pub fn loads(&self, shared: bool, cost: u32, keys: &[Key]) -> Vec<Ask> {
         self.starts_waiting("a loader was called");
         self.begins("a loader was called");
+        self.paid(cost, keys.len(), || "a loader was called".to_owned());
         let mut calls = lock(&self.calls);
         let asks = &mut calls.asks[usize::from(shared)];
         let known: Vec<Ask> = asks.open.extract_if(.., |ask| ask.at == 0).collect();
@@ -1426,6 +1438,7 @@ impl Run {
 
     /// The effect of `field` at `position` starts with the objects `rows`.
     pub fn started(&self, position: usize, field: usize, rows: &[usize]) {
+        self.paid(self.model.positions[position].fields[field].cost, rows.len(), || format!("field {field} of position {position} started"));
         let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
         let missing: Vec<(usize, usize)> =
@@ -1441,8 +1454,9 @@ impl Run {
         let fresh = |frame: &usize| !started.contains(frame) && place.arrived[place.frames[*frame].0..][..place.frames[*frame].1] == *rows;
         // An effect that needs nothing starts as soon as its frame is opened.
         let found = if self.opaque[position] {
-            // Which objects a frame has is seen here first.
-            Some(started.len())
+            // Which objects a frame has is seen here first, and only how many is known before.
+            let size = |frame: usize| place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
+            (0..place.firsts.len()).find(|frame| !started.contains(frame) && size(*frame) == rows.len())
         } else if needs.is_empty() { Some(started.len()).filter(|next| *next < place.frames.len() && fresh(next)) } else { (0..place.frames.len()).find(fresh) };
         if let Some(frame) = found {
             started.push(frame);
@@ -1528,6 +1542,215 @@ impl Calls {
     }
 }
 
+// ---- Points ------------------------------------------------------------------------------
+
+impl Run {
+    /// Work started that costs `cost` for each of `count` things. The engine has charged for it.
+    fn paid(&self, cost: u32, count: usize, what: impl FnOnce() -> String) {
+        let points = u64::from(cost) * count as u64;
+        if points > 0 && !self.with_meter(|meter, _| meter.pays(points)) {
+            self.fault(Class::Limits, format!("{}, and the request had not the {points} points for it", what()));
+        }
+    }
+
+    /// Charges the request `points` for what a kernel or a batcher is about to do, and holds the
+    /// answer against what is known of the request. `point` is hit if they are refused.
+    pub fn charge(&self, scope: &mut Scope<'_, '_>, points: u64, point: Point) -> bool {
+        let before = self.with_meter(|meter, _| meter.refusal());
+        if points == 0 {
+            // It goes on whatever the answer is, and nothing it does then is taken.
+            if before.is_some() && self.model.has_costs() {
+                hit(if before == Some(Cut::Points) { Point::ScopeCharge } else { Point::PointsAfterCut });
+                if scope.charge(0) {
+                    self.fault(Class::Limits, "`Scope::charge` said yes to a request that was cut short".to_owned());
+                }
+            }
+            return true;
+        }
+        hit(Point::ScopeCharge);
+        let expected = self.with_meter(|meter, root| meter.charges(root, points));
+        let charged = scope.charge(points);
+        if charged != expected {
+            self.fault(Class::Limits, format!("`Scope::charge` said {charged} of {points} points, where {expected} is right"));
+        }
+        if !charged {
+            match before {
+                None => self.refused(point),
+                Some(Cut::Points) => {}
+                Some(_) => hit(Point::PointsAfterCut),
+            }
+            // Nothing is charged from here on, not even nothing.
+            if scope.charge(0) || scope.charge(1) {
+                self.fault(Class::Limits, "`Scope::charge` said yes after it had said no".to_owned());
+            }
+        }
+        charged
+    }
+
+    /// Points were refused at `point`, for the first time.
+    fn refused(&self, point: Point) {
+        hit(point);
+        let calls = lock(&self.calls);
+        if calls.in_flight > 0 {
+            hit(Point::PointsInFlight);
+        }
+        if self.serial && calls.meter.spent > 0 && calls.arguments.scope > 0 {
+            hit(Point::PointsSerial);
+        }
+    }
+
+    /// The request returned to its executor. One that is cut short does not: it is ready in the same
+    /// poll, whatever is in flight. `idle` says that nothing of it can run, so that it has got to all
+    /// that waited.
+    pub fn goes_past_a_cut(&self, idle: bool) {
+        let cut = {
+            let calls = lock(&self.calls);
+            match (calls.meter.refusal(), self.refused_at_once(&calls)) {
+                (Some(cut), _) => Some(cut.to_string()),
+                (None, Err(text)) => Some(text),
+                (None, Ok(Some(_))) => Some("an effect was refused the points for its frame".to_owned()),
+                (None, Ok(None)) => self.refused_later(&calls, idle).filter(|_| idle).map(|point| format!("work was refused the points for it ({point:?})")),
+            }
+        };
+        if let Some(cut) = cut {
+            self.fault(Class::AfterCut, format!("the request is pending after it was cut short: {cut}"));
+        }
+    }
+
+    /// The request, or the scope of a root field, is over. If the points did not cover an effect or
+    /// the call of a loader, nobody was told, and it is found here from what did not start.
+    fn settles(&self) {
+        let mut fault = None;
+        let found = {
+            let calls = &mut *lock(&self.calls);
+            if calls.meter.is_full() || self.between.load(Ordering::SeqCst) {
+                return;
+            }
+            match self.refused_at_once(calls) {
+                Ok(None) => {
+                    let left = self.refused_later(calls, false);
+                    if left.is_some() && (calls.meter.may_have_ended() || self.elsewhere.load(Ordering::SeqCst)) {
+                        calls.meter.is_unsure();
+                        return;
+                    }
+                    left.map(|point| (point, calls.arguments.root))
+                }
+                Ok(found) => found,
+                Err(text) => {
+                    fault = Some(text);
+                    None
+                }
+            }
+        };
+        if let Some(text) = fault {
+            self.fault(Class::Starts, text);
+        }
+        if let Some((point, root)) = found {
+            self.with_meter(|meter, _| meter.refuses_points(root));
+            self.refused(point);
+        }
+    }
+
+    /// The effect that was refused when its frame was opened. All that need nothing start then, in the
+    /// order of the fields, and only a refusal keeps one from it: a stop is not looked at in between.
+    fn refused_at_once(&self, calls: &Calls) -> Result<Option<(Point, Option<usize>)>, String> {
+        for (position, place) in calls.places.iter().enumerate() {
+            let fields = &self.model.positions[position].fields;
+            let alone = self.serial && position == self.model.root;
+            // A root field of a serial operation has the frame of the root to itself. If nothing was
+            // seen of it, it is the next one that has an effect.
+            let only = if !alone {
+                None
+            } else if calls.arguments.unseen {
+                let next = |entry: &Entry| entry.when.is_some_and(|when| when.holds(self.model.conditions)) && self.starts[position][entry.field] != Starts::Unseen && !calls.meter.entered().contains(&entry.field);
+                self.model.positions[position].entries.iter().find(|entry| next(entry)).map(|entry| entry.field)
+            } else {
+                calls.arguments.root
+            };
+            for (frame, _) in place.frames.iter().enumerate() {
+                let rows = place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
+                let mut refused = None;
+                for (field, planned) in fields.iter().enumerate() {
+                    let works = self.work[position].starts[field] && planned.links.needs.is_empty() && planned.links.provided_by.is_none();
+                    if !works || self.starts[position][field] == Starts::Unseen || (alone && only != Some(field)) {
+                        continue;
+                    }
+                    let started = match self.starts[position][field] {
+                        Starts::Rows => place.called.get(field).is_some_and(|called| *called > place.firsts[frame]),
+                        _ => place.started.get(field).is_some_and(|started| started.len() > frame),
+                    };
+                    let points = u64::from(planned.cost) * rows as u64;
+                    match refused {
+                        None if started => {}
+                        None if calls.meter.covers(points) => return Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it")),
+                        None => refused = Some(field),
+                        Some(before) if started => return Err(format!("field {field} of position {position} started on frame {frame} after field {before} was refused")),
+                        Some(_) => {}
+                    }
+                }
+                if refused.is_some() {
+                    let root = calls.arguments.root.filter(|_| !calls.arguments.unseen);
+                    return Ok(Some((if alone { Point::PointsRoot } else { Point::PointsStart }, root)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether an effect that needs other fields or the call of a loader is left that the points do not
+    /// cover. Such work starts when nothing else can run. Which of several is the first is not told: it
+    /// makes no difference, as none of them started. `ready` asks for effects that have what they need.
+    fn refused_later(&self, calls: &Calls, ready: bool) -> Option<Point> {
+        for (position, place) in calls.places.iter().enumerate() {
+            for (field, planned) in self.model.positions[position].fields.iter().enumerate() {
+                if !self.work[position].starts[field] || planned.links.needs.is_empty() || self.starts[position][field] == Starts::Unseen {
+                    continue;
+                }
+                let started = |frame: &usize| place.started.get(field).is_some_and(|started| started.contains(frame));
+                let refused = |frame: usize| {
+                    let rows = place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
+                    !calls.meter.covers(u64::from(planned.cost) * rows as u64)
+                };
+                let waits = |frame: usize| {
+                    let (from, len) = place.frames[frame];
+                    let there = |row: &usize| planned.links.needs.iter().all(|need| calls.reported[row * Model::MOST_FIELDS + need] > 0);
+                    ready && (self.opaque[position] || !place.arrived[from..][..len].iter().all(there))
+                };
+                if (0..place.frames.len()).any(|frame| !started(&frame) && refused(frame) && !waits(frame)) {
+                    return Some(Point::PointsDeferred);
+                }
+            }
+        }
+        for (shared, asks) in calls.asks.iter().enumerate() {
+            let mut keys: Vec<&Key> = Vec::new();
+            for ask in asks.open.iter().filter(|ask| ask.at > 0) {
+                if shared == 0 || !keys.contains(&&ask.key) {
+                    keys.push(&ask.key);
+                }
+            }
+            if !calls.meter.covers(u64::from(self.model.loads[shared]) * keys.len() as u64) {
+                return Some(Point::PointsLoader);
+            }
+        }
+        None
+    }
+
+    /// How many points were charged for all that was seen.
+    pub fn spent(&self) -> u64 {
+        lock(&self.calls).meter.spent
+    }
+
+    /// Checks what the response says of points.
+    pub fn check_spent(&self, response: &Response) {
+        let (spent, bound) = self.with_meter(|meter, _| (meter.spent, meter.bound));
+        if response.spent != spent || spent > bound {
+            self.fault(Class::Limits, format!("the response says that {} points were spent, and {spent} were charged, of {bound}", response.spent));
+        } else if spent > 0 {
+            hit(Point::PointsSpent);
+        }
+    }
+}
+
 impl Run {
     /// A frame of `rows` objects was opened at `position`. A frame has all the objects that
     /// arrived since the last one.
@@ -1591,11 +1814,13 @@ impl Run {
         let place = &mut calls.places[self.model.root];
         place.arrived.push(root);
         place.waiting_since = Some(0);
+        calls.arguments.unseen = true;
     }
 
     /// Checks that every effect that the request wants was started once on every frame of its
     /// position: when a request has its response, or the scope of a root field ends.
     pub fn check_starts(&self) {
+        self.settles();
         let cut = self.may_be_cut();
         let calls = lock(&self.calls);
         let mut wrong = None;

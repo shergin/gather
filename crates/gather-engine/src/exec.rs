@@ -34,6 +34,13 @@ pub trait Observer: Sync {
 /// There is no bound unless one is given: `Budget { objects: 10_000, ..Budget::UNLIMITED }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
+    /// Points the request may be charged. Points are what work costs in the terms of the
+    /// schema: an effect costs what its field says for every parent of a frame it starts on
+    /// ([`FieldRef::cost`](crate::FieldRef::cost)), and a batcher or a kernel charges what
+    /// it knows its work comes to ([`Scope::charge`](crate::Scope::charge)). A charge is
+    /// made before the work starts. A request that has not enough points left for it is cut
+    /// short, and the work does not start: no request is charged more than this.
+    pub points: u64,
     /// Objects the resolve phase may gather, the root not counted. A value that would bring
     /// more is not taken, and the request is cut short: no request holds more than this.
     /// Objects that pure fields hand to the writer are written where they are and are not
@@ -52,7 +59,7 @@ pub struct Budget {
 
 impl Budget {
     /// No bound on anything.
-    pub const UNLIMITED: Budget = Budget { objects: usize::MAX, bytes: usize::MAX, errors: usize::MAX };
+    pub const UNLIMITED: Budget = Budget { points: u64::MAX, objects: usize::MAX, bytes: usize::MAX, errors: usize::MAX };
 }
 
 impl Default for Budget {
@@ -119,6 +126,10 @@ impl Stop {
 pub enum Cut {
     /// It was stopped ([`Stop::now`]).
     Stop,
+    /// It had not enough points left for work that was about to start
+    /// ([`Budget::points`]). That work, and everything not resolved by then, is an error of
+    /// kind [`ErrorKind::Cut`].
+    Points,
     /// It had gathered as many objects as its budget allows ([`Budget::objects`]). The
     /// value that would have brought more, and everything not resolved by then, is an
     /// error of kind [`ErrorKind::Cut`].
@@ -131,6 +142,7 @@ impl fmt::Display for Cut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Cut::Stop => "the request was stopped",
+            Cut::Points => "the request had not enough points left",
             Cut::Objects => "the request had gathered as many objects as its budget allows",
             Cut::Bytes => "the response is larger than its budget allows",
         })
@@ -276,6 +288,9 @@ pub struct Response {
     pub cut: Option<Cut>,
     /// How many errors there were beyond the ones listed ([`Budget::errors`]).
     pub unlisted: usize,
+    /// How many points the request was charged ([`Budget::points`]): what its work cost in
+    /// the terms of the schema, whether or not it had a bound.
+    pub spent: u64,
 }
 
 /// The sink a request's response is written to.
@@ -286,7 +301,7 @@ fn sink_for(request: &Request<'_>) -> Sink {
     sink
 }
 
-fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>) -> Response {
+fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>, spent: u64) -> Response {
     // Also a response that got too long in its last object, after the writer last looked.
     if cut == Some(Cut::Bytes) || sink.over || sink.out.len() > sink.room {
         sink.refuse();
@@ -312,7 +327,7 @@ fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>) -> Response {
             })
             .collect(),
     };
-    Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect(), cut, unlisted }
+    Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect(), cut, unlisted, spent }
 }
 
 /// Executes `plan` against `root`, the single object at position `at`. The root is given by
@@ -353,7 +368,7 @@ fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>) -> Response {
 /// # Limits
 ///
 /// A request runs until it is done, unless it is cut short: by its host, which has a
-/// deadline ([`Stop`]), or by its [`Budget`] of objects and bytes. A request that is cut
+/// deadline ([`Stop`]), or by its [`Budget`] of points, objects and bytes. A request that is cut
 /// short still answers. What it had resolved is in the response, what it had not is an
 /// error of kind [`ErrorKind::Cut`], and [`Response::cut`] says why. Dropping the future
 /// ends a request with no answer at all.
@@ -378,15 +393,15 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, None);
         Walk { plan, kernels, env: &env, store: None, bits, cut: None }.root(&mut sink, at, root, None);
-        return respond(plan, sink, None);
+        return respond(plan, sink, None, 0);
     }
-    let cut = {
+    let (cut, spent) = {
         // The owners come first and are dropped last: everything below borrows from them.
         let owners = OwnerSet::new();
         let shared = Shared::new();
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, request.budget.objects);
+        let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, request.budget);
         driver.open_root(at, root);
         poll_fn(|cx| driver.poll(cx)).await;
         let cut = driver.core.cut;
@@ -395,12 +410,12 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
             let env = env.writing();
             Walk { plan, kernels, env: &env, store: Some(&driver.core.store), bits, cut }.root(&mut sink, at, root, Some(0));
         }
-        cut
+        (cut, driver.core.spent)
         // The scope ends here, while the response is still the sink: if a kept value's
         // destructor panics, the sink is dropped with the other locals. As a response on
         // its way out it would be leaked.
     };
-    respond(plan, sink, cut)
+    respond(plan, sink, cut, spent)
 }
 
 /// Executes `plan` against `root` as a mutation does: each field of the root is resolved
@@ -416,7 +431,8 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
 ///
 /// A request that is cut short ([`Stop`], [`Budget`]) runs no root field after the one it
 /// was cut short in, a pure one neither: each of them is an error of kind
-/// [`ErrorKind::Cut`]. The budget of objects is for all root fields together.
+/// [`ErrorKind::Cut`]. The budgets of points and of objects are for all root fields
+/// together.
 #[track_caller]
 pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl Into<Row<'a>>, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
     let root = root.into();
@@ -436,8 +452,9 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
     let mut sink = sink_for(&request);
     let object = Open::root(&mut sink);
     let mut flow = Ok(());
-    // Why the request was cut short, once it was, and how many objects it may still gather.
-    let (mut cut, mut room) = (None, request.budget.objects);
+    // Why the request was cut short, once it was, and what is left of its budget: the points
+    // and the objects are for all root fields together.
+    let (mut cut, mut left, mut spent) = (None, request.budget, 0);
     for (index, entry) in position.entries.iter().enumerate() {
         if cut.is_none() && request.stop.is_some_and(Stop::is_set) {
             cut = Some(Cut::Stop);
@@ -451,11 +468,13 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
             let shared = Shared::new();
             let made = Made::new(plan.cells());
             let env = Env::new(request.context, bits, &made, Some((&shared, &owners)));
-            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, room);
+            let mut driver = Driver::new(plan, kernels, &env, &shared, &owners, &request, left);
             driver.open_root_for(at, root, entry.field);
             poll_fn(|cx| driver.poll(cx)).await;
             cut = driver.core.cut;
-            room = room.saturating_sub(driver.core.store.len() - 1);
+            left.objects = left.objects.saturating_sub(driver.core.store.len() - 1);
+            left.points -= driver.core.spent;
+            spent += driver.core.spent;
             match cut {
                 Some(Cut::Bytes) => cut_entry(plan, bits, &mut sink, at, index, Cut::Bytes),
                 _ => {
@@ -481,5 +500,5 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
         }
     }
     object.close_root(&mut sink, flow);
-    respond(plan, sink, cut)
+    respond(plan, sink, cut, spent)
 }

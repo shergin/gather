@@ -3,15 +3,20 @@
 
 use gather_check::choices::bytes_for;
 use gather_check::cover::{Cover, Point, counted};
-use gather_check::runner::{Mode, check, describe, shrink_case};
+use gather_check::runner::{Case, Mode, check, describe, shrink_case};
 
 /// Runs the cases of `seed`, and fails with the smallest case found for the first failure.
 #[track_caller]
 fn run_cases(seed: u64) -> Cover {
+    run_cases_that(seed, |_| true)
+}
+
+/// Like [`run_cases`], for the cases of `seed` that `count` says yes to.
+#[track_caller]
+fn run_cases_that(seed: u64, count: impl Fn(&[u8]) -> bool) -> Cover {
     let usual = if cfg!(miri) { 12 } else { 2500 };
     let cases = std::env::var("GATHER_CHECK_CASES").map_or(usual, |cases| cases.parse().expect("GATHER_CHECK_CASES is a number"));
-    for index in 0..cases {
-        let bytes = bytes_for(seed, index);
+    for (index, bytes) in (0..).map(|index| (index, bytes_for(seed, index))).filter(|(_, bytes)| count(bytes)).take(cases) {
         if let Err(fault) = check(&bytes) {
             // Shrinking takes thousands of runs.
             let bytes = if cfg!(miri) { bytes } else { shrink_case(&bytes, Mode::Plain, fault.class) };
@@ -226,6 +231,41 @@ fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
         BytesRoot,
         BytesEnd,
         Unlisted,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
+/// And what costs points. A case in five or so has a budget of them, so more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
+    use Point::*;
+    let cover = run_cases_that(5, |bytes| Case::read(bytes).limits.points.is_some());
+    let points = [
+        LimitPoints,
+        LimitPointsAnd,
+        CutPoints,
+        PlanCosts,
+        PointsSpent,
+        PointsStart,
+        PointsDeferred,
+        PointsLoader,
+        PointsKernel,
+        PointsTask,
+        PointsBatcher,
+        PointsBatcherTrue,
+        PointsAfterCut,
+        PointsInFlight,
+        PointsSerial,
+        PointsRoot,
+        PointsExact,
+        PointsUnshown,
+        PointsUnsure,
+        PointsSchedule,
+        ScopeCharge,
+        LoaderCost,
+        RefCost,
     ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);

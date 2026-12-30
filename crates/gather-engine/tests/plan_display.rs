@@ -63,6 +63,25 @@ fn a_hidden_field_is_marked() {
     assert_eq!(lines(&schema.build().plan), expected);
 }
 
+/// What an effect costs stands after what it needs. An effect that costs nothing says nothing.
+#[test]
+fn a_cost_is_shown() {
+    let mut schema = Schema::new();
+    let query = schema.position::<User>();
+    let nothing = || effect(|_, _| {});
+    let weight = schema.effect(query, "weight", Ty::FLOAT, nothing()).when(When::bit(1)).cost(5).id();
+    let est = schema.effect(query, "est", Ty::INT, nothing()).when(When::bit(1)).cost(u32::MAX).id();
+    schema.plan.needs(est, weight);
+    schema.effect(query, "free", Ty::INT, nothing()).cost(0);
+    let expected = [
+        "P0 object 0 rows plan_display::User",
+        "weight: Float effect E0 costs 5 if c1",
+        "est: Int effect E1 needs weight costs 4294967295 if c1",
+        "free: Int effect E2",
+    ];
+    assert_eq!(lines(&schema.build().plan), expected);
+}
+
 #[test]
 fn declared_types_print_every_level() {
     let int = Ty::INT;

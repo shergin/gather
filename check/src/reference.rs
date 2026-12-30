@@ -140,7 +140,7 @@
 //!
 //! # Limits
 //!
-//! A request may have a budget of objects, of bytes and of errors, and may be stopped. What it had
+//! A request may have a budget of points, of objects, of bytes and of errors, and may be stopped. What it had
 //! resolved by the time it was cut short is known to the rig, which sees every result handed over;
 //! [`Progress`] is what it says. From that the response follows:
 //!
@@ -149,7 +149,8 @@
 //!   it was cut short, is an error of kind `Cut` that names the field and the reason, and is then
 //!   null or a violation like any other error. A field that its effect did not report is such a
 //!   field too. All other fields are what they are without limits.
-//! * What ends the work is the first of these. An object more than the budget allows: the field
+//! * What ends the work is the first of these. Work that costs more points than are left, see below: it
+//!   does not start. An object more than the budget allows: the field
 //!   that it was handed over for has no result, and none has a field that is given an object or a
 //!   list after that. A stop, which counts from the next time the request looks, and it looks between any two
 //!   units of its work. More bytes encoded for stored values than the response may have.
@@ -166,15 +167,43 @@
 //! * Errors. The first errors are listed, as many as the budget says, in document order. The others
 //!   are counted. Nothing else changes.
 //! * `cut` says why the response lacks something. It is `Bytes` if and only if the response was
-//!   refused. Otherwise it is `Stop` or `Objects`, whichever ended the work, if and only if there
+//!   refused. Otherwise it is `Stop`, `Points` or `Objects`, whichever ended the work, if and only if there
 //!   is an error of kind `Cut`, listed or not. Otherwise it is `None`, and the response is the one
 //!   without limits, but for the errors that are not listed.
-//! * A serial operation has one budget of objects. After a cut no root field runs, a pure one
+//! * A serial operation has one budget of points and one of objects. After a cut no root field runs, a pure one
 //!   neither, and each is an error of kind `Cut`. Nor does one after a root field that made the
 //!   response too long, or whose violation reached the root. A stop between two of them, or while
 //!   one is written, is seen before the next.
 //!
-//! All of this is exact, with one exception. An object may be several rows, of which some have a
+//! * A request that is cut short is ready in the poll in which that happened, whatever is in flight.
+//!
+//! Points. Work is charged for before it starts, and nothing else is:
+//!
+//! * the effect of a field on a frame: what the plan says that the field costs, for every parent in the
+//!   frame, also for those that fail for a field that is needed. A pure field costs nothing, nor does a
+//!   provided one;
+//! * the call of a loader: what a key costs, for every key of the call, each once if the loader is shared;
+//! * what a kernel, a task or a batcher charges by itself.
+//!
+//! What was spent is the sum of the charges, with a budget of points or without. The rig makes the same
+//! charges in the same order, from the starts that it sees, and `spent` is that sum in every response.
+//! With a budget:
+//!
+//! * A charge that the points left do not cover is refused. Nothing is charged for it, the work does not
+//!   start, and the request is cut short. So is every charge after a cut, whatever cut the request short
+//!   and however little is asked for: the reason stays the first one.
+//! * No request spends more than its budget, nor more than it spends without limits. One whose budget
+//!   covers that is not cut short for points.
+//! * The effects that need nothing start in the order of their fields when their frame is opened, and a
+//!   stop is not looked at in between. The refused one is the first of them that did not start, on any
+//!   frame, and the points did not cover it. The others start when nothing else can run, as do the calls
+//!   of loaders. If one is left at the end that the points did not cover, it was refused; which of several
+//!   it was makes no difference to the response.
+//! * If the request was stopped as well, or had stored too much, before it got to such work, it is not
+//!   known which came first. Either may be the reason then, and the response is held to the one or the
+//!   other, whole.
+//!
+//! Beyond that, all of this is exact, with one exception. An object may be several rows, of which some have a
 //! result for a field and some have none, and the rig does not know which row is where. Such a field
 //! is taken from the response: it has a result unless there is a `Cut` error at its path.
 //! Everything else in the response is held to that.
@@ -410,6 +439,7 @@ fn fails(model: &Model, node: &Node, field: usize) -> bool {
 fn reads(cut: Cut) -> &'static str {
     match cut {
         Cut::Stop => "the request was stopped",
+        Cut::Points => "the request had not enough points left",
         Cut::Objects => "the request had gathered as many objects as its budget allows",
         Cut::Bytes => unreachable!("a response that is too long does not say of a field that it is missing"),
     }

@@ -346,6 +346,13 @@ impl Rendering {
         opaque
     }
 
+    /// Whether the points it spends do not depend on which work shares a scope: no object is a row for
+    /// several fields, and no loader that costs something is asked for a key by several.
+    pub fn spends_the_same(&self, model: &Model) -> bool {
+        let loads = self.ways.iter().flatten().any(|way| matches!(way.mode, Mode::TypedLoad | Mode::TypedGet) && way.form >> 7 == 0);
+        !model.positions.iter().flat_map(|position| &position.fields).any(|field| field.shared) && !loads
+    }
+
     /// How the starts of the effect of each field are seen, by position.
     pub fn starts(&self) -> Vec<Vec<Starts>> {
         let seen = |way: &Way| match way.mode {
@@ -405,6 +412,8 @@ impl Rendering {
                     way,
                     items: self.items,
                     typed: self.typed,
+                    own: u64::from(field.own),
+                    key_cost: model.loads[usize::from(way.form >> 7 == 0)],
                 });
                 let is_typed = way.typed;
                 let added = match field.links.provided_by {
@@ -417,6 +426,10 @@ impl Rendering {
                 };
                 hit(Point::RefArtifact);
                 let mut added = give_arguments(added, spec, field.argument).artifact(Address(index, entry.field));
+                if field.cost > 0 && field.links.provided_by.is_none() && way.mode != Mode::Pure {
+                    hit(Point::RefCost);
+                    added = added.cost(field.cost);
+                }
                 if mistyped == Some((index, entry.field)) {
                     added = added.args_from(Mistyped);
                 }
@@ -631,6 +644,10 @@ pub(crate) struct Spec {
     pub(crate) way: Way,
     pub(crate) items: Handing,
     pub(crate) typed: bool,
+    /// How many points its kernel charges by itself for every parent.
+    pub(crate) own: u64,
+    /// What a key costs, if a loader finds its objects.
+    pub(crate) key_cost: u32,
 }
 
 pub(crate) type Known = Arc<Spec>;
@@ -1424,6 +1441,8 @@ fn answer(run: &Run, frame: &mut Frame<'_, '_>, row: usize) {
     if !own_first {
         answer_field(run, frame, row);
     }
+    // What was just reported may have cut the request short. Nothing is charged then.
+    run.charge(&mut frame.scope(), 0, Point::PointsKernel);
 }
 
 /// Reports every row of `frame`.
@@ -1614,9 +1633,22 @@ impl EffectKernel for EffectField {
             }
         }
         let first = ids[0];
+        // Those that report row by row charge row by row, and batchers charge for what they release.
+        let at_once = matches!(spec.way.mode, Mode::Once | Mode::Each | Mode::PerRow | Mode::Chain);
+        let own = spec.own * frame.len() as u64;
+        if at_once && !run.charge(&mut frame.scope(), own, Point::PointsKernel) {
+            return;
+        }
         match spec.way.mode {
             Mode::Pure | Mode::TypedEach | Mode::TypedBatch | Mode::TypedLoad | Mode::TypedGet => unreachable!("another kernel resolves the field"),
-            Mode::Sync => answer_all(run, frame),
+            Mode::Sync => {
+                for at in 0..frame.len() {
+                    if !run.charge(&mut frame.scope(), spec.own, Point::PointsKernel) {
+                        return;
+                    }
+                    answer(run, frame, spec.nth(at, frame.len()));
+                }
+            }
             Mode::Once => {
                 hit(Point::FrameOnce);
                 frame.once(run.wait(spec.way.wait(first)), move |frame, _token| answer_all(run, frame));
@@ -1739,6 +1771,12 @@ impl<const N: usize> Batcher for Queue<N> {
         if !asked.iter().all(same) {
             hit(Point::ReleaseMany);
         }
+        let own = asked.iter().map(|asked| given(run, scope.frame(asked.target).cx()).own).sum();
+        let returns = spec.way.form & 2 != 0;
+        if !run.charge(scope, own, if returns { Point::PointsBatcherTrue } else { Point::PointsBatcher }) {
+            // Nothing was started. Saying that something was must not matter.
+            return returns;
+        }
         let fill = move |scope: &mut Scope<'_, 's>| asked.iter().for_each(|asked| answer(run, &mut scope.frame(asked.target), asked.row));
         match spec.way.waits[3] {
             Wait(0) => fill(scope),
@@ -1786,6 +1824,9 @@ impl<'s> Task<'s> for ByHand<'s> {
                 return Poll::Pending;
             }
             self.waiting = None;
+            if !run.charge(scope, spec.own, Point::PointsTask) {
+                return Poll::Ready(());
+            }
             answer(run, &mut scope.frame(self.target), row);
             self.at += 1;
         }

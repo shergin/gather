@@ -4,10 +4,10 @@ mod common;
 
 use common::*;
 use gather_check::choices::Choices;
-use gather_check::limits::{Halt, Limits};
+use gather_check::limits::{Halt, Limits, Meter};
 use gather_check::model::{Kind, Model, Node, Outcome};
 use gather_check::reference::{Expected, Progress, execute, execute_within, stored_size};
-use gather_engine::{Cut, ErrorKind, PathStep};
+use gather_engine::{Budget, Cut, ErrorKind, PathStep};
 
 /// A request of which nothing is known but what is said here.
 #[derive(Default)]
@@ -99,6 +99,31 @@ fn errors_beyond_the_budget_are_counted() {
         let expected = expected().listing(budget);
         assert_eq!((expected.errors.len(), expected.unlisted, expected.cut), (listed, unlisted, Some(Cut::Objects)));
     }
+}
+
+#[test]
+fn charges_are_taken_in_order_until_one_is_refused() {
+    let mut meter = Meter::new(true, Budget { points: 5, ..Budget::UNLIMITED });
+    assert!(meter.pays(2));
+    assert!(meter.charges(None, 3));
+    assert!(meter.charges(None, 0));
+    assert_eq!((meter.spent, meter.refusal()), (5, None));
+    assert!(!meter.charges(None, 1));
+    // Not even nothing is charged after that.
+    assert!(!meter.charges(None, 0));
+    assert_eq!((meter.spent, meter.refusal()), (5, Some(Cut::Points)));
+    assert!(!Meter::new(true, Budget { points: 5, ..Budget::UNLIMITED }).pays(6));
+}
+
+#[test]
+fn points_are_read_from_bytes_and_zeros_are_none() {
+    let mut limits = Limits::default();
+    limits.read_points(&mut Choices::new(&[]));
+    assert!(!limits.are_there());
+    let mut limits = Limits { errors: Some(1), ..limits };
+    // Just what the request spends, and nothing else.
+    limits.read_points(&mut Choices::new(&[255, 0, 3, 255]));
+    assert_eq!((limits.budget(40, 1, 1), limits.errors), (Budget { points: 40, ..Budget::UNLIMITED }, None));
 }
 
 #[test]

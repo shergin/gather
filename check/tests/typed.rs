@@ -6,8 +6,8 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather::engine::Context;
-use gather::{Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
+use gather::engine::{Context, Cut, ErrorKind};
+use gather::{Budget, Failure, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
 use gather_check::choices::Rng;
 use gather_check::json::{Value, parse};
 
@@ -75,4 +75,31 @@ fn one_loader_feeds_two_positions() {
         asked.dedup();
         assert_eq!(calls, if asked.is_empty() { vec![] } else { vec![asked] });
     }
+}
+
+struct Costly;
+
+impl Loader for Costly {
+    type Key = usize;
+    type Value = Item;
+    const COST: u32 = 1;
+
+    async fn load(&self, _: &[usize]) -> Vec<Loaded<Item>> {
+        panic!("the request has not the points for a call")
+    }
+}
+
+/// A resolver waits for a key that is never sent, so nothing would wake the request: it has to be ready
+/// in the poll in which the call was refused.
+#[test]
+fn a_request_is_ready_when_the_call_that_a_resolver_awaits_is_refused() {
+    let mut b = Operation::builder();
+    let root = b.position::<Root>();
+    b.field(root, "id", Ty::INT, async |_: &Root, items: Lookup<'_, Costly>| -> Result<Option<i64>, Failure> { Ok(items.get(1).await?.map(|item| item.id as i64)) });
+    let operation = b.build();
+    let context = Context::new().with(Costly);
+    let request = Request::new(&context).budget(Budget { points: 0, ..Budget::UNLIMITED });
+    let response = now(operation.execute(root, &Root(vec![]), request));
+    assert_eq!((response.data.as_slice(), response.cut, response.spent), (&br#"{"id":null}"#[..], Some(Cut::Points), 0));
+    assert_eq!(response.errors.iter().map(|error| error.kind).collect::<Vec<_>>(), [ErrorKind::Cut]);
 }

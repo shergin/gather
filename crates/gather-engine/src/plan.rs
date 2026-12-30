@@ -146,6 +146,8 @@ pub struct Field {
     pub(crate) need_cols: Vec<usize>,
     /// Other fields of the position that this effect fills.
     pub(crate) provides: Vec<u16>,
+    /// What an effect costs: points charged for each parent of a frame it starts on.
+    pub(crate) cost: u32,
     /// When the resolve phase works on the field: an effect when it or a field it provides
     /// is wanted, a stored pure field when it is.
     pub(crate) start: When,
@@ -500,6 +502,7 @@ impl PlanBuilder {
             needs: Vec::new(),
             need_cols: Vec::new(),
             provides: Vec::new(),
+            cost: 0,
             start: When::NEVER,
             run: When::ALWAYS,
             stored: false,
@@ -775,6 +778,21 @@ impl FieldRef<'_> {
         self
     }
 
+    /// What the field costs. When its effect starts on a frame, the request is charged this
+    /// many points for every parent in the frame, before the kernel is called; a request
+    /// that has not that many left is cut short and the kernel is not called
+    /// ([`Budget::points`](crate::Budget)).
+    ///
+    /// Only an effect has a cost. A pure field is computed as the response is written, and
+    /// a provided one is the work of the effect that provides it.
+    #[track_caller]
+    pub fn cost(mut self, points: u32) -> Self {
+        let field = self.field();
+        assert!(matches!(field.kind, FieldKind::Effect(_)), "field `{}` is not an effect, and only an effect has a cost", field.name);
+        field.cost = points;
+        self
+    }
+
     /// The field has no occurrence in the selection: the client did not select it here, so
     /// it is not emitted. It runs only when an effect that [needs](PlanBuilder::needs) it
     /// does; a hidden field that nothing needs never runs.
@@ -854,7 +872,10 @@ impl fmt::Display for Plan {
                     let needs: Vec<&str> = field.needs.iter().map(|needed| &*position.fields[usize::from(*needed)].name).collect();
                     write!(f, "  needs {}", needs.join(", "))?;
                 }
-                if field.run != When::ALWAYS {
+                if field.cost != 0 {
+                    write!(f, "  costs {}", field.cost)?;
+                }
+                if !field.run.on(When::ALWAYS_BIT) {
                     write!(f, "  if {}", field.run)?;
                 }
                 if field.artifact.is_some() {

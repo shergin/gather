@@ -133,6 +133,10 @@ pub struct Field {
     pub doomed: Option<Failing>,
     pub links: Links,
     pub argument: Option<Argument>,
+    /// How many points the plan says that the field costs for every parent, if an effect resolves it.
+    pub cost: u32,
+    /// How many points for every parent a kernel of the checker charges by itself, or its batcher.
+    pub own: u32,
     pub seen: Seen,
 }
 
@@ -393,6 +397,9 @@ impl Obj {
 /// The variables of a request.
 pub type Variables = [i64; 4];
 
+/// What a key may cost: there is a type of loader for each.
+pub const LOADER_COSTS: [u32; 3] = [0, 1, 3];
+
 pub struct Model {
     pub positions: Arc<Vec<Position>>,
     pub root: usize,
@@ -409,6 +416,8 @@ pub struct Model {
     pub kinds: u32,
     /// Whether a kernel that gives a failure again gives a clone of it, and not another like it.
     pub repeats: bool,
+    /// What a key costs: of the loader that is not shared, and of the one that is.
+    pub loads: [u32; 2],
     /// The objects by number.
     pub catalog: Vec<Arc<Node>>,
 }
@@ -448,7 +457,7 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
+        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], catalog: catalog(&node, nodes), data: Obj { node, token: None }, nodes, shares }
     }
 
     /// Gives fields their arguments, and the request its variables. This is read after everything
@@ -484,6 +493,26 @@ impl Model {
         self.kept = choices.bits();
         self.repeats = choices.byte() % 2 == 1;
         self.kinds = choices.bits();
+    }
+
+    /// Says what fields and loaders cost. This is read after everything else in a case, limits and all: a
+    /// price for each loader, and eight decisions that the fields share in turns.
+    pub fn read_costs(&mut self, choices: &mut Choices<'_>) {
+        const COSTS: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 3, 0, 5, 0, 1, 0, 40, 0, 1];
+        const OWN: [u32; 16] = [0, 1, 0, 2, 0, 0, 1, 0, 0, 7, 0, 0, 1, 0, 0, 3];
+        self.loads = [(); 2].map(|()| choices.pick(&[0, 1, 3, 1]));
+        let decisions = [(); 8].map(|()| choices.byte());
+        let positions = Arc::get_mut(&mut self.positions).expect("the model was just made");
+        for (index, field) in positions.iter_mut().flat_map(|position| &mut position.fields).enumerate() {
+            let decision = usize::from(decisions[index % decisions.len()]);
+            field.cost = COSTS[decision % 16];
+            field.own = OWN[decision >> 4];
+        }
+    }
+
+    /// Whether anything has a cost.
+    pub fn has_costs(&self) -> bool {
+        self.loads != [0; 2] || self.positions.iter().flat_map(|position| &position.fields).any(|field| field.cost > 0 || field.own > 0)
     }
 
     /// Whether the error of `failing` keeps the value it came from: the number of that value.
@@ -751,7 +780,7 @@ impl Reader<'_, '_> {
             }
         }
         let doomed = self.choices.odds(self.rates.error / 4).then(|| self.failing());
-        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, seen: Seen::default() }
+        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, cost: 0, own: 0, seen: Seen::default() }
     }
 
     /// A position for the objects of a field: a new one, or one that other fields have.
@@ -1154,6 +1183,12 @@ impl fmt::Display for Model {
                     Some(Argument::Constant(argument)) => write!(f, ", with the argument {argument}")?,
                     Some(Argument::Variable(index)) => write!(f, ", with variable {index}")?,
                 }
+                if field.cost > 0 {
+                    write!(f, ", costs {}", field.cost)?;
+                }
+                if field.own > 0 {
+                    write!(f, ", charges {} by itself", field.own)?;
+                }
                 writeln!(f)?;
             }
             let entries = position.entries.iter().map(|entry| {
@@ -1167,6 +1202,7 @@ impl fmt::Display for Model {
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
         writeln!(f, "variables {:?}", self.variables)?;
+        writeln!(f, "a key costs {} where a loader is not shared, and {} where it is", self.loads[0], self.loads[1])?;
         writeln!(f, "the failures that keep a value: {:#010x}, their kinds: {:#010x}{}", self.kept, self.kinds, if self.repeats { ", given again as clones" } else { "" })?;
         writeln!(f, "data")?;
         self.print_node(f, &self.data.node, 1, &mut Vec::new())

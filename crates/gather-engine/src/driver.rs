@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use crate::exec::{Cut, Observer, Request, Stop};
+use crate::exec::{Budget, Cut, Observer, Request, Stop};
 use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::owners::OwnerSet;
@@ -48,6 +48,9 @@ pub(crate) struct Core<'s> {
     observer: Option<&'s dyn Observer>,
     /// How many rows the store may hold, the root among them.
     limit: usize,
+    /// How many points the request may still be charged, and how many it was.
+    points: u64,
+    pub(crate) spent: u64,
     /// Why the request is to be cut short, once it is. No object arrives after that, no list
     /// is stored and nothing starts, and the driver ends the resolve phase when it next
     /// looks.
@@ -64,6 +67,20 @@ impl Core<'_> {
             self.cut.get_or_insert(Cut::Objects);
         }
         room
+    }
+
+    /// Charges the request `points` for work that is about to start. If it has not that
+    /// many left, or is cut short already, nothing is charged, the request is cut short,
+    /// and the work must not start.
+    pub(crate) fn charge(&mut self, points: u64) -> bool {
+        let covered = self.cut.is_none() && points <= self.points;
+        if covered {
+            self.points -= points;
+            self.spent += points;
+        } else {
+            self.cut.get_or_insert(Cut::Points);
+        }
+        covered
     }
 }
 
@@ -127,6 +144,7 @@ pub(crate) struct Driver<'s> {
 }
 
 impl<'s> Driver<'s> {
+    /// The driver of one scope. `left` is what the scope may use of the request's budget.
     pub(crate) fn new(
         plan: &'s Plan,
         kernels: &'s KernelSet,
@@ -134,15 +152,16 @@ impl<'s> Driver<'s> {
         shared: &'s Shared,
         owners: &'s OwnerSet,
         request: &Request<'s>,
-        objects: usize,
+        left: Budget,
     ) -> Self {
         let bits = env.bits;
         let (store, dirty, deferred, spawned) = (Store::new(plan), Vec::new(), Vec::new(), Vec::new());
         // The root is a row too, and is not counted.
-        let limit = objects.saturating_add(1);
-        let core = Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, cut: None };
+        let limit = left.objects.saturating_add(1);
+        let core =
+            Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, points: left.points, spent: 0, cut: None };
         let (woken, yielded, admitting) = (Vec::new(), Vec::new(), Vec::new());
-        let (patient, stop, bytes) = (request.patient, request.stop, request.budget.bytes);
+        let (patient, stop, bytes) = (request.patient, request.stop, left.bytes);
         Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient, stop, bytes, around: false, admitting, only: None }
     }
 
@@ -201,7 +220,9 @@ impl<'s> Driver<'s> {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            if self.open_frames() || self.release() {
+            // Something started, or a batcher found the request without the points for what
+            // it held and cut it short: either way there is more to look at.
+            if self.open_frames() || self.release() || self.core.cut.is_some() {
                 news = false;
                 continue;
             }
@@ -344,6 +365,10 @@ impl<'s> Driver<'s> {
         let cx = FieldCx { field, env };
         match field.kind {
             FieldKind::Effect(kernel) => {
+                // An effect is paid for before it starts: so much for every parent.
+                if field.cost != 0 && !self.core.charge(u64::from(field.cost) * u64::from(target.len)) {
+                    return;
+                }
                 let mut frame = Frame { core: &mut self.core, target };
                 if !field.needs.is_empty() {
                     // A row for which a needed field failed fails here, at every field of

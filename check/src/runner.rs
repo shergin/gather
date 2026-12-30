@@ -18,7 +18,7 @@ use crate::reference::{self, Expected};
 use crate::render::{Built, Handing, Pending, Rendering};
 use crate::rig::{Blunder, Class, Fault, Kept, Manner, Run, Shared, Variables};
 use crate::shrink::shrink;
-use crate::typed::ById;
+use crate::typed;
 
 /// A case as its bytes describe it.
 pub struct Case {
@@ -52,7 +52,12 @@ impl Case {
         model.read_arguments(&mut choices);
         model.read_kept(&mut choices);
         // And the limits after those.
-        let limits = Limits::read(&mut choices);
+        let mut limits = Limits::read(&mut choices);
+        // And what things cost after that.
+        if choices.odds(230) {
+            limits.read_points(&mut choices);
+            model.read_costs(&mut choices);
+        }
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
     }
 }
@@ -91,19 +96,31 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
     let mut first: Option<(usize, bool, Vec<u8>)> = None;
     for (index, rendering) in case.renderings.iter().enumerate() {
         let built = unwinding(|| Ok(rendering.build(&case.model)))?;
+        let mut plain = 0;
         for manner in [Some(manner), alone.then_some(serial)].into_iter().flatten() {
             if manner.serial {
                 hit(Point::Serial);
             }
             let answer = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
-            let objects = answer.run.gathered();
+            let (objects, spent) = (answer.run.gathered(), answer.run.spent());
             let data = judge(&expected, answer)?;
             if rendering.is_exact() && data.len() != expected.size {
                 return Err(Fault { class: Class::Data, text: format!("the data has {} bytes, and the reference counts {}", data.len(), expected.size) });
             }
             if index == 0 && case.limits.are_there() {
-                let budget = case.limits.budget(objects, data.len());
-                run_limited(case, rendering, &built, Manner { budget, halt: case.limits.halt, ..manner }, &expected)?;
+                let budget = case.limits.budget(spent, objects, data.len());
+                run_limited(case, rendering, &built, Manner { budget, halt: case.limits.halt, ..manner }, &expected, spent)?;
+            }
+            if !manner.serial {
+                plain = spent;
+            } else if rendering.spends_the_same(&case.model) && data != b"null" {
+                // Its root fields load and file nothing twice, and all of them ran.
+                if spent != plain {
+                    return Err(Fault { class: Class::Limits, text: format!("a serial operation spent {spent} points, and another one {plain}") });
+                }
+                if spent > 0 {
+                    hit(Point::PointsSchedule);
+                }
             }
             match &first {
                 Some((other, exact, first)) if *exact && rendering.is_exact() => {
@@ -144,18 +161,20 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Runs a request that has limits. `unlimited` is what it answers without.
-fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner, unlimited: &Expected) -> Result<(), Fault> {
+/// Runs a request that has limits. `unlimited` is what it answers without, and `full` how many points it
+/// spends then.
+fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner, unlimited: &Expected, full: u64) -> Result<(), Fault> {
     let (model, limits) = (&case.model, &case.limits);
     limits.count();
     let marked = |fault: Fault| Fault { text: format!("with {:?}, {:?}, serial {}: {}", manner.budget, manner.halt, manner.serial, fault.text), ..fault };
     let run = |manner| run(model, rendering, built, manner, None).map(|answer| answer.expect("the request is not dropped"));
     // All errors are listed at first: they tell what the rig cannot.
     let answer = run(manner).map_err(marked)?;
-    let expected = judge_limited(model, rendering, manner, unlimited, answer).map_err(marked)?;
+    let spent = answer.response.spent;
+    let expected = judge_limited(model, rendering, manner, unlimited, full, answer).map_err(marked)?;
     let Some(errors) = limits.errors else { return Ok(()) };
     // Another run of a request that events on other threads cut short is another one.
-    if manner.threaded && (manner.halt.is_some() || limits.objects.is_some()) {
+    if manner.threaded && (manner.halt.is_some() || limits.objects.is_some() || limits.points.is_some()) {
         return Ok(());
     }
     let manner = Manner { budget: Budget { errors, ..manner.budget }, ..manner };
@@ -164,13 +183,16 @@ fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner
         hit(Point::Unlisted);
     }
     let answer = run(manner).map_err(marked)?;
+    if !manner.threaded && answer.response.spent != spent {
+        return Err(marked(Fault { class: Class::Limits, text: format!("{} points were spent, and {spent} with all errors listed", answer.response.spent) }));
+    }
     judge(&expected, answer).map_err(marked)?;
     Ok(())
 }
 
 /// Holds the answer of a request that has limits and lists all its errors against the reference.
 /// Returns what was expected.
-fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited: &Expected, answer: Answer) -> Result<Expected, Fault> {
+fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited: &Expected, full: u64, answer: Answer) -> Result<Expected, Fault> {
     let (response, run, budget) = (&answer.response, &answer.run, manner.budget);
     let wrong = |text: String| Err(Fault { class: Class::Limits, text });
     // What holds whatever the rig knows.
@@ -180,10 +202,30 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
     if run.gathered() > budget.objects {
         return wrong(format!("{} objects were taken", run.gathered()));
     }
+    // A request that is cut short does a part of the work, and never other work.
+    if response.spent > full {
+        return wrong(format!("{} points were spent, and {full} are without limits", response.spent));
+    }
+    let refusal = run.with_meter(|meter, _| meter.refusal());
+    if budget.points >= full {
+        if refusal == Some(Cut::Points) || response.cut == Some(Cut::Points) {
+            return wrong(format!("points were refused, and the {full} that all of it takes were there"));
+        }
+        // Points are the only limit, and there are enough of them.
+        if (Budget { points: u64::MAX, ..budget }) == Budget::UNLIMITED && manner.halt.is_none() {
+            if response.cut.is_some() || response.spent != full {
+                return wrong(format!("`cut` is {:?} and {} points were spent, where {full} are enough", response.cut, response.spent));
+            }
+            compare(unlimited, response)?;
+        }
+        if budget.points == full && response.spent == full && full > 0 {
+            hit(Point::PointsExact);
+        }
+    }
     let cuts = response.errors.iter().filter(|error| error.kind == ErrorKind::Cut).count();
     match response.cut {
         Some(Cut::Bytes) if response.data != b"null" => return wrong("the response is refused and has data".to_owned()),
-        Some(cut @ (Cut::Stop | Cut::Objects)) => {
+        Some(cut @ (Cut::Stop | Cut::Points | Cut::Objects)) => {
             let reason = cut.to_string();
             if cuts == 0 || response.errors.iter().any(|error| error.kind == ErrorKind::Cut && !error.message.ends_with(&reason)) {
                 return wrong(format!("`cut` is {cut:?}, and the errors are {:?}", response.errors));
@@ -196,12 +238,12 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
     }
     let positions = 0..model.positions.len();
     let stored: Vec<Vec<bool>> = positions.map(|position| (0..model.positions[position].fields.len()).map(|field| rendering.is_stored(model, position, field)).collect()).collect();
-    let (full, expected) = run.with_meter(|meter, _| {
+    let expected = run.with_meter(|meter, _| {
         let expect = |account| {
             let seen = Seen { meter, account, serial: manner.serial, model, rendering, stored: &stored, response };
             reference::execute_within(model, &seen, manner.serial, budget.bytes)
         };
-        (meter.is_full(), accounts(meter, run.is_stopped_elsewhere()).into_iter().map(expect).collect::<Vec<_>>())
+        accounts(meter, run.is_stopped_elsewhere()).into_iter().map(expect).collect::<Vec<_>>()
     });
     let found: Vec<Result<(), Fault>> = expected.iter().map(|expected| compare(expected, response)).collect();
     let Some(right) = found.iter().position(Result::is_ok) else {
@@ -211,16 +253,17 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
     if let Some(late) = run.with_meter(|meter, _| meter.entered().iter().copied().find(|field| !expected.reached.contains(field))) {
         return Err(Fault { class: Class::AfterCut, text: format!("root field {late} was run, and the response had ended before it") });
     }
-    count_cut(&expected, run, full, manner.serial);
+    count_cut(&expected, run, refusal, manner.serial);
     judge(&expected, answer)?;
     Ok(expected)
 }
 
 /// Notes what cut a request short, and what came of it.
-fn count_cut(expected: &Expected, run: &Run, full: bool, serial: bool) {
-    let stopped = run.may_be_cut() && !full;
+fn count_cut(expected: &Expected, run: &Run, refusal: Option<Cut>, serial: bool) {
+    let stopped = run.may_be_cut() && refusal.is_none();
     match expected.cut {
         Some(Cut::Stop) => hit(Point::CutStop),
+        Some(Cut::Points) => hit(Point::CutPoints),
         Some(Cut::Objects) => hit(Point::CutObjects),
         Some(Cut::Bytes) => {
             hit(Point::CutBytes);
@@ -233,7 +276,8 @@ fn count_cut(expected: &Expected, run: &Run, full: bool, serial: bool) {
                 _ => Point::BytesWriter,
             });
         }
-        None if full => hit(Point::ObjectsUnshown),
+        None if refusal == Some(Cut::Points) => hit(Point::PointsUnshown),
+        None if refusal.is_some() => hit(Point::ObjectsUnshown),
         None if stopped => hit(Point::StopDone),
         None => hit(Point::LimitKept),
     }
@@ -272,6 +316,9 @@ fn count(case: &Case, expected: &Expected) {
     let model = &case.model;
     if model.positions.iter().any(|position| position.work(|when| when.holds(model.conditions)).runs.contains(&false)) {
         hit(Point::Excluded);
+    }
+    if model.has_costs() {
+        hit(Point::PlanCosts);
     }
     if !expected.errors.is_empty() {
         let violated = |error: &reference::Failed| !leads_to_null(&expected.data, &error.path);
@@ -434,8 +481,7 @@ fn run_in(
         context = context.with(Variables(model.variables));
     }
     if rendering.builder {
-        let [one, other] = rendering.loads;
-        context = context.with(ById::<true> { run: run.clone(), wait: one }).with(ById::<false> { run: run.clone(), wait: other });
+        context = typed::with_loaders(context, &run, rendering.loads, model.loads);
     }
     let watch = Watch { run: &run, rendering };
     let mut request = Request::new(&context).observer(&watch);
@@ -466,8 +512,9 @@ fn run_in(
         Err(fault) if *made => return Err(run.check_drops(None).err().unwrap_or(fault)),
         response => response?,
     };
-    if response.is_some() {
+    if let Some(response) = &response {
         run.check_starts();
+        run.check_spent(response);
     }
     if let Some(fault) = run.first_fault() {
         return Err(fault);
@@ -656,6 +703,7 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
                 drop(end);
                 return ended(run, response);
             }
+            run.goes_past_a_cut(false);
             if stopped {
                 return Err(Fault { class: Class::AfterCut, text: format!("the request was stopped, and is pending after {} polls", polls + 1) });
             }

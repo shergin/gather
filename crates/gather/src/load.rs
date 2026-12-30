@@ -53,6 +53,11 @@ pub trait Loader: Send + Sync + 'static {
     /// each key once and effects below the object run once.
     const SHARED: bool = true;
 
+    /// What a key costs: points the request is charged for every key of a call, before the
+    /// call is made ([`Budget::points`](gather_engine::Budget)). A request that has not
+    /// that many left is cut short, and the call is not made.
+    const COST: u32 = 0;
+
     /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order.
     ///
     /// Every key that waits is given in one call. A loader that must not ask its back end
@@ -397,6 +402,12 @@ impl<L: Loader> Batcher for Queue<L> {
             let mut state = self.lock();
             let first = state.open;
             if first == state.entries.len() {
+                return false;
+            }
+            // The keys are paid for before they are sent. Without the points they stay
+            // where they are, and what waits for them is not resolved.
+            let cost = u64::from(L::COST) * (state.entries.len() - first) as u64;
+            if cost != 0 && !scope.charge(cost) {
                 return false;
             }
             state.open = state.entries.len();

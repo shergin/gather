@@ -52,6 +52,7 @@ pub struct Limits {
     pub bytes: Option<Share>,
     pub objects: Option<Share>,
     pub halt: Option<Halt>,
+    pub points: Option<Share>,
 }
 
 impl Limits {
@@ -77,29 +78,43 @@ impl Limits {
         limits
     }
 
-    pub fn are_there(&self) -> bool {
-        self.errors.is_some() || self.bytes.is_some() || self.objects.is_some() || self.halt.is_some()
+    /// Reads a budget of points, for a request that may spend some. Often it is the only limit.
+    pub fn read_points(&mut self, choices: &mut Choices<'_>) {
+        if choices.odds(215) {
+            let points = Some(Share::read(choices));
+            let others = if choices.odds(130) { Limits::default() } else { *self };
+            *self = Limits { points, ..others };
+        }
     }
 
-    /// The budget for a request that takes `objects` and `bytes` without one, with all errors listed.
-    pub fn budget(&self, objects: usize, bytes: usize) -> Budget {
+    pub fn are_there(&self) -> bool {
+        self.points.is_some() || self.errors.is_some() || self.bytes.is_some() || self.objects.is_some() || self.halt.is_some()
+    }
+
+    /// The budget for a request that takes `points`, `objects` and `bytes` without one, with all errors
+    /// listed.
+    pub fn budget(&self, points: u64, objects: usize, bytes: usize) -> Budget {
         let share = |share: Option<Share>, total| share.map_or(usize::MAX, |share| share.of(total));
-        Budget { objects: share(self.objects, objects), bytes: share(self.bytes, bytes), errors: usize::MAX }
+        let points = self.points.map_or(u64::MAX, |share| share.of(usize::try_from(points).expect("costs are small")) as u64);
+        Budget { points, objects: share(self.objects, objects), bytes: share(self.bytes, bytes), errors: usize::MAX }
     }
 
     /// Notes which there are.
     pub fn count(&self) {
-        let kinds = [(self.errors.is_some(), Point::LimitErrors), (self.bytes.is_some(), Point::LimitBytes), (self.objects.is_some(), Point::LimitObjects), (self.halt.is_some(), Point::LimitStop)];
+        let kinds = [(self.errors.is_some(), Point::LimitErrors), (self.bytes.is_some(), Point::LimitBytes), (self.objects.is_some(), Point::LimitObjects), (self.halt.is_some(), Point::LimitStop), (self.points.is_some(), Point::LimitPoints)];
         kinds.iter().filter(|(there, _)| *there).for_each(|(_, point)| hit(*point));
         if kinds.iter().filter(|(there, _)| *there).count() > 1 {
             hit(Point::LimitSeveral);
+            if self.points.is_some() {
+                hit(Point::LimitPointsAnd);
+            }
         }
     }
 }
 
 impl fmt::Display for Limits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "errors {:?}, bytes {:?}, objects {:?}, stopped {:?}", self.errors, self.bytes, self.objects, self.halt)
+        write!(f, "errors {:?}, bytes {:?}, objects {:?}, stopped {:?}, points {:?}", self.errors, self.bytes, self.objects, self.halt, self.points)
     }
 }
 
@@ -147,8 +162,16 @@ pub struct Meter {
     bytes: usize,
     /// How many objects there is room for, as long as none was refused.
     room: usize,
-    /// Set when an object was refused. None is taken after that, whatever room is left.
-    refused: Option<End>,
+    /// How many points the request may have, how many are left, and how many were charged.
+    pub bound: u64,
+    rest: u64,
+    pub spent: u64,
+    /// Set when objects or points were refused, whichever came first. No object is taken after
+    /// that and nothing is charged, whatever is left.
+    refused: Option<(Cut, End)>,
+    /// Whether points may have been refused where nobody saw it: work is left that the points do not
+    /// cover, and something else may have ended the request before its turn.
+    unsure: bool,
     /// Set when the request was stopped on its own thread.
     stopped: Option<End>,
     /// By root field, object and field.
@@ -167,12 +190,58 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(on: bool, budget: Budget) -> Meter {
-        Meter { on, budget: budget.objects, bytes: budget.bytes, room: budget.objects, ..Meter::default() }
+        Meter { on, budget: budget.objects, bytes: budget.bytes, room: budget.objects, bound: budget.points, rest: budget.points, ..Meter::default() }
     }
 
-    /// Whether an object was refused.
+    /// Whether something was refused, which cuts the request short.
     pub fn is_full(&self) -> bool {
         self.refused.is_some()
+    }
+
+    /// What was refused first.
+    pub fn refusal(&self) -> Option<Cut> {
+        self.refused.map(|(cut, _)| cut)
+    }
+
+    /// Whether `points` are there.
+    pub fn covers(&self, points: u64) -> bool {
+        points <= self.rest
+    }
+
+    /// The engine started work that costs `points`, so it has charged them. Returns whether they
+    /// were there.
+    pub fn pays(&mut self, points: u64) -> bool {
+        let covered = self.refused.is_none() && self.covers(points);
+        self.rest = self.rest.saturating_sub(points);
+        self.spent += points;
+        covered
+    }
+
+    /// A kernel or a batcher asks for `points`. Returns what it should be told.
+    pub fn charges(&mut self, root: Option<usize>, points: u64) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        if self.covers(points) {
+            return self.pays(points);
+        }
+        self.refuses_points(root);
+        false
+    }
+
+    /// Work was not started for want of points.
+    pub fn refuses_points(&mut self, root: Option<usize>) {
+        self.refuses(Cut::Points, root);
+    }
+
+    /// Whether something may have ended the request before it got to work that was left.
+    pub fn may_have_ended(&self) -> bool {
+        self.stopped.is_some() || self.has_stored_too_much()
+    }
+
+    /// Points may have been refused.
+    pub fn is_unsure(&mut self) {
+        self.unsure = true;
     }
 
     /// Whether `count` more objects are taken.
@@ -204,8 +273,8 @@ impl Meter {
         self.stopped.get_or_insert(End { root, writing });
     }
 
-    fn refuses(&mut self, root: Option<usize>) {
-        self.refused.get_or_insert(End { root, writing: false });
+    fn refuses(&mut self, cut: Cut, root: Option<usize>) {
+        self.refused.get_or_insert((cut, End { root, writing: false }));
     }
 
     fn takes(&mut self, root: Option<usize>, objects: &[usize]) {
@@ -245,7 +314,7 @@ impl Meter {
             _ if !full => self.left = Some(self.room),
             _ => {}
         }
-        self.refuses(root);
+        self.refuses(Cut::Objects, root);
     }
 
     /// `object` was given to be filed, and it was or not. Returns whether that is wrong.
@@ -255,7 +324,7 @@ impl Meter {
             self.takes(root, &[object]);
         } else if self.on && !self.is_full() {
             hit(Point::ObjectsFile);
-            self.refuses(root);
+            self.refuses(Cut::Objects, root);
         }
         wrong
     }
@@ -282,15 +351,20 @@ pub struct Account(Option<(Cut, End)>);
 /// another thread.
 pub fn accounts(meter: &Meter, elsewhere: bool) -> Vec<Account> {
     let last = meter.last;
-    match (meter.refused, meter.stopped) {
-        (Some(end), _) => vec![Account(Some((Cut::Objects, end)))],
+    let mut open = match (meter.refused, meter.stopped) {
+        (Some(refused), _) => return vec![Account(Some(refused))],
         (_, Some(end)) => vec![Account(Some((Cut::Stop, end)))],
         _ if elsewhere => {
             let end = |writing| Account(Some((Cut::Stop, End { root: last, writing })));
             vec![end(false), end(true), Account(None)]
         }
         _ => vec![Account(None)],
+    };
+    if meter.unsure {
+        hit(Point::PointsUnsure);
+        open.push(Account(Some((Cut::Points, End { root: last, writing: false }))));
     }
+    open
 }
 
 /// A request that has limits, by one account of it.

@@ -47,6 +47,16 @@ pub struct Scope<'d, 's> {
 }
 
 impl<'s> Scope<'_, 's> {
+    /// Charges the request `points` for work that is about to start: a batcher for what it
+    /// is about to send, a kernel that knows better than its field's cost what its work
+    /// comes to. Returns whether the request had them ([`Budget::points`](crate::Budget)).
+    /// If not, nothing is charged, the work must not start, and the request is cut short:
+    /// nothing else starts either, and the response says so if it then lacks something
+    /// ([`Response::cut`](crate::Response)).
+    pub fn charge(&mut self, points: u64) -> bool {
+        self.core.charge(points)
+    }
+
     /// The frame that `target` names.
     pub fn frame(&mut self, target: Target) -> Frame<'_, 's> {
         Frame { core: &mut *self.core, target }

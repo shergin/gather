@@ -1,5 +1,5 @@
 //! What bounds a request: a stop from outside, a budget of objects, bytes and errors, and the
-//! depth of a plan.
+//! depth of a plan. The budget of points has a file of its own, `points.rs`.
 
 mod common;
 
@@ -155,8 +155,9 @@ fn a_stop_says_whether_it_is_set() {
 
 #[test]
 fn what_a_cut_says() {
-    assert_eq!([Cut::Stop, Cut::Objects, Cut::Bytes].map(|cut| cut.to_string()), [STOPPED, FULL, "the response is larger than its budget allows"]);
-    assert_eq!(Budget::default(), Budget { objects: usize::MAX, bytes: usize::MAX, errors: usize::MAX });
+    let said = [Cut::Stop, Cut::Points, Cut::Objects, Cut::Bytes].map(|cut| cut.to_string());
+    assert_eq!(said, [STOPPED, "the request had not enough points left", FULL, "the response is larger than its budget allows"]);
+    assert_eq!(Budget::default(), Budget { points: u64::MAX, objects: usize::MAX, bytes: usize::MAX, errors: usize::MAX });
 }
 
 #[test]
@@ -1636,7 +1637,7 @@ fn a_cycle_is_called_one() {
 fn limits_add_no_poll() {
     let (ready, root) = marked_pure_kids(Ty::OBJECT.list(), one_by_one(), &Log::default());
     let (stop, tree) = (Stop::new(), node(0, leaves([1])));
-    let request = Request::default().stop(&stop).budget(Budget { objects: 1, bytes: 100, errors: 0 });
+    let request = Request::default().stop(&stop).budget(Budget { points: 0, objects: 1, bytes: 100, errors: 0 });
     let mut future = std::pin::pin!(ready.execute(root, &tree, request));
     let Poll::Ready(response) = future.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())) else { panic!("nothing waits") };
     answers(&response, r#"{"kids":[{"mark":1}]}"#, &[], None);
