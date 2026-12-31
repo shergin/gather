@@ -243,10 +243,7 @@ fn locations_deeper() {
 /// Directives are checked also below a field that does not exist, each by where it is.
 #[test]
 fn directives_below_what_is_wrong() {
-    refused(
-        "{ ‹nope› @on_FIELD { a @on_FIELD ...f @on_FRAGMENT_SPREAD ... @on_INLINE_FRAGMENT { b @on_FIELD } } } fragment f on Query { field }",
-        &["no field `nope`"],
-    );
+    refused("{ ‹nope› @on_FIELD { a @on_FIELD ...f @on_FRAGMENT_SPREAD ... @on_INLINE_FRAGMENT { b @on_FIELD } } } fragment f on Query { field }", &["no field `nope`"]);
     refused(
         "{ ‹nope› ‹@on_QUERY› {
             a ‹@on_FRAGMENT_SPREAD› @once ‹@once›
@@ -255,17 +252,7 @@ fn directives_below_what_is_wrong() {
             ... on Node { field ‹@on_QUERY› }
         } }
         fragment f on Query { field }",
-        &[
-            "no field `nope`",
-            "not for FIELD",
-            "not for FIELD",
-            "`@once`…twice",
-            "not for FRAGMENT_SPREAD",
-            "`@skip` needs…`if`",
-            "not for INLINE_FRAGMENT",
-            "a boolean",
-            "not for FIELD",
-        ],
+        &["no field `nope`", "not for FIELD", "not for FIELD", "`@once`…twice", "not for FRAGMENT_SPREAD", "`@skip` needs…`if`", "not for INLINE_FRAGMENT", "a boolean", "not for FIELD"],
     );
 }
 
@@ -312,9 +299,7 @@ fn repeatable_directives() {
 fn directives_are_unique_per_location() {
     refused("query ($foo: Boolean = true, $bar: Boolean = false) { field @skip(if: $foo) ‹@skip(if: $bar)› }", &["`@skip`…twice"]);
     binds("query ($foo: Boolean = true, $bar: Boolean = false) { node @skip(if: $foo) { field } node @skip(if: $bar) { node { field } } }");
-    binds(
-        "query ($v: Int @once) @once { field @once ...f @once ... @once { other @once node(x: $v) { field @once } } } fragment f on Query @once { field @once }",
-    );
+    binds("query ($v: Int @once) @once { field @once ...f @once ... @once { other @once node(x: $v) { field @once } } } fragment f on Query @once { field @once }");
 }
 
 // ---------------------------------------------------------------------------------------

@@ -210,7 +210,8 @@ fn a_failed_load_shares_its_value_with_everybody_who_asked() {
         r#"{"trees":[{"load":null,"get":null,"trees":[{"load":null,"get":null},{"load":null,"get":0}]},"#,
         r#"{"load":null,"get":null,"trees":[]},{"load":null,"get":null,"trees":[]}]}"#
     );
-    let places = [("0,\"load\"", -1), ("0,\"get\"", -1), ("0,\"trees\",0,\"load\"", -1), ("0,\"trees\",0,\"get\"", -1), ("1,\"load\"", -1), ("1,\"get\"", -1), ("2,\"load\"", -2), ("2,\"get\"", -2)];
+    let places =
+        [("0,\"load\"", -1), ("0,\"get\"", -1), ("0,\"trees\",0,\"load\"", -1), ("0,\"trees\",0,\"get\"", -1), ("1,\"load\"", -1), ("1,\"get\"", -1), ("2,\"load\"", -2), ("2,\"get\"", -2)];
     let errors = places.map(|(place, code)| format!("denied with {code} @ [\"trees\",{place}]"));
     check(&response, data, &errors.each_ref().map(|error| &**error));
     assert_eq!(codes(&response), places.map(|(_, code)| Some(code)));
@@ -247,8 +248,5 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     let errors = [r#"down @ ["one"]"#, r#"down @ ["get"]"#, r#"no key @ ["no_key"]"#, r#"denied with 3 @ ["denied"]"#];
     check(&response, r#"{"one":null,"get":null,"no_key":null,"denied":null}"#, &errors);
     let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<Denied>())).collect();
-    assert_eq!(
-        found,
-        [(ErrorKind::Unrepresentable, None), (ErrorKind::Unrepresentable, None), (ErrorKind::Failed, None), (ErrorKind::Mistake, Some(&Denied { code: 3 }))]
-    );
+    assert_eq!(found, [(ErrorKind::Unrepresentable, None), (ErrorKind::Unrepresentable, None), (ErrorKind::Failed, None), (ErrorKind::Mistake, Some(&Denied { code: 3 }))]);
 }

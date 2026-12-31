@@ -71,10 +71,13 @@ fn yields_users(ty: Ty, yield_users: impl EffectKernel + 'static) {
 #[test]
 #[should_panic(expected = "rows do not match the position's type: the position holds `mistakes::Post`, the rows are `mistakes::User`")]
 fn rows_of_the_wrong_type_from_an_effect_panic() {
-    yields_users(Ty::OBJECT.list(), effect(|frame, _| {
-        let user = frame.row(0).get::<User>();
-        let _ = all(frame.at(0), std::slice::from_ref(user));
-    }));
+    yields_users(
+        Ty::OBJECT.list(),
+        effect(|frame, _| {
+            let user = frame.row(0).get::<User>();
+            let _ = all(frame.at(0), std::slice::from_ref(user));
+        }),
+    );
 }
 
 /// `file`, `one` and an item of a list check the type, whether or not the object names its object type.
@@ -246,10 +249,15 @@ fn missing_arguments_panic_at_build() {
 #[should_panic(expected = "field `x` has no arguments of type `mistakes::Limit`")]
 fn undeclared_arguments_panic_when_they_are_read() {
     let (mut schema, at) = users_position();
-    schema.pure(at, "x", Ty::INT, pure_fn(|_: &User, cx, out| {
-        cx.args::<Limit>();
-        out.null()
-    }));
+    schema.pure(
+        at,
+        "x",
+        Ty::INT,
+        pure_fn(|_: &User, cx, out| {
+            cx.args::<Limit>();
+            out.null()
+        }),
+    );
     schema.build().run(at, &User { id: 1 });
 }
 

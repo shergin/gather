@@ -198,10 +198,7 @@ fn defined_arguments() {
 /// An argument that a field does not define is refused, at its name.
 #[test]
 fn undefined_argument_of_a_field() {
-    refused(
-        &fragment("Dog", "‹doesKnowCommand›(‹command›: CLEAN_UP_HOUSE)"),
-        &["`Dog.doesKnowCommand` needs…`dogCommand`", "`Dog.doesKnowCommand` has no argument `command`"],
-    );
+    refused(&fragment("Dog", "‹doesKnowCommand›(‹command›: CLEAN_UP_HOUSE)"), &["`Dog.doesKnowCommand` needs…`dogCommand`", "`Dog.doesKnowCommand` has no argument `command`"]);
     refused(&fragment("Dog", "nickname(‹x›: 1, ‹y›: 2)"), &["`Dog.nickname` has no argument `x`", "`Dog.nickname` has no argument `y`"]);
     // Names are compared with their case.
     refused(&fragment("Dog", "isHouseTrained(‹atotherhomes›: true)"), &["no argument `atotherhomes`"]);
@@ -210,20 +207,14 @@ fn undefined_argument_of_a_field() {
 /// An argument that a directive does not define is refused, at its name.
 #[test]
 fn undefined_argument_of_a_directive() {
-    refused(
-        &fragment("Dog", "isHouseTrained(atOtherHomes: true) ‹@include(‹unless›: false)›"),
-        &["`@include` needs…`if`", "`@include` has no argument `unless`"],
-    );
+    refused(&fragment("Dog", "isHouseTrained(atOtherHomes: true) ‹@include(‹unless›: false)›"), &["`@include` needs…`if`", "`@include` has no argument `unless`"]);
     refused(&fragment("Dog", "nickname @optional(‹z›: 1)"), &["`@optional` has no argument `z`"]);
 }
 
 /// An argument of the field is no argument of a directive on it, nor the other way round.
 #[test]
 fn arguments_belong_to_what_they_are_given_to() {
-    refused(
-        &fragment("Dog", "isHouseTrained(‹x›: 1) @optional(‹atOtherHomes›: true)"),
-        &["`Dog.isHouseTrained` has no argument `x`", "`@optional` has no argument `atOtherHomes`"],
-    );
+    refused(&fragment("Dog", "isHouseTrained(‹x›: 1) @optional(‹atOtherHomes›: true)"), &["`Dog.isHouseTrained` has no argument `x`", "`@optional` has no argument `atOtherHomes`"]);
 }
 
 /// The arguments of a field that is selected from an interface are those the interface has.
@@ -426,14 +417,7 @@ fn id() {
     fits("ID", &["\"4\"", "\"\"", "4", "-4", "99999999999999999999999999", "null"]);
     does_not_fit(
         "ID",
-        &[
-            ("4.0", "a number…`ID`"),
-            ("4e0", "a number…`ID`"),
-            ("true", "a boolean…`ID`"),
-            ("RED", "an enum value…`ID`"),
-            ("[4]", "a list…`ID`"),
-            ("{ a: 4 }", "an object…`ID`"),
-        ],
+        &[("4.0", "a number…`ID`"), ("4e0", "a number…`ID`"), ("true", "a boolean…`ID`"), ("RED", "an enum value…`ID`"), ("[4]", "a list…`ID`"), ("{ a: 4 }", "an object…`ID`")],
     );
 }
 
@@ -526,10 +510,7 @@ fn null_in_lists() {
     does_not_fit("[Int!]!", &[("null", "`[Int!]!` cannot be null"), ("[1, 2, ‹null›]", "`Int!` cannot be null")]);
     does_not_fit("[[Int!]]", &[("[[1], [‹null›]]", "`Int!` cannot be null")]);
     does_not_fit("[[Int]!]", &[("[[1], ‹null›]", "`[Int]!` cannot be null")]);
-    does_not_fit(
-        "[[Int!]!]!",
-        &[("null", "`[[Int!]!]!` cannot be null"), ("[‹null›]", "`[Int!]!` cannot be null"), ("[[‹null›]]", "`Int!` cannot be null")],
-    );
+    does_not_fit("[[Int!]!]!", &[("null", "`[[Int!]!]!` cannot be null"), ("[‹null›]", "`[Int!]!` cannot be null"), ("[[‹null›]]", "`Int!` cannot be null")]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -615,14 +596,7 @@ fn input_fields_are_unique() {
 #[test]
 fn required_input_fields() {
     fits("Point", &["{ x: 1 }", "{ x: 1, y: 2, color: RED }", "{ x: 1, color: null }"]);
-    does_not_fit(
-        "Point",
-        &[
-            ("{}", "`x` of `Point` is required"),
-            ("{ y: 1 }", "`x` of `Point` is required"),
-            ("{ x: 1, y: ‹null› }", "in field `y`…`Int!` cannot be null"),
-        ],
-    );
+    does_not_fit("Point", &[("{}", "`x` of `Point` is required"), ("{ y: 1 }", "`x` of `Point` is required"), ("{ x: 1, y: ‹null› }", "in field `y`…`Int!` cannot be null")]);
     does_not_fit("Example", &[("{ a: \"abc\" }", "`b` of `Example` is required")]);
     does_not_fit(
         "Line",
@@ -642,10 +616,7 @@ fn deep_input_objects() {
     does_not_fit(
         "Tree",
         &[
-            (
-                "{ value: 1, children: [{ value: 2, children: { value: ‹\"3\"› } }] }",
-                "in field `children`…in field `children`…in field `value`…a string",
-            ),
+            ("{ value: 1, children: [{ value: 2, children: { value: ‹\"3\"› } }] }", "in field `children`…in field `children`…in field `value`…a string"),
             ("{ value: 1, children: [{ value: 2 }, ‹null›] }", "in field `children`…`Tree!` cannot be null"),
         ],
     );
@@ -711,14 +682,8 @@ fn counter_examples_of_values() {
         "mutation oneOfWithTwoFields($dog: DogInput) { addPet(pet: ‹{ cat: { name: \"Brontie\" }, dog: ‹$dog› }›) { name } }",
         &["`PetInput` takes exactly one field", "`$dog`…may be null…`@oneOf`"],
     );
-    refused(
-        "mutation oneOfWithTwoFields($dog: DogInput!) { addPet(pet: ‹{ cat: { name: \"Brontie\" }, dog: $dog }›) { name } }",
-        &["`PetInput` takes exactly one field"],
-    );
-    refused(
-        "mutation listOfOneOfWithNullableVariable($dog: DogInput) { addPets(pets: [{ dog: ‹$dog› }]) { name } }",
-        &["`$dog`…may be null…`@oneOf`"],
-    );
+    refused("mutation oneOfWithTwoFields($dog: DogInput!) { addPet(pet: ‹{ cat: { name: \"Brontie\" }, dog: $dog }›) { name } }", &["`PetInput` takes exactly one field"]);
+    refused("mutation listOfOneOfWithNullableVariable($dog: DogInput) { addPets(pets: [{ dog: ‹$dog› }]) { name } }", &["`$dog`…may be null…`@oneOf`"]);
     refused("{ findDog(searchBy: { favoriteCookieFlavor: ‹\"Bacon\"› }) { name } }", &["`FindDogInput` has no field `favoriteCookieFlavor`"]);
     refused("{ findDog(searchBy: { name: \"a\", name: ‹\"b\"› }) { name } }", &["`name`…twice"]);
 }
@@ -734,10 +699,7 @@ fn defaults_are_of_the_type_of_the_variable() {
     refused("query ($x: Int! = ‹null›) { arguments { intArgField(intArg: $x) } }", &["`Int!` cannot be null"]);
     refused("query ($x: Int = ‹\"1\"›) { arguments { intArgField(intArg: $x) } }", &["`Int`…a string"]);
     refused("query ($x: Int = ‹1.5›) { arguments { floatArgField(floatArg: ‹$x›) } }", &["`Int`…a number", "`$x`…`Int`…`Float`"]);
-    refused(
-        "mutation ($pet: PetInput! = ‹{ cat: { name: \"a\" }, dog: { name: \"b\" } }›) { addPet(pet: $pet) { name } }",
-        &["`PetInput` takes exactly one field"],
-    );
+    refused("mutation ($pet: PetInput! = ‹{ cat: { name: \"a\" }, dog: { name: \"b\" } }›) { addPet(pet: $pet) { name } }", &["`PetInput` takes exactly one field"]);
 }
 
 /// The default of a variable is constant: a document with a variable in one is not read.
@@ -827,10 +789,7 @@ fn long_problems_in_messages() {
 /// What is wrong in a fragment is reported once, however often the fragment is spread.
 #[test]
 fn a_fragment_is_checked_once() {
-    refused(
-        "query A { dog { ...f } } query B { dog { ...f ...f } } fragment f on Dog { name(upper: ‹1›) isHouseTrained(‹x›: 1) }",
-        &["`Boolean`…an integer", "no argument `x`"],
-    );
+    refused("query A { dog { ...f } } query B { dog { ...f ...f } } fragment f on Dog { name(upper: ‹1›) isHouseTrained(‹x›: 1) }", &["`Boolean`…an integer", "no argument `x`"]);
 }
 
 /// The arguments of a field are checked also where its selection is wrong.

@@ -284,11 +284,7 @@ fn pure_objects_with_arguments_in_place_and_gathered() {
     });
     assert_eq!(
         in_place,
-        concat!(
-            r#"[{"one":[{"title":"Notes"}],"two":[{"title":"Notes"},{"title":"Engines"}]},"#,
-            r#"{"one":[{"title":"Boats"}],"two":[{"title":"Boats"}]},"#,
-            r#"{"one":[],"two":[]}]"#
-        )
+        concat!(r#"[{"one":[{"title":"Notes"}],"two":[{"title":"Notes"},{"title":"Engines"}]},"#, r#"{"one":[{"title":"Boats"}],"two":[{"title":"Boats"}]},"#, r#"{"one":[],"two":[]}]"#)
     );
 
     let gathered = users(|b, user| {

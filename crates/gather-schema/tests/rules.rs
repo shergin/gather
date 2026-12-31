@@ -178,10 +178,7 @@ fn root_types_are_object_types() {
     refused("schema { ‹query: Q } interface Q { a: Int }", &["query type `Q`…an interface"]);
     refused("schema { ‹query: Q } input Q { a: Int }", &["query type `Q`…an input object"]);
     refused("schema { ‹query: Int }", &["query type `Int`…a scalar"]);
-    refused(
-        "schema { query: Q ‹mutation: M ‹subscription: S } type Q { a: Int } union M = Q enum S { A }",
-        &["mutation type `M`…a union", "subscription type `S`…an enum"],
-    );
+    refused("schema { query: Q ‹mutation: M ‹subscription: S } type Q { a: Int } union M = Q enum S { A }", &["mutation type `M`…a union", "subscription type `S`…an enum"]);
     refused("enum ‹Mutation { A }", &["mutation type `Mutation`…an enum"]);
     refused("scalar ‹Subscription", &["subscription type `Subscription`…a scalar"]);
 }
@@ -467,10 +464,7 @@ fn interfaces_in_a_circle() {
     );
     refused("interface A implements ‹B { a: Int } interface B implements ‹A { a: Int }", &["`A`…`B`…circle", "`B`…`A`…circle"]);
     // It is a circle for the interfaces only: a type that implements both is not in it.
-    refused(
-        "interface A implements ‹B { a: Int } interface B implements ‹A { a: Int } type T implements A & B { a: Int }",
-        &["`A`…`B`…circle", "`B`…`A`…circle"],
-    );
+    refused("interface A implements ‹B { a: Int } interface B implements ‹A { a: Int } type T implements A & B { a: Int }", &["`A`…`B`…circle", "`B`…`A`…circle"]);
     // Of three, each has to implement what the next one does.
     refused(
         "interface A implements ‹B { a: Int } interface B implements ‹C { a: Int } interface C implements ‹A { a: Int }",
@@ -710,10 +704,7 @@ fn circular_input_objects() {
     holds("input Example { self: Example value: String }");
     holds("input Example { self: [Example!]! value: String }");
     refused("input ‹Example { self: Example! value: String }", &["`Example`…no value that ends"]);
-    refused(
-        "input ‹First { second: Second! value: String } input ‹Second { first: First! value: String }",
-        &["`First`…no value that ends", "`Second`…no value that ends"],
-    );
+    refused("input ‹First { second: Second! value: String } input ‹Second { first: First! value: String }", &["`First`…no value that ends", "`Second`…no value that ends"]);
     refused("input ‹First @oneOf { second: Second } input ‹Second { first: First! }", &["`First`…no value", "`Second`…no value"]);
 
     // A circle of three, whole and broken in each way.

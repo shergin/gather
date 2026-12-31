@@ -54,8 +54,7 @@ pub use error::{Budget, Error, ErrorKind};
 pub use span::{Location, Span};
 pub use text::{write_block_string, write_string};
 pub use tree::{
-    Argument, Definition, Directive, DirectiveDefinition, DirectiveLocation, Document, EnumValueDefinition, Field, FieldDefinition,
-    FragmentDefinition, FragmentSpread, InlineFragment, InputValueDefinition, Item, Iter, List, Name, ObjectField, OperationDefinition,
-    OperationType, RootOperationTypeDefinition, SchemaDefinition, Selection, SelectionSet, StringValue, Type, TypeDefinition, TypeKind,
-    Value, ValueKind, VariableDefinition,
+    Argument, Definition, Directive, DirectiveDefinition, DirectiveLocation, Document, EnumValueDefinition, Field, FieldDefinition, FragmentDefinition, FragmentSpread, InlineFragment,
+    InputValueDefinition, Item, Iter, List, Name, ObjectField, OperationDefinition, OperationType, RootOperationTypeDefinition, SchemaDefinition, Selection, SelectionSet, StringValue, Type,
+    TypeDefinition, TypeKind, Value, ValueKind, VariableDefinition,
 };

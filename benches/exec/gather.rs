@@ -205,9 +205,7 @@ where
 pub fn deep_async(root: Root) -> Vec<Case> {
     // The resolver the baselines call, once per object.
     let main = chain_plan(|_: &Root| node_by_id(1), || |n: &Node| node_by_id(n.id + 1));
-    let loader = chain_plan(|_: &Root, nodes: Lookup<NodeById>| nodes.one(1), || {
-        |n: &Node, nodes: Lookup<NodeById>| nodes.one(n.id + 1)
-    });
+    let loader = chain_plan(|_: &Root, nodes: Lookup<NodeById>| nodes.one(1), || |n: &Node, nodes: Lookup<NodeById>| nodes.one(n.id + 1));
     vec![run("gather", root, main), run("gather (Loader)", root, loader)]
 }
 

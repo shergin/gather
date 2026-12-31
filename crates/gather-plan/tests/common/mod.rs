@@ -437,8 +437,7 @@ struct Generator<'a> {
 
 /// A random document that is valid for [`schema`], as its definitions.
 pub fn generate(seed: u64) -> Vec<Text> {
-    let mut generator =
-        Generator { schema: schema(), random: Random::new(seed), definitions: Vec::new(), fragments: Vec::new(), variables: Vec::new(), keys: HashMap::new() };
+    let mut generator = Generator { schema: schema(), random: Random::new(seed), definitions: Vec::new(), fragments: Vec::new(), variables: Vec::new(), keys: HashMap::new() };
     let operations = generator.random.pick(&[1, 1, 1, 2, 3]);
     for number in 0..operations {
         generator.operation(number, operations == 1);

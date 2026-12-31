@@ -52,10 +52,7 @@ fn string_value(text: &str) -> String {
 /// and spacing are gone.
 #[test]
 fn definitions_are_an_empty_line_apart() {
-    prints(
-        "\u{feff}# first\n{a}\n\n\n\nquery B{b},,, scalar C # last\n",
-        "{\n  a\n}\n\nquery B {\n  b\n}\n\nscalar C",
-    );
+    prints("\u{feff}# first\n{a}\n\n\n\nquery B{b},,, scalar C # last\n", "{\n  a\n}\n\nquery B {\n  b\n}\n\nscalar C");
 }
 
 /// A definition prints on its own as it prints in its document.
@@ -98,14 +95,8 @@ fn anonymous_operations() {
 /// Variables stand on one line, unless one of them has a description.
 #[test]
 fn variable_definitions() {
-    prints(
-        "query A($a:[Int!]!=[1 2]@b(c:1)@d$b:B){a}",
-        "query A($a: [Int!]! = [1, 2] @b(c: 1) @d, $b: B) {\n  a\n}",
-    );
-    prints(
-        "query A($a:A=1 \"d\"$b:B@c){a}",
-        "query A(\n  $a: A = 1\n  \"d\"\n  $b: B @c\n) {\n  a\n}",
-    );
+    prints("query A($a:[Int!]!=[1 2]@b(c:1)@d$b:B){a}", "query A($a: [Int!]! = [1, 2] @b(c: 1) @d, $b: B) {\n  a\n}");
+    prints("query A($a:A=1 \"d\"$b:B@c){a}", "query A(\n  $a: A = 1\n  \"d\"\n  $b: B @c\n) {\n  a\n}");
     prints("query(\"d\"$a:A)@b{a}", "query (\n  \"d\"\n  $a: A\n) @b {\n  a\n}");
 }
 
@@ -129,10 +120,7 @@ fn empty_selection_sets() {
 fn selections() {
     prints("{a b:c d{e{f}g}}", "{\n  a\n  b: c\n  d {\n    e {\n      f\n    }\n    g\n  }\n}");
     prints("{a:b(c:1,d:$e)@f(g:2)@h{i}}", "{\n  a: b(c: 1, d: $e) @f(g: 2) @h {\n    i\n  }\n}");
-    prints(
-        "{...A...B@c(d:1)...on C@d{e}...@f{g}...{h}}",
-        "{\n  ...A\n  ...B @c(d: 1)\n  ... on C @d {\n    e\n  }\n  ... @f {\n    g\n  }\n  ... {\n    h\n  }\n}",
-    );
+    prints("{...A...B@c(d:1)...on C@d{e}...@f{g}...{h}}", "{\n  ...A\n  ...B @c(d: 1)\n  ... on C @d {\n    e\n  }\n  ... @f {\n    g\n  }\n  ... {\n    h\n  }\n}");
 }
 
 // ---- Values and types -------------------------------------------------------------------
@@ -171,10 +159,7 @@ fn types() {
 #[test]
 fn schemas() {
     prints("schema{query:A}", "schema {\n  query: A\n}");
-    prints(
-        "\"d\"schema@a(b:1)@c{query:A mutation:B subscription:C}",
-        "\"d\"\nschema @a(b: 1) @c {\n  query: A\n  mutation: B\n  subscription: C\n}",
-    );
+    prints("\"d\"schema@a(b:1)@c{query:A mutation:B subscription:C}", "\"d\"\nschema @a(b: 1) @c {\n  query: A\n  mutation: B\n  subscription: C\n}");
     prints("extend schema@a", "extend schema @a");
     prints("extend schema{query:A}", "extend schema {\n  query: A\n}");
     prints("extend schema@a{query:A}", "extend schema @a {\n  query: A\n}");
@@ -205,14 +190,8 @@ fn objects_and_interfaces() {
 /// Argument definitions stand on one line, unless one of them has a description.
 #[test]
 fn field_definitions() {
-    prints(
-        "type A{\"d\"a:B@c b(c:D=1@e,f:[G]):H!}",
-        "type A {\n  \"d\"\n  a: B @c\n  b(c: D = 1 @e, f: [G]): H!\n}",
-    );
-    prints(
-        "type A{a(b:C \"d\"e:F=1@g):H@i j:K}",
-        "type A {\n  a(\n    b: C\n    \"d\"\n    e: F = 1 @g\n  ): H @i\n  j: K\n}",
-    );
+    prints("type A{\"d\"a:B@c b(c:D=1@e,f:[G]):H!}", "type A {\n  \"d\"\n  a: B @c\n  b(c: D = 1 @e, f: [G]): H!\n}");
+    prints("type A{a(b:C \"d\"e:F=1@g):H@i j:K}", "type A {\n  a(\n    b: C\n    \"d\"\n    e: F = 1 @g\n  ): H @i\n  j: K\n}");
 }
 
 #[test]
@@ -245,14 +224,8 @@ fn input_objects() {
 fn directive_definitions() {
     prints("directive@a on|FIELD", "directive @a on FIELD");
     prints("directive@a repeatable on FIELD|QUERY", "directive @a repeatable on FIELD | QUERY");
-    prints(
-        "\"d\"directive@a(b:C=1,d:E)@f@g repeatable on SCHEMA",
-        "\"d\"\ndirective @a(b: C = 1, d: E) @f @g repeatable on SCHEMA",
-    );
-    prints(
-        "directive@a(b:C \"d\"e:F)on ENUM",
-        "directive @a(\n  b: C\n  \"d\"\n  e: F\n) on ENUM",
-    );
+    prints("\"d\"directive@a(b:C=1,d:E)@f@g repeatable on SCHEMA", "\"d\"\ndirective @a(b: C = 1, d: E) @f @g repeatable on SCHEMA");
+    prints("directive@a(b:C \"d\"e:F)on ENUM", "directive @a(\n  b: C\n  \"d\"\n  e: F\n) on ENUM");
     prints("extend directive@a@b(c:1)@d", "extend directive @a @b(c: 1) @d");
 }
 
@@ -413,18 +386,9 @@ fn a_block_string_with_control_characters() {
 /// Lines and closing quotes of a block string stand under what it belongs to.
 #[test]
 fn a_block_string_is_indented_with_what_is_around_it() {
-    prints(
-        "{a{b{c(d:\"\"\"e\n f\n  g\"\"\",h:1)}}}",
-        "{\n  a {\n    b {\n      c(d: \"\"\"\n      e\n      f\n       g\n      \"\"\", h: 1)\n    }\n  }\n}",
-    );
-    prints(
-        "{a{b(c:\"\"\"d\\\n\"\"\")}}",
-        "{\n  a {\n    b(c: \"\"\"d\\\n    \"\"\")\n  }\n}",
-    );
-    prints(
-        "type A{b(\"\"\"c\nd\"\"\"e:F=\"\"\"g\nh\"\"\"):I}",
-        "type A {\n  b(\n    \"\"\"\n    c\n    d\n    \"\"\"\n    e: F = \"\"\"\n    g\n    h\n    \"\"\"\n  ): I\n}",
-    );
+    prints("{a{b{c(d:\"\"\"e\n f\n  g\"\"\",h:1)}}}", "{\n  a {\n    b {\n      c(d: \"\"\"\n      e\n      f\n       g\n      \"\"\", h: 1)\n    }\n  }\n}");
+    prints("{a{b(c:\"\"\"d\\\n\"\"\")}}", "{\n  a {\n    b(c: \"\"\"d\\\n    \"\"\")\n  }\n}");
+    prints("type A{b(\"\"\"c\nd\"\"\"e:F=\"\"\"g\nh\"\"\"):I}", "type A {\n  b(\n    \"\"\"\n    c\n    d\n    \"\"\"\n    e: F = \"\"\"\n    g\n    h\n    \"\"\"\n  ): I\n}");
 }
 
 /// A quoted string stays quoted and a block string stays a block, though either could say

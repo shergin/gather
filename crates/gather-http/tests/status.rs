@@ -64,10 +64,7 @@ fn data_without_errors_is_200() {
 /// and with none left, which is the same thing to the status.
 const PARTIAL: [(&str, &str); 5] = [
     (r#"{ hello fail(with: "no") }"#, r#"{"errors":[{"message":"no","path":["fail"]}],"data":{"hello":"hello, world","fail":null}}"#),
-    (
-        r#"{ fails(times: 2) }"#,
-        r#"{"errors":[{"message":"failure 0","path":["fails",0]},{"message":"failure 1","path":["fails",1]}],"data":{"fails":[null,null]}}"#,
-    ),
+    (r#"{ fails(times: 2) }"#, r#"{"errors":[{"message":"failure 0","path":["fails",0]},{"message":"failure 1","path":["fails",1]}],"data":{"fails":[null,null]}}"#),
     (r#"mutation { fail(with: "no") }"#, r#"{"errors":[{"message":"no","path":["fail"]}],"data":{"fail":null}}"#),
     (r#"{ hello must(with: "no") }"#, r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),
     (r#"mutation { must(with: "no") }"#, r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),

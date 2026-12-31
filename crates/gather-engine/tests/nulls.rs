@@ -91,12 +91,8 @@ fn a_violation_that_reaches_the_root_makes_data_null() {
 fn a_null_or_failed_object_follows_the_same_rules() {
     let null = r#"a non-null field resolved to null @ ["me","v"]"#;
     let failed = r#"boom @ ["me","v"]"#;
-    let cases: [(Ty, bool, &str, &[&str]); 4] = [
-        (Ty::OBJECT, false, V_NULL, &[]),
-        (Ty::OBJECT.non_null(), false, ME_NULL, &[null]),
-        (Ty::OBJECT, true, V_NULL, &[failed]),
-        (Ty::OBJECT.non_null(), true, ME_NULL, &[failed]),
-    ];
+    let cases: [(Ty, bool, &str, &[&str]); 4] =
+        [(Ty::OBJECT, false, V_NULL, &[]), (Ty::OBJECT.non_null(), false, ME_NULL, &[null]), (Ty::OBJECT, true, V_NULL, &[failed]), (Ty::OBJECT.non_null(), true, ME_NULL, &[failed])];
     for (ty, fails, expected, errors) in cases {
         for gathered in [false, true] {
             let response = run_me(Ty::OBJECT, |schema, me| {
@@ -210,11 +206,7 @@ fn an_item_error_in_a_leaf_list_keeps_its_index() {
     fn scores(_: &Me, sink: &mut Sink) -> Flow {
         sink.list([Ok(1), Err("x"), Ok(3)], item)
     }
-    for (ty, expected) in [
-        (Ty::INT.list(), r#"{"me":{"name":"A","v":[1,null,3]}}"#),
-        (Ty::INT.non_null().list(), V_NULL),
-        (Ty::INT.non_null().list().non_null(), ME_NULL),
-    ] {
+    for (ty, expected) in [(Ty::INT.list(), r#"{"me":{"name":"A","v":[1,null,3]}}"#), (Ty::INT.non_null().list(), V_NULL), (Ty::INT.non_null().list().non_null(), ME_NULL)] {
         check_leaf(ty, scores, expected, &[r#"x @ ["me","v",1]"#]);
     }
 }

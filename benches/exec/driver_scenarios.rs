@@ -35,8 +35,7 @@ pub async fn timed_score(item: &Timed) -> i64 {
 }
 
 fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
-    let items: Vec<_> =
-        (0..n).map(|i| Timed { id: i as i64, name: format!("item-{i}"), score: (i * 138) as i64, due: due(i) }).collect();
+    let items: Vec<_> = (0..n).map(|i| Timed { id: i as i64, name: format!("item-{i}"), score: (i * 138) as i64, due: due(i) }).collect();
     let root = TimedRoot { items: items.leak() };
 
     let t_item = tree::Sel::new()
@@ -44,9 +43,7 @@ fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
         .sync("name", |i: &Timed| stored(&i.name))
         .r#async("score", |i: &Timed, _| Box::pin(async move { Value::Int(timed_score(i).await) }))
         .leak();
-    let t_root = tree::Sel::new()
-        .r#async("items", move |r: &TimedRoot, l| Box::pin(tree::sync::list_async(t_item, r.items, l)))
-        .leak();
+    let t_root = tree::Sel::new().r#async("items", move |r: &TimedRoot, l| Box::pin(tree::sync::list_async(t_item, r.items, l))).leak();
     let d_item = direct::Sel::new()
         .sync("id", |i: &Timed, o| int(i.id, o))
         .sync("name", |i: &Timed, o| text(&i.name, o))
@@ -57,9 +54,7 @@ fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
             })
         })
         .leak();
-    let d_root = direct::Sel::new()
-        .r#async("items", move |r: &TimedRoot, ctx| Box::pin(direct::list_async(d_item, r.items, ctx)))
-        .leak();
+    let d_root = direct::Sel::new().r#async("items", move |r: &TimedRoot, ctx| Box::pin(direct::list_async(d_item, r.items, ctx))).leak();
 
     // As `tree_case` and `direct_case`, on the clock.
     vec![
@@ -171,9 +166,7 @@ pub fn mixed(n: usize) -> Vec<Case> {
         .sync("label", |e: &Entry| stored(e.label()))
         .r#async("owner", move |e: &Entry, l| Box::pin(async move { tree::sync::object(t_author, &l.load(e.owner()).await) }))
         .leak();
-    let t_root = tree::Sel::new()
-        .r#async("feed", move |r: &FeedRoot, l| Box::pin(tree::sync::list_async(t_entry, r.feed, l)))
-        .leak();
+    let t_root = tree::Sel::new().r#async("feed", move |r: &FeedRoot, l| Box::pin(tree::sync::list_async(t_entry, r.feed, l))).leak();
     let d_author = direct_author();
     let d_entry = direct::Sel::new()
         .sync("id", |e: &Entry, o| int(e.id(), o))
@@ -185,15 +178,9 @@ pub fn mixed(n: usize) -> Vec<Case> {
             })
         })
         .leak();
-    let d_root = direct::Sel::new()
-        .r#async("feed", move |r: &FeedRoot, ctx| Box::pin(direct::list_async(d_entry, r.feed, ctx)))
-        .leak();
+    let d_root = direct::Sel::new().r#async("feed", move |r: &FeedRoot, ctx| Box::pin(direct::list_async(d_entry, r.feed, ctx))).leak();
 
-    vec![
-        tree_case("tree-sync", root, t_root),
-        direct_case(root, d_root),
-        gather::mixed(root),
-    ]
+    vec![tree_case("tree-sync", root, t_root), direct_case(root, d_root), gather::mixed(root)]
 }
 
 // ---- load-two ---------------------------------------------------------------------------
@@ -216,10 +203,8 @@ pub fn load_two(n: usize) -> Vec<Case> {
     let root = TwoRoot { posts: build(n).posts, comments: comments.leak() };
 
     let t_author = tree_author();
-    let t_post = tree::Sel::new()
-        .sync("id", |p: &Post| Value::Int(p.id))
-        .r#async("author", move |p: &Post, l| Box::pin(async move { tree::sync::object(t_author, &l.load(p.author).await) }))
-        .leak();
+    let t_post =
+        tree::Sel::new().sync("id", |p: &Post| Value::Int(p.id)).r#async("author", move |p: &Post, l| Box::pin(async move { tree::sync::object(t_author, &l.load(p.author).await) })).leak();
     let t_comment = tree::Sel::new()
         .sync("id", |c: &Comment| Value::Int(c.id))
         .r#async("author", move |c: &Comment, l| Box::pin(async move { tree::sync::object(t_author, &l.load(c.author).await) }))

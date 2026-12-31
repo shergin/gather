@@ -259,14 +259,8 @@ fn malformed_schemas() {
 // ---------------------------------------------------------------------------------------
 
 /// The six kinds, each with the keyword that starts it.
-const KINDS: [(TypeKind, &str); 6] = [
-    (TypeKind::Scalar, "scalar"),
-    (TypeKind::Object, "type"),
-    (TypeKind::Interface, "interface"),
-    (TypeKind::Union, "union"),
-    (TypeKind::Enum, "enum"),
-    (TypeKind::InputObject, "input"),
-];
+const KINDS: [(TypeKind, &str); 6] =
+    [(TypeKind::Scalar, "scalar"), (TypeKind::Object, "type"), (TypeKind::Interface, "interface"), (TypeKind::Union, "union"), (TypeKind::Enum, "enum"), (TypeKind::InputObject, "input")];
 
 /// What every kind of type has in common: its keyword, a name that is enough for a
 /// definition, directives that are enough for an extension, and an extension that has to add
@@ -313,10 +307,7 @@ fn objects_and_interfaces() {
             ("T implements implements", "T implements[implements]"),
         ];
         for (text, expected) in cases {
-            all_types(&[
-                (&format!("{keyword} {text}"), &format!("{kind:?} {expected}")),
-                (&format!("extend {keyword} {text}"), &format!("extend {kind:?} {expected}")),
-            ]);
+            all_types(&[(&format!("{keyword} {text}"), &format!("{kind:?} {expected}")), (&format!("extend {keyword} {text}"), &format!("extend {kind:?} {expected}"))]);
         }
         for text in [
             "T {‹}›",
@@ -347,10 +338,7 @@ fn field_definitions() {
         ("type T { a: Int! }", "Object T fields[a(): Int!]"),
         ("type T { a: Int @b @c(x: 1) d: Int }", "Object T fields[a(): Int @b @c(x: 1), d(): Int]"),
         ("type T { a(x: Int): Int }", "Object T fields[a(x: Int): Int]"),
-        (
-            "type T { a(x: Int = 1 @b, y: [T!]! = [{z: null}]): Int @c d(e: F = G): H }",
-            "Object T fields[a(x: Int = 1 @b, y: [T!]! = [{z: null}]): Int @c, d(e: F = G): H]",
-        ),
+        ("type T { a(x: Int = 1 @b, y: [T!]! = [{z: null}]): Int @c d(e: F = G): H }", "Object T fields[a(x: Int = 1 @b, y: [T!]! = [{z: null}]): Int @c, d(e: F = G): H]"),
         ("type T { type: type true(null: on): false }", "Object T fields[type(): type, true(null: on): false]"),
     ]);
 

@@ -21,14 +21,23 @@ pub(crate) enum Value {
     /// A non-null violation inside the value: it leaves no value and travels on.
     Violation,
     /// An encoded value: where it is in the store's bytes.
-    Bytes { start: u32, len: u32 },
+    Bytes {
+        start: u32,
+        len: u32,
+    },
     /// One object: a row.
     One(u32),
     /// A list of objects that are rows one after another: the first, and how many.
-    Run { start: u32, len: u32 },
+    Run {
+        start: u32,
+        len: u32,
+    },
     /// A list item by item: where its items are in the store's items. An item is a value
     /// like a field's: null, failed, encoded, an object, or a list again.
-    Items { start: u32, len: u32 },
+    Items {
+        start: u32,
+        len: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]

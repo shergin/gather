@@ -166,10 +166,8 @@ fn one_effect_that_files_alternately() {
     schema.effect(leaf_at, "n", Ty::INT, frame_ids(&leaves, |l: &Leaf| l.0));
     let (root, _) = root(&[1, 2]);
     let (response, frames) = schema.build().run_observed(query, &root);
-    let expected = concat!(
-        r#"{"parents":[{"both":[{"l":11},{"r":11},{"l":12},{"r":12}],"leaves":[{"n":101}]},"#,
-        r#"{"both":[{"l":21},{"r":21},{"l":22},{"r":22}],"leaves":[{"n":201},{"n":202}]}]}"#
-    );
+    let expected =
+        concat!(r#"{"parents":[{"both":[{"l":11},{"r":11},{"l":12},{"r":12}],"leaves":[{"n":101}]},"#, r#"{"both":[{"l":21},{"r":21},{"l":22},{"r":22}],"leaves":[{"n":201},{"n":202}]}]}"#);
     check(&response, expected, &[]);
     assert_eq!(lefts.get(), [11, 12, 21, 22, 0]);
     assert_eq!(rights.get(), [11, 12, 21, 22, 0]);

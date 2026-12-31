@@ -113,10 +113,7 @@ fn leaves_are_encoded_as_json() {
     schema.pure(at, "half", Ty::FLOAT, leaf(|_: &User, s| s.float(-0.5)));
     schema.pure(at, "yes", Ty::BOOLEAN, leaf(|_: &User, s| s.bool(true)));
     schema.pure(at, "raw", Ty::SCALAR, leaf(|_: &User, s| s.json(r#"{"k":[null]}"#)));
-    let expected = concat!(
-        r#"{"text":"a\"\\\n\r\t\u0001\u001fé😀","min":-9223372036854775808,"zero":0,"#,
-        r#""half":-0.5,"yes":true,"raw":{"k":[null]}}"#
-    );
+    let expected = concat!(r#"{"text":"a\"\\\n\r\t\u0001\u001fé😀","min":-9223372036854775808,"zero":0,"#, r#""half":-0.5,"yes":true,"raw":{"k":[null]}}"#);
     check_written(schema, at, &user(), expected);
 }
 

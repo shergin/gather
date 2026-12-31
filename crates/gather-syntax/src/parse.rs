@@ -28,17 +28,7 @@ pub(crate) fn parse(source: &str, budget: Budget) -> Result<Tree, Error> {
     }
     let mut lexer = Lexer::new(source, budget.tokens);
     let token = lexer.next()?;
-    let mut parser = Parser {
-        source,
-        lexer,
-        token,
-        last: Span::default(),
-        depth: 0,
-        tree: Tree::default(),
-        selections: Vec::new(),
-        values: Vec::new(),
-        object_fields: Vec::new(),
-    };
+    let mut parser = Parser { source, lexer, token, last: Span::default(), depth: 0, tree: Tree::default(), selections: Vec::new(), values: Vec::new(), object_fields: Vec::new() };
     parser.document()?;
     Ok(parser.tree)
 }

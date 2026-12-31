@@ -271,9 +271,7 @@ fn json_open(id: i64, text: &str) -> String {
     let tags: Vec<String> = text.split_whitespace().map(|tag| format!(r#"{{"name":"{tag}"}}"#)).collect();
     let shout = if text.is_empty() { "null".into() } else { format!(r#""{}""#, text.to_uppercase()) };
     let (tags, at, by) = (tags.join(","), id * 1000, id % 10);
-    format!(
-        r#"{{"messageAdded":{{"id":{id},"text":"{text}","tags":[{tags}],"shout":{shout},"stamp":{{"at":{at}}},"author":{{"name":"a{by}"}},"byline":"by a{by}""#
-    )
+    format!(r#"{{"messageAdded":{{"id":{id},"text":"{text}","tags":[{tags}],"shout":{shout},"stamp":{{"at":{at}}},"author":{{"name":"a{by}"}},"byline":"by a{by}""#)
 }
 
 fn json(id: i64, text: &str) -> String {
@@ -845,9 +843,7 @@ fn an_event_has_context_values_of_its_own() {
     b.field(root, "later", Ty::INT, later);
     b.field(root, "author", by.object(), author);
     b.field(by, "name", Ty::STRING, by_ref(|a: &Author| &a.name));
-    b.field(root, "shared", Ty::BOOLEAN, |_: &Event, cx: FieldCx<'_>| {
-        std::ptr::from_ref(cx.context::<World>()).addr() == cx.context::<Home>().0.load(SeqCst)
-    });
+    b.field(root, "shared", Ty::BOOLEAN, |_: &Event, cx: FieldCx<'_>| std::ptr::from_ref(cx.context::<World>()).addr() == cx.context::<Home>().0.load(SeqCst));
     let (op, world, own) = (Op::new(b, root), World::default(), Tally::default());
 
     let sequence = |number| Sequence { number, _token: own.token("sequence") };
@@ -908,8 +904,7 @@ fn events_of_several_types_in_one_stream() {
     let ([added, removed], world) = (topics(), World::default());
     let context = world.context();
     let gone = |id| -> Box<dyn AnyRow> { Box::new(Removed { id, _token: world.tally.token("event") }) };
-    let events: [(&Topic, Box<dyn AnyRow>); 4] =
-        [(&added, Box::new(world.event(1, "a"))), (&removed, gone(1)), (&added, Box::new(world.slow_event(2, "b"))), (&removed, gone(2))];
+    let events: [(&Topic, Box<dyn AnyRow>); 4] = [(&added, Box::new(world.event(1, "a"))), (&removed, gone(1)), (&added, Box::new(world.slow_event(2, "b"))), (&removed, gone(2))];
     let mut stream = Box::pin(is_send(erased_responses(stream::iter(events.map(Ok::<_, String>)), Request::new(&context))));
     check(&expect_next(&mut stream), &json(1, "a"), &[]);
     check(&expect_next(&mut stream), r#"{"messageRemoved":1,"author":{"name":"a1"}}"#, &[]);

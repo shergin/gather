@@ -27,9 +27,7 @@ fn refused(source: &str, start: usize, wrong: &str) {
 /// The selections of the first definition, which is an operation.
 #[track_caller]
 fn selections(document: &Document) -> List<'_, Selection<'_>> {
-    let Some(Definition::Operation(operation)) = document.definitions().get(0) else {
-        panic!("{:?} does not start with an operation", document.source())
-    };
+    let Some(Definition::Operation(operation)) = document.definitions().get(0) else { panic!("{:?} does not start with an operation", document.source()) };
     operation.selection_set()
 }
 
@@ -46,9 +44,7 @@ fn field_names(document: &Document) -> Vec<&str> {
 /// The first field of the first operation.
 #[track_caller]
 fn first_field(document: &Document) -> Field<'_> {
-    let Some(Selection::Field(field)) = selections(document).get(0) else {
-        panic!("{:?} does not start with a field", document.source())
-    };
+    let Some(Selection::Field(field)) = selections(document).get(0) else { panic!("{:?} does not start with a field", document.source()) };
     field
 }
 
@@ -294,8 +290,25 @@ fn a_name_is_as_long_as_it_can_be() {
 #[test]
 fn keywords_are_names() {
     let words = [
-        "query", "mutation", "subscription", "fragment", "on", "true", "false", "null", "schema", "extend", "scalar", "type",
-        "interface", "union", "enum", "input", "directive", "implements", "repeatable",
+        "query",
+        "mutation",
+        "subscription",
+        "fragment",
+        "on",
+        "true",
+        "false",
+        "null",
+        "schema",
+        "extend",
+        "scalar",
+        "type",
+        "interface",
+        "union",
+        "enum",
+        "input",
+        "directive",
+        "implements",
+        "repeatable",
     ];
     for word in words {
         let source = format!("query {word}(${word}: {word}) {{ {word}: {word}({word}: {{{word}: ${word}}}) @{word} }}");
@@ -319,7 +332,22 @@ fn keywords_are_names() {
 const INTS: [&str; 9] = ["0", "-0", "7", "-7", "10", "-123", "9007199254740993", "1234567890123456789012345678901234567890", "-1000"];
 
 const FLOATS: [&str; 17] = [
-    "1.0", "0.5", "-0.5", "0.0", "-0.0", "1.500", "0.007", "1e5", "1E5", "1e+5", "1e-5", "0e0", "1e007", "1.5e10", "1.5E-10", "-0.0e0",
+    "1.0",
+    "0.5",
+    "-0.5",
+    "0.0",
+    "-0.0",
+    "1.500",
+    "0.007",
+    "1e5",
+    "1E5",
+    "1e+5",
+    "1e-5",
+    "0e0",
+    "1e007",
+    "1.5e10",
+    "1.5E-10",
+    "-0.0e0",
     "1234567890123456789012345678901234567890.1234567890e+1234567890",
 ];
 

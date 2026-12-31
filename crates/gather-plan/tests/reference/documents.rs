@@ -63,8 +63,7 @@ pub fn document(schema: &Schema, seed: u64) -> String {
     let variables = variables.collect();
     let conditioned = random.pick(&[2, 3, 3, 5, 20]);
     let loose = random.once_in(5);
-    let mut writer =
-        Writer { schema, random, fragments: Vec::new(), definitions: String::new(), variables, used: BTreeSet::new(), conditions, conditioned, keys: HashMap::new(), loose };
+    let mut writer = Writer { schema, random, fragments: Vec::new(), definitions: String::new(), variables, used: BTreeSet::new(), conditions, conditioned, keys: HashMap::new(), loose };
     let operation = if writer.random.once_in(4) { OperationType::Mutation } else { OperationType::Query };
     let root = schema.root(operation).expect("the schema has the root");
     let mut set = String::new();
@@ -229,11 +228,7 @@ impl<'a> Writer<'a> {
         let fits = |variable: &Variable| variable.ty == ty && (!needs_default || variable.default.as_ref().is_some_and(|default| default != "null"));
         let there: Vec<usize> = (self.conditions..self.variables.len()).filter(|&at| fits(&self.variables[at])).collect();
         let number = if there.is_empty() || self.random.once_in(3) {
-            let default = if needs_default {
-                Some(self.literal(ty.non_null(), false, false, 2, false))
-            } else {
-                self.random.once_in(3).then(|| self.literal(ty, false, false, 2, false))
-            };
+            let default = if needs_default { Some(self.literal(ty.non_null(), false, false, 2, false)) } else { self.random.once_in(3).then(|| self.literal(ty, false, false, 2, false)) };
             self.variables.push(Variable { name: format!("v{}", self.variables.len()), ty, default });
             self.variables.len() - 1
         } else {

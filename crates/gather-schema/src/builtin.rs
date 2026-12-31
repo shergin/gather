@@ -122,17 +122,11 @@ enum __DirectiveLocation {
 "#;
 
 /// The names that the constants of [`TypeId`] stand for, each at its number.
-pub(crate) const SCALARS: [(TypeId, &str); 5] =
-    [(TypeId::STRING, "String"), (TypeId::INT, "Int"), (TypeId::FLOAT, "Float"), (TypeId::BOOLEAN, "Boolean"), (TypeId::ID, "ID")];
+pub(crate) const SCALARS: [(TypeId, &str); 5] = [(TypeId::STRING, "String"), (TypeId::INT, "Int"), (TypeId::FLOAT, "Float"), (TypeId::BOOLEAN, "Boolean"), (TypeId::ID, "ID")];
 
 /// The names that the constants of [`DirectiveId`] stand for, each at its number.
-pub(crate) const DIRECTIVES: [(DirectiveId, &str); 5] = [
-    (DirectiveId::INCLUDE, "include"),
-    (DirectiveId::SKIP, "skip"),
-    (DirectiveId::DEPRECATED, "deprecated"),
-    (DirectiveId::SPECIFIED_BY, "specifiedBy"),
-    (DirectiveId::ONE_OF, "oneOf"),
-];
+pub(crate) const DIRECTIVES: [(DirectiveId, &str); 5] =
+    [(DirectiveId::INCLUDE, "include"), (DirectiveId::SKIP, "skip"), (DirectiveId::DEPRECATED, "deprecated"), (DirectiveId::SPECIFIED_BY, "specifiedBy"), (DirectiveId::ONE_OF, "oneOf")];
 
 /// The reason `@deprecated` gives where none is written.
 pub(crate) const NO_REASON: &str = "No longer supported";

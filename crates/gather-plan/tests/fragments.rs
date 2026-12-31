@@ -143,10 +143,7 @@ fn fragment_names_are_unique() {
         &["fragment `fragmentOne` is defined twice"],
     );
     // On whatever types, and each one after the first.
-    refused(
-        "{ dog { ...F } } fragment F on Dog { name } fragment ‹F› on Cat { name } fragment ‹F› on Dog { name }",
-        &["`F` is defined twice", "`F` is defined twice"],
-    );
+    refused("{ dog { ...F } } fragment F on Dog { name } fragment ‹F› on Cat { name } fragment ‹F› on Dog { name }", &["`F` is defined twice", "`F` is defined twice"]);
     binds("{ dog { ...f ...F } } fragment f on Dog { name } fragment F on Dog { name }");
 }
 
@@ -172,10 +169,7 @@ fn a_second_fragment_of_a_name_is_checked() {
 /// The type of a second fragment of a name is checked too.
 #[test]
 fn the_type_of_a_second_fragment_of_a_name_is_checked() {
-    refused(
-        "{ dog { ...F } } fragment F on Dog { name } fragment ‹F› on ‹Nothing› { a { ...G } } fragment G on Dog { name }",
-        &["`F` is defined twice", "type `Nothing` is not defined"],
-    );
+    refused("{ dog { ...F } } fragment F on Dog { name } fragment ‹F› on ‹Nothing› { a { ...G } } fragment G on Dog { name }", &["`F` is defined twice", "type `Nothing` is not defined"]);
 }
 
 /// Nothing spreads a second fragment of a name, so no operation has to define its variables,
@@ -219,10 +213,7 @@ fn fragments_on_types_that_do_not_exist() {
     refused("{ dog { ...F } }\nfragment F on Dog {\n  ... on ‹NotInSchema› {\n    name\n  }\n}", &[undefined]);
     refused("{ dog { ...F ...F } pet { ...F ... { ...F } } } fragment F on ‹NotInSchema› { name }", &[undefined]);
     refused("{ ... on ‹dog› { name } }", &["type `dog` is not defined"]);
-    refused(
-        "{ dog { ...F } } fragment F on ‹A› { ... on Dog { name } } fragment ‹G› on ‹B› { name }",
-        &["type `A`", "`G` is never spread", "type `B`"],
-    );
+    refused("{ dog { ...F } } fragment F on ‹A› { ... on Dog { name } } fragment ‹G› on ‹B› { name }", &["type `A`", "`G` is never spread", "type `B`"]);
 }
 
 /// A fragment is on an object, an interface or a union.
@@ -252,18 +243,8 @@ fn fragments_on_other_types() {
 fn a_fragment_on_a_wrong_type_is_one_error() {
     for ty in ["Nothing", "Int"] {
         let expected = format!("`{ty}`");
-        refused(
-            &format!(
-                "query ($a: Int, $b: Boolean!) {{ dog {{ ...F }} }} fragment F on ‹{ty}› {{ x(a: $a) {{ ...G @skip(if: $b) }} }} fragment G on Dog {{ name }}"
-            ),
-            &[&expected],
-        );
-        refused(
-            &format!(
-                "query ($a: Int, $b: Boolean!) {{ dog {{ ... on ‹{ty}› {{ x(a: $a) {{ ...G @skip(if: $b) }} }} }} }} fragment G on Dog {{ name }}"
-            ),
-            &[&expected],
-        );
+        refused(&format!("query ($a: Int, $b: Boolean!) {{ dog {{ ...F }} }} fragment F on ‹{ty}› {{ x(a: $a) {{ ...G @skip(if: $b) }} }} fragment G on Dog {{ name }}"), &[&expected]);
+        refused(&format!("query ($a: Int, $b: Boolean!) {{ dog {{ ... on ‹{ty}› {{ x(a: $a) {{ ...G @skip(if: $b) }} }} }} }} fragment G on Dog {{ name }}"), &[&expected]);
     }
 }
 
@@ -275,10 +256,7 @@ fn a_fragment_on_a_wrong_type_is_one_error() {
 #[test]
 fn fragments_are_used() {
     refused("fragment ‹nameFragment› on Dog { # unused\n  name\n}\n\n{\n  dog {\n    name\n  }\n}", &["fragment `nameFragment` is never spread"]);
-    refused(
-        "fragment ‹A› on Dog { name } { dog { ...B } } fragment B on Dog { name } fragment ‹C› on Cat { name }",
-        &["`A` is never", "`C` is never"],
-    );
+    refused("fragment ‹A› on Dog { name } { dog { ...B } } fragment B on Dog { name } fragment ‹C› on Cat { name }", &["`A` is never", "`C` is never"]);
     // It is checked all the same.
     refused("{ dog { name } } fragment ‹F› on Dog { ‹nope› }", &["`F` is never spread", "no field `nope`"]);
 }
@@ -314,10 +292,7 @@ fn one_spread_is_enough() {
 #[test]
 fn spread_targets_are_defined() {
     refused("{\n  dog {\n    ...‹undefinedFragment›\n  }\n}", &["fragment `undefinedFragment` is not defined"]);
-    refused(
-        "{ dog { ...‹A› ... { ...‹A› } ...F } } fragment F on Dog { ...‹f› }",
-        &["`A` is not defined", "`A` is not defined", "`f` is not defined"],
-    );
+    refused("{ dog { ...‹A› ... { ...‹A› } ...F } } fragment F on Dog { ...‹f› }", &["`A` is not defined", "`A` is not defined", "`f` is not defined"]);
     refused("query ($b: Boolean!) { dog { ...‹A› @skip(if: $b) } }", &["`A` is not defined"]);
     // A type or an operation of that name is no fragment.
     refused("query A { dog { ...‹Dog› ...‹A› } }", &["`Dog` is not defined", "`A` is not defined"]);
@@ -334,10 +309,7 @@ fn spread_targets_under_a_wrong_field_are_defined() {
 /// selections around it cannot be bound.
 #[test]
 fn types_under_a_wrong_field_exist() {
-    refused(
-        "{ dog { ‹nope› { ... on ‹NotInSchema› { a } ... on ‹Int› { a } } } }",
-        &["no field `nope`", "type `NotInSchema` is not defined", "cannot be on `Int`"],
-    );
+    refused("{ dog { ‹nope› { ... on ‹NotInSchema› { a } ... on ‹Int› { a } } } }", &["no field `nope`", "type `NotInSchema` is not defined", "cannot be on `Int`"]);
 }
 
 /// An inline fragment under a wrong field is checked against its own type, and what is in one
@@ -370,10 +342,7 @@ fn directives_under_a_wrong_field_are_checked() {
     let wrong = ["`@nope` is not defined", "`@deprecated` cannot be applied here", "`@skip` needs its argument `if`"];
     let expected: Vec<&str> = ["no field `nope`"].into_iter().chain(wrong).chain(wrong).chain(wrong).collect();
     let directives = "‹@nope› ‹@deprecated› ‹@skip›";
-    refused(
-        &format!("{{ dog {{ ‹nope› {{ a {directives} ...F {directives} ... {directives} {{ b }} }} }} }} fragment F on Dog {{ name }}"),
-        &expected,
-    );
+    refused(&format!("{{ dog {{ ‹nope› {{ a {directives} ...F {directives} ... {directives} {{ b }} }} }} }} fragment F on Dog {{ name }}"), &expected);
     // Each is told its own location.
     refused(
         "{ dog { ‹nope› { a ‹@deprecated› ...F ‹@deprecated› ... ‹@deprecated› { b } } } } fragment F on Dog { name }",
@@ -414,14 +383,8 @@ fn a_fragment_that_spreads_itself() {
 /// fragment that only leads to a circle is in none.
 #[test]
 fn several_circles() {
-    refused(
-        "{ dog { ...A ...B ...C } } fragment ‹A› on Dog { ...A } fragment ‹B› on Dog { ...B } fragment C on Dog { name }",
-        &["`A` spreads itself", "`B` spreads itself"],
-    );
-    refused(
-        "{ dog { ...In } } fragment In on Dog { ...F ...Out } fragment ‹F› on Dog { ...F ...Out } fragment Out on Dog { name }",
-        &["`F` spreads itself"],
-    );
+    refused("{ dog { ...A ...B ...C } } fragment ‹A› on Dog { ...A } fragment ‹B› on Dog { ...B } fragment C on Dog { name }", &["`A` spreads itself", "`B` spreads itself"]);
+    refused("{ dog { ...In } } fragment In on Dog { ...F ...Out } fragment ‹F› on Dog { ...F ...Out } fragment Out on Dog { name }", &["`F` spreads itself"]);
     // The circle does not need to be spread by an operation.
     refused("{ dog { name } } fragment ‹F› on Dog { ...F }", &["`F` spreads itself"]);
 }
@@ -434,10 +397,7 @@ fn every_fragment_of_a_circle_is_reported() {
     let expected = [itself("A"), itself("B"), itself("C")];
     let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
     refused("{ dog { ...A } } fragment ‹A› on Dog { ...B } fragment ‹B› on Dog { ...C } fragment ‹C› on Dog { ...A }", &expected);
-    refused(
-        "{ dog { ...In } } fragment In on Dog { ...B } fragment ‹A› on Dog { ...B } fragment ‹B› on Dog { ...C } fragment ‹C› on Dog { ...A }",
-        &expected,
-    );
+    refused("{ dog { ...In } } fragment In on Dog { ...B } fragment ‹A› on Dog { ...B } fragment ‹B› on Dog { ...C } fragment ‹C› on Dog { ...A }", &expected);
     // Two circles that share a fragment.
     refused("{ dog { ...B } } fragment ‹A› on Dog { ...B } fragment ‹B› on Dog { ...A ...C } fragment ‹C› on Dog { ...B }", &expected);
 }
@@ -526,9 +486,7 @@ fn a_circle_through_fields_and_inline_fragments() {
 /// Fragments that meet again are no circle.
 #[test]
 fn spreads_that_form_no_circle() {
-    binds(
-        "{ dog { ...A ...B ...D } } fragment A on Dog { ...B ...C } fragment B on Dog { ...D } fragment C on Dog { ...D ...B } fragment D on Dog { name }",
-    );
+    binds("{ dog { ...A ...B ...D } } fragment A on Dog { ...B ...C } fragment B on Dog { ...D } fragment C on Dog { ...D ...B } fragment D on Dog { name }");
     binds("{ dog { ...A } } fragment B on Dog { name } fragment A on Dog { ...B ...B owner { pets { ...B } } }");
 }
 
@@ -620,10 +578,7 @@ fn an_interface_in_one_it_implements() {
     possible(PAIRS, "K", "I");
     let schema = "type Query { node: Node } interface Node { id: ID! } interface Resource implements Node { id: ID! url: String }
         type Image implements Resource & Node { id: ID! url: String }";
-    binds_to(
-        schema,
-        "{ node { ...interfaceWithInterface } } fragment interfaceWithInterface on Node { ...resourceFragment } fragment resourceFragment on Resource { url }",
-    );
+    binds_to(schema, "{ node { ...interfaceWithInterface } } fragment interfaceWithInterface on Node { ...resourceFragment } fragment resourceFragment on Resource { url }");
 }
 
 /// No fragment applies in an interface that no object implements, and none on it applies
@@ -670,11 +625,7 @@ fn impossible_spreads_of_the_specification() {
         ("dog", "fragment F on Dog {\n  ... on ‹Cat› {\n    meowVolume\n  }\n}", "on `Cat`…`Dog`"),
         ("human", "fragment F on Sentient {\n  ... on ‹Dog› {\n    barkVolume\n  }\n}", "on `Dog`…`Sentient`"),
         ("human", "fragment F on HumanOrAlien {\n  ... on ‹Cat› {\n    meowVolume\n  }\n}", "on `Cat`…`HumanOrAlien`"),
-        (
-            "pet",
-            "fragment F on Pet {\n  ‹...sentientFragment›\n}\n\nfragment sentientFragment on Sentient {\n  name\n}",
-            "`sentientFragment` is on `Sentient`…`Pet`",
-        ),
+        ("pet", "fragment F on Pet {\n  ‹...sentientFragment›\n}\n\nfragment sentientFragment on Sentient {\n  name\n}", "`sentientFragment` is on `Sentient`…`Pet`"),
     ];
     for (field, fragments, expected) in cases {
         refused(&format!("{{ {field} {{ ...F }} }}\n{fragments}"), &[expected]);
@@ -694,10 +645,7 @@ fn the_scope_of_a_spread_is_the_nearest() {
 #[test]
 fn every_impossible_spread_is_reported() {
     refused("{ dog { ...F } human { ‹...F› pets { ...F } ... { ‹...F› } } } fragment F on Dog { name }", &["on `Dog`…`Human`", "on `Dog`…`Human`"]);
-    refused(
-        "query ($c: CatCommand!) { dog { ... on ‹Cat› { doesKnowCommand(catCommand: $c) ...F } } } fragment F on Cat { name }",
-        &["on `Cat`…`Dog`"],
-    );
+    refused("query ($c: CatCommand!) { dog { ... on ‹Cat› { doesKnowCommand(catCommand: $c) ...F } } } fragment F on Cat { name }", &["on `Cat`…`Dog`"]);
 }
 
 /// What is selected in an inline fragment that cannot apply is checked against the

@@ -98,14 +98,54 @@ impl Outcomes {
 }
 
 /// Characters that mean something to the lexer, or that are easy to get wrong.
-const STRESS: [char; 30] = [
-    '"', '{', '}', '{', '}', '[', ']', '(', ')', '#', '.', '$', '@', '!', '-', '&', ':', '=', ',', '0', '7', 'e', '_', ' ', '\n', '\r', '\0', 'é', '字', '😀',
-];
+const STRESS: [char; 30] = ['"', '{', '}', '{', '}', '[', ']', '(', ')', '#', '.', '$', '@', '!', '-', '&', ':', '=', ',', '0', '7', 'e', '_', ' ', '\n', '\r', '\0', 'é', '字', '😀'];
 
 /// Tokens that mean something somewhere in a document, some of them not in this schema.
 const TOKENS: [&str; 44] = [
-    "{", "}", "(", ")", "[", "]", ":", "=", "@", "...", "on", "null", "true", "0", "-1.5", "\"\"", "[]", "{}", "query", "mutation", "subscription", "fragment", "$v0", "$v1", "$none", "Query",
-    "User", "Node", "Actor", "Int", "Day", "Nowhere", "id", "name", "__typename", "__schema", "skip", "include", "mark", "deprecated", "if", "F0", "F1", "MON",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    ":",
+    "=",
+    "@",
+    "...",
+    "on",
+    "null",
+    "true",
+    "0",
+    "-1.5",
+    "\"\"",
+    "[]",
+    "{}",
+    "query",
+    "mutation",
+    "subscription",
+    "fragment",
+    "$v0",
+    "$v1",
+    "$none",
+    "Query",
+    "User",
+    "Node",
+    "Actor",
+    "Int",
+    "Day",
+    "Nowhere",
+    "id",
+    "name",
+    "__typename",
+    "__schema",
+    "skip",
+    "include",
+    "mark",
+    "deprecated",
+    "if",
+    "F0",
+    "F1",
+    "MON",
 ];
 
 /// Deletes, inserts, replaces, repeats or swaps at one random place of `items`. What is put in

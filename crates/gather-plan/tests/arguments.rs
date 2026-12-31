@@ -230,7 +230,8 @@ fn the_siblings_of_a_field_that_fails_are_resolved() {
 /// Every object of a list has the error, each at its own path.
 #[test]
 fn a_failure_is_one_of_every_object_the_field_is_resolved_for() {
-    let schema = "type Query { items: [Item!]! } interface Item { f(n: Int! = 1): String } type A implements Item { f(n: Int! = 1): String } type B implements Item { f(n: Int! = 1): String }";
+    let schema =
+        "type Query { items: [Item!]! } interface Item { f(n: Int! = 1): String } type A implements Item { f(n: Int! = 1): String } type B implements Item { f(n: Int! = 1): String }";
     for effects in [&[][..], &["Query.items", "A.f", "B.f"]] {
         let answer = Server::new(schema, effects).answer("query ($n: Int) { items { f(n: $n) } }", r#"{"n": null}"#);
         assert_eq!(answer.data, r#"{"items":[{"f":null},{"f":null}]}"#);

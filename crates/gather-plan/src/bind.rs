@@ -12,9 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gather_schema::{
-    DirectiveId, DirectiveLocation, InputValueDefinition, List, OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef, Value,
-};
+use gather_schema::{DirectiveId, DirectiveLocation, InputValueDefinition, List, OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef, Value};
 use gather_syntax::{self as syntax, Definition, Document, Location, Span, ValueKind};
 
 use crate::error::{Budget, Error, ErrorList, locate, locate_places};
@@ -302,11 +300,7 @@ impl<'a> Binder<'a> {
             let ty = match schema.type_named(&written.name()) {
                 Some(named) if named.is_input() => Some(type_ref(named.id(), written)),
                 Some(named) => {
-                    let message = format!(
-                        "variable `${name}` is of type `{}`, {}: a variable can only be a scalar, an enum or an input object",
-                        named.name(),
-                        article(named.kind())
-                    );
+                    let message = format!("variable `${name}` is of type `{}`, {}: a variable can only be a scalar, an enum or an input object", named.name(), article(named.kind()));
                     self.wrong(written.span(), message);
                     None
                 }
@@ -538,12 +532,7 @@ impl<'a> Binder<'a> {
 
     /// The directives applied at `location`: what `@skip` and `@include` are given, and the
     /// others on record.
-    fn directives(
-        &mut self,
-        given: syntax::List<'a, syntax::Directive<'a>>,
-        location: DirectiveLocation,
-        constant: bool,
-    ) -> (Option<Condition>, Option<Condition>, Run) {
+    fn directives(&mut self, given: syntax::List<'a, syntax::Directive<'a>>, location: DirectiveLocation, constant: bool) -> (Option<Condition>, Option<Condition>, Run) {
         let (mut skip, mut include, mut records) = (None, None, Vec::new());
         let mut seen: HashSet<DirectiveId> = HashSet::new();
         for directive in given {
@@ -748,14 +737,8 @@ impl<'a> Binder<'a> {
                         // needed is the usual mistake, and has its own words.
                         let only_null = variable.ty().is_nullable() && usage.ty.or_null().takes(variable.ty());
                         wrong(usage.span, &|| match (only_null, usage.one_of) {
-                            (true, true) => format!(
-                                "variable `${}` is of type `{is}` and may be null, and the field of a `@oneOf` input object never is: make it non-null",
-                                usage.name
-                            ),
-                            (true, false) => format!(
-                                "variable `${}` is of type `{is}` and may be null, where `{expected}` is expected: make it non-null, or give it a default",
-                                usage.name
-                            ),
+                            (true, true) => format!("variable `${}` is of type `{is}` and may be null, and the field of a `@oneOf` input object never is: make it non-null", usage.name),
+                            (true, false) => format!("variable `${}` is of type `{is}` and may be null, where `{expected}` is expected: make it non-null, or give it a default", usage.name),
                             (false, _) => format!("variable `${}` is of type `{is}`, and cannot stand where `{expected}` is expected", usage.name),
                         });
                     }

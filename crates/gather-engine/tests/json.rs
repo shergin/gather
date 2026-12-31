@@ -29,10 +29,8 @@ fn check_str(s: &str, inside: &str) {
 fn escapes() -> Vec<(char, String)> {
     let named = [('"', r#"\""#), ('\\', r"\\"), ('\n', r"\n"), ('\r', r"\r"), ('\t', r"\t")];
     let mut all: Vec<(char, String)> = named.map(|(c, escape)| (c, escape.to_owned())).into();
-    let others = [
-        "00", "01", "02", "03", "04", "05", "06", "07", "08", "0b", "0c", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "1a", "1b", "1c",
-        "1d", "1e", "1f",
-    ];
+    let others =
+        ["00", "01", "02", "03", "04", "05", "06", "07", "08", "0b", "0c", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "1a", "1b", "1c", "1d", "1e", "1f"];
     all.extend(others.map(|hex| (char::from(u8::from_str_radix(hex, 16).unwrap()), format!(r"\u00{hex}"))));
     assert_eq!(all.len(), 34);
     all

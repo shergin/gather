@@ -433,12 +433,7 @@ const VALUE: i64 = 200;
 
 async fn items(query: &Query) -> Vec<Item> {
     let shared = &query.shared;
-    let item = |id| Item {
-        id,
-        shared: shared.clone(),
-        _bomb: Bomb(id == 1 && shared.fault == Fault::RowDrop),
-        _token: shared.tally.token("item"),
-    };
+    let item = |id| Item { id, shared: shared.clone(), _bomb: Bomb(id == 1 && shared.fault == Fault::RowDrop), _token: shared.tally.token("item") };
     (0..3).map(item).collect()
 }
 
@@ -569,15 +564,7 @@ fn dropping_the_request_mid_resolve_drops_everything_once() {
             continue;
         };
         assert_eq!(events, EVENTS.len());
-        let item = |id| {
-            format!(
-                r#"{{"wait":{id},"copy":{{"id":{}}},"load":{{"id":{},"wait":{}}},"awaited":{}}}"#,
-                id + 10,
-                id + 1,
-                id + 1,
-                id + 2
-            )
-        };
+        let item = |id| format!(r#"{{"wait":{id},"copy":{{"id":{}}},"load":{{"id":{},"wait":{}}},"awaited":{}}}"#, id + 10, id + 1, id + 1, id + 2);
         check(&outcome.unwrap(), &format!(r#"{{"items":[{},{},{}]}}"#, item(0), item(1), item(2)), &[]);
     }
 }

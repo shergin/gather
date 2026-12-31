@@ -7,8 +7,7 @@ use gather_syntax::{OperationType, TypeKind};
 use crate::schema::*;
 
 const STEP: &str = "  ";
-const DEFAULT_NAMES: [(OperationType, &str); 3] =
-    [(OperationType::Query, "Query"), (OperationType::Mutation, "Mutation"), (OperationType::Subscription, "Subscription")];
+const DEFAULT_NAMES: [(OperationType, &str); 3] = [(OperationType::Query, "Query"), (OperationType::Mutation, "Mutation"), (OperationType::Subscription, "Subscription")];
 
 struct Printer<'a, 'f, 'g> {
     schema: &'a Schema,

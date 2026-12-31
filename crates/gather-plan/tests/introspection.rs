@@ -403,28 +403,12 @@ fn every_kind_of_type() {
     of("SCALAR", "Date", &[("specifiedByURL", r#""https://example.com/date""#)]);
     of("OBJECT", "Plain", &[("fields", r#"[{"name": "a"}]"#), ("interfaces", "[]")]);
     of("OBJECT", "Dog", &[("fields", r#"[{"name": "name"}]"#), ("interfaces", r#"[{"name": "Named"}]"#)]);
-    of(
-        "OBJECT",
-        "User",
-        &[("fields", r#"[{"name": "id"}, {"name": "name"}]"#), ("interfaces", r#"[{"name": "Entity"}, {"name": "Node"}, {"name": "Named"}]"#)],
-    );
+    of("OBJECT", "User", &[("fields", r#"[{"name": "id"}, {"name": "name"}]"#), ("interfaces", r#"[{"name": "Entity"}, {"name": "Node"}, {"name": "Named"}]"#)]);
     of("INTERFACE", "Lonely", &[("fields", r#"[{"name": "a"}]"#), ("interfaces", "[]"), ("possibleTypes", "[]")]);
     // An interface that implements an interface is not one of its possible types.
     of("INTERFACE", "Node", &[("fields", r#"[{"name": "id"}]"#), ("interfaces", "[]"), ("possibleTypes", r#"[{"name": "User"}]"#)]);
-    of(
-        "INTERFACE",
-        "Named",
-        &[("fields", r#"[{"name": "name"}]"#), ("interfaces", "[]"), ("possibleTypes", r#"[{"name": "Query"}, {"name": "User"}, {"name": "Dog"}]"#)],
-    );
-    of(
-        "INTERFACE",
-        "Entity",
-        &[
-            ("fields", r#"[{"name": "name"}, {"name": "id"}]"#),
-            ("interfaces", r#"[{"name": "Named"}, {"name": "Node"}]"#),
-            ("possibleTypes", r#"[{"name": "User"}]"#),
-        ],
-    );
+    of("INTERFACE", "Named", &[("fields", r#"[{"name": "name"}]"#), ("interfaces", "[]"), ("possibleTypes", r#"[{"name": "Query"}, {"name": "User"}, {"name": "Dog"}]"#)]);
+    of("INTERFACE", "Entity", &[("fields", r#"[{"name": "name"}, {"name": "id"}]"#), ("interfaces", r#"[{"name": "Named"}, {"name": "Node"}]"#), ("possibleTypes", r#"[{"name": "User"}]"#)]);
     of("UNION", "Thing", &[("possibleTypes", r#"[{"name": "User"}, {"name": "Plain"}, {"name": "Dog"}]"#)]);
     of("ENUM", "Day", &[("enumValues", r#"[{"name": "MON"}, {"name": "TUE"}]"#)]);
     of("INPUT_OBJECT", "Filter", &[("inputFields", r#"[{"name": "text"}, {"name": "limit"}]"#), ("isOneOf", "false")]);
@@ -581,13 +565,7 @@ fn a_name_that_is_null() {
     let text = "query ($name: String = \"Day\") { a: __type(name: $name) { name } b: __type(name: \"Date\") { name } }";
     answers(&KINDS, text, r#"{"a": {"name": "Day"}, "b": {"name": "Date"}}"#);
     answers_with(&KINDS, text, r#"{"name": "Blob"}"#, r#"{"a": {"name": "Blob"}, "b": {"name": "Date"}}"#);
-    fails(
-        &KINDS,
-        text,
-        r#"{"name": null}"#,
-        r#"{"a":null,"b":{"name":"Date"}}"#,
-        &[r#"argument `name`: variable `$name` is null, and `String!` cannot be null at ["a"]"#],
-    );
+    fails(&KINDS, text, r#"{"name": null}"#, r#"{"a":null,"b":{"name":"Date"}}"#, &[r#"argument `name`: variable `$name` is null, and `String!` cannot be null at ["a"]"#]);
 }
 
 /// The types of introspection are types of the schema, and describe themselves.
@@ -674,7 +652,8 @@ fn every_field_of_a_field() {
 #[test]
 fn every_field_of_an_input_value() {
     let inputs = r#""The \"first\"" a: Int! b: [In] = [{ c: 2 }] c: Int = 3 @deprecated d: ID @deprecated(reason: "Gone\\")"#;
-    let kit = Kit::new(&format!("type Query {{ f({inputs}): Int }} input In {{ {} }} directive @d({inputs}) on FIELD", inputs.replace("a: Int!", "a: Int! = 0").replace("[{ c: 2 }]", "null")));
+    let kit =
+        Kit::new(&format!("type Query {{ f({inputs}): Int }} input In {{ {} }} directive @d({inputs}) on FIELD", inputs.replace("a: Int!", "a: Int! = 0").replace("[{ c: 2 }]", "null")));
     let selected = "name description type { kind name } defaultValue isDeprecated deprecationReason";
     let expected = r#"[
         {"name": "a", "description": "The \"first\"", "type": {"kind": "NON_NULL", "name": null}, "defaultValue": null, "isDeprecated": false, "deprecationReason": null},
@@ -740,8 +719,26 @@ fn every_field_of_a_directive() {
 #[test]
 fn every_location_of_a_directive() {
     let locations = [
-        "QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION", "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION", "SCHEMA", "SCALAR", "OBJECT", "FIELD_DEFINITION",
-        "ARGUMENT_DEFINITION", "INTERFACE", "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION", "DIRECTIVE_DEFINITION",
+        "QUERY",
+        "MUTATION",
+        "SUBSCRIPTION",
+        "FIELD",
+        "FRAGMENT_DEFINITION",
+        "FRAGMENT_SPREAD",
+        "INLINE_FRAGMENT",
+        "VARIABLE_DEFINITION",
+        "SCHEMA",
+        "SCALAR",
+        "OBJECT",
+        "FIELD_DEFINITION",
+        "ARGUMENT_DEFINITION",
+        "INTERFACE",
+        "UNION",
+        "ENUM",
+        "ENUM_VALUE",
+        "INPUT_OBJECT",
+        "INPUT_FIELD_DEFINITION",
+        "DIRECTIVE_DEFINITION",
     ];
     let directives: String = locations.iter().enumerate().map(|(at, location)| format!("directive @d{at} on {location} ")).collect();
     let kit = Kit::new(&format!("type Query {{ a: Int }} {directives} directive @all on {}", locations.join(" | ")));

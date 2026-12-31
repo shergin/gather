@@ -457,7 +457,12 @@ fn arguments_come_from_values_variables_and_defaults() {
 #[test]
 fn nulls_travel_up() {
     answers("{ me { best { best { id } } id } }", "{}", r#"{"me":null}"#, &[r#"["me","best","best"] Null"#]);
-    answers("{ me { friends { name id } id } }", "{}", r#"{"me":{"friends":[{"name":null,"id":"bob"},{"name":"size=3;","id":"ann"}],"id":"ann"}}"#, &[r#"["me","friends",0,"name"] no name"#]);
+    answers(
+        "{ me { friends { name id } id } }",
+        "{}",
+        r#"{"me":{"friends":[{"name":null,"id":"bob"},{"name":"size=3;","id":"ann"}],"id":"ann"}}"#,
+        &[r#"["me","friends",0,"name"] no name"#],
+    );
     let errors = [r#"["all",1,"name"] no name"#, r#"["all",1,"friends",1] Null"#];
     answers("{ all { name friends { id } } }", "{}", r#"{"all":[{"name":"size=3;","friends":[{"id":"bob"},{"id":"ann"}]},{"name":null,"friends":null}]}"#, &errors);
     answers("{ pets { ... on Dog { barks } } node { id } }", "{}", r#"{"pets":[{},null,null],"node":{"id":"7"}}"#, &[r#"["pets",2,"barks"] Null"#]);

@@ -322,14 +322,8 @@ fn forms() -> Vec<Known> {
 fn a_form_answers_what_it_says() {
     let form = Form::new(1, 1, tree(3, 1, 3, 2));
     let items = |fields: [&str; 3]| fields.join(",");
-    let kids = items([
-        r##"{"id":10,"label":"#10","name0":"kk"}"##,
-        r##"{"id":11,"label":"#11","name0":"ll"}"##,
-        r##"{"id":12,"label":"#12","name0":"mm"}"##,
-    ]);
-    let data = format!(
-        r##"{{"id":3,"label":"#3","name0":"dd","kids":[{kids}],"pairs":[[{{"id":10,"name":"kk"}},{{"id":11,"name":"ll"}}],[{{"id":12,"name":"mm"}}]]}}"##
-    );
+    let kids = items([r##"{"id":10,"label":"#10","name0":"kk"}"##, r##"{"id":11,"label":"#11","name0":"ll"}"##, r##"{"id":12,"label":"#12","name0":"mm"}"##]);
+    let data = format!(r##"{{"id":3,"label":"#3","name0":"dd","kids":[{kids}],"pairs":[[{{"id":10,"name":"kk"}},{{"id":11,"name":"ll"}}],[{{"id":12,"name":"mm"}}]]}}"##);
     let answer = form.answer(Budget::UNLIMITED);
     assert_eq!((answer.data, answer.errors.len(), answer.spent), (data, 0, 4));
 }
@@ -359,9 +353,7 @@ fn requests_that_are_in_flight_together_do_not_meet() {
         let contexts: Vec<_> = gates.iter().map(Pace::gated).collect();
         let frames: Vec<_> = gates.iter().map(|_| Opened::default()).collect();
         let known = |at: usize| &forms[at % forms.len()];
-        let mut requests: Vec<_> = (0..count)
-            .map(|at| Some(Stepped::new(known(at).form.start(Request::new(&contexts[at]).budget(known(at).budget).observer(&frames[at])))))
-            .collect();
+        let mut requests: Vec<_> = (0..count).map(|at| Some(Stepped::new(known(at).form.start(Request::new(&contexts[at]).budget(known(at).budget).observer(&frames[at]))))).collect();
         let mut responses: Vec<Option<Response>> = (0..count).map(|_| None).collect();
         // Every poll of one request is between polls of the others.
         for turn in 0.. {
@@ -650,8 +642,7 @@ struct World {
     context: Context,
 }
 
-static WORLD: LazyLock<World> =
-    LazyLock::new(|| World { known: Known::new(Form::new(1, 1, tree(3, 1, 3, 5))), context: Pace::gated(&Gate::new()) });
+static WORLD: LazyLock<World> = LazyLock::new(|| World { known: Known::new(Form::new(1, 1, tree(3, 1, 3, 5))), context: Pace::gated(&Gate::new()) });
 
 /// How many requests ended while their thread did. The tests below take turns.
 static ENDED: AtomicUsize = AtomicUsize::new(0);

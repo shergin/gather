@@ -415,7 +415,10 @@ fn compare(expected: &Expected, response: &Response) -> Result<(), Fault> {
         if expected.kind != found.kind || expected.kept != kept || found.source.is_some() != kept.is_some() {
             let what = |kind, kept: Option<usize>| format!("{kind:?} and keeps {kept:?}");
             let stranger = if found.source.is_some() && kept.is_none() { ", but something that no kernel gave" } else { "" };
-            return fault(Class::Errors, format!("error {index}, {:?} at {:?}: expected {}, found {}{stranger}", found.message, found.path, what(expected.kind, expected.kept), what(found.kind, kept)));
+            return fault(
+                Class::Errors,
+                format!("error {index}, {:?} at {:?}: expected {}, found {}{stranger}", found.message, found.path, what(expected.kind, expected.kept), what(found.kind, kept)),
+            );
         }
         hit(match found.kind {
             ErrorKind::Failed => Point::KindFailed,
@@ -503,7 +506,8 @@ fn run_in(
     let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
-    let lacks = manner.blunder == Some(Blunder::Variables) && model.positions.iter().flat_map(|position| &position.fields).any(|field| takes(&field.argument)) && run.makes(Blunder::Variables);
+    let lacks =
+        manner.blunder == Some(Blunder::Variables) && model.positions.iter().flat_map(|position| &position.fields).any(|field| takes(&field.argument)) && run.makes(Blunder::Variables);
     if !lacks {
         context = context.with(Variables(model.variables));
     }

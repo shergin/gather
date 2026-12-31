@@ -429,24 +429,15 @@ fn root_types_with_other_names() {
 /// that are found by their default names.
 #[test]
 fn root_types_that_an_extension_adds() {
-    whole(
-        "extend schema { mutation: M } type Query { a: Int } type M { a: Int }",
-        "schema {\n  query: Query\n  mutation: M\n}\n\ntype Query {\n  a: Int\n}\n\ntype M {\n  a: Int\n}",
-    );
+    whole("extend schema { mutation: M } type Query { a: Int } type M { a: Int }", "schema {\n  query: Query\n  mutation: M\n}\n\ntype Query {\n  a: Int\n}\n\ntype M {\n  a: Int\n}");
 }
 
 /// The schema definition is written where a type has a default name and is not that root type,
 /// whatever kind of type it is.
 #[test]
 fn default_names_of_other_types() {
-    whole(
-        "schema { query: Query } type Query { a: Int } type Mutation { a: Int }",
-        "schema {\n  query: Query\n}\n\ntype Query {\n  a: Int\n}\n\ntype Mutation {\n  a: Int\n}",
-    );
-    whole(
-        "schema { query: Query } type Query { a: Subscription } scalar Subscription",
-        "schema {\n  query: Query\n}\n\ntype Query {\n  a: Subscription\n}\n\nscalar Subscription",
-    );
+    whole("schema { query: Query } type Query { a: Int } type Mutation { a: Int }", "schema {\n  query: Query\n}\n\ntype Query {\n  a: Int\n}\n\ntype Mutation {\n  a: Int\n}");
+    whole("schema { query: Query } type Query { a: Subscription } scalar Subscription", "schema {\n  query: Query\n}\n\ntype Query {\n  a: Subscription\n}\n\nscalar Subscription");
     whole(
         "schema { query: Mutation mutation: Query } type Query { a: Int } type Mutation { a: Int }",
         "schema {\n  query: Mutation\n  mutation: Query\n}\n\ntype Query {\n  a: Int\n}\n\ntype Mutation {\n  a: Int\n}",

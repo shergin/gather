@@ -69,9 +69,6 @@ pub use error::{Error, ErrorList};
 // What of the syntax shows in this crate's own interface.
 pub use gather_syntax::{DirectiveLocation, Document, Location, OperationType, Span, TypeKind};
 pub use input::{Input, Json, Mismatch, Shape, Usage};
-pub use schema::{
-    Argument, Directive, DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition, Item, Iter, List, MetaField, Schema,
-    TypeDefinition,
-};
+pub use schema::{Argument, Directive, DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition, Item, Iter, List, MetaField, Schema, TypeDefinition};
 pub use ty::{DirectiveId, EnumValueId, FieldId, InputValueId, TypeId, TypeRef};
 pub use value::Value;

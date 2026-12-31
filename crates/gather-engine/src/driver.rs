@@ -163,23 +163,14 @@ impl Drop for Driver<'_> {
 
 impl<'s> Driver<'s> {
     /// The driver of one scope. `left` is what the scope may use of the request's budget.
-    pub(crate) fn new(
-        plan: &'s Plan,
-        kernels: &'s KernelSet,
-        env: &'s Env<'s>,
-        shared: &'s Shared,
-        owners: &'s OwnerSet,
-        request: &Request<'s>,
-        left: Budget,
-    ) -> Self {
+    pub(crate) fn new(plan: &'s Plan, kernels: &'s KernelSet, env: &'s Env<'s>, shared: &'s Shared, owners: &'s OwnerSet, request: &Request<'s>, left: Budget) -> Self {
         let bits = env.bits;
         // The vectors of a scope that ended on this thread, if it kept any.
         let mut spare = Spare::take();
         let (store, dirty, deferred, spawned) = (Store::new(plan, &mut spare), spare.dirty, spare.deferred, Vec::new());
         // The root is a row too, and is not counted.
         let limit = left.objects.saturating_add(1);
-        let core =
-            Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, points: left.points, spent: 0, cut: None };
+        let core = Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, points: left.points, spent: 0, cut: None };
         let (woken, yielded, admitting) = (spare.woken, spare.yielded, Vec::new());
         let (patient, stop, bytes) = (request.patient, request.stop, left.bytes);
         Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient, stop, bytes, around: false, admitting, only: None }

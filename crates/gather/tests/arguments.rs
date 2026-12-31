@@ -3,8 +3,8 @@
 
 mod kit;
 
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::task::{self, Poll, Waker};
 
 use gather::*;

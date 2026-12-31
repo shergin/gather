@@ -657,11 +657,19 @@ impl Run {
         let cells = model.nodes * Model::MOST_FIELDS;
         let mut starts = starts;
         let refusing = model.all_refusing();
-        let unmade_effects = starts.iter().zip(&refusing).map(|(starts, refusing)| starts.iter().zip(refusing).map(|(seen, refusing)| refusing.is_some() && *seen != Starts::Unseen).collect()).collect();
+        let unmade_effects =
+            starts.iter().zip(&refusing).map(|(starts, refusing)| starts.iter().zip(refusing).map(|(seen, refusing)| refusing.is_some() && *seen != Starts::Unseen).collect()).collect();
         for (seen, _) in starts.iter_mut().flatten().zip(refusing.iter().flatten()).filter(|(_, refusing)| refusing.is_some()) {
             *seen = Starts::Unseen;
         }
-        let calls = Calls { ran: vec![0; cells], rows: vec![0; model.nodes], reported: vec![0; cells], places: vec![Place::default(); model.positions.len()], meter: Meter::new(manner.budget != Budget::UNLIMITED || manner.halt.is_some(), manner.budget), ..Calls::default() };
+        let calls = Calls {
+            ran: vec![0; cells],
+            rows: vec![0; model.nodes],
+            reported: vec![0; cells],
+            places: vec![Place::default(); model.positions.len()],
+            meter: Meter::new(manner.budget != Budget::UNLIMITED || manner.halt.is_some(), manner.budget),
+            ..Calls::default()
+        };
         let run = Run {
             work: model.positions.iter().map(|position| position.work(|when| when.holds(model.conditions))).collect(),
             model: model.clone(),
@@ -1432,7 +1440,9 @@ impl Run {
         if as_data && shared {
             asks.pending.push(ask.clone());
         }
-        if let (Some(id), true) = (arrives, as_data) && (!shared || asks.filed.insert(id)) {
+        if let (Some(id), true) = (arrives, as_data)
+            && (!shared || asks.filed.insert(id))
+        {
             calls.rows[id] += 1;
         }
         if shared && asks.sent.contains(key) {
@@ -1576,11 +1586,16 @@ impl Run {
             // Which objects a frame has is seen here first, and only how many is known before.
             let size = |frame: usize| place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
             (0..place.firsts.len()).find(|frame| !started.contains(frame) && size(*frame) == rows.len())
-        } else if needs.is_empty() { Some(started.len()).filter(|next| *next < place.frames.len() && fresh(next)) } else { (0..place.frames.len()).find(fresh) };
+        } else if needs.is_empty() {
+            Some(started.len()).filter(|next| *next < place.frames.len() && fresh(next))
+        } else {
+            (0..place.frames.len()).find(fresh)
+        };
         if let Some(frame) = found {
             started.push(frame);
         }
-        let text = found.is_none().then(|| format!("field {field} of position {position} started with objects {rows:?}. {:?} arrived there, in the frames {:?}", place.arrived, place.frames));
+        let text =
+            found.is_none().then(|| format!("field {field} of position {position} started with objects {rows:?}. {:?} arrived there, in the frames {:?}", place.arrived, place.frames));
         drop(calls);
         if let Some(text) = text {
             self.fault(Class::Frames, text);
@@ -1694,9 +1709,7 @@ impl Calls {
             let work = &work[index];
             for (number, field) in position.fields.iter().enumerate().filter(|(number, field)| work.starts[*number] && refusing[index][*number].is_none() && !field.links.needs.is_empty()) {
                 for (frame, (from, len)) in place.frames.iter().enumerate() {
-                    let there = |need: &usize| {
-                        place.arrived[*from..][..*len].iter().all(|row| (1..since).contains(&self.reported[row * Model::MOST_FIELDS + *need]))
-                    };
+                    let there = |need: &usize| place.arrived[*from..][..*len].iter().all(|row| (1..since).contains(&self.reported[row * Model::MOST_FIELDS + *need]));
                     let started = place.started.get(number).is_some_and(|started| started.contains(&frame));
                     if !started && field.links.needs.iter().all(there) {
                         return Some(format!("field {number} of position {index} had what it needs and was not started on frame {frame}"));
@@ -1828,7 +1841,9 @@ impl Run {
             let only = if !alone {
                 None
             } else if calls.arguments.unseen {
-                let next = |entry: &Entry| entry.when.is_some_and(|when| when.holds(self.model.conditions)) && self.starts[position][entry.field] != Starts::Unseen && !calls.meter.entered().contains(&entry.field);
+                let next = |entry: &Entry| {
+                    entry.when.is_some_and(|when| when.holds(self.model.conditions)) && self.starts[position][entry.field] != Starts::Unseen && !calls.meter.entered().contains(&entry.field)
+                };
                 self.model.positions[position].entries.iter().find(|entry| next(entry)).map(|entry| entry.field)
             } else {
                 calls.arguments.root
@@ -1848,7 +1863,9 @@ impl Run {
                     let points = u64::from(planned.cost) * rows as u64;
                     match refused {
                         None if started => {}
-                        None if calls.meter.covers(points) => return Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it")),
+                        None if calls.meter.covers(points) => {
+                            return Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it"));
+                        }
                         None => refused = Some(field),
                         Some(before) if started => return Err(format!("field {field} of position {position} started on frame {frame} after field {before} was refused")),
                         Some(_) => {}
@@ -2056,7 +2073,8 @@ impl Run {
     pub fn released(&self, asked: usize) {
         let calls = lock(&self.calls);
         let waiting = calls.places.iter().position(|place| place.waiting_since.is_some_and(|since| since < asked));
-        let what = waiting.map(|position| format!("objects waited for a frame at position {position}")).or_else(|| calls.overtaken(&self.model, &self.work, &self.opaque, &self.refusing, asked));
+        let what =
+            waiting.map(|position| format!("objects waited for a frame at position {position}")).or_else(|| calls.overtaken(&self.model, &self.work, &self.opaque, &self.refusing, asked));
         drop(calls);
         if let Some(what) = what {
             self.fault(Class::Early, format!("a batcher was released, and {what}"));

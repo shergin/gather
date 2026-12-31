@@ -63,7 +63,9 @@ pub(crate) enum ValueData {
     Variable(Span),
     Int,
     Float,
-    String { block: bool },
+    String {
+        block: bool,
+    },
     Boolean(bool),
     Null,
     Enum,

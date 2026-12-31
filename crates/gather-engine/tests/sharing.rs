@@ -132,10 +132,7 @@ fn lists_that_share_an_item_file_it_once() {
     schema.effect(post, "readers", Ty::OBJECT.list(), readers.on::<Post>().yields::<User>()).child(user);
     schema.effect(user, "id", Ty::INT, logged_id(&log));
     let (response, frames) = schema.build().run_observed(query, &root());
-    let expected = concat!(
-        r#"{"posts":[{"readers":[{"id":50},{"id":7},null]},{"readers":[{"id":50},{"id":8},null]},"#,
-        r#"{"readers":[{"id":50},{"id":7},null,{"id":50}]}]}"#
-    );
+    let expected = concat!(r#"{"posts":[{"readers":[{"id":50},{"id":7},null]},{"readers":[{"id":50},{"id":8},null]},"#, r#"{"readers":[{"id":50},{"id":7},null,{"id":50}]}]}"#);
     check(&response, expected, &[]);
     assert_eq!(log.get(), [50, 7, 8, 7]);
     assert_eq!(frames.at(user), [4]);

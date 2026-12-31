@@ -293,13 +293,7 @@ fn types_that_take_no_value() {
 #[test]
 fn list_table() {
     let numbers = [("[1, 2, 3]", "[1, 2, 3]"), ("1", "[1]"), ("null", "null")];
-    let lists = [
-        ("[[1], [2, 3]]", "[[1], [2, 3]]"),
-        ("[1, 2, 3]", "[[1], [2], [3]]"),
-        ("[1, null, 3]", "[[1], null, [3]]"),
-        ("1", "[[1]]"),
-        ("null", "null"),
-    ];
+    let lists = [("[[1], [2, 3]]", "[[1], [2, 3]]"), ("[1, 2, 3]", "[[1], [2], [3]]"), ("[1, null, 3]", "[[1], null, [3]]"), ("1", "[[1]]"), ("null", "null")];
     makes("[Int]", &numbers);
     makes_of_json("[Int]", &numbers);
     makes("[[Int]]", &lists);
@@ -410,8 +404,7 @@ fn what_is_not_an_input_object() {
 /// The specification's table for `@oneOf` input objects, row by row.
 #[test]
 fn one_of_table() {
-    let made: [(&str, Given<'_>, &str); 3] =
-        [("{ a: \"abc\" }", &[], "{ a: \"abc\" }"), ("{ b: 123 }", &[], "{ b: 123 }"), ("$var", &[("var", "One", "{ a: \"abc\" }")], "{ a: \"abc\" }")];
+    let made: [(&str, Given<'_>, &str); 3] = [("{ a: \"abc\" }", &[], "{ a: \"abc\" }"), ("{ b: 123 }", &[], "{ b: 123 }"), ("$var", &[("var", "One", "{ a: \"abc\" }")], "{ a: \"abc\" }")];
     for (text, variables, expected) in made {
         assert_eq!(request("One", text, variables), Ok(Some(constant(expected))), "{text} with {variables:?}");
     }
@@ -586,8 +579,7 @@ fn any_value(random: &mut Random, room: usize) -> Value {
 }
 
 /// Every type of input that the properties are looked at for.
-const WANTED: [&str; 14] =
-    ["Int", "Float!", "ID", "[Color!]", "[[Float]!]", "Any", "[Any!]", "Defaults", "Tree!", "[Tree!]", "[[Tree]]", "One", "[One!]!", "[[[Inner!]]]"];
+const WANTED: [&str; 14] = ["Int", "Float!", "ID", "[Color!]", "[[Float]!]", "Any", "[Any!]", "Defaults", "Tree!", "[Tree!]", "[[Tree]]", "One", "[One!]!", "[[[Inner!]]]"];
 
 /// What `fits` and `coerce` say of a value has to be the same. Returns what is made.
 #[track_caller]

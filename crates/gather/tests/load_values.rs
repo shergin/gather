@@ -9,8 +9,8 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{self, Poll, Wake, Waker};
 
-use kit::*;
 use gather::*;
+use kit::*;
 
 /// How often each value was dropped, by the order in which they were made.
 #[derive(Clone, Default)]
@@ -155,11 +155,7 @@ fn values_that_are_not_used_are_dropped_too() {
     });
     let drops = Drops::default();
     let response = op.run_with(&rows([1], &Arc::default()), &Context::new().with(Extra(drops.clone())));
-    check(
-        &response,
-        r#"{"rows":[{"id":null}]}"#,
-        &[r#"loader `load_values::values_that_are_not_used_are_dropped_too::Extra` returned 2 results for 1 keys @ ["rows",0,"id"]"#],
-    );
+    check(&response, r#"{"rows":[{"id":null}]}"#, &[r#"loader `load_values::values_that_are_not_used_are_dropped_too::Extra` returned 2 results for 1 keys @ ["rows",0,"id"]"#]);
     assert_eq!(drops.get(), [1, 1]);
 }
 
@@ -369,9 +365,7 @@ fn a_request_dropped_with_a_call_in_flight_drops_everything_once() {
     let op = rows_plan(|b, row| {
         let found = b.position::<Found>();
         b.field(row, "sum", Ty::INT, sum);
-        b.field(row, "found", found.object(), |row: &Row, found: Lookup<Tallied>, cx: FieldCx<'_>| {
-            found.one(Key::new(row.id, &cx.context::<Tallied>().tally))
-        });
+        b.field(row, "found", found.object(), |row: &Row, found: Lookup<Tallied>, cx: FieldCx<'_>| found.one(Key::new(row.id, &cx.context::<Tallied>().tally)));
         b.field(found, "id", Ty::INT, |found: &Found| found.id);
     });
     for distinct in [2, 30] {

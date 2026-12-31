@@ -799,11 +799,7 @@ fn arguments_keep_their_order() {
             format!("{first}-{second}-{third}")
         }
     }
-    check(
-        Query::sample(),
-        r#"{ pure(c: 3, a: 1, b: 2) later(third: "z", second: "y", first: "x") }"#,
-        r#"{"pure":123,"later":"x-y-z"}"#,
-    );
+    check(Query::sample(), r#"{ pure(c: 3, a: 1, b: 2) later(third: "z", second: "y", first: "x") }"#, r#"{"pure":123,"later":"x-y-z"}"#);
 }
 
 #[test]

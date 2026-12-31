@@ -487,7 +487,6 @@ impl<'s> Frame<'_, 's> {
         self.mistaken(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 
-
     /// Whether an object fits the declared type at `level`.
     #[inline]
     fn takes_object(&self, level: u8) -> bool {
@@ -832,7 +831,11 @@ pub struct ItemList<'i, 'a>(Listed<'i, 'a>);
 enum Listed<'i, 'a> {
     Write(Listing<'i>),
     /// Into the store. The items are at `level` of the declared type.
-    File { frame: Frame<'i, 'a>, filing: Filing, level: u8 },
+    File {
+        frame: Frame<'i, 'a>,
+        filing: Filing,
+        level: u8,
+    },
 }
 
 /// How the items of a list that is being stored have come so far.

@@ -223,10 +223,7 @@ fn many_children() {
     // 7 has no factor in common with 500, so every number comes up once.
     let names: Vec<String> = (0..COUNT).map(|number| format!("n{}", number * 7 % COUNT)).collect();
     let typed = names.iter().map(|name| format!("{name}: Int")).collect::<Vec<_>>().join("\n");
-    let schema = read(&format!(
-        "type Query {{ {typed} }} enum E {{ {} }} input I {{ {typed} }} type A {{ f({typed}): Int }} directive @d({typed}) on FIELD",
-        names.join(" ")
-    ));
+    let schema = read(&format!("type Query {{ {typed} }} enum E {{ {} }} input I {{ {typed} }} type A {{ f({typed}): Int }} directive @d({typed}) on FIELD", names.join(" ")));
     let (query, e, i) = (ty(&schema, "Query"), ty(&schema, "E"), ty(&schema, "I"));
     let (f, d) = (field(&schema, "A.f"), schema.directive_named("d").unwrap());
 
@@ -871,8 +868,7 @@ fn the_schema_itself() {
 #[test]
 fn the_built_in_scalars() {
     let schema = read("type Query { a: Int }");
-    let expected =
-        [(TypeId::STRING, "String"), (TypeId::INT, "Int"), (TypeId::FLOAT, "Float"), (TypeId::BOOLEAN, "Boolean"), (TypeId::ID, "ID")];
+    let expected = [(TypeId::STRING, "String"), (TypeId::INT, "Int"), (TypeId::FLOAT, "Float"), (TypeId::BOOLEAN, "Boolean"), (TypeId::ID, "ID")];
     for (id, name) in expected {
         let scalar = schema.type_definition(id);
         assert_eq!((scalar.name(), scalar.kind(), scalar.is_built_in()), (name, TypeKind::Scalar, true));
@@ -932,10 +928,7 @@ fn the_introspection_types() {
             "name:String! description:String args(includeDeprecated:Boolean!=false):[__InputValue!]! type:__Type! \
              isDeprecated:Boolean! deprecationReason:String",
         ),
-        (
-            "__InputValue",
-            "name:String! description:String type:__Type! defaultValue:String isDeprecated:Boolean! deprecationReason:String",
-        ),
+        ("__InputValue", "name:String! description:String type:__Type! defaultValue:String isDeprecated:Boolean! deprecationReason:String"),
         ("__EnumValue", "name:String! description:String isDeprecated:Boolean! deprecationReason:String"),
         (
             "__Directive",
@@ -1053,11 +1046,7 @@ fn values_of_source_text() {
         ("\"\"\"\n  one\n    two\n\"\"\"", Value::from("one\n  two"), r#""one\n  two""#),
         ("[]", Value::List(vec![]), "[]"),
         ("[1 [RED, null] {}]", Value::List(vec![1.into(), Value::List(vec![Value::enumeration("RED"), Value::Null]), object(vec![])]), "[1, [RED, null], {}]"),
-        (
-            "{b: {c: [\"x\"]} a: 1.5}",
-            object(vec![("b", object(vec![("c", Value::from(vec!["x"]))])), ("a", Value::Float("1.5".into()))]),
-            "{b: {c: [\"x\"]}, a: 1.5}",
-        ),
+        ("{b: {c: [\"x\"]} a: 1.5}", object(vec![("b", object(vec![("c", Value::from(vec!["x"]))])), ("a", Value::Float("1.5".into()))]), "{b: {c: [\"x\"]}, a: 1.5}"),
     ];
     for (text, value, written) in expected {
         assert_eq!(value_of(text), Some(value.clone()), "{text}");

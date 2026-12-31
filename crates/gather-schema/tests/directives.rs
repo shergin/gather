@@ -190,10 +190,7 @@ fn names() {
 fn arguments_of_a_definition() {
     holds("directive @d(a: Int, b: [E!]!, c: N, A: S) on FIELD enum E { A } input N { a: Int } scalar S");
     refused("directive @d(a: Int, b: Int, ‹a: Int) on FIELD", &["`@d(a:)`…twice"]);
-    refused(
-        "directive @d(‹a: Query, ‹b: [I!], ‹c: U!) on FIELD interface I { a: Int } union U = Query",
-        &["`@d(a:)`…`Query`", "`@d(b:)`…`I`", "`@d(c:)`…`U`"],
-    );
+    refused("directive @d(‹a: Query, ‹b: [I!], ‹c: U!) on FIELD interface I { a: Int } union U = Query", &["`@d(a:)`…`Query`", "`@d(b:)`…`I`", "`@d(c:)`…`U`"]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -217,10 +214,7 @@ fn directives_in_a_circle() {
     let locations = "on ARGUMENT_DEFINITION | DIRECTIVE_DEFINITION";
     refused(&format!("directive @‹a(x: Int @b) {locations} directive @‹b(x: Int @a) {locations}"), &["`@a`", "`@b`"]);
     refused(&format!("directive @‹a @b {locations} directive @‹b(x: Int @a) {locations}"), &["`@a`", "`@b`"]);
-    refused(
-        &format!("directive @‹a @b {locations} directive @‹b @c {locations} directive @‹c @a {locations} directive @d @a {locations}"),
-        &["`@a`", "`@b`", "`@c`"],
-    );
+    refused(&format!("directive @‹a @b {locations} directive @‹b @c {locations} directive @‹c @a {locations} directive @d @a {locations}"), &["`@a`", "`@b`", "`@c`"]);
     holds(&format!("directive @a @b @c {locations} directive @b @c {locations} directive @c {locations}"));
 }
 
@@ -238,10 +232,7 @@ fn a_directive_in_the_types_of_its_arguments() {
     refused("directive @‹a(x: String) on SCALAR extend scalar String @a", &["`@a`"]);
     refused("directive @‹a(x: N) on SCALAR input N { e: Int s: [S] } scalar S @a", &["`@a`"]);
     // Through a type and another directive.
-    refused(
-        "directive @‹a(x: N) on ENUM_VALUE input N { b: Int @b(y: A) } directive @‹b(y: E) on INPUT_FIELD_DEFINITION enum E { A @a }",
-        &["`@a`", "`@b`"],
-    );
+    refused("directive @‹a(x: N) on ENUM_VALUE input N { b: Int @b(y: A) } directive @‹b(y: E) on INPUT_FIELD_DEFINITION enum E { A @a }", &["`@a`", "`@b`"]);
 }
 
 /// A directive may be applied to a type it does not refer to, and refer to types in a circle
@@ -353,10 +344,7 @@ fn applied_in_code() {
     ty.apply(d);
     ty.field("a", INT).apply(other);
     b.directive("d").location(DirectiveLocation::Schema).argument("a", INT.non_null());
-    refused_in_code(
-        b,
-        &["the schema twice", "`a` of `@d`…the schema…a string", "the schema…`a` twice", "`T`…not for OBJECT", "`T`…lacks…`a`", "`@other`…`T.a`…not defined"],
-    );
+    refused_in_code(b, &["the schema twice", "`a` of `@d`…the schema…a string", "the schema…`a` twice", "`T`…not for OBJECT", "`T`…lacks…`a`", "`@other`…`T.a`…not defined"]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -458,8 +446,5 @@ fn built_in_directives_in_code() {
     b.define(TypeKind::Scalar, "S").apply(DirectiveId::SKIP).argument("if", true);
     b.define(TypeKind::Enum, "E").one_of().value("A").deprecated("a").apply(DirectiveId::INCLUDE);
     b.define(TypeKind::Scalar, "R").specified_by("x").specified_by("y");
-    refused_in_code(
-        b,
-        &["`@skip`…`S`…not for SCALAR", "`@oneOf`…`E`…not for ENUM", "`@include`…`E.A`…not for ENUM_VALUE", "`@include`…`E.A`…lacks…`if`", "`@specifiedBy`…`R` twice"],
-    );
+    refused_in_code(b, &["`@skip`…`S`…not for SCALAR", "`@oneOf`…`E`…not for ENUM", "`@include`…`E.A`…not for ENUM_VALUE", "`@include`…`E.A`…lacks…`if`", "`@specifiedBy`…`R` twice"]);
 }

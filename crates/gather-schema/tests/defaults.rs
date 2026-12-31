@@ -100,7 +100,13 @@ fn a_chain_of_defaults() {
     for more in [1, 2, 30] {
         let errors = refused(&format!("{QUERY}{}", chain(Value::MAX_DEPTH + more)));
         let expected: Vec<(u32, u32, String)> = (0..more)
-            .map(|number| (number as u32 + 2, "input T0 { x".len() as u32 + u32::from(number > 9), format!("the default of input field `T{number}.x` cannot be filled in: the value nests deeper than 128 levels")))
+            .map(|number| {
+                (
+                    number as u32 + 2,
+                    "input T0 { x".len() as u32 + u32::from(number > 9),
+                    format!("the default of input field `T{number}.x` cannot be filled in: the value nests deeper than 128 levels"),
+                )
+            })
             .collect();
         assert_eq!(errors.len(), more);
         for ((line, column, message), expected) in errors.iter().zip(&expected) {

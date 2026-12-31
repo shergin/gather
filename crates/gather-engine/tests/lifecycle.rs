@@ -201,9 +201,7 @@ fn a_request_moves_between_threads() {
     let (gate, drops) = (Gate::new(), Drops::default());
     let root = root(&gate, &drops);
     let mut request = Box::pin(ready.execute(query, &root, Request::default()));
-    let mut poll_elsewhere = || {
-        std::thread::scope(|scope| scope.spawn(|| request.as_mut().poll(&mut TaskContext::from_waker(Waker::noop()))).join().unwrap())
-    };
+    let mut poll_elsewhere = || std::thread::scope(|scope| scope.spawn(|| request.as_mut().poll(&mut TaskContext::from_waker(Waker::noop()))).join().unwrap());
     let mut poll = poll_elsewhere();
     for event in EVENTS {
         assert!(poll.is_pending());

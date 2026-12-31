@@ -472,7 +472,22 @@ impl Model {
         if nodes >= 100 {
             hit(Point::ManyNodes);
         }
-        Model { positions: Arc::new(positions), root, conditions, variables: [0; 4], kept: 0, kinds: 0, repeats: false, loads: [0; 2], catalog: catalog(&node, nodes), keys: (0..nodes).collect(), others: Arc::default(), data: Obj { node, token: None }, nodes, shares }
+        Model {
+            positions: Arc::new(positions),
+            root,
+            conditions,
+            variables: [0; 4],
+            kept: 0,
+            kinds: 0,
+            repeats: false,
+            loads: [0; 2],
+            catalog: catalog(&node, nodes),
+            keys: (0..nodes).collect(),
+            others: Arc::default(),
+            data: Obj { node, token: None },
+            nodes,
+            shares,
+        }
     }
 
     /// Gives fields their arguments, and the request its variables. This is read after everything
@@ -1008,7 +1023,9 @@ impl Reader<'_, '_> {
         }
         let fits = |other: &usize| {
             let first = children[*other].first().map(|first| first.node.position);
-            position.fields[*other].shared && position.leader(*other) == position.leader(field) && first.is_some_and(|first| position.fields[*other].children.contains(&first) && !own.children.contains(&first))
+            position.fields[*other].shared
+                && position.leader(*other) == position.leader(field)
+                && first.is_some_and(|first| position.fields[*other].children.contains(&first) && !own.children.contains(&first))
         };
         let mut found = (0..field).filter(fits).peekable();
         found.peek()?;
@@ -1055,7 +1072,10 @@ impl Reader<'_, '_> {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
             return Outcome::Error(self.failing());
         }
-        if lists == 0 && let Some(field) = shape.elsewhere && self.choices.odds(40) {
+        if lists == 0
+            && let Some(field) = shape.elsewhere
+            && self.choices.odds(40)
+        {
             hit(Point::Elsewhere);
             return Outcome::Mistake(Mistake::Elsewhere(field));
         }
@@ -1063,7 +1083,9 @@ impl Reader<'_, '_> {
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
         // Few fields are of this kind, so mistakes at them may be made in every case.
         let mistakes = if shape.kind == Kind::Whole { mistakes.max(24) } else { mistakes };
-        if self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, id, is_item, objects) {
+        if self.choices.odds(mistakes)
+            && let Some(mistake) = self.mistake(shape, lists, id, is_item, objects)
+        {
             hit(Point::Mistake);
             return mistake;
         }

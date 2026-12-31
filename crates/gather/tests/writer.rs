@@ -112,8 +112,12 @@ fn the_items_nullability_decides_what_a_failing_string_nulls() {
         (string.non_null().list(), r#"{"me":{"name":"A","tags":null}}"#),
         (string.non_null().list().non_null(), r#"{"me":null}"#),
     ] {
-        let pure = me_plan(|b, me| { b.field(me, "tags", ty, tags); });
-        let stored = me_plan(|b, me| { b.field(me, "tags", ty, tags_effect); });
+        let pure = me_plan(|b, me| {
+            b.field(me, "tags", ty, tags);
+        });
+        let stored = me_plan(|b, me| {
+            b.field(me, "tags", ty, tags_effect);
+        });
         for (built, query) in [pure, stored] {
             check(&run(&built, query, &root()), expected, &[r#"x @ ["me","tags",1]"#]);
         }
@@ -134,7 +138,9 @@ fn an_item_error_in_an_effect_leaf_list_keeps_its_index() {
         (Ty::INT.non_null().list(), r#"{"me":{"name":"A","scores":null}}"#),
         (Ty::INT.non_null().list().non_null(), r#"{"me":null}"#),
     ] {
-        let (built, query) = me_plan(|b, me| { b.field(me, "scores", ty, scores); });
+        let (built, query) = me_plan(|b, me| {
+            b.field(me, "scores", ty, scores);
+        });
         check(&run(&built, query, &root()), expected, &[error]);
     }
 }
@@ -200,8 +206,12 @@ fn nested_leaf_lists_keep_both_indices() {
         grid(me)
     }
     let ty = Ty::INT.non_null().list().list();
-    let pure = me_plan(|b, me| { b.field(me, "grid", ty, grid); });
-    let stored = me_plan(|b, me| { b.field(me, "grid", ty, grid_effect); });
+    let pure = me_plan(|b, me| {
+        b.field(me, "grid", ty, grid);
+    });
+    let stored = me_plan(|b, me| {
+        b.field(me, "grid", ty, grid_effect);
+    });
     for (built, query) in [pure, stored] {
         check(&run(&built, query, &root()), r#"{"me":{"name":"A","grid":[[1],null]}}"#, &[r#"x @ ["me","grid",1,1]"#]);
     }
@@ -218,14 +228,15 @@ macro_rules! coercion {
         async fn effect(_: &Me) -> $out {
             $value
         }
-        let cases: [(Ty, &str, &[&str]); 2] = [
-            ($ty, $nullable.0, $nullable.1),
-            ($ty.non_null(), $non_null.0, $non_null.1),
-        ];
+        let cases: [(Ty, &str, &[&str]); 2] = [($ty, $nullable.0, $nullable.1), ($ty.non_null(), $non_null.0, $non_null.1)];
         for (ty, expected, errors) in cases {
             for (built, query) in [
-                me_plan(|b, me| { b.field(me, "v", ty, pure); }),
-                me_plan(|b, me| { b.field(me, "v", ty, effect); }),
+                me_plan(|b, me| {
+                    b.field(me, "v", ty, pure);
+                }),
+                me_plan(|b, me| {
+                    b.field(me, "v", ty, effect);
+                }),
             ] {
                 check(&run(&built, query, &root()), expected, errors);
             }
@@ -276,7 +287,9 @@ fn a_coercion_error_inside_a_list_fails_its_item() {
     }
     let error = r#"Int cannot represent the value 1099511627776 @ ["me","v",1]"#;
     for (ty, expected) in [(Ty::INT.list(), r#"{"me":{"name":"A","v":[1,null]}}"#), (Ty::INT.non_null().list(), V_NULL)] {
-        let (built, query) = me_plan(|b, me| { b.field(me, "v", ty, ints); });
+        let (built, query) = me_plan(|b, me| {
+            b.field(me, "v", ty, ints);
+        });
         check(&run(&built, query, &root()), expected, &[error]);
     }
 }

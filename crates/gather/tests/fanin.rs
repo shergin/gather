@@ -110,10 +110,8 @@ fn owners_of_three_types_make_one_frame_and_one_call() {
 #[test]
 fn an_object_of_an_unplanned_type_fails_its_item() {
     let error = r#"an object of type 9 is not a possible type of field `feed` @ ["feed",4]"#;
-    let list = concat!(
-        r#"{"feed":[{"id":1,"owner":{"hello":"hi 7"}},{"url":"p","owner":{"hello":"hi 8"}},{"owner":{"hello":"hi 7"}},null,null,"#,
-        r#"{"url":"q","owner":{"hello":"hi 9"}}]}"#
-    );
+    let list =
+        concat!(r#"{"feed":[{"id":1,"owner":{"hello":"hi 7"}},{"url":"p","owner":{"hello":"hi 8"}},{"owner":{"hello":"hi 7"}},null,null,"#, r#"{"url":"q","owner":{"hello":"hi 9"}}]}"#);
     let Mixed { built, query, .. } = mixed(Ty::OBJECT.list(), true);
     let context = Context::new().with(UserById::default()).with(Ran::default());
     check(&run_with(&built, query, &Root::default(), &context, 0), list, &[error]);

@@ -168,10 +168,7 @@ fn examples_that_conflict() {
         ),
         // The specification's example leaves out an argument that is required, which is an
         // error of its own. This field's argument is not.
-        (
-            "{ dog { ...differingArgs } } fragment differingArgs on Dog { isHouseTrained(atOtherHomes: true) ¹isHouseTrained }",
-            "`isHouseTrained`…other arguments",
-        ),
+        ("{ dog { ...differingArgs } } fragment differingArgs on Dog { isHouseTrained(atOtherHomes: true) ¹isHouseTrained }", "`isHouseTrained`…other arguments"),
         (
             "{ pet { ...conflictingDifferingResponses } }
              fragment conflictingDifferingResponses on Pet { ... on Dog { ¹someValue: nickname } ... on Cat { ¹someValue: meowVolume } }",
@@ -259,10 +256,7 @@ fn shapes_inside_fields_of_two_objects() {
     conflicts("{ any { ... on A { x: a { a { a { ¹y: int } } } } ... on B { x: b { a { a { ¹y: ints } } } } } }", &["`y`…of type"]);
     conflicts("{ any { ... on A { x: a { ¹y: a { n } } } ... on C { x: b { ¹y: int } } } }", &["`y`…of type"]);
     conflicts("{ any { ... on A { x: as { ... on Node { ¹y: n } } } ... on B { x: as { ... { ¹y: id } } } } }", &["`y`…of type"]);
-    conflicts(
-        "{ any { ... on A { x: a { ...F } } ... on B { x: b { ...G } } } } fragment F on A { ¹y: int } fragment G on B { ¹y: float }",
-        &["`y`…of type"],
-    );
+    conflicts("{ any { ... on A { x: a { ...F } } ... on B { x: b { ...G } } } } fragment F on A { ¹y: int } fragment G on B { ¹y: float }", &["`y`…of type"]);
 }
 
 /// Inside two fields of different object types only the shape counts, not what the fields are,
@@ -776,7 +770,8 @@ impl<'a> Clashes<'a> {
         let aliases = random.pick(&[2, 3, 6, 20]);
         let mut clashes = Clashes { schema, random, fragments: Vec::new(), out: String::new(), aliases };
         let set = clashes.set(schema.query_type(), 3);
-        let variables: Vec<&str> = [("$v", "$v: Int"), ("$w", "$w: Int")].into_iter().filter(|(name, _)| set.contains(name) || clashes.out.contains(name)).map(|(_, definition)| definition).collect();
+        let variables: Vec<&str> =
+            [("$v", "$v: Int"), ("$w", "$w: Int")].into_iter().filter(|(name, _)| set.contains(name) || clashes.out.contains(name)).map(|(_, definition)| definition).collect();
         let variables = if variables.is_empty() { String::new() } else { format!("({})", variables.join(" ")) };
         format!("query {variables} {set}{}", clashes.out)
     }

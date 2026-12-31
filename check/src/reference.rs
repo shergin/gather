@@ -530,7 +530,20 @@ struct At<'m> {
 
 impl<'m> Walk<'m> {
     fn new(model: &'m Model) -> Self {
-        Walk { model, overrides: None, path: Vec::new(), errors: Vec::new(), progress: None, serial: false, root: None, reached: Vec::new(), bytes: usize::MAX, size: 0, over: false, short: false }
+        Walk {
+            model,
+            overrides: None,
+            path: Vec::new(),
+            errors: Vec::new(),
+            progress: None,
+            serial: false,
+            root: None,
+            reached: Vec::new(),
+            bytes: usize::MAX,
+            size: 0,
+            over: false,
+            short: false,
+        }
     }
 
     fn response(mut self) -> Expected {
@@ -699,7 +712,9 @@ impl<'m> Walk<'m> {
             }
             Outcome::Mistake(mistake) => self.mistaken(match mistake {
                 Mistake::List | Mistake::Objects => instead("a list"),
-                Mistake::Object if at.ty.kind == Kind::Whole && level == at.ty.depth() => format!("an object was returned for field `{}`, which was planned for none: it has no position for one", at.key),
+                Mistake::Object if at.ty.kind == Kind::Whole && level == at.ty.depth() => {
+                    format!("an object was returned for field `{}`, which was planned for none: it has no position for one", at.key)
+                }
                 Mistake::Object => instead("an object"),
                 Mistake::Elsewhere(_) => format!("a row was returned for field `{}` that was filed for another field: it is at a position that this field has not", at.key),
                 Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),

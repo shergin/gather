@@ -647,13 +647,8 @@ fn errors_inside_a_value_go_on_from_the_fields_path() {
 #[test]
 fn a_nullable_value_that_is_null_with_its_errors() {
     let data = r#"{"things":[{"v":null,"tail":1},{"v":[2],"tail":2},{"v":null,"tail":null}]}"#;
-    let errors = [
-        r#"first @ ["things",0,"v","a"]"#,
-        r#"second @ ["things",0,"v",3]"#,
-        r#"first @ ["things",2,"v","a"]"#,
-        r#"second @ ["things",2,"v",3]"#,
-        r#"no tail @ ["things",2,"tail"]"#,
-    ];
+    let errors =
+        [r#"first @ ["things",0,"v","a"]"#, r#"second @ ["things",0,"v",3]"#, r#"first @ ["things",2,"v","a"]"#, r#"second @ ["things",2,"v",3]"#, r#"no tail @ ["things",2,"tail"]"#];
     for null in ["null", " null\n"] {
         check(&with_errors(Ty::OBJECT, null, &[("first", vec![key("a")]), ("second", vec![PathStep::Index(3)])]), data, &errors);
     }
@@ -713,11 +708,7 @@ fn a_value_with_errors_is_needed_and_provided() {
         schema.plan.needs(reader, provided);
     });
     let data = r#"{"things":[{"reader":"reader [null]","own":null,"p":[null]},{"reader":null,"own":null,"p":null},{"reader":"reader []","own":null,"p":[]}]}"#;
-    let errors = [
-        r#"inside @ ["things",0,"p",0]"#,
-        r#"`reader` could not be resolved because `p` failed @ ["things",1,"reader"]"#,
-        r#"inside @ ["things",1,"p",0]"#,
-    ];
+    let errors = [r#"inside @ ["things",0,"p",0]"#, r#"`reader` could not be resolved because `p` failed @ ["things",1,"reader"]"#, r#"inside @ ["things",1,"p",0]"#];
     check(&ready.run(query, &root(&[0, 1, 2])), data, &errors);
 }
 

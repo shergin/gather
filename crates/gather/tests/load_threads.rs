@@ -8,8 +8,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{self, Poll};
 
-use kit::*;
 use gather::*;
+use kit::*;
 
 /// Polls all its unfinished futures at once, each on a thread of its own.
 struct AtOnce<F: Future, const N: usize>([(F, Option<F::Output>); N]);
@@ -252,8 +252,7 @@ fn gets_on_other_threads_and_calls_answered_by_other_threads() {
             b.field(row, "user", user.object(), |row: &Row, users: Lookup<Remote>| users.one(row.id + 3));
             b.field(user, "hello", Ty::STRING, hello);
         });
-        let expected: Vec<String> =
-            (1..4).map(|id| format!(r#"{{"sum":{},"user":{{"hello":"hi {}"}}}}"#, id * 9 + 15, id + 3)).collect();
+        let expected: Vec<String> = (1..4).map(|id| format!(r#"{{"sum":{},"user":{{"hello":"hi {}"}}}}"#, id * 9 + 15, id + 3)).collect();
         for _ in 0..if cfg!(miri) { 2 } else { 100 } {
             let data = Context::new().with(Remote).with(Ran::default());
             let response = op.run_with(&rows(1..4, &Arc::default()), &data);

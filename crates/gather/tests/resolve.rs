@@ -45,22 +45,8 @@ fn post(title: &str, author: i64) -> Post {
 /// Ada has a nickname, two posts and a pinned one; Bob has one post and none of the rest.
 static USERS: LazyLock<Vec<User>> = LazyLock::new(|| {
     vec![
-        User {
-            id: 1,
-            name: "Ada".into(),
-            nick: Some("countess".into()),
-            address: Address { city: "London".into() },
-            posts: vec![post("Notes", 1), post("Engines", 2)],
-            pinned: Some(1),
-        },
-        User {
-            id: 2,
-            name: "Bob".into(),
-            nick: None,
-            address: Address { city: "Paris".into() },
-            posts: vec![post("Boats", 1)],
-            pinned: None,
-        },
+        User { id: 1, name: "Ada".into(), nick: Some("countess".into()), address: Address { city: "London".into() }, posts: vec![post("Notes", 1), post("Engines", 2)], pinned: Some(1) },
+        User { id: 2, name: "Bob".into(), nick: None, address: Address { city: "Paris".into() }, posts: vec![post("Boats", 1)], pinned: None },
     ]
 });
 
@@ -406,8 +392,7 @@ const FIRST_POSTS: &str = r#"[{"posts":[{"title":"Notes"}]},{"posts":[{"title":"
 const SIGNED_POSTS: &str = r#"[{"posts":[{"title":"Notes"},{"title":"Engines"}]},{"posts":null}]"#;
 
 /// The same with `posts { title length }`.
-const SIGNED_POSTS_WITH_LENGTH: &str =
-    r#"[{"posts":[{"title":"Notes","length":5},{"title":"Engines","length":7}]},{"posts":null}]"#;
+const SIGNED_POSTS_WITH_LENGTH: &str = r#"[{"posts":[{"title":"Notes","length":5},{"title":"Engines","length":7}]},{"posts":null}]"#;
 
 /// The error of a `posts` field that fails for a user without a nickname.
 const ANONYMOUS_POSTS: &str = r#"Bob is anonymous @ ["users",1,"posts"]"#;
@@ -660,10 +645,7 @@ fn optional_list_by_value() {
 
 #[test]
 fn object_by_value_returning_a_result_in_a_non_null_field() {
-    for (framed, expected) in [
-        (false, r#"[{"latest":{"title":"latest of Ada"}},null]"#),
-        (true, r#"[{"latest":{"title":"latest of Ada","length":13}},null]"#),
-    ] {
+    for (framed, expected) in [(false, r#"[{"latest":{"title":"latest of Ada"}},null]"#), (true, r#"[{"latest":{"title":"latest of Ada","length":13}},null]"#)] {
         let (text, errors) = users_with(&Context::new(), |b, user| {
             let post = measured(b, framed);
             b.field(user, "latest", post.object().non_null(), User::make_checked_latest);
@@ -1099,10 +1081,7 @@ fn check_authors(field: impl FnOnce(&mut OperationBuilder, At<Post>, At<User>)) 
         field(b, post, author);
         b.field(author, "name", Ty::STRING, User::name);
     });
-    assert_eq!(
-        text,
-        r#"[{"posts":[{"author":{"name":"Ada"}},{"author":{"name":"Bob"}}]},{"posts":[{"author":{"name":"Ada"}}]}]"#
-    );
+    assert_eq!(text, r#"[{"posts":[{"author":{"name":"Ada"}},{"author":{"name":"Bob"}}]},{"posts":[{"author":{"name":"Ada"}}]}]"#);
     assert_eq!(errors, [""; 0]);
     assert_eq!(*calls.lock().unwrap(), [[1, 2]]);
 }

@@ -155,10 +155,7 @@ fn extensions_of_types_and_directives() {
         ),
         ("type T { a: Int } extend type T implements N", "type T implements N { a: Int }"),
         ("type T { a: Int } extend type T @x extend type T { b: Int } extend type T { c: Int }", "type T @x { a: Int b: Int c: Int }"),
-        (
-            "interface T implements N @x(n: 1) { a: Int } extend interface T implements M @x(n: 2) { b: Int }",
-            "interface T implements N & M @x(n: 1) @x(n: 2) { a: Int b: Int }",
-        ),
+        ("interface T implements N @x(n: 1) { a: Int } extend interface T implements M @x(n: 2) { b: Int }", "interface T implements N & M @x(n: 1) @x(n: 2) { a: Int b: Int }"),
         ("union U @x(n: 1) = Query extend union U @x(n: 2) = Other", "union U @x(n: 1) @x(n: 2) = Query | Other"),
         ("union U extend union U = Query", "union U = Query"),
         ("enum E @x(n: 1) { A } extend enum E @x(n: 2) { \"b\" B @deprecated C }", "enum E @x(n: 1) @x(n: 2) { A \"b\" B @deprecated C }"),
@@ -247,8 +244,7 @@ fn a_root_type_for_a_schema_without_a_definition() {
         for sources in [&[&*parts.join("\n")][..], parts] {
             let schema = build(sources).unwrap_or_else(|errors| panic!("{sources:?} is refused:\n{errors}"));
             let of = |schema: &Schema| {
-                [OperationType::Query, OperationType::Mutation, OperationType::Subscription]
-                    .map(|operation| schema.root(operation).map(|ty| ty.name().to_owned()).unwrap_or_default())
+                [OperationType::Query, OperationType::Mutation, OperationType::Subscription].map(|operation| schema.root(operation).map(|ty| ty.name().to_owned()).unwrap_or_default())
             };
             assert_eq!(of(&schema), roots, "{sources:?}");
             assert_eq!(of(&read(&schema.to_string())), roots, "printed, and read again: {sources:?}");
@@ -436,8 +432,7 @@ fn executable_definitions() {
 #[test]
 fn second_definitions() {
     let query = "type Query { a: Int }";
-    let definitions =
-        ["type T { a: Int }", "interface T { a: Int }", "union T = Query", "enum T { A }", "input T { a: Int }", "scalar T"];
+    let definitions = ["type T { a: Int }", "interface T { a: Int }", "union T = Query", "enum T { A }", "input T { a: Int }", "scalar T"];
     for first in definitions {
         for second in definitions {
             refused(&format!("{query} {first} {}", second.replacen('T', "‹T›", 1)), "`T`");

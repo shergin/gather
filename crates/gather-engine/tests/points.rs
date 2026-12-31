@@ -486,10 +486,15 @@ fn a_refused_batcher_ends_a_request_that_waits() {
     let mut schema = Schema::new();
     let root = schema.position::<Node>();
     let waits = gate.clone();
-    schema.effect(root, "never", Ty::INT, effect(move |frame, _| {
-        let gate = waits.clone();
-        frame.once(async move { gate.wait(1).await }, |frame, ()| drop(frame.at(0).null()));
-    }));
+    schema.effect(
+        root,
+        "never",
+        Ty::INT,
+        effect(move |frame, _| {
+            let gate = waits.clone();
+            frame.once(async move { gate.wait(1).await }, |frame, ()| drop(frame.at(0).null()));
+        }),
+    );
     schema.effect(root, "batch", Ty::INT, priced_batch(&log, &[1]));
     let ready = schema.build();
     let mut request = Stepped::new(ready.execute(root, &one, points(0)));
@@ -507,14 +512,19 @@ fn a_callback_may_charge_too() {
         let root = schema.position::<Node>();
         for (key, name) in [("first", 1), ("second", 2)] {
             let gate = gate.clone();
-            schema.effect(root, key, Ty::INT, effect(move |frame, _| {
-                let gate = gate.clone();
-                frame.once(async move { gate.wait(name).await }, |frame, ()| {
-                    if frame.scope().charge(5) {
-                        let _ = frame.at(0).leaf(|s| s.int(5));
-                    }
-                });
-            }));
+            schema.effect(
+                root,
+                key,
+                Ty::INT,
+                effect(move |frame, _| {
+                    let gate = gate.clone();
+                    frame.once(async move { gate.wait(name).await }, |frame, ()| {
+                        if frame.scope().charge(5) {
+                            let _ = frame.at(0).leaf(|s| s.int(5));
+                        }
+                    });
+                }),
+            );
         }
         let ready = schema.build();
         let mut request = Stepped::new(ready.execute(root, &one, points(budget)));
@@ -575,10 +585,15 @@ fn the_points_of_all_root_fields_count_together() {
         schema.pure(root, "b", Ty::OBJECT.list(), kids()).child(kid);
         schema.effect(kid, "c", Ty::INT, call(&log, 2)).cost(3);
         let seen = log.clone();
-        schema.pure(root, "d", Ty::INT, leaf(move |n: &Node, s| {
-            seen.push(3);
-            s.int(n.id)
-        }));
+        schema.pure(
+            root,
+            "d",
+            Ty::INT,
+            leaf(move |n: &Node, s| {
+                seen.push(3);
+                s.int(n.id)
+            }),
+        );
         schema.effect(root, "e", Ty::INT, call(&log, 4)).cost(4);
         let (ready, tree) = (schema.build(), node(9, &[1, 2]));
         let response = block_on(ready.execute_serial(root, &tree, budget.map_or(Request::default(), points)));
@@ -631,12 +646,20 @@ fn a_charge_after_an_object_was_refused() {
         let seen = covered.clone();
         let mut schema = Schema::new();
         let (root, kid) = (schema.position::<Node>(), schema.position::<Node>());
-        schema.effect(root, "kid", Ty::OBJECT, effect(move |frame, _| {
-            let n: &Node = frame.row(0).get();
-            let _ = frame.at(0).one(&n.kids[0]);
-            let charges = [3, 100, 0].map(|points| frame.scope().charge(points));
-            seen.lock().unwrap().extend(charges);
-        })).child(kid).cost(2);
+        schema
+            .effect(
+                root,
+                "kid",
+                Ty::OBJECT,
+                effect(move |frame, _| {
+                    let n: &Node = frame.row(0).get();
+                    let _ = frame.at(0).one(&n.kids[0]);
+                    let charges = [3, 100, 0].map(|points| frame.scope().charge(points));
+                    seen.lock().unwrap().extend(charges);
+                }),
+            )
+            .child(kid)
+            .cost(2);
         schema.pure(kid, "id", Ty::INT, leaf(|n: &Node, s| s.int(n.id)));
         let request = Request::default().budget(Budget { points: 1_000, objects, ..Budget::UNLIMITED });
         let response = schema.build().run_with(root, &node(0, &[5]), request);

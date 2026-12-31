@@ -93,16 +93,8 @@ fn check_everywhere(ty: Ty, types: &[ObjectId], give: Give, data: &str, errors: 
 
 #[test]
 fn one_object_goes_to_the_position_with_rows_of_its_type() {
-    let users: [Give; 3] = [
-        |root, out| out.one(&root.users[0]),
-        |root, out| out.one(Row::of(&root.users[0])),
-        |_, out| out.keep(User { id: 1 }, |kept, out| out.one(kept)),
-    ];
-    let posts: [Give; 3] = [
-        |root, out| out.one(&root.posts[0]),
-        |root, out| out.one(Row::of(&root.posts[0])),
-        |_, out| out.keep(Post { id: 7 }, |kept, out| out.one(kept)),
-    ];
+    let users: [Give; 3] = [|root, out| out.one(&root.users[0]), |root, out| out.one(Row::of(&root.users[0])), |_, out| out.keep(User { id: 1 }, |kept, out| out.one(kept))];
+    let posts: [Give; 3] = [|root, out| out.one(&root.posts[0]), |root, out| out.one(Row::of(&root.posts[0])), |_, out| out.keep(Post { id: 7 }, |kept, out| out.one(kept))];
     // The order of the positions does not matter.
     for types in [APART, &[POST, USER]] {
         for ty in [Ty::OBJECT, Ty::OBJECT.non_null()] {

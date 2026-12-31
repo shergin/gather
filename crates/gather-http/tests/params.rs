@@ -178,14 +178,8 @@ fn escapes_in_the_operation_name_are_what_they_stand_for() {
     let kit = Kit::new();
     assert_eq!(kit.data(post(&two(r#""operationName": "\u0041""#))), r#"{"hello":"hello, world"}"#);
     assert_eq!(kit.data(post(&two(r#""\u006fperationName": "\u0042""#))), r#"{"echo":"nothing"}"#);
-    for (written, name) in [
-        (r"\ud83d\ude00", "😀"),
-        (r"\uD834\udd1eA", "𝄞A"),
-        (r#"\"\\\/\b\f\n\r\t"#, "\"\\/\x08\x0c\n\r\t"),
-        (r"\u0000A", "\0A"),
-        (r"A\u0000", "A\0"),
-        ("😀", "😀"),
-    ] {
+    for (written, name) in [(r"\ud83d\ude00", "😀"), (r"\uD834\udd1eA", "𝄞A"), (r#"\"\\\/\b\f\n\r\t"#, "\"\\/\x08\x0c\n\r\t"), (r"\u0000A", "\0A"), (r"A\u0000", "A\0"), ("😀", "😀")]
+    {
         let body = two(&format!(r#""operationName": "{written}""#));
         assert_eq!(kit.refusal(post(&body)), (422, format!("the document has no operation named `{name}`")), "{body}");
     }
@@ -252,8 +246,43 @@ fn variables_are_handed_on_as_they_are() {
 fn whitespace_may_stand_between_any_two_tokens() {
     let kit = Kit::new();
     let tokens = [
-        "{", r#""query""#, ":", r#""query B($v: Any) { echo(value: $v) }""#, ",", r#""operationName""#, ":", r#""B""#, ",", r#""variables""#, ":", "{", r#""v""#, ":", "[", "1", ",", "2", "]", "}", ",",
-        r#""extensions""#, ":", "null", ",", r#""other""#, ":", "[", "true", ",", "{", r#""a""#, ":", "-1e5", "}", "]", "}",
+        "{",
+        r#""query""#,
+        ":",
+        r#""query B($v: Any) { echo(value: $v) }""#,
+        ",",
+        r#""operationName""#,
+        ":",
+        r#""B""#,
+        ",",
+        r#""variables""#,
+        ":",
+        "{",
+        r#""v""#,
+        ":",
+        "[",
+        "1",
+        ",",
+        "2",
+        "]",
+        "}",
+        ",",
+        r#""extensions""#,
+        ":",
+        "null",
+        ",",
+        r#""other""#,
+        ":",
+        "[",
+        "true",
+        ",",
+        "{",
+        r#""a""#,
+        ":",
+        "-1e5",
+        "}",
+        "]",
+        "}",
     ];
     for space in ["", " ", "\t", "\n", "\r", "\r\n \t"] {
         let body = format!("{space}{}{space}", tokens.join(space));

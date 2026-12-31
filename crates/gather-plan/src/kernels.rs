@@ -297,7 +297,9 @@ impl KernelMapBuilder {
             // A field of an interface, or none of the schema's.
             None => {
                 let named = self.schema.types().iter().flat_map(|ty| ty.fields()).find(|known| known.id() == field);
-                let what = named.map_or("something that is not a field of the schema".to_owned(), |field| format!("field `{}.{}`, which is not a field of an object type of the schema's own", field.parent().name(), field.name()));
+                let what = named.map_or("something that is not a field of the schema".to_owned(), |field| {
+                    format!("field `{}.{}`, which is not a field of an object type of the schema's own", field.parent().name(), field.name())
+                });
                 self.errors.push(Error::new(format!("a cost is given for {what}: a field costs where a kernel resolves it")));
             }
         }

@@ -221,7 +221,10 @@ impl Parser<'_> {
         }
         let text = &self.text[from..self.at];
         // `-0` is a number that no integer is.
-        if whole && text != "-0" && let Ok(value) = text.parse() {
+        if whole
+            && text != "-0"
+            && let Ok(value) = text.parse()
+        {
             return Ok(Value::Int(value));
         }
         text.parse().map(Value::Float).map_err(|_| self.wrong("a number"))

@@ -331,7 +331,22 @@ fn the_cases_of_a_seed_cover_every_object_without_a_position() {
         let mut fields = model.catalog.iter().flat_map(|node| node.outcomes.iter().enumerate().map(|(field, outcome)| (model.positions[node.position].fields[field].ty.kind, outcome)));
         fields.any(|(kind, outcome)| has(outcome, &elsewhere) || kind == Kind::Whole && has(outcome, &homeless))
     });
-    let points = [Homeless, HomelessWritten, HomelessStored, HomelessItemWritten, HomelessItemStored, HomelessExtendWritten, HomelessExtendStored, HomelessExtendMany, HomelessFile, Elsewhere, RowElsewhere, RowElsewhereItem, RowNowhere, RowNowhereItem];
+    let points = [
+        Homeless,
+        HomelessWritten,
+        HomelessStored,
+        HomelessItemWritten,
+        HomelessItemStored,
+        HomelessExtendWritten,
+        HomelessExtendStored,
+        HomelessExtendMany,
+        HomelessFile,
+        Elsewhere,
+        RowElsewhere,
+        RowElsewhereItem,
+        RowNowhere,
+        RowNowhereItem,
+    ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);
 }

@@ -6,9 +6,9 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
-use kit::*;
 use futures::stream::{FuturesUnordered, StreamExt};
 use gather::*;
+use kit::*;
 
 /// A row with a gate its resolvers can wait on.
 struct Row {
@@ -220,7 +220,11 @@ fn scripted(ready_in: usize, wakes_in: usize, test: impl Fn(&Script, &mut Steppe
     }
     for batched in [false, true] {
         let op = rows_plan(|b, at| {
-            if batched { b.field(at, "x", Ty::INT, batch) } else { b.field(at, "x", Ty::INT, row) };
+            if batched {
+                b.field(at, "x", Ty::INT, batch)
+            } else {
+                b.field(at, "x", Ty::INT, row)
+            };
         });
         let script = Arc::new(Script { ready_in, wakes_in, wakers: Mutex::default() });
         let data = Context::new().with(script.clone());
@@ -374,10 +378,7 @@ fn list_children_that_arrive_in_waves_are_written_in_order() {
         }
         last.iter().for_each(|&name| gate.open(name));
         let response = task.expect_done();
-        let expected = concat!(
-            r#"{"rows":[{"children":[]},{"children":[{"id":10}]},{"children":[{"id":20},{"id":21}]},"#,
-            r#"{"children":[{"id":30},{"id":31},{"id":32}]}]}"#
-        );
+        let expected = concat!(r#"{"rows":[{"children":[]},{"children":[{"id":10}]},{"children":[{"id":20},{"id":21}]},"#, r#"{"children":[{"id":30},{"id":31},{"id":32}]}]}"#);
         check(&response, expected, &[]);
         assert_eq!(ran.0.flat(), order);
         assert_eq!(opened.at(child.unwrap()), frames);
@@ -412,10 +413,7 @@ fn batch_refs_over_the_children_of_several_parents() {
         });
         let data = Context::new().with(Ran::default());
         let response = op.run_with(&rows([1, 0, 2], &Arc::default()), &data);
-        let expected = concat!(
-            r#"{"rows":[{"c":[{"g":[{"id":10},{"id":3}]}]},{"c":[]},"#,
-            r#"{"c":[{"g":[{"id":20},{"id":3}]},{"g":[{"id":21},{"id":3}]}]}]}"#
-        );
+        let expected = concat!(r#"{"rows":[{"c":[{"g":[{"id":10},{"id":3}]}]},{"c":[]},"#, r#"{"c":[{"g":[{"id":20},{"id":3}]},{"g":[{"id":21},{"id":3}]}]}]}"#);
         check(&response, expected, &[]);
     }
 }

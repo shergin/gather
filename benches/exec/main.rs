@@ -179,11 +179,8 @@ fn nested_pure(root: Root) -> Vec<Case> {
     let s_user = user().sync("posts", move |u: &User| tree::sync::list(post, &u.posts)).leak();
     let sync = tree::Sel::new().sync("users", move |r: &Root| tree::sync::list(s_user, r.users)).leak();
     let d_post = direct::Sel::new().sync("id", |p: &Post, o| int(p.id, o)).sync("title", |p: &Post, o| text(&p.title, o)).leak();
-    let d_user = direct::Sel::new()
-        .sync("id", |u: &User, o| int(u.id, o))
-        .sync("name", |u: &User, o| text(&u.name, o))
-        .sync("posts", move |u: &User, o| direct::list(d_post, &u.posts, o))
-        .leak();
+    let d_user =
+        direct::Sel::new().sync("id", |u: &User, o| int(u.id, o)).sync("name", |u: &User, o| text(&u.name, o)).sync("posts", move |u: &User, o| direct::list(d_post, &u.posts, o)).leak();
     let direct = direct::Sel::new().sync("users", move |r: &Root, o| direct::list(d_user, r.users, o)).leak();
 
     vec![tree_case("tree-boxed", root, boxed), tree_pure_case(root, sync), direct_pure_case(root, direct)]
@@ -197,13 +194,9 @@ macro_rules! async_list {
             // The posts belong to the field's future, so a tree must copy their titles.
             let post = tree::Sel::new().sync("id", |p: &Post| Value::Int(p.id)).sync("title", |p: &Post| owned(&p.title)).leak();
             let user = || tree::Sel::new().sync("id", |u: &User| Value::Int(u.id)).sync("name", |u: &User| stored(&u.name));
-            let b_user = user()
-                .r#async("posts", move |u: &User, l| Box::pin(async move { tree::boxed::list(post, &$posts(u).await, l).await }))
-                .leak();
+            let b_user = user().r#async("posts", move |u: &User, l| Box::pin(async move { tree::boxed::list(post, &$posts(u).await, l).await })).leak();
             let boxed = tree::Sel::new().r#async("users", move |r: &Root, l| Box::pin(tree::boxed::list(b_user, r.users, l))).leak();
-            let s_user = user()
-                .r#async("posts", move |u: &User, _| Box::pin(async move { tree::sync::list(post, &$posts(u).await) }))
-                .leak();
+            let s_user = user().r#async("posts", move |u: &User, _| Box::pin(async move { tree::sync::list(post, &$posts(u).await) })).leak();
             let sync = tree::Sel::new().r#async("users", move |r: &Root, l| Box::pin(tree::sync::list_async(s_user, r.users, l))).leak();
             let d_post = direct::Sel::new().sync("id", |p: &Post, o| int(p.id, o)).sync("title", |p: &Post, o| text(&p.title, o)).leak();
             let d_user = direct::Sel::new()
@@ -223,12 +216,7 @@ macro_rules! async_list {
                     black_box($posts(u).await);
                 }
             });
-            vec![
-                only,
-                tree_case("tree-boxed", root, boxed),
-                tree_case("tree-sync", root, sync),
-                direct_case(root, direct),
-            ]
+            vec![only, tree_case("tree-boxed", root, boxed), tree_case("tree-sync", root, sync), direct_case(root, direct)]
         }
     };
 }
@@ -240,13 +228,9 @@ async_list!(async_list_yield, posts_of_slow);
 fn load(root: Root) -> Vec<Case> {
     let t_author = tree::Sel::new().sync("id", |a: &Author| Value::Int(a.id)).sync("name", |a: &Author| owned(&a.name)).leak();
     let post = || tree::Sel::new().sync("id", |p: &Post| Value::Int(p.id)).sync("title", |p: &Post| stored(&p.title));
-    let b_post = post()
-        .r#async("author", move |p: &Post, l| Box::pin(async move { tree::boxed::object(t_author, &l.load(p.author).await, l).await }))
-        .leak();
+    let b_post = post().r#async("author", move |p: &Post, l| Box::pin(async move { tree::boxed::object(t_author, &l.load(p.author).await, l).await })).leak();
     let boxed = tree::Sel::new().r#async("posts", move |r: &Root, l| Box::pin(tree::boxed::list(b_post, r.posts, l))).leak();
-    let s_post = post()
-        .r#async("author", move |p: &Post, l| Box::pin(async move { tree::sync::object(t_author, &l.load(p.author).await) }))
-        .leak();
+    let s_post = post().r#async("author", move |p: &Post, l| Box::pin(async move { tree::sync::object(t_author, &l.load(p.author).await) })).leak();
     let sync = tree::Sel::new().r#async("posts", move |r: &Root, l| Box::pin(tree::sync::list_async(s_post, r.posts, l))).leak();
     let d_author = direct::Sel::new().sync("id", |a: &Author, o| int(a.id, o)).sync("name", |a: &Author, o| text(&a.name, o)).leak();
     let d_post = direct::Sel::new()
@@ -342,13 +326,14 @@ fn check_nested_holes() {
         YieldOnce::default().await;
         write_int(ctx.out(), i.id);
     }
-    let inner = Sel::new()
-        .sync("a", |i: &Item, o| int(i.a, o))
-        .r#async("x", |i: &Item, ctx| Box::pin(slow_id(i, ctx)))
-        .r#async("y", |i: &Item, ctx| Box::pin(slow_id(i, ctx)))
-        .leak();
+    let inner = Sel::new().sync("a", |i: &Item, o| int(i.a, o)).r#async("x", |i: &Item, ctx| Box::pin(slow_id(i, ctx))).r#async("y", |i: &Item, ctx| Box::pin(slow_id(i, ctx))).leak();
     let outer = Sel::new()
-        .r#async("in", move |i: &Item, ctx| Box::pin(async move { YieldOnce::default().await; object_async(inner, i, ctx).await }))
+        .r#async("in", move |i: &Item, ctx| {
+            Box::pin(async move {
+                YieldOnce::default().await;
+                object_async(inner, i, ctx).await
+            })
+        })
         .sync("id", |i: &Item, o| int(i.id, o))
         .sync("ok", |i: &Item, o| if i.id == 1 { Err(Bubble) } else { text("yes", o) })
         .leak();

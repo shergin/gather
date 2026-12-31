@@ -262,7 +262,11 @@ fn a_kernel_yields_the_rows_of_the_types_its_field_returns() {
     for effect in [false, true] {
         let with = |path: &str, kernel: Says| {
             let mut map = builder(&schema, &[path]);
-            if effect { map.effect(field_id(&schema, path), kernel) } else { map.pure(field_id(&schema, path), kernel) };
+            if effect {
+                map.effect(field_id(&schema, path), kernel)
+            } else {
+                map.pure(field_id(&schema, path), kernel)
+            };
             map
         };
         refused(with("Query.cat", yields::<Start, Dog>()), &[&message("Query.cat", name::<Dog>(), "Cat", name::<Cat>())]);
@@ -270,14 +274,8 @@ fn a_kernel_yields_the_rows_of_the_types_its_field_returns() {
         // Each possible type of an interface and of a union counts.
         refused(with("Query.pet", yields::<Start, Cat>()), &[&message("Query.pet", name::<Cat>(), "Dog", name::<Dog>())]);
         refused(with("Query.any", yields::<Start, Dog>()), &[&message("Query.any", name::<Dog>(), "Cat", name::<Cat>())]);
-        refused(
-            with("Query.pet", yields::<Start, Start>()),
-            &[&message("Query.pet", name::<Start>(), "Cat", name::<Cat>()), &message("Query.pet", name::<Start>(), "Dog", name::<Dog>())],
-        );
-        refused(
-            with("Query.any", yields::<Start, Start>()),
-            &[&message("Query.any", name::<Start>(), "Cat", name::<Cat>()), &message("Query.any", name::<Start>(), "Dog", name::<Dog>())],
-        );
+        refused(with("Query.pet", yields::<Start, Start>()), &[&message("Query.pet", name::<Start>(), "Cat", name::<Cat>()), &message("Query.pet", name::<Start>(), "Dog", name::<Dog>())]);
+        refused(with("Query.any", yields::<Start, Start>()), &[&message("Query.any", name::<Start>(), "Cat", name::<Cat>()), &message("Query.any", name::<Start>(), "Dog", name::<Dog>())]);
     }
 }
 

@@ -58,12 +58,7 @@ fn a_field_with_no_included_occurrence_does_not_run() {
         b(&mut schema, query);
         schema.plan.also(field, When::bit(62));
         let ready = schema.build();
-        for (conditions, expected, runs) in [
-            (&[][..], r#"{"b":2}"#, 0),
-            (&[0], r#"{"a":1,"b":2}"#, 1),
-            (&[62], r#"{"b":2,"a":1}"#, 1),
-            (&[0, 62], r#"{"a":1,"b":2}"#, 1),
-        ] {
+        for (conditions, expected, runs) in [(&[][..], r#"{"b":2}"#, 0), (&[0], r#"{"a":1,"b":2}"#, 1), (&[62], r#"{"b":2,"a":1}"#, 1), (&[0, 62], r#"{"a":1,"b":2}"#, 1)] {
             let row = Row { log: Log::default() };
             check(&ready.run_with(query, &row, when(conditions)), expected, &[]);
             assert_eq!(row.log.get().len(), runs);
@@ -205,10 +200,7 @@ fn a_hidden_field_runs_only_when_an_effect_that_needs_it_does() {
 #[test]
 fn a_failed_need_fails_the_dependent_at_its_own_path() {
     let error = r#"`est` could not be resolved because `weight` failed @ ["products",1,"est"]"#;
-    for (ty, expected) in [
-        (Ty::INT, r#"{"products":[{"est":20},{"est":null},{"est":0}]}"#),
-        (Ty::INT.non_null(), r#"{"products":[{"est":20},null,{"est":0}]}"#),
-    ] {
+    for (ty, expected) in [(Ty::INT, r#"{"products":[{"est":20},{"est":null},{"est":0}]}"#), (Ty::INT.non_null(), r#"{"products":[{"est":20},null,{"est":0}]}"#)] {
         let (ready, query) = product_plan(|schema, product| {
             let weight = schema.effect(product, "weight", Ty::INT, weight()).hidden().id();
             let est = schema.effect(product, "est", ty, estimate()).id();
@@ -263,12 +255,8 @@ fn a_need_tells_null_failure_value_and_object_apart() {
 #[test]
 fn a_null_reads_the_same_however_it_was_reported() {
     type Report = for<'d, 's> fn(&mut Frame<'d, 's>, usize);
-    let ways: [Report; 4] = [
-        |frame, row| drop(frame.at(row).null()),
-        |frame, row| drop(frame.at(row).leaf(|s| s.null())),
-        |frame, row| _ = frame.at(row).null(),
-        |frame, row| drop(frame.at(row).raw("null")),
-    ];
+    let ways: [Report; 4] =
+        [|frame, row| drop(frame.at(row).null()), |frame, row| drop(frame.at(row).leaf(|s| s.null())), |frame, row| _ = frame.at(row).null(), |frame, row| drop(frame.at(row).raw("null"))];
     for (way, report) in ways.into_iter().enumerate() {
         for ty in [Ty::INT, Ty::OBJECT, Ty::INT.list(), Ty::INT.non_null().list()] {
             for (ty, told) in [(ty, r#""null""#), (ty.non_null(), "null")] {
@@ -344,10 +332,7 @@ fn a_dependent_of_a_field_that_is_not_reported_starts_anyway() {
             let told = schema.effect(product, "told", Ty::STRING, told).id();
             schema.plan.needs(told, some);
         });
-        let data = concat!(
-            r#"{"products":[{"some":1,"told":"value 1"},{"some":null,"told":null},"#,
-            r#"{"some":3,"told":"value 3"},{"some":null,"told":null}]}"#
-        );
+        let data = concat!(r#"{"products":[{"some":1,"told":"value 1"},{"some":null,"told":null},"#, r#"{"some":3,"told":"value 3"},{"some":null,"told":null}]}"#);
         let errors: Vec<String> = [1, 3]
             .into_iter()
             .flat_map(|row| {

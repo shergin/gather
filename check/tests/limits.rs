@@ -47,7 +47,15 @@ fn nested(mark: &str) -> Model {
 
 /// The data, `cut`, and each error by its kind and path.
 fn summary(expected: &Expected) -> (String, Option<Cut>, Vec<(ErrorKind, String)>) {
-    let path = |path: &[PathStep]| path.iter().map(|step| match step { PathStep::Key(key) => key.clone(), PathStep::Index(index) => index.to_string() }).collect::<Vec<_>>().join(".");
+    let path = |path: &[PathStep]| {
+        path.iter()
+            .map(|step| match step {
+                PathStep::Key(key) => key.clone(),
+                PathStep::Index(index) => index.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    };
     (expected.data.to_json(0), expected.cut, expected.errors.iter().map(|error| (error.kind, path(&error.path))).collect())
 }
 

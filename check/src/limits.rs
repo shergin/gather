@@ -101,7 +101,13 @@ impl Limits {
 
     /// Notes which there are.
     pub fn count(&self) {
-        let kinds = [(self.errors.is_some(), Point::LimitErrors), (self.bytes.is_some(), Point::LimitBytes), (self.objects.is_some(), Point::LimitObjects), (self.halt.is_some(), Point::LimitStop), (self.points.is_some(), Point::LimitPoints)];
+        let kinds = [
+            (self.errors.is_some(), Point::LimitErrors),
+            (self.bytes.is_some(), Point::LimitBytes),
+            (self.objects.is_some(), Point::LimitObjects),
+            (self.halt.is_some(), Point::LimitStop),
+            (self.points.is_some(), Point::LimitPoints),
+        ];
         kinds.iter().filter(|(there, _)| *there).for_each(|(_, point)| hit(*point));
         if kinds.iter().filter(|(there, _)| *there).count() > 1 {
             hit(Point::LimitSeveral);

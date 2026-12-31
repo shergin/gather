@@ -401,8 +401,7 @@ fn code_and_text() {
     let user = b.define(TypeKind::Object, "User").id();
     b.ty(user).field("id", ID.non_null());
     let tag = b.directive("tag").location(DirectiveLocation::Object).id();
-    b.document(&document("type Query { user: User when: Date } extend type User @tag { name: String }"))
-        .document(&document("extend type Query { again: User }"));
+    b.document(&document("type Query { user: User when: Date } extend type User @tag { name: String }")).document(&document("extend type Query { again: User }"));
     let query = b.named("Query");
     b.ty(query).field("code", TypeRef::new(user));
     b.ty(query).apply(tag);

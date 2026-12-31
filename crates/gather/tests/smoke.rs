@@ -235,15 +235,20 @@ fn object_ref_and_optional_object() {
 
 #[test]
 fn each_list_and_batch_list_agree() {
-    let expected = concat!(
-        r#"{"users":[{"id":1,"posts":[{"id":10,"title":"one"},{"id":11,"title":"two"}],"after":1},"#,
-        r#"{"id":-2,"posts":[],"after":-2}]}"#
-    );
+    let expected = concat!(r#"{"users":[{"id":1,"posts":[{"id":10,"title":"one"},{"id":11,"title":"two"}],"after":1},"#, r#"{"id":-2,"posts":[],"after":-2}]}"#);
     let resolvers: [fn(&mut OperationBuilder, At<User>, At<Post>); 4] = [
-        |b, user, post| { b.field(user, "posts", post.list(), posts_of); },
-        |b, user, post| { b.field(user, "posts", post.list(), posts_of_slow); },
-        |b, user, post| { b.field(user, "posts", post.list(), posts_batch); },
-        |b, user, post| { b.field(user, "posts", post.list(), posts_batch_slow); },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_of);
+        },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_of_slow);
+        },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_batch);
+        },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_batch_slow);
+        },
     ];
     for resolve in resolvers {
         let fields = |b: &mut OperationBuilder, user: At<User>| {
@@ -285,10 +290,7 @@ fn each_leaf_owned_borrowed_and_fallible() {
         b.field(user, "name", Ty::STRING, name_async);
         b.field(user, "double", Ty::INT, fallible);
     });
-    let expected = concat!(
-        r#"{"users":[{"greeting":"hi 1","id":1,"name":"Ada","double":2},"#,
-        r#"{"greeting":"hi -2","id":-2,"name":"Q\"\\\n\t\r\u0001é","double":null}]}"#
-    );
+    let expected = concat!(r#"{"users":[{"greeting":"hi 1","id":1,"name":"Ada","double":2},"#, r#"{"greeting":"hi -2","id":-2,"name":"Q\"\\\n\t\r\u0001é","double":null}]}"#);
     check(run(&built, query, &root()), expected, &[r#"bad id -2 @ ["users",1,"double"]"#]);
 }
 
@@ -307,9 +309,15 @@ fn each_object_ready_and_yielding() {
         user(id, vec![post(id - 100, "p")])
     }
     let resolvers: [fn(&mut OperationBuilder, At<User>, At<User>); 3] = [
-        |b, user, to| { b.field(user, "friend", to.object(), friend); },
-        |b, user, to| { b.field(user, "friend", to.object(), friend_slow); },
-        |b, user, to| { b.field(user, "friend", to.object(), |u: &User| by_id(u.id + 100)); },
+        |b, user, to| {
+            b.field(user, "friend", to.object(), friend);
+        },
+        |b, user, to| {
+            b.field(user, "friend", to.object(), friend_slow);
+        },
+        |b, user, to| {
+            b.field(user, "friend", to.object(), |u: &User| by_id(u.id + 100));
+        },
     ];
     for resolve in resolvers {
         let fields = |b: &mut OperationBuilder, user: At<User>| {
@@ -336,8 +344,12 @@ fn each_object_ready_and_yielding() {
 #[test]
 fn effects_below_each_object() {
     let resolvers: [fn(&mut OperationBuilder, At<User>, At<User>); 2] = [
-        |b, user, to| { b.field(user, "friend", to.object(), friend); },
-        |b, user, to| { b.field(user, "friend", to.object(), friend_slow); },
+        |b, user, to| {
+            b.field(user, "friend", to.object(), friend);
+        },
+        |b, user, to| {
+            b.field(user, "friend", to.object(), friend_slow);
+        },
     ];
     for resolve in resolvers {
         let fields = |b: &mut OperationBuilder, user: At<User>| {
@@ -364,8 +376,12 @@ fn effects_below_each_object() {
 #[test]
 fn effect_below_a_pure_list() {
     let resolvers: [fn(&mut OperationBuilder, At<User>); 2] = [
-        |b, user| { b.field(user, "greeting", Ty::STRING, greeting); },
-        |b, user| { b.field(user, "greeting", Ty::STRING, greeting_slow); },
+        |b, user| {
+            b.field(user, "greeting", Ty::STRING, greeting);
+        },
+        |b, user| {
+            b.field(user, "greeting", Ty::STRING, greeting_slow);
+        },
     ];
     for resolve in resolvers {
         let (built, query) = pure_users_plan(ObjectTy::list, |b, user| {
@@ -395,23 +411,23 @@ fn effect_below_a_pure_object() {
 /// Several parents each yield a list, so the children's frame is made of several runs.
 #[test]
 fn children_from_several_runs() {
-    let three = || Root {
-        users: vec![
-            user(1, vec![post(10, "a"), post(11, "b")]),
-            user(2, vec![]),
-            user(3, vec![post(30, "c")]),
-            user(4, vec![post(40, "d"), post(41, "e"), post(42, "f")]),
-        ],
-    };
+    let three =
+        || Root { users: vec![user(1, vec![post(10, "a"), post(11, "b")]), user(2, vec![]), user(3, vec![post(30, "c")]), user(4, vec![post(40, "d"), post(41, "e"), post(42, "f")])] };
     let expected = concat!(
         r#"{"users":[{"posts":[{"id":10,"title":"a","shout":"A"},{"id":11,"title":"b","shout":"B"}]},{"posts":[]},"#,
         r#"{"posts":[{"id":30,"title":"c","shout":"C"}]},"#,
         r#"{"posts":[{"id":40,"title":"d","shout":"D"},{"id":41,"title":"e","shout":"E"},{"id":42,"title":"f","shout":"F"}]}]}"#
     );
     let resolvers: [fn(&mut OperationBuilder, At<User>, At<Post>); 3] = [
-        |b, user, post| { b.field(user, "posts", post.list(), posts_of); },
-        |b, user, post| { b.field(user, "posts", post.list(), posts_of_slow); },
-        |b, user, post| { b.field(user, "posts", post.list(), posts_batch); },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_of);
+        },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_of_slow);
+        },
+        |b, user, post| {
+            b.field(user, "posts", post.list(), posts_batch);
+        },
     ];
     for resolve in resolvers {
         let (built, query) = pure_users_plan(ObjectTy::list, |b, user| {
@@ -440,9 +456,7 @@ fn many_rows() {
         b.field(user, "posts", post.list(), posts_of_slow);
         b.field(post, "shout", Ty::STRING, shout);
     });
-    let users: Vec<String> = (0..count)
-        .map(|i| format!(r#"{{"greeting":"hi {i}","posts":[{{"id":{i},"title":"t{i}","shout":"T{i}"}}]}}"#))
-        .collect();
+    let users: Vec<String> = (0..count).map(|i| format!(r#"{{"greeting":"hi {i}","posts":[{{"id":{i},"title":"t{i}","shout":"T{i}"}}]}}"#)).collect();
     let expected = format!(r#"{{"users":[{}]}}"#, users.join(","));
     for _ in 0..2 {
         let root = Root { users: (0..count).map(|i| user(i, vec![post(i, &format!("t{i}"))])).collect() };
@@ -493,11 +507,8 @@ fn non_null_error_bubbles_to_the_nullable_item() {
 #[test]
 fn non_null_error_bubbles_past_non_null_levels() {
     let error = r#"name missing @ ["users",1,"name"]"#;
-    let cases: [(fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, &str); 3] = [
-        (|user| user.non_null().list(), r#"{"users":null}"#),
-        (|user| user.non_null().list().non_null(), "null"),
-        (|user| user.list().non_null(), r#"{"users":[{"name":"Ada"},null]}"#),
-    ];
+    let cases: [(fn(ObjectTy<User>) -> ListTy<ObjectTy<User>>, &str); 3] =
+        [(|user| user.non_null().list(), r#"{"users":null}"#), (|user| user.non_null().list().non_null(), "null"), (|user| user.list().non_null(), r#"{"users":[{"name":"Ada"},null]}"#)];
     for (users, expected) in cases {
         let (built, query) = pure_users_plan(users, |b, user| {
             b.field(user, "name", STRICT, strict_name);
@@ -525,14 +536,15 @@ fn each_leaf_error_in_a_nullable_and_in_a_non_null_field() {
         strict(u).await
     }
     let resolvers: [fn(&mut OperationBuilder, At<User>, Ty); 2] = [
-        |b, user, ty| { b.field(user, "strict", ty, strict); },
-        |b, user, ty| { b.field(user, "strict", ty, strict_slow); },
+        |b, user, ty| {
+            b.field(user, "strict", ty, strict);
+        },
+        |b, user, ty| {
+            b.field(user, "strict", ty, strict_slow);
+        },
     ];
     for resolve in resolvers {
-        for (ty, expected) in [
-            (Ty::INT, r#"{"users":[{"id":1,"strict":1},{"id":-2,"strict":null}]}"#),
-            (Ty::INT.non_null(), r#"{"users":[{"id":1,"strict":1},null]}"#),
-        ] {
+        for (ty, expected) in [(Ty::INT, r#"{"users":[{"id":1,"strict":1},{"id":-2,"strict":null}]}"#), (Ty::INT.non_null(), r#"{"users":[{"id":1,"strict":1},null]}"#)] {
             let fields = |b: &mut OperationBuilder, user: At<User>| {
                 b.field(user, "id", Ty::INT, id);
                 resolve(b, user, ty);
@@ -759,10 +771,7 @@ fn a_future_can_park_yield_and_park_again() {
     let gate = Arc::new(Gate::default());
     let root = gated_root(3, &gate);
     let response = drive(built.execute(query, &root, Request::default()), || gate.open(0));
-    let expected = concat!(
-        r#"{"rows":[{"ten":0,"children":[]},{"ten":10,"children":[{"id":0}]},"#,
-        r#"{"ten":20,"children":[{"id":0},{"id":1}]}]}"#
-    );
+    let expected = concat!(r#"{"rows":[{"ten":0,"children":[]},{"ten":10,"children":[{"id":0}]},"#, r#"{"ten":20,"children":[{"id":0},{"id":1}]}]}"#);
     check(text(response), expected, &[]);
 }
 

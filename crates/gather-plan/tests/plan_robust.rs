@@ -91,9 +91,7 @@ fn random_documents_are_planned_and_executed() {
                 });
                 let [one, other] = &answers;
                 assert_eq!(one, other, "seed {seed} with {given}:\n{text}");
-                *tally
-                    .entry(if one.errors.is_empty() { "answered" } else { "answered with errors" })
-                    .or_default() += 1;
+                *tally.entry(if one.errors.is_empty() { "answered" } else { "answered with errors" }).or_default() += 1;
             }
         }
     }

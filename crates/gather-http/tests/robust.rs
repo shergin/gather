@@ -92,7 +92,8 @@ const DOCUMENTS: [&str; 6] = [
     "query { count }",
 ];
 const VARIABLES: [&str; 4] = ["null", "{}", r#"{"v": {"a": [1, 2.5e3, "\u0041}\"", null, true]}}"#, r#"{"v": "\ud83d\ude00", "w": 1}"#];
-const ACCEPTS: [&str; 5] = ["application/graphql-response+json, application/json;q=0.9", "application/json", "*/*;q=0.5, application/json;q=0.1", "application/*", "application/json, */*;q=0.5"];
+const ACCEPTS: [&str; 5] =
+    ["application/graphql-response+json, application/json;q=0.9", "application/json", "*/*;q=0.5, application/json;q=0.1", "application/*", "application/json, */*;q=0.5"];
 
 fn good_body(random: &mut Random) -> String {
     let (document, variables) = (random.pick(&DOCUMENTS), random.pick(&VARIABLES));

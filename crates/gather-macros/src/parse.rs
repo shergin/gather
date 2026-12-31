@@ -390,7 +390,10 @@ impl Attributes {
     /// Refuses an option that is none of `known`.
     pub(crate) fn only(&self, known: &[&str]) -> Result<(), Error> {
         match self.options.iter().find(|option| !known.contains(&&*option.name.to_string())) {
-            Some(option) => Err(Error::new(option.name.span(), format!("`{}` is not an option here: there is {}", option.name, known.iter().map(|known| format!("`{known}`")).collect::<Vec<_>>().join(", ")))),
+            Some(option) => Err(Error::new(
+                option.name.span(),
+                format!("`{}` is not an option here: there is {}", option.name, known.iter().map(|known| format!("`{known}`")).collect::<Vec<_>>().join(", ")),
+            )),
             None => Ok(()),
         }
     }

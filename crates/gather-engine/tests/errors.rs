@@ -113,7 +113,9 @@ fn a_kernel_says_of_what_kind_its_failure_is() {
         let raw = failures().into_iter().enumerate().fold(Raw::new("[null,null,null,null]"), |raw, (index, failure)| raw.error(failure, place(index)));
         out.raw(raw)
     };
-    for (ty, types, give) in [(Ty::OBJECT.list(), &[ONE][..], by_yield), (Ty::INT.list(), &[], by_yield), (Ty::INT.list(), &[], by_sink), (Ty::OBJECT.list(), &[ONE], by_text), (Ty::SCALAR, &[], by_text)] {
+    for (ty, types, give) in
+        [(Ty::OBJECT.list(), &[ONE][..], by_yield), (Ty::INT.list(), &[], by_yield), (Ty::INT.list(), &[], by_sink), (Ty::OBJECT.list(), &[ONE], by_text), (Ty::SCALAR, &[], by_text)]
+    {
         for way in WAYS {
             let response = run(way, ty, types, give, &root());
             let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<usize>().copied(), error.path_json())).collect();
@@ -222,11 +224,8 @@ fn a_field_that_nothing_resolved() {
 #[test]
 fn a_field_whose_need_failed() {
     type Needed = fn(&Root, &mut Sink) -> Flow;
-    let ways: [(Needed, ErrorKind, bool); 3] = [
-        (|root, s| s.error(root.denied(1)), ErrorKind::Failed, true),
-        (|_, s| s.str("1"), ErrorKind::Mistake, false),
-        (|_, s| s.int(1 << 31), ErrorKind::Unrepresentable, false),
-    ];
+    let ways: [(Needed, ErrorKind, bool); 3] =
+        [(|root, s| s.error(root.denied(1)), ErrorKind::Failed, true), (|_, s| s.str("1"), ErrorKind::Mistake, false), (|_, s| s.int(1 << 31), ErrorKind::Unrepresentable, false)];
     for (needed, kind, keeps) in ways {
         let mut schema = Schema::new();
         let query = schema.position::<Root>();

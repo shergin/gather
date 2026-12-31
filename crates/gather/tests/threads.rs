@@ -7,8 +7,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{self, Poll, Waker};
 
-use kit::*;
 use gather::*;
+use kit::*;
 
 struct Row {
     id: i64,
@@ -86,8 +86,7 @@ fn a_request_that_moves_between_threads() {
         for (step, &event) in EVENTS[..events].iter().enumerate() {
             assert!(response.is_none(), "the request finished early");
             gate.open(event);
-            let poll =
-                if step % 3 == 2 { request.as_mut().poll(&mut task::Context::from_waker(Waker::noop())) } else { poll_elsewhere(&mut request) };
+            let poll = if step % 3 == 2 { request.as_mut().poll(&mut task::Context::from_waker(Waker::noop())) } else { poll_elsewhere(&mut request) };
             if let Poll::Ready(done) = poll {
                 response = Some(done);
             }

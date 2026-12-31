@@ -112,7 +112,12 @@ fn the_schema_is_what_was_said() {
     b.declare(entity, "posts", post.list()).argument_or("first", INT, 5).describe_argument("first", "At most.").deprecated("Ask the user.");
     b.declare(shape, "sides", INT.non_null());
 
-    b.field(root, "users", user.non_null().list().non_null(), users).argument("active", BOOLEAN).args::<Window>().describe_argument("active", "Only who is here.").describe_argument("first", "How many at most.").description("Everyone.");
+    b.field(root, "users", user.non_null().list().non_null(), users)
+        .argument("active", BOOLEAN)
+        .args::<Window>()
+        .describe_argument("active", "Only who is here.")
+        .describe_argument("first", "How many at most.")
+        .description("Everyone.");
     b.field(root, "search", found.non_null().list(), |_: &Query| Vec::<Row<'_>>::new()).argument("filter", filter.non_null()).argument_or("since", date, "1970-01-01");
     b.field(root, "node", node, |_: &Query| None::<&User>).argument("id", ID.non_null());
     b.field(root, "drawn", drawn.list().non_null().list(), |_: &Query| Vec::<Vec<&Shape>>::new());
@@ -409,12 +414,11 @@ fn arguments_are_read_by_name() {
     b.input_field(filter, "text", STRING.non_null(), None);
     b.input_field(filter, "role", role, Some(Value::enumeration("GUEST")));
     b.input_field(filter, "near", FLOAT.non_null().list(), None);
-    b.field(query, "echo", STRING, echo)
-        .argument("n", INT)
-        .argument_or("m", INT.non_null(), 7)
-        .argument("ids", ID.non_null().list())
-        .argument("filter", filter)
-        .argument_or("roles", role.list(), Value::List(vec![Value::enumeration("ADMIN"), Value::Null]));
+    b.field(query, "echo", STRING, echo).argument("n", INT).argument_or("m", INT.non_null(), 7).argument("ids", ID.non_null().list()).argument("filter", filter).argument_or(
+        "roles",
+        role.list(),
+        Value::List(vec![Value::enumeration("ADMIN"), Value::Null]),
+    );
     b.field(query, "must", STRING, echo).argument("n", INT.non_null());
     let service = service(b, blog());
     let echoed = |arguments: &str, expected: &str| data(&service, &format!("{{ echo{arguments} }}"), &format!(r#"{{"echo":"{expected}"}}"#));
@@ -538,7 +542,8 @@ fn refused_arguments_fail_the_field() {
     let ask = |document: &str, variables: Option<&str>| ask_with(&service, document, variables, Request::new(&context));
     let message = "`first` is -1, and cannot be negative";
     for field in ["titles", "later"] {
-        let refused = failed(&[(message, &format!(r#"["users",0,"{field}"]"#)), (message, &format!(r#"["users",1,"{field}"]"#))], &format!(r#"{{"users":[{{"{field}":null}},{{"{field}":null}}]}}"#));
+        let refused =
+            failed(&[(message, &format!(r#"["users",0,"{field}"]"#)), (message, &format!(r#"["users",1,"{field}"]"#))], &format!(r#"{{"users":[{{"{field}":null}},{{"{field}":null}}]}}"#));
         let variable = format!("query ($n: Int!) {{ users {{ {field}(first: $n) }} }}");
         assert_eq!(ask(&format!("{{ users {{ {field}(first: -1) }} }}"), None), refused);
         assert_eq!(ask(&variable, Some(r#"{"n": -1}"#)), refused);

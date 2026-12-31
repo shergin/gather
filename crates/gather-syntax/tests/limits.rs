@@ -149,13 +149,7 @@ fn depth_of_selection_sets() {
 /// value stands.
 #[test]
 fn depth_of_values() {
-    let places = [
-        ("query ($a: T = ", ") { a }"),
-        ("query ($a: T @d(x: ", ")) { a }"),
-        ("query @d(x: ", ") { a }"),
-        ("input I { a: T = ", " }"),
-        ("scalar S @d(x: ", ")"),
-    ];
+    let places = [("query ($a: T = ", ") { a }"), ("query ($a: T @d(x: ", ")) { a }"), ("query @d(x: ", ") { a }"), ("input I { a: T = ", " }"), ("scalar S @d(x: ", ")")];
     for (before, after) in places {
         deepest(before, 128, lists, 128, after);
         deepest(before, 128, objects, 128 * 3, after);

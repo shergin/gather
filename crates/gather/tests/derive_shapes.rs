@@ -32,7 +32,7 @@ mod visible {
             #[cfg_attr(test, graphql(name = "conditional"))]
             here: i32,
             // No comma after the last.
-            private: i32
+            private: i32,
         }
     }
 

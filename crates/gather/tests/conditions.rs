@@ -60,9 +60,7 @@ fn two_conditional_occurrences() {
     b.field(query, "b", Ty::INT, two);
     b.also(a, When::bit(1));
     let built = b.build();
-    for (conditions, expected, runs) in
-        [(0, r#"{"b":2}"#, 0), (X, r#"{"a":1,"b":2}"#, 1), (Y, r#"{"b":2,"a":1}"#, 1), (X | Y, r#"{"a":1,"b":2}"#, 1)]
-    {
+    for (conditions, expected, runs) in [(0, r#"{"b":2}"#, 0), (X, r#"{"a":1,"b":2}"#, 1), (Y, r#"{"b":2,"a":1}"#, 1), (X | Y, r#"{"a":1,"b":2}"#, 1)] {
         let ran = Calls::default();
         check(&run_with(&built, query, &Row { ran: ran.clone() }, &Context::new(), conditions), expected, &[]);
         assert_eq!(ran.get().len(), runs);
@@ -204,10 +202,7 @@ fn a_need_tells_null_failure_and_value_apart() {
 #[test]
 fn a_failed_need_fails_the_dependent_at_its_own_path() {
     let error = r#"`est` could not be resolved because `weight` failed @ ["products",1,"est"]"#;
-    for (ty, expected) in [
-        (Ty::INT, r#"{"products":[{"est":20},{"est":null},{"est":0}]}"#),
-        (Ty::INT.non_null(), r#"{"products":[{"est":20},null,{"est":0}]}"#),
-    ] {
+    for (ty, expected) in [(Ty::INT, r#"{"products":[{"est":20},{"est":null},{"est":0}]}"#), (Ty::INT.non_null(), r#"{"products":[{"est":20},null,{"est":0}]}"#)] {
         let (built, query) = product_plan(|b, product| {
             let weight = b.field(product, "weight", Ty::INT, weight).hidden().id();
             let estimate = b.field(product, "est", ty, Estimate).id();
@@ -371,12 +366,7 @@ fn one_call_fills_the_selected_ones_of_two_fields() {
     });
     let error = &[r#"no reviews @ ["products",1,"reviewCount"]"#][..];
     for (conditions, expected, errors, calls) in [
-        (
-            X | Y,
-            r#"{"products":[{"inStock":true,"id":1,"reviewCount":100},{"inStock":false,"id":2,"reviewCount":null}]}"#,
-            error,
-            vec![vec![1, 1]],
-        ),
+        (X | Y, r#"{"products":[{"inStock":true,"id":1,"reviewCount":100},{"inStock":false,"id":2,"reviewCount":null}]}"#, error, vec![vec![1, 1]]),
         (X, r#"{"products":[{"inStock":true,"id":1},{"inStock":false,"id":2}]}"#, &[], vec![vec![1, 0]]),
         (Y, r#"{"products":[{"id":1,"reviewCount":100},{"id":2,"reviewCount":null}]}"#, error, vec![vec![0, 1]]),
         (0, r#"{"products":[{"id":1},{"id":2}]}"#, &[], vec![]),

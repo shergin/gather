@@ -460,17 +460,7 @@ impl PlanBuilder {
 
     /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
     pub fn position(&mut self, object: ObjectId, rows: RowType) -> Pos {
-        self.plan.positions.push(Position {
-            object,
-            rows,
-            fields: Vec::new(),
-            occurrences: Vec::new(),
-            entries: Vec::new(),
-            work: Vec::new(),
-            width: 0,
-            guarded: false,
-            stored: false,
-        });
+        self.plan.positions.push(Position { object, rows, fields: Vec::new(), occurrences: Vec::new(), entries: Vec::new(), work: Vec::new(), width: 0, guarded: false, stored: false });
         Pos { index: u32::try_from(self.plan.positions.len() - 1).expect("too many positions"), plan: self.plan.id }
     }
 
@@ -599,25 +589,13 @@ impl PlanBuilder {
                 assert!(!field.children.is_empty() || field.child_type.is_none(), "field `{}` yields objects but has no child position", field.name);
                 if let Some(wanted) = field.wants_args {
                     match field.given_args {
-                        Some(given) => assert!(
-                            given.id == wanted.id,
-                            "field `{}` takes arguments of type `{}` and was given `{}`",
-                            field.name,
-                            (wanted.name)(),
-                            (given.name)()
-                        ),
+                        Some(given) => assert!(given.id == wanted.id, "field `{}` takes arguments of type `{}` and was given `{}`", field.name, (wanted.name)(), (given.name)()),
                         None => panic!("field `{}` takes arguments of type `{}` and was given none", field.name, (wanted.name)()),
                     }
                 }
                 if let Some(wanted) = field.wants_artifact {
                     match field.given_artifact {
-                        Some(given) => assert!(
-                            given.id == wanted.id,
-                            "field `{}` reads an artifact of type `{}` and was given `{}`",
-                            field.name,
-                            (wanted.name)(),
-                            (given.name)()
-                        ),
+                        Some(given) => assert!(given.id == wanted.id, "field `{}` reads an artifact of type `{}` and was given `{}`", field.name, (wanted.name)(), (given.name)()),
                         None => panic!("field `{}` reads an artifact of type `{}` and was given none", field.name, (wanted.name)()),
                     }
                 }
@@ -762,7 +740,10 @@ enum Below {
     Looking,
     /// Whether anything at or below the position is stored, and how many levels of objects
     /// and lists there are from one of its objects down, the object included.
-    Known { stored: bool, levels: usize },
+    Known {
+        stored: bool,
+        levels: usize,
+    },
 }
 
 /// Finds out what is at and below position `pos`, whose objects lie `depth` levels of objects

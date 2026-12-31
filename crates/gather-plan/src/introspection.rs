@@ -390,11 +390,7 @@ pub(crate) fn install(map: &mut impl Install) {
     // __Field
     map.install("__Field", "name", leaf::<FieldNode, _>(|tables, row, _, out| text(out, Some(tables.schema.field(row.0).name()))));
     map.install("__Field", "description", leaf::<FieldNode, _>(|tables, row, _, out| text(out, tables.schema.field(row.0).description())));
-    map.install(
-        "__Field",
-        "args",
-        rows::<FieldNode, InputNode, _>(|tables, row, cx, out| list(out, Some(inputs(tables, tables.schema.field(row.0).arguments().iter(), cx)))),
-    );
+    map.install("__Field", "args", rows::<FieldNode, InputNode, _>(|tables, row, cx, out| list(out, Some(inputs(tables, tables.schema.field(row.0).arguments().iter(), cx)))));
     map.install(
         "__Field",
         "type",

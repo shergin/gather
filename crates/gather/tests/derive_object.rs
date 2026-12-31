@@ -232,7 +232,14 @@ fn deprecated_fields() {
     let found: Vec<_> = query.fields().iter().map(|field| (field.name(), field.deprecation(), field.description())).collect();
     assert_eq!(
         found,
-        [("old", Some("use \"new\""), None), ("new", None, None), ("older", Some("a \"raw\" reason"), Some("Both are said.")), ("split", Some("in two attributes"), None), ("bare", Some("No longer supported"), None), ("rust", None, None)]
+        [
+            ("old", Some("use \"new\""), None),
+            ("new", None, None),
+            ("older", Some("a \"raw\" reason"), Some("Both are said.")),
+            ("split", Some("in two attributes"), None),
+            ("bare", Some("No longer supported"), None),
+            ("rust", None, None)
+        ]
     );
     #[allow(deprecated)]
     let root = Query { old: 1, new: 2, oldest: None, x: 3, bare: 4, rust: 5 };
@@ -286,9 +293,7 @@ fn descriptions() {
     let query = schema.definition().query_type();
     assert_eq!(
         query.description(),
-        Some(
-            "The first line.\nThe second, with \"quotes\", a \\ backslash, a \\n that is no line break, and `{braces}`.\n\nAfter an empty line: Grüße, 日本語, 🦀, e\\u{301} and é."
-        )
+        Some("The first line.\nThe second, with \"quotes\", a \\ backslash, a \\n that is no line break, and `{braces}`.\n\nAfter an empty line: Grüße, 日本語, 🦀, e\\u{301} and é.")
     );
     let of = |name: &str| query.field(name).unwrap().description();
     assert_eq!(of("one"), Some("One line."));

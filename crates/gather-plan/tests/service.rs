@@ -373,7 +373,13 @@ fn the_first_step_that_refuses() {
 #[test]
 fn a_refusal_is_the_same_again() {
     let kit = Kit::new();
-    for (text, variables) in [("{ seat", None), ("{ nothing nowhere }", None), ("query A { seat } query B { seat }", None), ("subscription { ticks }", None), ("query ($id: ID!) { user(id: $id) { id } }", Some("{}"))] {
+    for (text, variables) in [
+        ("{ seat", None),
+        ("{ nothing nowhere }", None),
+        ("query A { seat } query B { seat }", None),
+        ("subscription { ticks }", None),
+        ("query ($id: ID!) { user(id: $id) { id } }", Some("{}")),
+    ] {
         let first = kit.refused(text, None, variables);
         for _ in 0..3 {
             assert_eq!(kit.refused(text, None, variables), first);
@@ -416,12 +422,7 @@ fn the_bytes_of_a_refusal() {
     let kit = Kit::new();
     for (text, name, variables, response) in [
         ("{ seat", None, None, r#"{"errors":[{"message":"expected a field, `...` or `}`, found the end of the document","locations":[{"line":1,"column":7}]}]}"#),
-        (
-            "{ one\r\n  \"é\" two }",
-            None,
-            None,
-            r#"{"errors":[{"message":"expected a field, `...` or `}`, found a string","locations":[{"line":2,"column":3}]}]}"#,
-        ),
+        ("{ one\r\n  \"é\" two }", None, None, r#"{"errors":[{"message":"expected a field, `...` or `}`, found a string","locations":[{"line":2,"column":3}]}]}"#),
         (
             "{ one\r\n  # é\r  two }",
             None,
@@ -665,7 +666,8 @@ fn a_heavy_plan_puts_out_several() {
     let kit = Kit::with(|builder| builder.cache(100, 8 * heavy_weighs));
     let fit = 8 * heavy_weighs / light_weighs;
     // Those whose number has one digit weigh the same.
-    let used: Vec<String> = (0..fit).map(|number| format!("{{ {}: seat }}", char::from(b'A' + (number / 26) as u8).to_string() + &char::from(b'a' + (number % 26) as u8).to_string())).collect();
+    let used: Vec<String> =
+        (0..fit).map(|number| format!("{{ {}: seat }}", char::from(b'A' + (number / 26) as u8).to_string() + &char::from(b'a' + (number % 26) as u8).to_string())).collect();
     assert!((9..26 * 26).contains(&fit) && used.iter().all(|text| text.len() == light(0).len()));
     let mut plans: Vec<_> = used.iter().map(|text| plan(&kit, text)).collect();
     assert_eq!(kept(&plans), vec![true; fit]);

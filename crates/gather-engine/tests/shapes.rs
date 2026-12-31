@@ -80,12 +80,7 @@ fn a_leaf_where_a_list_is_declared() {
 /// Every kind of leaf, where an object is declared and where a list is.
 #[test]
 fn every_leaf_says_what_it_is() {
-    let leaves: [(Write, &str); 4] = [
-        (|s| s.str("x"), "a string"),
-        (|s| s.int(1), "an integer"),
-        (|s| s.float(1.5), "a float"),
-        (|s| s.bool(true), "a boolean"),
-    ];
+    let leaves: [(Write, &str); 4] = [(|s| s.str("x"), "a string"), (|s| s.int(1), "an integer"), (|s| s.float(1.5), "a float"), (|s| s.bool(true), "a boolean")];
     for (write, what) in leaves {
         for ty in [Ty::OBJECT, Ty::SCALAR.list()] {
             check_refused(ty, write, &format!("the resolver returned {what} where the field is declared as `{{ty}}`"));
@@ -224,12 +219,7 @@ fn a_violation_that_a_leaf_swallows() {
         });
         Ok(())
     }
-    let errors = [0, 1].map(|item| {
-        [
-            format!(r#"a non-null list item resolved to null @ ["items",{item},"v",1]"#),
-            format!(r#"the resolver wrote no value @ ["items",{item},"v"]"#),
-        ]
-    });
+    let errors = [0, 1].map(|item| [format!(r#"a non-null list item resolved to null @ ["items",{item},"v",1]"#), format!(r#"the resolver wrote no value @ ["items",{item},"v"]"#)]);
     let errors: Vec<&str> = errors.iter().flatten().map(String::as_str).collect();
     for response in both_ways(Ty::INT.non_null().list().non_null(), swallow) {
         check(&response, r#"{"items":[null,null]}"#, &errors);
@@ -403,21 +393,11 @@ fn check_objects_written(ty: Ty, objects: Objects, value: &str) {
     }
 }
 
-const YIELD_ONE: [YieldObjects; 3] = [
-    |r, out| out.one(&r.0[0]),
-    |_, out| owned(out, Item { id: 1 }),
-    |r, out| out.one(Object::from(&r.0[0]).of(CHILD)),
-];
+const YIELD_ONE: [YieldObjects; 3] = [|r, out| out.one(&r.0[0]), |_, out| owned(out, Item { id: 1 }), |r, out| out.one(Object::from(&r.0[0]).of(CHILD))];
 
-const YIELD_MANY: [YieldObjects; 2] = [
-    |r, out| all(out, &r.0),
-    |_, out| all_owned(out, root().0),
-];
+const YIELD_MANY: [YieldObjects; 2] = [|r, out| all(out, &r.0), |_, out| all_owned(out, root().0)];
 
-const YIELD_NONE: [YieldObjects; 2] = [
-    |_, out| out.list(|_| Ok(())),
-    |_, out| all_owned(out, Vec::<Item>::new()),
-];
+const YIELD_NONE: [YieldObjects; 2] = [|_, out| out.list(|_| Ok(())), |_, out| all_owned(out, Vec::<Item>::new())];
 
 const REPORT_ONE: [FrameObjects; 4] = [
     |frame, row, r| drop(frame.at(row).one(&r.0[0])),
@@ -446,10 +426,7 @@ const REPORT_MANY: [FrameObjects; 4] = [
     },
 ];
 
-const REPORT_NONE: [FrameObjects; 2] = [
-    |frame, row, _| drop(all::<Item>(frame.at(row), &[])),
-    |frame, row, _| drop(frame.at(row).list(|_| Ok(()))),
-];
+const REPORT_NONE: [FrameObjects; 2] = [|frame, row, _| drop(all::<Item>(frame.at(row), &[])), |frame, row, _| drop(frame.at(row).list(|_| Ok(())))];
 
 /// Every way there is to do what `yields` and `reports` do.
 fn every_way(yields: &[YieldObjects], reports: &[FrameObjects]) -> Vec<Objects> {

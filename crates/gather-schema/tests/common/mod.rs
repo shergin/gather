@@ -663,8 +663,30 @@ struct Writer {
 }
 
 const WORDS: [&str; 24] = [
-    "type", "input", "on", "query", "mutation", "schema", "extend", "enum", "union", "scalar", "interface", "implements", "directive", "repeatable", "fragment", "id", "name", "User",
-    "_", "_0", "a", "Z9", "node", "QUERY",
+    "type",
+    "input",
+    "on",
+    "query",
+    "mutation",
+    "schema",
+    "extend",
+    "enum",
+    "union",
+    "scalar",
+    "interface",
+    "implements",
+    "directive",
+    "repeatable",
+    "fragment",
+    "id",
+    "name",
+    "User",
+    "_",
+    "_0",
+    "a",
+    "Z9",
+    "node",
+    "QUERY",
 ];
 
 const BUILT_IN: [Named; 5] = [Named::BuiltIn("String"), Named::BuiltIn("Int"), Named::BuiltIn("Float"), Named::BuiltIn("Boolean"), Named::BuiltIn("ID")];
@@ -1654,8 +1676,32 @@ impl Writer {
 
     fn quoted_string(&mut self) -> String {
         const PIECES: [&str; 26] = [
-            "a", "word", " ", "  ", "\t", "#", "{", "é", "字", "😀", "\u{2028}", "\u{feff}", "\u{a0}", "\\\"", "\\\"\\\"\\\"", "\\\\", "\\/", "\\n", "\\n", "\\n  ", "\\r", "\\t", "\\b", "\\u0000",
-            "\\u{1F600}", "\\uD83D\\uDE00",
+            "a",
+            "word",
+            " ",
+            "  ",
+            "\t",
+            "#",
+            "{",
+            "é",
+            "字",
+            "😀",
+            "\u{2028}",
+            "\u{feff}",
+            "\u{a0}",
+            "\\\"",
+            "\\\"\\\"\\\"",
+            "\\\\",
+            "\\/",
+            "\\n",
+            "\\n",
+            "\\n  ",
+            "\\r",
+            "\\t",
+            "\\b",
+            "\\u0000",
+            "\\u{1F600}",
+            "\\uD83D\\uDE00",
         ];
         let mut string = String::from('"');
         for _ in 0..self.random.below(9) {
@@ -1669,7 +1715,8 @@ impl Writer {
     /// string does not close too early and does close.
     fn block_string(&mut self) -> String {
         const PIECES: [&str; 24] = [
-            "a", "word", " ", "  ", "    ", "\t", "\n", "\n", "\n", "\n  ", "\n    ", "\r", "\r\n", "\"\n", "\"x", "\"\" ", "\\ ", "\\\n", "\\n", "\\\"\"\"", "é", "字😀", "\u{2028}", "\u{7}",
+            "a", "word", " ", "  ", "    ", "\t", "\n", "\n", "\n", "\n  ", "\n    ", "\r", "\r\n", "\"\n", "\"x", "\"\" ", "\\ ", "\\\n", "\\n", "\\\"\"\"", "é", "字😀", "\u{2028}",
+            "\u{7}",
         ];
         let mut string = String::from("\"\"\"");
         for _ in 0..self.random.below(12) {

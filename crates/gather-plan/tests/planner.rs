@@ -237,7 +237,10 @@ fn fields_of_fragments_stand_where_the_fragment_does() {
 /// implements, or on a union it belongs to. Otherwise it adds nothing, whatever it selects.
 #[test]
 fn fragments_that_apply() {
-    answers("{ dog { ... on Dog { name } ... on Named { x: name } ... on Node { id } ... on Pet { ... on Dog { barks } } } }", r#"{"dog":{"name":"name","x":"name","id":"id","barks":true}}"#);
+    answers(
+        "{ dog { ... on Dog { name } ... on Named { x: name } ... on Node { id } ... on Pet { ... on Dog { barks } } } }",
+        r#"{"dog":{"name":"name","x":"name","id":"id","barks":true}}"#,
+    );
     // The first possible type of `Node` is `User`.
     answers("{ node { ... on Dog { barks } id ... on Cat { lives } ... on Pet { __typename } ... on User { age } } }", r#"{"node":{"id":"id","age":1}}"#);
     answers("{ pet { ...D ...N } } fragment D on Dog { barks } fragment N on Node { id ...U } fragment U on User { age }", r#"{"pet":{"barks":true,"id":"id"}}"#);
@@ -253,10 +256,7 @@ fn selections_of_one_field_are_merged() {
     answers("{ user { friend { name } } ...F } fragment F on Query { user { age friend { id name } } }", r#"{"user":{"friend":{"name":"name","id":"id"},"age":1}}"#);
     answers("{ ...F user { id } ... { user { age } } } fragment F on Query { b user { name } }", r#"{"b":1,"user":{"name":"name","id":"id","age":1}}"#);
     // Three levels, where the merged sets at each have the same key again.
-    answers(
-        "{ self { self { a } b } self { b self { b self { c } } } self { self { self { a c } a } } }",
-        r#"{"self":{"self":{"a":1,"b":1,"self":{"c":1,"a":1}},"b":1}}"#,
-    );
+    answers("{ self { self { a } b } self { b self { b self { c } } } self { self { self { a c } a } } }", r#"{"self":{"self":{"a":1,"b":1,"self":{"c":1,"a":1}},"b":1}}"#);
     // Through an interface: what is merged for each object is what applies to it.
     answers(
         "{ nodes { ... on Named { friend { name } } ... on Dog { friend { id } } ... on User { friend { age name } } } }",
@@ -271,10 +271,7 @@ fn selections_of_one_field_are_merged() {
 fn objects_of_several_types() {
     answers("{ nodes { __typename } }", r#"{"nodes":[{"__typename":"User"},{"__typename":"Dog"},{"__typename":"Cat"}]}"#);
     answers("{ pets { __typename ... on Cat { lives } ... on Node { id } } }", r#"{"pets":[[{"__typename":"Dog","id":"id"},{"__typename":"Cat","lives":1,"id":"id"}]]}"#);
-    answers(
-        "{ nodes { ... on Dog { barks } id ... on Cat { lives id } ... on User { x: id } } }",
-        r#"{"nodes":[{"id":"id","x":"id"},{"barks":true,"id":"id"},{"id":"id","lives":1}]}"#,
-    );
+    answers("{ nodes { ... on Dog { barks } id ... on Cat { lives id } ... on User { x: id } } }", r#"{"nodes":[{"id":"id","x":"id"},{"barks":true,"id":"id"},{"id":"id","lives":1}]}"#);
     // One key for different fields of different types.
     answers("{ nodes { ... on User { x: age } ... on Cat { x: lives } } }", r#"{"nodes":[{"x":1},{},{"x":1}]}"#);
 }
@@ -291,7 +288,10 @@ fn objects_that_nothing_is_selected_for() {
 /// `__typename` is the name of the object's own type, wherever it is asked for.
 #[test]
 fn typename_everywhere() {
-    answers("{ __typename user { __typename friend { t: __typename } } pet { __typename } }", r#"{"__typename":"Query","user":{"__typename":"User","friend":{"t":"User"}},"pet":{"__typename":"Dog"}}"#);
+    answers(
+        "{ __typename user { __typename friend { t: __typename } } pet { __typename } }",
+        r#"{"__typename":"Query","user":{"__typename":"User","friend":{"t":"User"}},"pet":{"__typename":"Dog"}}"#,
+    );
     answers("{ pets { ... on Named { __typename } ...P } } fragment P on Pet { t: __typename }", r#"{"pets":[[{"__typename":"Dog","t":"Dog"},{"t":"Cat"}]]}"#);
     let kit = Kit::new("type Query { a: Int } type Mutation { a: Int }");
     assert_eq!(kit.data("mutation { __typename a }", "{}"), r#"{"__typename":"Mutation","a":1}"#);
@@ -495,12 +495,7 @@ fn merged_selections_under_conditions() {
 #[test]
 fn nested_conditions() {
     let text = "query ($x: Boolean!, $y: Boolean!) { ... @include(if: $x) { a ...F @skip(if: $y) user { id } } user { name @include(if: $y) } } fragment F on Query { b user { age } }";
-    let expected = [
-        r#"{"user":{}}"#,
-        r#"{"a":1,"b":1,"user":{"age":1,"id":"id"}}"#,
-        r#"{"user":{"name":"name"}}"#,
-        r#"{"a":1,"user":{"id":"id","name":"name"}}"#,
-    ];
+    let expected = [r#"{"user":{}}"#, r#"{"a":1,"b":1,"user":{"age":1,"id":"id"}}"#, r#"{"user":{"name":"name"}}"#, r#"{"a":1,"user":{"id":"id","name":"name"}}"#];
     assert_eq!(every_choice(&ANIMALS, text), expected);
 }
 

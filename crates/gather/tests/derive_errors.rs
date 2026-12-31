@@ -92,13 +92,25 @@ fn refused() -> Vec<Refused> {
         by_the_compiler(item("a_list_of_static_objects", "#[derive(/*^*/Object)] struct Query { x: Vec<&'static Post> }", "this does not resolve a field of `Query`")),
         by_the_compiler(item("a_static_slice_of_objects", "#[derive(/*^*/Object)] struct Query { x: &'static [Post] }", "this does not resolve a field of `Query`")),
         // The block that `resolvers` is for.
-        item("a_block_with_arguments", &format!("{QUERY}#[resolvers(/*^*/Query)] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"), "`resolvers` takes nothing: what a method is to the schema is said on the method"),
+        item(
+            "a_block_with_arguments",
+            &format!("{QUERY}#[resolvers(/*^*/Query)] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"),
+            "`resolvers` takes nothing: what a method is to the schema is said on the method",
+        ),
         item("a_block_of_a_trait", &format!("{QUERY}trait A {{}}\n#[resolvers] impl A /*^*/for Query {{}}"), "`resolvers` is for an `impl` block of a type itself, not of a trait for it"),
         item("a_generic_block", &format!("{QUERY}#[resolvers] impl/*^*/<'a> Query {{}}"), "`resolvers` is not for an `impl` block with parameters: an object type is one Rust type"),
         item("a_block_that_is_a_struct", "#[resolvers] /*^*/struct Query { x: i32 }", NO_BLOCK),
         by_the_compiler(item("a_block_of_no_object_type", "struct Query;\n#[resolvers] impl /*^*/Query { fn a(&self) -> i32 { 1 } }", "`Query")),
-        by_the_compiler(item("two_blocks", &format!("{QUERY}#[resolvers] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}\n/*^*/#[resolvers] impl Query {{ fn b(&self) -> i32 {{ 1 }} }}"), "conflicting implementations of trait `Resolvers` for type `Query`")),
-        item("options_of_a_block", &format!("{QUERY}#[resolvers] #[graphql(/*^*/name = \"Q\")] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"), "`graphql` says nothing of a block: what a method is to the schema is said on the method"),
+        by_the_compiler(item(
+            "two_blocks",
+            &format!("{QUERY}#[resolvers] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}\n/*^*/#[resolvers] impl Query {{ fn b(&self) -> i32 {{ 1 }} }}"),
+            "conflicting implementations of trait `Resolvers` for type `Query`",
+        )),
+        item(
+            "options_of_a_block",
+            &format!("{QUERY}#[resolvers] #[graphql(/*^*/name = \"Q\")] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"),
+            "`graphql` says nothing of a block: what a method is to the schema is said on the method",
+        ),
         // Methods.
         block("a_method_that_returns_nothing", "fn /*^*/a(&self) {}", "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`"),
         by_the_compiler(block("a_method_that_returns_no_type", "fn a(&self) -> /*^*/std::time::Duration { todo!() }", "`Duration` has no GraphQL type as the result of a field")),
@@ -106,21 +118,41 @@ fn refused() -> Vec<Refused> {
         block("a_cost_without_a_value", "#[graphql(/*^*/cost)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_that_is_a_string", "#[graphql(/*^*/cost = \"1\")] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_below_zero", "#[graphql(/*^*/cost = -1)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
-        block("a_lifetime_and_named_arguments", "fn /*^*/a<'a>(&'a self, n: i32) -> &'a str { \"\" }", "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`"),
+        block(
+            "a_lifetime_and_named_arguments",
+            "fn /*^*/a<'a>(&'a self, n: i32) -> &'a str { \"\" }",
+            "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`",
+        ),
         // An attribute of a block sees `cfg_attr` before the compiler has read it, and a derive after.
         by_the_compiler(block("an_option_under_a_condition", "#[cfg_attr(all(), /*^*/graphql(name = \"b\"))] fn a(&self) -> i32 { 1 }", "cannot find attribute `graphql` in this scope")),
         // Parameters.
         by_the_compiler(block("a_parameter_of_no_type", "fn a(&self, d: /*^*/std::time::Duration) -> i32 { 1 }", "`Duration` has no GraphQL type as an argument")),
         // The compiler names the type, and points at the attribute.
-        by_the_compiler(item("a_reference_to_no_context_value", &format!("{QUERY}/*^*/#[resolvers] impl Query {{ fn a(&self, d: &std::time::Duration, n: i32) -> i32 {{ 1 }} }}"), "`Duration` is not a context value")),
+        by_the_compiler(item(
+            "a_reference_to_no_context_value",
+            &format!("{QUERY}/*^*/#[resolvers] impl Query {{ fn a(&self, d: &std::time::Duration, n: i32) -> i32 {{ 1 }} }}"),
+            "`Duration` is not a context value",
+        )),
         block("a_parameter_that_is_a_pattern", "fn a(&self, /*^*/(n, m): (i32, i32)) -> i32 { 1 }", "an argument is a parameter with a name"),
         block("an_unknown_option_of_a_parameter", "fn a(&self, #[graphql(/*^*/skip)] n: i32) -> i32 { 1 }", "`skip` is not an option here: there is `name`, `default`"),
         block("a_default_of_no_value", "fn a(&self, #[graphql(/*^*/default = )] n: i32) -> i32 { 1 }", "`default` is given nothing after its `=`"),
-        block("a_default_that_says_nothing", "fn a(&self, #[graphql(/*^*/default)] n: i32) -> i32 { 1 }", "`default` is given the value that stands where a request gives none: `default = 1`"),
+        block(
+            "a_default_that_says_nothing",
+            "fn a(&self, #[graphql(/*^*/default)] n: i32) -> i32 { 1 }",
+            "`default` is given the value that stands where a request gives none: `default = 1`",
+        ),
         block("a_parameter_without_a_name", "fn a(&self, n: i32, /*^*/_: i32) -> i32 { 1 }", "an argument is a parameter with a name, or one that `#[graphql(name = \"..\")]` names"),
-        block("a_name_of_a_context_value", "fn a(&self, #[graphql(/*^*/name = \"m\")] mark: &Mark) -> i32 { 1 }", "`name` is said of an argument, and this parameter is none: the engine hands it over by its type"),
+        block(
+            "a_name_of_a_context_value",
+            "fn a(&self, #[graphql(/*^*/name = \"m\")] mark: &Mark) -> i32 { 1 }",
+            "`name` is said of an argument, and this parameter is none: the engine hands it over by its type",
+        ),
         block("a_default_of_all_arguments", "fn a(&self, #[graphql(/*^*/default = 1)] args: Args<ArgumentSet>) -> i32 { 1 }", "`default` is said of an argument, and this parameter is none"),
-        block("all_arguments_and_one_by_name", "fn a(&self, n: i32, /*^*/args: Args<ArgumentSet>) -> i32 { 1 }", "a method takes its arguments by name, each as a parameter, or all of them as one value, `Args<A>`: not both"),
+        block(
+            "all_arguments_and_one_by_name",
+            "fn a(&self, n: i32, /*^*/args: Args<ArgumentSet>) -> i32 { 1 }",
+            "a method takes its arguments by name, each as a parameter, or all of them as one value, `Args<A>`: not both",
+        ),
         // Options where there is no field.
         block("an_option_of_a_function", "#[graphql(/*^*/name = \"b\")] fn a() -> i32 { 1 }", "`name` is said of a field, and a function that does not take `&self` is none"),
         block("an_option_of_a_method_that_changes", "#[graphql(skip, /*^*/cost = 1)] fn a(&mut self) {}", "`cost` is said of a field, and a function that does not take `&self` is none"),
@@ -165,17 +197,27 @@ fn refused_together() -> Vec<Refused> {
     const CFG_ARGS: &str = "the parameter that takes a field's arguments cannot be under a `cfg`: say the condition of the method";
     const CFG: &str = "a parameter of a method that takes arguments by name cannot be under a `cfg`: say the condition of the method";
     vec![
-        blocks("an_attribute_that_ends_the_reading", "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }\n    #[graphql(/*^*/name = )] fn b(&self) -> i32 { 1 }\n    #[graphql(/*^*/costs = 1)] fn c(&self) -> i32 { 1 }", &[COSTS, NOTHING, COSTS]),
+        blocks(
+            "an_attribute_that_ends_the_reading",
+            "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }\n    #[graphql(/*^*/name = )] fn b(&self) -> i32 { 1 }\n    #[graphql(/*^*/costs = 1)] fn c(&self) -> i32 { 1 }",
+            &[COSTS, NOTHING, COSTS],
+        ),
         blocks("a_parameter_that_ends_the_reading", "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }\n    fn b(&self, #[graphql(/*^*/name = )] n: i32) -> i32 { 1 }", &[COSTS, NOTHING]),
-        blocks("two_mistakes_in_one_method", "#[graphql(/*^*/costs = 1)] fn a(&self, #[graphql(/*^*/costs = 1)] n: i32, #[graphql(/*^*/costs = 1)] m: i32) -> i32 { 1 }", &[COSTS, COSTS, COSTS]),
+        blocks(
+            "two_mistakes_in_one_method",
+            "#[graphql(/*^*/costs = 1)] fn a(&self, #[graphql(/*^*/costs = 1)] n: i32, #[graphql(/*^*/costs = 1)] m: i32) -> i32 { 1 }",
+            &[COSTS, COSTS, COSTS],
+        ),
         blocks("an_attribute_of_a_constant_that_is_not_read", "#[graphql(/*^*/name = )] const A: i32 = 1;\n    #[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }", &[NOTHING, COSTS]),
         item("an_attribute_of_a_block_that_is_not_read", &format!("{QUERY}#[resolvers] #[graphql(/*^*/name = )] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"), NOTHING),
         blocks("a_mistake_before_another_of_the_same_method", "#[graphql(/*^*/costs = 1)] fn a(&self) {}", &[COSTS]),
         item(
             "a_mistake_in_a_given_method",
-            &format!("{QUERY}macro_rules! block {{ ($($method:item)*) => {{ #[resolvers] impl Query {{ $($method)* }} }} }}
+            &format!(
+                "{QUERY}macro_rules! block {{ ($($method:item)*) => {{ #[resolvers] impl Query {{ $($method)* }} }} }}
 block! {{ #[graphql(/*^*/costs = 1)] fn a(&self, #[graphql(default = 1)] n: i32, /** Said. */ m: i32) -> i32 {{ 1 }} }}
-fn rest(query: Query) -> i32 {{ query.a(1, 2) }}"),
+fn rest(query: Query) -> i32 {{ query.a(1, 2) }}"
+            ),
             COSTS,
         ),
         blocks("a_type_in_a_method", "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { struct Opaque; #[derive(Object)] struct In { #[graphql(skip)] x: Opaque, y: i32 } 1 }", &[COSTS]),
@@ -185,7 +227,11 @@ fn rest(query: Query) -> i32 {{ query.a(1, 2) }}"),
         blocks("no_arguments_under_a_condition", "fn a(&self, #[cfg(any())] /*^*/args: Args<NoSuchType>, mark: &Mark) -> i32 { 1 }", &[CFG_ARGS]),
         // What is wrong with attributes comes first, all of it. What a method is as a field
         // is looked at if there is nothing of that, and stops at the first mistake.
-        blocks("two_mistakes_past_the_attributes", "fn a(&self, /*^*/_: i32, #[graphql(default)] n: i32) -> i32 { 1 }\n    fn /*^*/b(&self, _: i32) {}", &["an argument is a parameter with a name", "a method that resolves a field returns the field's value"]),
+        blocks(
+            "two_mistakes_past_the_attributes",
+            "fn a(&self, /*^*/_: i32, #[graphql(default)] n: i32) -> i32 { 1 }\n    fn /*^*/b(&self, _: i32) {}",
+            &["an argument is a parameter with a name", "a method that resolves a field returns the field's value"],
+        ),
         item(
             "a_block_of_a_type_by_hand",
             "struct Hand;
@@ -230,24 +276,34 @@ fn accepted() -> Vec<(&'static str, String)> {
         item("a_type_of_a_macro", "macro_rules! object { ($n:ident $t:ty) => { #[derive(Object)] struct $n { x: $t } } }\nobject!(Query Option<Post>);"),
         item("a_name_of_a_macro", "macro_rules! object { ($n:ident $l:literal) => { #[derive(Object)] struct $n { #[graphql(name = $l)] x: i32 } } }\nobject!(Query \"y\");"),
         item("a_parameter_of_a_macro", &format!("{QUERY}macro_rules! block {{ ($t:ty) => {{ #[resolvers] impl Query {{ fn a(&self, n: $t) -> i32 {{ 1 }} }} }} }}\nblock!(&str);")),
-        item("a_sum_behind_a_reference", "trait Shown: Sync {}\nmacro_rules! object { ($t:ty) => { #[derive(Object)] struct Query { #[graphql(skip)] x: &'static $t, y: i32 } } }\nobject!(dyn Shown + Send);"),
+        item(
+            "a_sum_behind_a_reference",
+            "trait Shown: Sync {}\nmacro_rules! object { ($t:ty) => { #[derive(Object)] struct Query { #[graphql(skip)] x: &'static $t, y: i32 } } }\nobject!(dyn Shown + Send);",
+        ),
         // The block.
         item("a_block_before_its_type", &format!("#[resolvers] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}\n{QUERY}")),
-        method("a_type_in_the_block", "fn a(&self) -> i32 { struct In<T: Fn() -> i32>(T); 1 }\n    unsafe fn new() -> Query { todo!() }\n    extern \"C\" fn c() {}"),        item("self_in_a_type_with_a_raw_name", "#[allow(non_camel_case_types)] #[derive(Object)] struct r#type { x: i32 }\n#[resolvers] impl r#type { fn a(&self) -> Option<&Self> { None } }"),
+        method("a_type_in_the_block", "fn a(&self) -> i32 { struct In<T: Fn() -> i32>(T); 1 }\n    unsafe fn new() -> Query { todo!() }\n    extern \"C\" fn c() {}"),
+        item(
+            "self_in_a_type_with_a_raw_name",
+            "#[allow(non_camel_case_types)] #[derive(Object)] struct r#type { x: i32 }\n#[resolvers] impl r#type { fn a(&self) -> Option<&Self> { None } }",
+        ),
         item("a_path_to_the_type", &format!("{QUERY}#[resolvers] impl crate::Query {{ fn a(&self) -> i32 {{ 1 }} }}")),
         method("a_method_that_is_not_there", "#[cfg(any())] fn a(&self) -> i32 { 1 }\n    fn b(&self) -> i32 { 1 }"),
         method("a_constant_that_is_a_function", "const F: fn(i32) -> i32 = std::convert::identity;\n    fn a(&self) -> i32 { 1 }"),
-        method("a_constant_with_braces_and_a_function", "const F: Option<([i32; { 1 }], [fn(i32) -> i32; { 1 }])> = None;\n    const G: std::mem::ManuallyDrop<[u8; 1]> = std::mem::ManuallyDrop::new([{ 1 }; { 1 }]);\n    const H: bool = { 1 } == { fn one() -> i32 { 1 } 1 };\n    const I: usize = { 1 } + size_of::<fn(i32) -> i32>();\n    fn a(&self) -> i32 { 1 }"),
+        method(
+            "a_constant_with_braces_and_a_function",
+            "const F: Option<([i32; { 1 }], [fn(i32) -> i32; { 1 }])> = None;\n    const G: std::mem::ManuallyDrop<[u8; 1]> = std::mem::ManuallyDrop::new([{ 1 }; { 1 }]);\n    const H: bool = { 1 } == { fn one() -> i32 { 1 } 1 };\n    const I: usize = { 1 } + size_of::<fn(i32) -> i32>();\n    fn a(&self) -> i32 { 1 }",
+        ),
         method("an_attribute_inside_the_block", "#![allow(unused)]\n    fn a(&self) -> i32 { 1 }"),
         method("a_path_in_a_pattern", "fn a(&self, self::Mark: &Mark) -> i32 { 1 }"),
         method("a_pointer_returned", "fn a(&self) -> Box<Post> { todo!() }\n    fn b(&self) -> std::sync::Arc<str> { todo!() }"),
-        (
-            "a_deprecated_method",
-            format!("#![deny(warnings)]\n{PRELUDE}{QUERY}#[resolvers]\nimpl Query {{\n    #[deprecated]\n    fn a(&self) -> i32 {{ 1 }}\n}}"),
-        ),
+        ("a_deprecated_method", format!("#![deny(warnings)]\n{PRELUDE}{QUERY}#[resolvers]\nimpl Query {{\n    #[deprecated]\n    fn a(&self) -> i32 {{ 1 }}\n}}")),
         // Names of the user's own that what the macros write could take for its own.
         item("a_type_named_option", "mod own { pub struct Option { pub x: i32 } }\nuse own::Option;\n#[derive(Object)] struct Query { x: std::option::Option<i32> }"),
-        item("constants_in_small_letters", "#[allow(non_upper_case_globals)] mod own { pub const ty: i32 = 1; pub static row: i32 = 1; }\nuse own::*;\n#[derive(Object)] struct Query { x: i32 }"),
+        item(
+            "constants_in_small_letters",
+            "#[allow(non_upper_case_globals)] mod own { pub const ty: i32 = 1; pub static row: i32 = 1; }\nuse own::*;\n#[derive(Object)] struct Query { x: i32 }",
+        ),
     ]
 }
 

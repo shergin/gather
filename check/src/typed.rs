@@ -365,8 +365,14 @@ resolvers!(any_list, List<OneOf<Obj>>, Vec<Obj>, |spec, run, obj| copies(run, ma
 resolvers!(any_list_or_null, List<OneOf<Obj>>, Option<Vec<Obj>>, |spec, run, obj| many(spec, run, obj).expect(PLAIN).map(|children| copies(run, children)));
 resolvers!(any_list_or_error, List<OneOf<Obj>>, Result<Option<Vec<Obj>>, Failure>, |spec, run, obj| Ok(many(spec, run, obj)?.map(|children| copies(run, children))));
 
-resolvers!(tried, List<Object<Obj>>, Vec<Result<&'a Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
-resolvers!(tried_owned, List<Object<Obj>>, Vec<Result<Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(tried, List<Object<Obj>>, Vec<Result<&'a Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj)))
+    .into_iter()
+    .map(|item| item.map(|child| child.expect(PLAIN)))
+    .collect());
+resolvers!(tried_owned, List<Object<Obj>>, Vec<Result<Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj)))
+    .into_iter()
+    .map(|item| item.map(|child| run.copy(child.expect(PLAIN))))
+    .collect());
 resolvers!(tried_or_error, List<Object<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, &spec.outcome(obj)));
 
 resolvers!(rows_of_slices, List<List<Object<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
@@ -378,8 +384,14 @@ resolvers!(rows_of_items, List<List<Object<Obj>>>, Option<Vec<Option<Vec<Option<
 });
 resolvers!(rows_or_error, List<List<Object<Obj>>>, Result<Option<Vec<Row<'a>>>, Failure>, |spec, run, obj| grid(spec, run, obj));
 
-resolvers!(any_tried, List<OneOf<Obj>>, Vec<Result<&'a Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| child.expect(PLAIN))).collect());
-resolvers!(any_tried_owned, List<OneOf<Obj>>, Vec<Result<Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj))).into_iter().map(|item| item.map(|child| run.copy(child.expect(PLAIN)))).collect());
+resolvers!(any_tried, List<OneOf<Obj>>, Vec<Result<&'a Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj)))
+    .into_iter()
+    .map(|item| item.map(|child| child.expect(PLAIN)))
+    .collect());
+resolvers!(any_tried_owned, List<OneOf<Obj>>, Vec<Result<Obj, Failure>>, |spec, run, obj| sound(row(spec, run, obj, &spec.outcome(obj)))
+    .into_iter()
+    .map(|item| item.map(|child| run.copy(child.expect(PLAIN))))
+    .collect());
 resolvers!(any_tried_or_error, List<OneOf<Obj>>, Row<'a>, |spec, run, obj| row(spec, run, obj, &spec.outcome(obj)));
 
 resolvers!(any_rows_of_slices, List<List<OneOf<Obj>>>, Vec<&'a [Obj]>, |spec, run, obj| slices(spec, run, obj));
@@ -545,7 +557,11 @@ impl<const SHARED: bool, const COST: u32> Loader for ById<SHARED, COST> {
             if self.run.miscounts() {
                 // One result too many or too few: the whole call fails.
                 hit(Point::LoaderMiscounts);
-                if keys.len().is_multiple_of(2) { loaded.push(Loaded::Missing) } else { drop(loaded.pop()) }
+                if keys.len().is_multiple_of(2) {
+                    loaded.push(Loaded::Missing)
+                } else {
+                    drop(loaded.pop())
+                }
                 self.run.fail_load(SHARED, asks, format!("loader `{}` returned {} results for {} keys", type_name::<Self>(), loaded.len(), keys.len()));
             } else {
                 self.run.answers(SHARED, keys, &asks);
@@ -634,7 +650,12 @@ async fn get<'a, const SHARED: bool, const COST: u32>(
 }
 
 /// A resolver that awaits a load for each item of its list, one after another.
-async fn get_list<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, run: &'a Shared, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
+async fn get_list<'a, const SHARED: bool, const COST: u32>(
+    obj: &'a Obj,
+    run: &'a Shared,
+    loads: Lookup<'a, ById<SHARED, COST>>,
+    Args(spec): Args<'a, Given>,
+) -> Result<Option<Vec<Option<&'a Obj>>>, Failure> {
     hit(Point::TypedGet);
     let run = &*run.0;
     let obj = spec.sees(run, obj);

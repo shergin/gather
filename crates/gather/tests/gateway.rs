@@ -544,8 +544,7 @@ fn top_products(b: &mut OperationBuilder, root: At<Entity>) -> At<Entity> {
 const TOP_PRODUCTS: RootFetch = RootFetch { subgraph: "products", query: "topProducts(first: 2)" };
 const ME: RootFetch = RootFetch { subgraph: "accounts", query: "me" };
 const LATEST: RootFetch = RootFetch { subgraph: "reviews", query: "latest" };
-const ESTIMATE: Fetch =
-    Fetch { subgraph: "inventory", typename: "Product", key: UPC, requires: &[Required::Row("price"), Required::Row("weight")], within: "", merged: false, provides: 0 };
+const ESTIMATE: Fetch = Fetch { subgraph: "inventory", typename: "Product", key: UPC, requires: &[Required::Row("price"), Required::Row("weight")], within: "", merged: false, provides: 0 };
 
 // ---- The query over all subgraphs --------------------------------------------------------
 
@@ -569,8 +568,7 @@ fn main_plan() -> Main {
     let mut b = Operation::builder();
     let root = position(&mut b, "Query");
     let product = top_products(&mut b, root);
-    let [review, author, authored, me, mine, my_author, my_product] =
-        ["Review", "User", "Review", "User", "Review", "User", "Product"].map(|typename| position(&mut b, typename));
+    let [review, author, authored, me, mine, my_author, my_product] = ["Review", "User", "Review", "User", "Review", "User", "Product"].map(|typename| position(&mut b, typename));
     b.field(root, "me", me.object(), ME);
 
     b.field(product, "name", Ty::STRING, Get("name"));
@@ -760,11 +758,7 @@ fn a_fetch_waits_for_required_fields_that_another_fetch_provides() {
         (&[][..], ["{}", "{}", "{}"], &[][..]),
         (&[0], [r#"{"price":899}"#, r#"{"price":1299}"#, r#"{"price":54}"#], &["products Product[A, B, C]{price}"]),
         (&[1], [r#"{"shippingEstimate":50}"#, r#"{"shippingEstimate":0}"#, r#"{"shippingEstimate":25}"#], &[required, estimate]),
-        (
-            &[0, 1],
-            [r#"{"price":899,"shippingEstimate":50}"#, r#"{"price":1299,"shippingEstimate":0}"#, r#"{"price":54,"shippingEstimate":25}"#],
-            &[required, estimate],
-        ),
+        (&[0, 1], [r#"{"price":899,"shippingEstimate":50}"#, r#"{"price":1299,"shippingEstimate":0}"#, r#"{"price":54,"shippingEstimate":25}"#], &[required, estimate]),
     ];
     for (conditions, products, calls) in cases {
         let ran = run(&op, &Supergraph::default(), conditions);
@@ -991,11 +985,7 @@ fn a_required_field_that_failed_fails_everything_the_dependent_provides() {
         (&[1], [r#"{"dimensions":{"weight":100}}"#, r#"{"dimensions":null}"#, r#"{"dimensions":{"weight":50}}"#], vec![error("dimensions")]),
         (
             &[0, 1],
-            [
-                r#"{"shippingEstimate":50,"dimensions":{"weight":100}}"#,
-                r#"{"shippingEstimate":null,"dimensions":null}"#,
-                r#"{"shippingEstimate":25,"dimensions":{"weight":50}}"#,
-            ],
+            [r#"{"shippingEstimate":50,"dimensions":{"weight":100}}"#, r#"{"shippingEstimate":null,"dimensions":null}"#, r#"{"shippingEstimate":25,"dimensions":{"weight":50}}"#],
             vec![error("shippingEstimate"), error("dimensions")],
         ),
     ];
@@ -1180,10 +1170,7 @@ fn a_batcher_reads_arguments_and_conditions_when_it_is_released() {
     b.field(author, "id", Ty::INT, Get("id"));
     let op = Op::new(b, root);
     let top = r#""topProducts":[{"reviews":[{"body":"Love it"}]},{"reviews":[{"body":"Soft"}]}]"#;
-    let cases = [
-        (&[][..], "body", ["", "", "", ""]),
-        (&[0], "body author", [r#","author":{"id":1}"#, r#","author":{"id":2}"#, r#","author":{"id":1}"#, r#","author":{"id":1}"#]),
-    ];
+    let cases = [(&[][..], "body", ["", "", "", ""]), (&[0], "body author", [r#","author":{"id":1}"#, r#","author":{"id":2}"#, r#","author":{"id":1}"#, r#","author":{"id":1}"#])];
     for (conditions, selection, [one, two, three, four]) in cases {
         let ran = run(&op, &Supergraph::default(), conditions);
         let mine = [
@@ -1263,11 +1250,7 @@ fn a_compiled_request_is_kept_with_the_plan() {
     };
     let plans = [
         (plan(&[0]), "accounts User[1, 2]{name}", [r#"{"name":"Ada"}"#, r#"{"name":"Alan"}"#]),
-        (
-            plan(&[1, 0]),
-            "accounts User[1, 2]{email name}",
-            [r#"{"email":"ada@example.com","name":"Ada"}"#, r#"{"email":"alan@example.com","name":"Alan"}"#],
-        ),
+        (plan(&[1, 0]), "accounts User[1, 2]{email name}", [r#"{"email":"ada@example.com","name":"Ada"}"#, r#"{"email":"alan@example.com","name":"Alan"}"#]),
     ];
     // Twice: a plan's requests are compiled once and used by every execution.
     for ((plan, root), call, [ada, alan]) in plans.iter().chain(&plans) {

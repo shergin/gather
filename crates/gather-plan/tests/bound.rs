@@ -554,13 +554,7 @@ fn the_deepest_operation() {
     let half = OperationSet::MAX_DEPTH / 2;
     let text = |more: usize| {
         let (outer, inner) = (half - 1, half + more);
-        format!(
-            "{{ {}again {{ ...F }}{} }} fragment F on Query {{ {}__typename{} }}",
-            "again { ".repeat(outer),
-            " }".repeat(outer),
-            "again { ".repeat(inner - 1),
-            " }".repeat(inner - 1)
-        )
+        format!("{{ {}again {{ ...F }}{} }} fragment F on Query {{ {}__typename{} }}", "again { ".repeat(outer), " }".repeat(outer), "again { ".repeat(inner - 1), " }".repeat(inner - 1))
     };
     valid(&text(0));
     let errors = refused(schema(), &text(1));

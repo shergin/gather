@@ -296,10 +296,7 @@ fn an_effect_that_needs_the_field_finds_that_it_failed() {
     let one: Give = |_, filed, out| out.one(filed);
     let listed: Give = |_, filed, out| out.list(|items| items.item().one(filed));
     let failed = r#"{"own":{},"v":null,"reader":null}"#;
-    let cases = [
-        (Ty::OBJECT, one, failed, r#"["v"]"#),
-        (Ty::OBJECT.list(), listed, r#"{"own":{},"v":[null],"reader":1}"#, r#"["v",0]"#),
-    ];
+    let cases = [(Ty::OBJECT, one, failed, r#"["v"]"#), (Ty::OBJECT.list(), listed, r#"{"own":{},"v":[null],"reader":1}"#, r#"["v",0]"#)];
     for (has, message) in [(false, NOWHERE), (true, ELSEWHERE)] {
         for (ty, give, data, path) in cases {
             let mut schema = Schema::new();
@@ -345,11 +342,7 @@ fn a_field_with_the_position_of_the_row_holds_it() {
     };
     let nested: Give = |_, filed, out| out.list(|items| items.item().list(|inner| inner.item().one(filed)));
     let object = Ty::OBJECT.non_null();
-    let cases = [
-        (object, one, r#"{"id":5}"#),
-        (object.list().non_null(), twice, r#"[{"id":5},{"id":5}]"#),
-        (object.list().list(), nested, r#"[[{"id":5}]]"#),
-    ];
+    let cases = [(object, one, r#"{"id":5}"#), (object.list().non_null(), twice, r#"[{"id":5},{"id":5}]"#), (object.list().list(), nested, r#"[[{"id":5}]]"#)];
     for has in [Has::Same, Has::Among] {
         for way in WAYS {
             for below in [false, true] {

@@ -286,13 +286,7 @@ impl Schema {
     /// so are the levels of a default that a field of an input object would be given. Where
     /// a variable is given for such a field, its default is counted, since the variable may
     /// turn out to have no value.
-    pub fn fits<'a, V: Input<'a>>(
-        &self,
-        value: V,
-        ty: TypeRef,
-        has_default: bool,
-        variable: &mut dyn FnMut(Usage<'a, V>) -> Result<(), String>,
-    ) -> Result<(), Mismatch<V>> {
+    pub fn fits<'a, V: Input<'a>>(&self, value: V, ty: TypeRef, has_default: bool, variable: &mut dyn FnMut(Usage<'a, V>) -> Result<(), String>) -> Result<(), Mismatch<V>> {
         let mut walk = Walk { schema: self, variables: Variables::Ask(variable), measuring: None };
         walk.at(value, ty, has_default, false, Value::MAX_DEPTH).map(|_| ())
     }
@@ -453,9 +447,7 @@ impl<'a, V: Input<'a>> Walk<'_, '_, 'a, '_, V> {
                 self.reach(depth);
                 self.object(value, len, named, depth)
             }
-            (TypeKind::Enum | TypeKind::InputObject, other) => {
-                Err(wrong(format!("{} is not a value of `{}`, {}", other.describe(), record.name, article(record.kind))))
-            }
+            (TypeKind::Enum | TypeKind::InputObject, other) => Err(wrong(format!("{} is not a value of `{}`, {}", other.describe(), record.name, article(record.kind)))),
             // What no value can be given for is said where the type is used. Nothing is made
             // for it.
             _ if making => Err(wrong(format!("no value can be given for `{}`, {}", record.name, article(record.kind)))),

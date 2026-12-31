@@ -68,18 +68,9 @@ static NODES: OnceLock<Vec<Node>> = OnceLock::new();
 pub fn build(n: usize) -> Root {
     let post = |id: usize| Post { id: id as i64, title: format!("Post title {id}"), author: (id % 1000) as i64 };
     let items = (0..n)
-        .map(|i| Item {
-            id: i as i64,
-            a: (i * 7) as i64,
-            b: (i * 131) as i64,
-            c: -(i as i64) * 65_537,
-            name: format!("item-{i}"),
-            title: format!("The full display title of item {i}"),
-        })
+        .map(|i| Item { id: i as i64, a: (i * 7) as i64, b: (i * 131) as i64, c: -(i as i64) * 65_537, name: format!("item-{i}"), title: format!("The full display title of item {i}") })
         .collect::<Vec<_>>();
-    let users = (0..n)
-        .map(|i| User { id: i as i64, name: format!("User {i}"), posts: (0..5).map(|p| post(i * 5 + p)).collect() })
-        .collect::<Vec<_>>();
+    let users = (0..n).map(|i| User { id: i as i64, name: format!("User {i}"), posts: (0..5).map(|p| post(i * 5 + p)).collect() }).collect::<Vec<_>>();
     AUTHORS.get_or_init(|| (0..1000).map(|id| Author { id, name: format!("Author {id}") }).collect());
     let nodes = NODES.get_or_init(|| {
         let node = |id: usize| Node { id: id as i64, size: (id * 1000) as i64, name: format!("Node {id}") };

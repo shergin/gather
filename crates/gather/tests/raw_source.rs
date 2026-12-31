@@ -447,7 +447,7 @@ fn deliver(frame: &mut Frame<'_, '_>, answers: Vec<Answer>) {
             Answer::Json(json, errors) => {
                 let raw = errors.into_iter().fold(Raw::new(&json), |raw, (message, path)| raw.error(message, path));
                 drop(frame.at(row).raw(raw))
-            },
+            }
             Answer::Failed(error) => drop(frame.at(row).fail(error)),
         }
     }

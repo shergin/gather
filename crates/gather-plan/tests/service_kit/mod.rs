@@ -176,12 +176,20 @@ impl Code {
     {
         let field = field(self.map.schema(), name);
         let kernel = Resolver { name, calls: self.calls.clone(), give, rows: PhantomData };
-        if self.boxed { self.map.kernel(field, Kernel::Pure(Box::new(kernel))) } else { self.map.pure(field, kernel) };
+        if self.boxed {
+            self.map.kernel(field, Kernel::Pure(Box::new(kernel)))
+        } else {
+            self.map.pure(field, kernel)
+        };
     }
 
     fn waits(&mut self, name: &'static str) {
         let (field, kernel) = (field(self.map.schema(), name), Waits(self.calls.clone()));
-        if self.boxed { self.map.kernel(field, Kernel::Effect(Box::new(kernel))) } else { self.map.effect(field, kernel) };
+        if self.boxed {
+            self.map.kernel(field, Kernel::Effect(Box::new(kernel)))
+        } else {
+            self.map.effect(field, kernel)
+        };
     }
 }
 
@@ -208,9 +216,7 @@ pub fn kernels(calls: &Calls, introspection: bool, boxed: bool) -> KernelMap {
         None => out.null(),
     });
     code.pure("Query.users", |_: &Root, arguments, out| out.list(|items| items.extend(&USERS[..number(arguments, "first").min(USERS.len())])));
-    code.pure("Query.fails", |_: &Root, arguments, out| {
-        out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}"))))
-    });
+    code.pure("Query.fails", |_: &Root, arguments, out| out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}")))));
     code.pure("Query.deep", |root: &Root, _, out| out.one(root));
     code.pure("Subscription.ticks", |_: &Root, _, out| out.null());
     code.pure("User.id", |user: &User, _, out| out.leaf(|sink| sink.int(user.id)));
@@ -338,11 +344,8 @@ pub fn written(reply: &Reply) -> String {
             assert_eq!(members.last().unwrap().1, Json::read(std::str::from_utf8(&response.data).unwrap()), "{text}");
             let listed = said.len() - usize::from(more);
             // An error of the response as a whole has no path.
-            let expected = response.errors.iter().map(|error| Said {
-                message: error.message.clone(),
-                location: None,
-                path: (!error.path.is_empty()).then(|| Json::read(&error.path_json())),
-            });
+            let expected =
+                response.errors.iter().map(|error| Said { message: error.message.clone(), location: None, path: (!error.path.is_empty()).then(|| Json::read(&error.path_json())) });
             assert_eq!(said[..listed], Vec::from_iter(expected), "{text}");
             if more {
                 let last = &said[listed];

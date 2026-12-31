@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{self, Poll};
 
-use kit::*;
 use gather::*;
+use kit::*;
 
 /// A post whose author key follows `UserById`: 0 is missing, negative fails.
 #[derive(Clone)]
@@ -147,7 +147,11 @@ impl Loader for Miscounts {
     type Value = User;
     async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
         let mut found: Vec<_> = keys.iter().map(|&key| find_user(key)).collect();
-        if self.extra { found.push(Loaded::Missing) } else { drop(found.pop()) }
+        if self.extra {
+            found.push(Loaded::Missing)
+        } else {
+            drop(found.pop())
+        }
         found
     }
 }
@@ -260,13 +264,7 @@ fn keys_from_two_positions_travel_in_one_call() {
         let mut root = posts(&[1, 2]);
         root.photos = vec![Photo { owner: 2 }, Photo { owner: 3 }];
         let user = |id| user_json(id, framed);
-        let expected = format!(
-            r#"{{"posts":[{{"author":{}}},{{"author":{}}}],"photos":[{{"owner":{}}},{{"owner":{}}}]}}"#,
-            user(1),
-            user(2),
-            user(2),
-            user(3)
-        );
+        let expected = format!(r#"{{"posts":[{{"author":{}}},{{"author":{}}}],"photos":[{{"owner":{}}},{{"owner":{}}}]}}"#, user(1), user(2), user(2), user(3));
         check(&op.run_with(&root, &data), &expected, &[]);
         assert_eq!(calls.get(), [[1, 2, 3]]);
     }
@@ -473,10 +471,7 @@ fn a_chain_of_loads() {
         b.field(top_pos, "id", Ty::INT, user_id);
     });
     let (data, calls, _) = users_and_calls();
-    let expected = concat!(
-        r#"{"posts":[{"author":{"id":1,"boss":{"id":2,"boss":{"id":3}}}},"#,
-        r#"{"author":{"id":2,"boss":{"id":3,"boss":null}}}]}"#
-    );
+    let expected = concat!(r#"{"posts":[{"author":{"id":1,"boss":{"id":2,"boss":{"id":3}}}},"#, r#"{"author":{"id":2,"boss":{"id":3,"boss":null}}}]}"#);
     check(&op.run_with(&posts(&[1, 2]), &data), expected, &[]);
     assert_eq!(calls.get(), [vec![1, 2], vec![3]]);
 }
@@ -944,8 +939,7 @@ fn random_waves() {
     let op = Op::new(b, query);
     for seed in 0..if cfg!(miri) { 5 } else { 500 } {
         let mut random = seed;
-        let authors: Vec<Vec<i64>> =
-            (0..6).map(|_| (0..below(&mut random, 9)).map(|_| below(&mut random, 30) as i64 + 1).collect()).collect();
+        let authors: Vec<Vec<i64>> = (0..6).map(|_| (0..below(&mut random, 9)).map(|_| below(&mut random, 30) as i64 + 1).collect()).collect();
         let slices: Vec<&[i64]> = authors.iter().map(Vec::as_slice).collect();
         let (gate, calls_gate) = (Arc::<Gate>::default(), Arc::<Gate>::default());
         let (users, ran) = (UserById { gate: Some(calls_gate.clone()), ..UserById::default() }, Ran::default());

@@ -262,14 +262,7 @@ impl<'a> Checker<'a> {
 
     /// The arguments of a field or of a directive, or the fields of an input object. A
     /// message calls one of them `what`, and names it as `coordinate` gives.
-    fn inputs(
-        &mut self,
-        inputs: List<'a, InputValueDefinition<'a>>,
-        location: DirectiveLocation,
-        what: &str,
-        coordinate: impl Fn(InputValueDefinition<'_>) -> String,
-        built_in: bool,
-    ) {
+    fn inputs(&mut self, inputs: List<'a, InputValueDefinition<'a>>, location: DirectiveLocation, what: &str, coordinate: impl Fn(InputValueDefinition<'_>) -> String, built_in: bool) {
         let mut seen = HashSet::new();
         for input in inputs {
             let origin = self.origins.inputs[input.id().index()];
@@ -280,11 +273,7 @@ impl<'a> Checker<'a> {
             self.name(origin, &subject, input.name(), built_in);
             let named = self.record(input.ty().named());
             if named.defined && !matches!(named.kind, TypeKind::Scalar | TypeKind::Enum | TypeKind::InputObject) {
-                let message = format!(
-                    "{subject} is of type `{}`, {}: a value can be given only for a scalar, an enum or an input object",
-                    named.name,
-                    article(named.kind)
-                );
+                let message = format!("{subject} is of type `{}`, {}: a value can be given only for a scalar, an enum or an input object", named.name, article(named.kind));
                 self.error(origin, message);
             }
             if input.is_deprecated() && input.is_required() {
@@ -484,10 +473,7 @@ impl<'a> Checker<'a> {
             for argument in field.arguments() {
                 if argument.is_required() && expected.argument(argument.name()).is_none() {
                     let origin = self.origins.inputs[argument.id().index()].or(origin);
-                    let message = format!(
-                        "argument `{name}.{field_name}({}:)` is required, and `{implemented}.{field_name}` has no such argument",
-                        argument.name()
-                    );
+                    let message = format!("argument `{name}.{field_name}({}:)` is required, and `{implemented}.{field_name}` has no such argument", argument.name());
                     self.error(origin, message);
                 }
             }
@@ -773,4 +759,3 @@ impl<'a> Checker<'a> {
         }
     }
 }
-

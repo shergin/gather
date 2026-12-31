@@ -68,11 +68,7 @@ impl<P: 'static> Sel<P> {
         self
     }
 
-    pub fn r#async(
-        mut self,
-        key: &str,
-        f: impl for<'a> Fn(&'a P, &'a Loader) -> Fut<'a, Value> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn r#async(mut self, key: &str, f: impl for<'a> Fn(&'a P, &'a Loader) -> Fut<'a, Value> + Send + Sync + 'static) -> Self {
         self.0.push((encode(key), Field::Async(Box::new(f))));
         self
     }
@@ -215,14 +211,7 @@ pub mod sync {
     /// Pending fields of all objects of one list: object index, field index, future.
     type Queue<'a> = Vec<(u32, u32, Fut<'a, Value>)>;
 
-    fn start<'a, P>(
-        sel: &'static Sel<P>,
-        parent: &'a P,
-        index: usize,
-        loader: &'a Loader,
-        cx: &mut Context<'_>,
-        queue: &mut Queue<'a>,
-    ) -> Value {
+    fn start<'a, P>(sel: &'static Sel<P>, parent: &'a P, index: usize, loader: &'a Loader, cx: &mut Context<'_>, queue: &mut Queue<'a>) -> Value {
         let mut object = Vec::with_capacity(sel.0.len());
         for (f, (key, field)) in sel.0.iter().enumerate() {
             let value = match field {

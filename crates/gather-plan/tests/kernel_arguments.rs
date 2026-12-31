@@ -386,7 +386,11 @@ fn a_row_of_another_type_is_not_named() {
         let mut map = KernelMap::builder(schema.clone());
         map.rows::<Thing>(type_id(schema, "Query")).rows::<Cat>(type_id(schema, "Cat")).pure(field_id(schema, "Cat.me"), Me);
         for field in ["Query.one", "Query.either"].map(|path| field_id(schema, path)) {
-            if effect { map.effect(field, Gives { row, named }) } else { map.pure(field, Gives { row, named }) };
+            if effect {
+                map.effect(field, Gives { row, named })
+            } else {
+                map.pure(field, Gives { row, named })
+            };
         }
         served(schema.clone(), map)
     }

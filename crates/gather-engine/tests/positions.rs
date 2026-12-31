@@ -258,16 +258,8 @@ fn a_field_stands_at_its_first_included_occurrence() {
     let [zero, one, two] = [0, 1, 2].map(When::bit);
     let (a, b, c) = (0, 1, 2);
     let plan = selection(&[(a, zero), (b, When::ALWAYS), (a, one), (c, zero), (b, two), (a, When::ALWAYS), (c, one)], &[]);
-    let cases: [(&[u32], &[usize]); 8] = [
-        (&[], &[b, a]),
-        (&[0], &[a, b, c]),
-        (&[1], &[b, a, c]),
-        (&[2], &[b, a]),
-        (&[0, 1], &[a, b, c]),
-        (&[0, 2], &[a, b, c]),
-        (&[1, 2], &[b, a, c]),
-        (&[0, 1, 2], &[a, b, c]),
-    ];
+    let cases: [(&[u32], &[usize]); 8] =
+        [(&[], &[b, a]), (&[0], &[a, b, c]), (&[1], &[b, a, c]), (&[2], &[b, a]), (&[0, 1], &[a, b, c]), (&[0, 2], &[a, b, c]), (&[1, 2], &[b, a, c]), (&[0, 1, 2], &[a, b, c])];
     for (conditions, emitted) in cases {
         check_emitted(&plan, conditions, emitted, "the selection");
     }

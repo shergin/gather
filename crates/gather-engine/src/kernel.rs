@@ -289,11 +289,7 @@ impl<'r> FieldCx<'r> {
     /// with an artifact of another type, or with none.
     #[track_caller]
     pub fn artifact<T: Any>(&self) -> &'r T {
-        self.field
-            .artifact
-            .as_deref()
-            .and_then(|artifact| artifact.downcast_ref())
-            .unwrap_or_else(|| panic!("field `{}` has no artifact of type `{}`", self.field.name, type_name::<T>()))
+        self.field.artifact.as_deref().and_then(|artifact| artifact.downcast_ref()).unwrap_or_else(|| panic!("field `{}` has no artifact of type `{}`", self.field.name, type_name::<T>()))
     }
 
     /// A context value, by type. Panics if the request has none.

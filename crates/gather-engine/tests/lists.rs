@@ -68,16 +68,10 @@ fn failed_null_and_unplanned_items_follow_the_item_level() {
         Unplanned,
     }
     let object = Ty::OBJECT;
-    for (second, error) in [
-        (Second::Null, None),
-        (Second::Failed, Some(r#"boom @ ["feed",1]"#)),
-        (Second::Unplanned, Some(r#"an object of type 12 is not a possible type of field `feed` @ ["feed",1]"#)),
-    ] {
-        for (ty, expected) in [
-            (object.list(), r#"{"feed":[{"id":1},null,{"url":"p"}]}"#),
-            (object.non_null().list(), r#"{"feed":null}"#),
-            (object.non_null().list().non_null(), "null"),
-        ] {
+    for (second, error) in
+        [(Second::Null, None), (Second::Failed, Some(r#"boom @ ["feed",1]"#)), (Second::Unplanned, Some(r#"an object of type 12 is not a possible type of field `feed` @ ["feed",1]"#))]
+    {
+        for (ty, expected) in [(object.list(), r#"{"feed":[{"id":1},null,{"url":"p"}]}"#), (object.non_null().list(), r#"{"feed":null}"#), (object.non_null().list().non_null(), "null")] {
             let items = effect(move |frame, _| {
                 let _ = frame.at(0).list(|items| {
                     items.item().one(Object::from(&Post { id: 1 }).of(POST))?;

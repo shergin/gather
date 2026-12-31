@@ -243,10 +243,7 @@ fn nested_effects_open_one_frame_per_position() {
         let (child, grandchild) = below.unwrap();
         let root = root([1, 2, 3]);
         let (response, frames) = ready.run_observed(query, &root);
-        let expected = concat!(
-            r#"{"items":[{"child":{"list":[{"id":10},{"id":11}]}},{"child":{"list":[]}},"#,
-            r#"{"child":{"list":[{"id":30},{"id":31}]}}]}"#
-        );
+        let expected = concat!(r#"{"items":[{"child":{"list":[{"id":10},{"id":11}]}},{"child":{"list":[]}},"#, r#"{"child":{"list":[{"id":30},{"id":31}]}}]}"#);
         check(&response, expected, &[]);
         assert_eq!(root.log.get(), [10, 11, 30, 31]);
         assert_eq!([query, item, child, grandchild].map(|pos| frames.at(pos)), [vec![1], vec![3], vec![3], vec![4]]);

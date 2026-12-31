@@ -266,10 +266,7 @@ fn schema_and_type_are_nowhere_else() {
 /// checked.
 #[test]
 fn meta_fields_are_checked() {
-    refused(
-        "{ ‹__type› { name } a: ‹__schema› b: __type(name: \"Dog\") { ‹nope› } }",
-        &["needs its argument `name`", "say which of its fields", "type `__Type` has no field `nope`"],
-    );
+    refused("{ ‹__type› { name } a: ‹__schema› b: __type(name: \"Dog\") { ‹nope› } }", &["needs its argument `name`", "say which of its fields", "type `__Type` has no field `nope`"]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -298,11 +295,7 @@ fn other_fields_need_a_selection() {
         "query directQueryOnObjectWithoutSubFields {\n  ‹human›\n}
 query directQueryOnInterfaceWithoutSubFields {\n  ‹pet›\n}
 query directQueryOnUnionWithoutSubFields {\n  ‹catOrDog›\n}",
-        &[
-            "`Query.human`…`Human`, an object type…say which",
-            "`Query.pet`…`Pet`, an interface…say which",
-            "`Query.catOrDog`…`CatOrDog`, a union…say which",
-        ],
+        &["`Query.human`…`Human`, an object type…say which", "`Query.pet`…`Pet`, an interface…say which", "`Query.catOrDog`…`CatOrDog`, a union…say which"],
     );
     binds("query directQueryOnObjectWithSubFields { human { name } }");
     refused("{ human { mine: ‹pets› } }", &["`Human.pets`…`Pet`"]);
@@ -400,11 +393,7 @@ fn the_deepest_field_counts() {
 #[test]
 fn depth_is_of_an_operation() {
     let fragments = chain(MAX + 1);
-    refused_by(
-        DEEP,
-        &format!("‹query A {{ ...F0 }}› query B {{ ...F1 }} ‹query C {{ a {{ ...F1 }} }}› {fragments}"),
-        &["nest deeper", "nest deeper"],
-    );
+    refused_by(DEEP, &format!("‹query A {{ ...F0 }}› query B {{ ...F1 }} ‹query C {{ a {{ ...F1 }} }}› {fragments}"), &["nest deeper", "nest deeper"]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -436,20 +425,14 @@ fn an_unknown_field_is_one_error() {
 /// is defined still has to be used.
 #[test]
 fn variables_under_an_unknown_field() {
-    refused(
-        "query ($‹unused›: Int) { dog { ‹nope›(a: ‹$a›) { b(c: ‹$b›) } } }",
-        &["`$unused` is never used", "no field `nope`", "variable `$a` is used", "variable `$b` is used"],
-    );
+    refused("query ($‹unused›: Int) { dog { ‹nope›(a: ‹$a›) { b(c: ‹$b›) } } }", &["`$unused` is never used", "no field `nope`", "variable `$a` is used", "variable `$b` is used"]);
 }
 
 /// A selection set on a leaf field is one error, whatever is written in it. The arguments of
 /// the field itself are checked.
 #[test]
 fn a_selection_on_a_leaf_is_one_error() {
-    refused(
-        "query ($a: Int, $b: Boolean!) { dog { ‹barkVolume› { x(a: $a) ...F ... @skip(if: $b) { y } } } } fragment F on Dog { name }",
-        &["no fields to select"],
-    );
+    refused("query ($a: Int, $b: Boolean!) { dog { ‹barkVolume› { x(a: $a) ...F ... @skip(if: $b) { y } } } } fragment F on Dog { name }", &["no fields to select"]);
     refused("{ dog { ‹isHouseTrained›(‹nope›: 1) { a } } }", &["no fields to select", "no argument `nope`"]);
 }
 
@@ -463,8 +446,5 @@ fn a_missing_selection_is_one_error() {
 /// A field that is wrong does not keep those beside it and around it from being checked.
 #[test]
 fn what_stands_beside_a_wrong_field_is_checked() {
-    refused(
-        "{ ‹a› dog { ‹b› { c } owner { ‹d› } ‹name› { e } ‹f› } ‹human› }",
-        &["field `a`", "field `b`", "field `d`", "no fields to select", "field `f`", "say which of its fields"],
-    );
+    refused("{ ‹a› dog { ‹b› { c } owner { ‹d› } ‹name› { e } ‹f› } ‹human› }", &["field `a`", "field `b`", "field `d`", "no fields to select", "field `f`", "say which of its fields"]);
 }

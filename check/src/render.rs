@@ -3,8 +3,8 @@
 //! Kernels look up what a field yields for an object and report it in one of the ways the
 //! engine offers. Which way is a matter of the rendering and must not show in the response.
 
-use std::fmt;
 use std::borrow::Cow;
+use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -1295,7 +1295,8 @@ impl Given {
             Outcome::Object(index) if self.ty.depth() == 0 && fresh(*index) => Shape::One,
             _ => Shape::Plain,
         };
-        let taken: Vec<usize> = if shape == Shape::Plain { Vec::new() } else { self.landing(outcome).into_iter().filter(|index| fresh(*index)).map(|index| children[index].node.id).collect() };
+        let taken: Vec<usize> =
+            if shape == Shape::Plain { Vec::new() } else { self.landing(outcome).into_iter().filter(|index| fresh(*index)).map(|index| children[index].node.id).collect() };
         run.with_meter(|meter, root| meter.hands(root, (obj.node.id, self.field), shape, &taken, || reference::stored_size(model, &obj.node, self.field, text)));
     }
 

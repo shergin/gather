@@ -821,9 +821,8 @@ impl Writer {
 
     /// A character that may stand as it is in a string of either form.
     fn plain(&mut self) -> char {
-        const PLAIN: [char; 24] = [
-            'a', 'u', 'z', '0', ' ', ' ', '\t', '#', ',', '{', '}', '$', '/', '\'', 'é', '\u{0}', '\u{b}', '\u{7f}', '\u{9f}', '\u{a0}', '\u{2028}', '\u{feff}', '字', '😀',
-        ];
+        const PLAIN: [char; 24] =
+            ['a', 'u', 'z', '0', ' ', ' ', '\t', '#', ',', '{', '}', '$', '/', '\'', 'é', '\u{0}', '\u{b}', '\u{7f}', '\u{9f}', '\u{a0}', '\u{2028}', '\u{feff}', '字', '😀'];
         self.random.pick(&PLAIN)
     }
 

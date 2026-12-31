@@ -227,11 +227,7 @@ fn operations_start_at_the_root_of_their_kind() {
     let schema: Schema = all.parse().unwrap();
     let roots: Vec<&str> = set.operations().map(|operation| schema.type_definition(operation.root_type()).name()).collect();
     assert_eq!(roots, ["Q", "M", "S"]);
-    refused_by(
-        &all,
-        "query A { ‹m› } mutation B { ‹s› } subscription C { ... on S { ‹q› } }",
-        &["type `Q` has no field `m`", "type `M` has no field `s`", "type `S` has no field `q`"],
-    );
+    refused_by(&all, "query A { ‹m› } mutation B { ‹s› } subscription C { ... on S { ‹q› } }", &["type `Q` has no field `m`", "type `M` has no field `s`", "type `S` has no field `q`"]);
     // A type with the default name is no root type where the schema says others.
     let said = "schema { query: Query } type Query { a: Int } type Mutation { a: Int }";
     refused_by(said, "‹mutation { a }›", &["no mutation type"]);
@@ -321,10 +317,7 @@ fn a_subscription_has_one_root_field() {
 /// error is about the subscription.
 #[test]
 fn a_subscription_with_several_root_fields() {
-    refused(
-        "‹subscription sub {\n  newMessage {\n    body\n    sender\n  }\n  disallowedSecondRootField\n}›",
-        &["subscription selects exactly one field…2"],
-    );
+    refused("‹subscription sub {\n  newMessage {\n    body\n    sender\n  }\n  disallowedSecondRootField\n}›", &["subscription selects exactly one field…2"]);
     refused(
         "‹subscription sub {\n  ...multipleSubscriptions\n}›\n
 fragment multipleSubscriptions on Subscription { newMessage { body sender } disallowedSecondRootField }",
@@ -364,9 +357,7 @@ fn a_subscription_that_selects_nothing() {
 /// queries and mutations at their root.
 #[test]
 fn only_the_root_of_a_subscription_is_counted() {
-    binds(
-        "subscription ($b: Boolean!) { newMessage { __typename body @skip(if: $b) ... @include(if: $b) { sender } ...F @skip(if: $b) } } fragment F on Message { sender }",
-    );
+    binds("subscription ($b: Boolean!) { newMessage { __typename body @skip(if: $b) ... @include(if: $b) { sender } ...F @skip(if: $b) } } fragment F on Message { sender }");
     binds("query ($b: Boolean!) { __typename dog @skip(if: $b) { name } pet { name } }");
     binds("mutation ($b: Boolean!) { __typename addPets(pets: []) @include(if: $b) { name } }");
 }
@@ -384,10 +375,7 @@ fn root_fields_in_a_fragment_on_an_abstract_type() {
     // What a fragment on another type selects is not selected here: neither its fields count,
     // nor what is conditional in it.
     binds_to(schema, "subscription { ... on Feed { ... on News { b } a } }");
-    binds_to(
-        schema,
-        "subscription { ... on Feed { ...N ... on Other { x: a @skip(if: true) } a } } fragment N on News { b @include(if: true) y: b }",
-    );
+    binds_to(schema, "subscription { ... on Feed { ...N ... on Other { x: a @skip(if: true) } a } } fragment N on News { b @include(if: true) y: b }");
     refused_by(schema, "‹subscription { ... on Feed { ... on News { a } } }›", &["exactly one field…0"]);
 }
 
@@ -426,9 +414,7 @@ fn no_condition_at_the_root_of_a_subscription() {
         refused(&format!("subscription {define} {{ ‹...F {directive}› }} {fragment}"), &[conditional]);
         refused(&format!("subscription {define} {{ ...F }} fragment F on Subscription {{ ‹newMessage {directive} {{ body }}› }}"), &[conditional]);
         refused(
-            &format!(
-                "subscription {define} {{ ... {{ ...F }} }} fragment F on Subscription {{ ‹...G {directive}› }} fragment G on Subscription {{ newMessage {{ body }} }}"
-            ),
+            &format!("subscription {define} {{ ... {{ ...F }} }} fragment F on Subscription {{ ‹...G {directive}› }} fragment G on Subscription {{ newMessage {{ body }} }}"),
             &[conditional],
         );
     }
@@ -438,10 +424,7 @@ fn no_condition_at_the_root_of_a_subscription() {
 /// subscription.
 #[test]
 fn a_condition_in_a_fragment_is_reported_once() {
-    refused(
-        "subscription { ...F ...F ... { ...F } } fragment F on Subscription { ‹newMessage @skip(if: true) { body }› }",
-        &["`@skip` and `@include` cannot"],
-    );
+    refused("subscription { ...F ...F ... { ...F } } fragment F on Subscription { ‹newMessage @skip(if: true) { body }› }", &["`@skip` and `@include` cannot"]);
 }
 
 /// Another directive at the root of a subscription is no condition.

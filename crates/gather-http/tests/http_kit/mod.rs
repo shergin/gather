@@ -178,9 +178,7 @@ fn kernels(root: &Root) -> KernelMap {
         Some(user) => out.one(user),
         None => out.null(),
     });
-    pure(&mut map, calls, "Query.fails", |_: &Root, arguments, out| {
-        out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}"))))
-    });
+    pure(&mut map, calls, "Query.fails", |_: &Root, arguments, out| out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}")))));
     pure(&mut map, calls, "Subscription.ticks", |_: &Root, _, out| out.null());
     pure(&mut map, calls, "User.id", |user: &User, _, out| out.leaf(|sink| sink.str(user.id)));
     pure(&mut map, calls, "User.name", |user: &User, _, out| out.leaf(|sink| sink.str(user.name)));

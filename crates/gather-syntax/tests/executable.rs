@@ -663,14 +663,9 @@ fn constant_values() {
         "query ($a: Int = 1 @c(x: 1) @d(y: [‹$›b])) { a }",
         "query ($a: Int @c(x: {y: ‹$›a})) { a }",
     ]);
-    for source in [
-        "query ($a: Int) @c(x: $a) { a }",
-        "{ a(x: $a, y: [$a], z: {w: $a}) }",
-        "{ a @c(x: [$a]) }",
-        "{ ...F @c(x: $a) }",
-        "{ ... @c(x: {y: $a}) { a } }",
-        "fragment F on T @c(x: $a) { a }",
-    ] {
+    for source in
+        ["query ($a: Int) @c(x: $a) { a }", "{ a(x: $a, y: [$a], z: {w: $a}) }", "{ a @c(x: [$a]) }", "{ ...F @c(x: $a) }", "{ ... @c(x: {y: $a}) { a } }", "fragment F on T @c(x: $a) { a }"]
+    {
         read(source);
     }
 }
@@ -832,15 +827,7 @@ fn descriptions() {
 /// The shorthand takes no description, and nothing inside a selection set does.
 #[test]
 fn descriptions_that_are_refused() {
-    all_refused(&[
-        "‹\"d\"› { a }",
-        "‹\"\"\"d\"\"\"›\n{ a }",
-        "{ a } ‹\"d\"› { b }",
-        "{ a(‹\"d\"› b: 1) }",
-        "{ a ‹\"d\"› }",
-        "query ‹\"d\"› Q { a }",
-        "query Q ‹\"d\"› { a }",
-    ]);
+    all_refused(&["‹\"d\"› { a }", "‹\"\"\"d\"\"\"›\n{ a }", "{ a } ‹\"d\"› { b }", "{ a(‹\"d\"› b: 1) }", "{ a ‹\"d\"› }", "query ‹\"d\"› Q { a }", "query Q ‹\"d\"› { a }"]);
 }
 
 // ---------------------------------------------------------------------------------------

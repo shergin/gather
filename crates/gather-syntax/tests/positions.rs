@@ -223,10 +223,7 @@ fn spans_of_fragments() {
 /// A value of each kind covers all of its text: quotes, brackets, braces and the `$` too.
 #[test]
 fn spans_of_values() {
-    let values = [
-        "$ v", "$v", "-12", "1.5e3", "\"\"", "\"a \\\" \u{1f980}\"", "\"\"\"\n  a\n\"\"\"", "true", "false", "null", "RED", "[ ]", "[1, 2 ,]", "{ }",
-        "{ k : [ $v ] , }",
-    ];
+    let values = ["$ v", "$v", "-12", "1.5e3", "\"\"", "\"a \\\" \u{1f980}\"", "\"\"\"\n  a\n\"\"\"", "true", "false", "null", "RED", "[ ]", "[1, 2 ,]", "{ }", "{ k : [ $v ] , }"];
     for value in values {
         let source = format!("{{ f(\u{feff}arg : {value} , ) }}");
         let document = parse(&source);

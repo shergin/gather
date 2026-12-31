@@ -1319,17 +1319,10 @@ fn an_absent_non_null_value_bubbles() {
 fn an_absent_non_null_value_bubbles_from_effects() {
     let s = Schema::parse("type Query { rows: [Row] } type Row { a: Int! @async  b: [Int!] @batch  c: String! @borrow }");
     let row = |a: Value, b: Value, c: Value| s.object("Row", [("a", a), ("b", b), ("c", c)]);
-    let rows = vec![
-        row(1.into(), Value::List(vec![1.into(), Value::Null]), "x".into()),
-        row(Value::Null, Value::Null, "x".into()),
-        row(2.into(), Value::List(vec![3.into()]), Value::Null),
-    ];
+    let rows = vec![row(1.into(), Value::List(vec![1.into(), Value::Null]), "x".into()), row(Value::Null, Value::Null, "x".into()), row(2.into(), Value::List(vec![3.into()]), Value::Null)];
     let response = plan(&s, "{ rows { a b c } }").run(&s.object("Query", [("rows", rows.into())]), &Context::new().with(Site::default()));
-    let errors = [
-        r#"a non-null list item resolved to null @ ["rows",0,"b",1]"#,
-        r#"a non-null field resolved to null @ ["rows",1,"a"]"#,
-        r#"a non-null field resolved to null @ ["rows",2,"c"]"#,
-    ];
+    let errors =
+        [r#"a non-null list item resolved to null @ ["rows",0,"b",1]"#, r#"a non-null field resolved to null @ ["rows",1,"a"]"#, r#"a non-null field resolved to null @ ["rows",2,"c"]"#];
     check(&response, r#"{"rows":[{"a":1,"b":null,"c":"x"},null,null]}"#, &errors);
 }
 

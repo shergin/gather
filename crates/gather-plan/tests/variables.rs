@@ -140,10 +140,7 @@ const HOUSE_TRAINED: &str = "fragment isHouseTrainedFragment on Dog { isHouseTra
 /// that comes again.
 #[test]
 fn variables_are_unique() {
-    refused(
-        "query houseTrainedQuery($atOtherHomes: Boolean, $‹atOtherHomes›: Boolean) { dog { isHouseTrained(atOtherHomes: $atOtherHomes) } }",
-        &["`$atOtherHomes` is defined twice"],
-    );
+    refused("query houseTrainedQuery($atOtherHomes: Boolean, $‹atOtherHomes›: Boolean) { dog { isHouseTrained(atOtherHomes: $atOtherHomes) } }", &["`$atOtherHomes` is defined twice"]);
     refused(
         "query ($a: Boolean, $‹a›: Int, $b: Boolean, $‹a›: Boolean = true) { arguments { x: booleanArgField(booleanArg: $a) y: booleanArgField(booleanArg: $b) } }",
         &["`$a` is defined twice", "`$a` is defined twice"],
@@ -154,10 +151,7 @@ fn variables_are_unique() {
 /// first is the one that uses are checked against, and is unused once.
 #[test]
 fn a_second_definition_is_checked() {
-    refused(
-        "query ($a: Boolean, $‹a›: ‹Nope› = 1 ‹@nope›) { dog { isHouseTrained(atOtherHomes: $a) } }",
-        &["`$a` is defined twice", "type `Nope` is not defined", "`@nope` is not defined"],
-    );
+    refused("query ($a: Boolean, $‹a›: ‹Nope› = 1 ‹@nope›) { dog { isHouseTrained(atOtherHomes: $a) } }", &["`$a` is defined twice", "type `Nope` is not defined", "`@nope` is not defined"]);
     refused(
         "query ($a: Boolean, $‹a›: ‹Cat›, $‹a›: Int = ‹\"1\"›) { dog { isHouseTrained(atOtherHomes: $a) } }",
         &["`$a` is defined twice", "`Cat`, an object type", "`$a` is defined twice", "`Int`…a string"],
@@ -200,9 +194,7 @@ fn variables_of_input_types() {
 /// the type, whole, and is the only one: a use of the variable is not one of its own.
 #[test]
 fn variables_of_output_types() {
-    for (ty, kind) in
-        [("Cat", "an object type"), ("Dog!", "an object type"), ("[Pet]", "an interface"), ("CatOrDog", "a union"), ("[[Pet!]!]!", "an interface")]
-    {
+    for (ty, kind) in [("Cat", "an object type"), ("Dog!", "an object type"), ("[Pet]", "an interface"), ("CatOrDog", "a union"), ("[[Pet!]!]!", "an interface")] {
         let named = ty.trim_matches(['[', ']', '!']);
         refused(&format!("query ($v: ‹{ty}›) {{ arguments {{ intArgField(intArg: $v) }} }}"), &[&format!("`$v`…`{named}`, {kind}")]);
     }
@@ -232,10 +224,7 @@ fn unused_variables_of_wrong_types() {
 #[test]
 fn undefined_variables() {
     binds("query variableIsDefined($atOtherHomes: Boolean) { dog { isHouseTrained(atOtherHomes: $atOtherHomes) } }");
-    refused(
-        "query variableIsNotDefined { dog { isHouseTrained(atOtherHomes: ‹$atOtherHomes›) } }",
-        &["`$atOtherHomes`…`variableIsNotDefined` does not define"],
-    );
+    refused("query variableIsNotDefined { dog { isHouseTrained(atOtherHomes: ‹$atOtherHomes›) } }", &["`$atOtherHomes`…`variableIsNotDefined` does not define"]);
     refused("{ dog { isHouseTrained(atOtherHomes: ‹$atOtherHomes›) } }", &["`$atOtherHomes`…this operation does not define"]);
     // Names are compared with their case.
     refused("query ($‹A›: Boolean) { dog { isHouseTrained(atOtherHomes: ‹$a›) } }", &["`$A` is never used", "`$a`…not define"]);
@@ -263,10 +252,7 @@ fn undefined_variables_everywhere() {
 fn undefined_variables_in_fragments() {
     binds(&format!("query variableIsDefinedUsedInSingleFragment($atOtherHomes: Boolean) {{ dog {{ ...isHouseTrainedFragment }} }} {HOUSE_TRAINED}"));
     let marked = HOUSE_TRAINED.replace("$atOtherHomes", "‹$atOtherHomes›");
-    refused(
-        &format!("query variableIsNotDefinedUsedInSingleFragment {{ dog {{ ...isHouseTrainedFragment }} }} {marked}"),
-        &["`$atOtherHomes`…`variableIsNotDefinedUsedInSingleFragment`"],
-    );
+    refused(&format!("query variableIsNotDefinedUsedInSingleFragment {{ dog {{ ...isHouseTrainedFragment }} }} {marked}"), &["`$atOtherHomes`…`variableIsNotDefinedUsedInSingleFragment`"]);
     refused(
         &format!(
             "query variableIsNotDefinedUsedInNestedFragment {{ dog {{ ...outerHouseTrainedFragment }} }}
@@ -275,12 +261,7 @@ fn undefined_variables_in_fragments() {
         &["`$atOtherHomes`…`variableIsNotDefinedUsedInNestedFragment`"],
     );
     // The spreads are in an inline fragment and below a field.
-    refused(
-        &format!(
-            "query Q {{ dog {{ ... {{ mother {{ ...one }} }} }} }} fragment one on Dog {{ mother {{ ... {{ ...isHouseTrainedFragment }} }} }} {marked}"
-        ),
-        &["`$atOtherHomes`…`Q`"],
-    );
+    refused(&format!("query Q {{ dog {{ ... {{ mother {{ ...one }} }} }} }} fragment one on Dog {{ mother {{ ... {{ ...isHouseTrainedFragment }} }} }} {marked}"), &["`$atOtherHomes`…`Q`"]);
 }
 
 /// A fragment may be right for one operation and wrong for another: the error names the one
@@ -302,10 +283,7 @@ fn undefined_variables_of_some_operations() {
 /// An operation that spreads a fragment by several ways uses its variables once.
 #[test]
 fn a_fragment_is_reached_once() {
-    refused(
-        "{ dog { ...a ...b ...c } } fragment a on Dog { ...c } fragment b on Dog { ...c ...a } fragment c on Dog { isHouseTrained(atOtherHomes: ‹$v›) }",
-        &["`$v`"],
-    );
+    refused("{ dog { ...a ...b ...c } } fragment a on Dog { ...c } fragment b on Dog { ...c ...a } fragment c on Dog { isHouseTrained(atOtherHomes: ‹$v›) }", &["`$v`"]);
 }
 
 /// A fragment that is spread again does not keep the others from being reached, wherever it
@@ -313,10 +291,7 @@ fn a_fragment_is_reached_once() {
 #[test]
 fn a_fragment_beside_one_that_is_spread_again() {
     for spreads in ["...b ...a ...a", "...a ...b ...a", "...a ...a ...b"] {
-        refused(
-            &format!("{{ dog {{ {spreads} }} }} fragment a on Dog {{ name }} fragment b on Dog {{ isHouseTrained(atOtherHomes: ‹$v›) }}"),
-            &["`$v`…not define"],
-        );
+        refused(&format!("{{ dog {{ {spreads} }} }} fragment a on Dog {{ name }} fragment b on Dog {{ isHouseTrained(atOtherHomes: ‹$v›) }}"), &["`$v`…not define"]);
     }
 }
 
@@ -334,19 +309,13 @@ fn variables_in_circles_of_fragments() {
 /// A variable in a fragment that no operation spreads is no operation's.
 #[test]
 fn variables_of_a_fragment_that_is_not_spread() {
-    refused(
-        "query ($‹v›: Boolean) { dog { name } } fragment ‹f› on Dog { isHouseTrained(atOtherHomes: $v) }",
-        &["`$v` is never used", "`f` is never spread"],
-    );
+    refused("query ($‹v›: Boolean) { dog { name } } fragment ‹f› on Dog { isHouseTrained(atOtherHomes: $v) }", &["`$v` is never used", "`f` is never spread"]);
 }
 
 /// Variables are looked for also in selections that are wrong themselves.
 #[test]
 fn undefined_variables_in_what_is_wrong() {
-    refused(
-        "{ ‹nope›(x: ‹$a›) @with(any: [‹$b›]) { more(y: [‹$c›]) ‹@nope(z: ‹$d›)› } }",
-        &["no field `nope`", "`$a`", "`$b`", "`$c`", "`@nope` is not defined", "`$d`"],
-    );
+    refused("{ ‹nope›(x: ‹$a›) @with(any: [‹$b›]) { more(y: [‹$c›]) ‹@nope(z: ‹$d›)› } }", &["no field `nope`", "`$a`", "`$b`", "`$c`", "`@nope` is not defined", "`$d`"]);
     refused("{ dog { ... on ‹Nope› { name @with(any: ‹$a›) ... @with(any: ‹$b›) { name } } } }", &["`Nope`", "`$a`", "`$b`"]);
     refused("{ dog { name(‹nope›: { a: ‹$a› }) ‹@nope(a: ‹$b›)› } }", &["no argument `nope`", "`$a`", "`@nope` is not defined", "`$b`"]);
 }
@@ -367,9 +336,7 @@ fn unused_variables() {
 #[test]
 fn variables_used_in_fragments() {
     binds(&format!("query variableUsedInFragment($atOtherHomes: Boolean) {{ dog {{ ...isHouseTrainedFragment }} }} {HOUSE_TRAINED}"));
-    binds(&format!(
-        "query ($atOtherHomes: Boolean) {{ dog {{ ...a }} }} fragment a on Dog {{ mother {{ ...b }} }} fragment b on Dog {{ ...isHouseTrainedFragment }} {HOUSE_TRAINED}"
-    ));
+    binds(&format!("query ($atOtherHomes: Boolean) {{ dog {{ ...a }} }} fragment a on Dog {{ mother {{ ...b }} }} fragment b on Dog {{ ...isHouseTrainedFragment }} {HOUSE_TRAINED}"));
     refused(
         "query variableNotUsedWithinFragment($‹atOtherHomes›: Boolean) { dog { ...isHouseTrainedWithoutVariableFragment } }
         fragment isHouseTrainedWithoutVariableFragment on Dog { isHouseTrained }",
@@ -559,9 +526,7 @@ fn usages_by_the_algorithm() {
     for (number, ty) in TYPES.into_iter().enumerate() {
         let value = default(ty);
         schema.push_str(&format!("directive @d{number}(x: {ty}, y: {ty} = {value}) on FIELD\ninput In{number} {{ x: {ty} y: {ty} = {value} }}\n"));
-        fields.push_str(&format!(
-            "argument{number}(x: {ty}, y: {ty} = {value}): Int list{number}(x: [{ty}], y: [{ty}] = []): Int object{number}(x: In{number}): Int\n"
-        ));
+        fields.push_str(&format!("argument{number}(x: {ty}, y: {ty} = {value}): Int list{number}(x: [{ty}], y: [{ty}] = []): Int object{number}(x: In{number}): Int\n"));
         // What is non-null and has no default is given a value, where it is not given `$v`.
         let x = if ty.ends_with('!') { format!("x: {value}, ") } else { String::new() };
         places.push((format!("argument{number}(x: ‹$v›)"), ty, false, false));
@@ -769,12 +734,9 @@ fn within(source: &str, budget: Budget) -> Result<OperationSet, Vec<String>> {
 /// something wrong is refused, whatever the budget.
 #[test]
 fn a_budget_of_errors() {
-    for (source, all) in [
-        ("{ a b c }", 3),
-        ("query ($a: Int, $b: Int, $c: Int) { dog { name } }", 3),
-        ("{ dog { name @with(any: [$a, $b, $c]) } }", 3),
-        ("{ dog { x: name x: nickname } }", 1),
-    ] {
+    for (source, all) in
+        [("{ a b c }", 3), ("query ($a: Int, $b: Int, $c: Int) { dog { name } }", 3), ("{ dog { name @with(any: [$a, $b, $c]) } }", 3), ("{ dog { x: name x: nickname } }", 1)]
+    {
         for errors in 0..5 {
             let found = within(source, Budget { errors, ..Budget::UNLIMITED }).expect_err(source);
             assert_eq!(found.len(), errors.clamp(1, all), "{source}, {errors}: {found:#?}");
@@ -787,11 +749,7 @@ fn a_budget_of_errors() {
 /// refused for that alone.
 #[test]
 fn a_budget_of_work() {
-    for (source, selections) in [
-        ("{ dog { name } }", 2),
-        ("{ dog { name name } dog { name } }", 5),
-        ("{ dog { ...f ... { ...f } } } fragment f on Dog { name mother { name } }", 7),
-    ] {
+    for (source, selections) in [("{ dog { name } }", 2), ("{ dog { name name } dog { name } }", 5), ("{ dog { ...f ... { ...f } } } fragment f on Dog { name mother { name } }", 7)] {
         let least = (0..200).find(|&work| within(source, Budget { work, ..Budget::UNLIMITED }).is_ok()).expect("a document this small binds");
         // Every selection is looked at where it is written, and again to compare it.
         assert!(least >= 2 * selections, "{source}: {least}");
@@ -819,11 +777,7 @@ fn work_on_what_is_wrong() {
         ("query ($v: Int) { nope @with(ints: [$v]) }", 1, 1 + 1 + 2),
         // Two operations, one with two spreads and one with one, that each reach a fragment
         // with a variable in it, once.
-        (
-            "query A($v: Int) { a { ...f ...f } } query B($v: Int) { b { ...f } } fragment f on Query { nope(x: $v) }",
-            3,
-            6 + (1 + 2 + 2) + (1 + 1 + 2),
-        ),
+        ("query A($v: Int) { a { ...f ...f } } query B($v: Int) { b { ...f } } fragment f on Query { nope(x: $v) }", 3, 6 + (1 + 2 + 2) + (1 + 1 + 2)),
     ] {
         for work in 0..20 {
             let errors = within(source, Budget { work, ..Budget::UNLIMITED }).expect_err(source);
@@ -933,10 +887,7 @@ fn long_names_in_messages() {
         (format!("query {long} {{ dog {{ isHouseTrained(atOtherHomes: $v) }} }}"), "`$v` is used…does not define it"),
         (format!("{{ dog {{ isHouseTrained(atOtherHomes: ${long}) }} }}"), "is used…does not define it"),
         (format!("query (${long}: Int) {{ dog {{ name }} }}"), "is never used"),
-        (
-            format!("query (${long}: Int) {{ dog {{ isHouseTrained(atOtherHomes: ${long}) }} }}"),
-            "`Int`, and cannot stand where `Boolean` is expected",
-        ),
+        (format!("query (${long}: Int) {{ dog {{ isHouseTrained(atOtherHomes: ${long}) }} }}"), "`Int`, and cannot stand where `Boolean` is expected"),
     ] {
         let errors = within(&source, Budget::UNLIMITED).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:#?}");
@@ -978,12 +929,7 @@ fn time_grows_with_length() {
     // Eight times the length takes about eight times as long. The square of it would be 64.
     // Each case: its name, the document and the budget for a length, and whether it binds.
     type Case<'a> = (&'a str, &'a dyn Fn(usize) -> String, &'a dyn Fn(usize) -> Budget, bool);
-    let cases: [Case<'_>; 4] = [
-        ("variables", &variables, &unlimited, true),
-        ("fields", &fields, &unlimited, true),
-        ("spreads", &spreads, &bounded, false),
-        ("name", &name, &bounded, false),
-    ];
+    let cases: [Case<'_>; 4] = [("variables", &variables, &unlimited, true), ("fields", &fields, &unlimited, true), ("spreads", &spreads, &bounded, false), ("name", &name, &bounded, false)];
     for (what, source, budget, binds) in cases {
         let (short, long): (Document, Document) = (source(1_000).parse().unwrap(), source(8_000).parse().unwrap());
         // The fastest run of each is the one that the rest of the machine disturbed least.

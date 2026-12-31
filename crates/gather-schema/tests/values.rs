@@ -181,20 +181,14 @@ fn float() {
 #[test]
 fn string() {
     fits("String", &["\"\"", "\"a\"", "\"\"\"a\"\"\"", "\"1\"", "null"]);
-    does_not_fit(
-        "String",
-        &[("1", "an integer"), ("1.5", "a number"), ("true", "a boolean"), ("a", "an enum value"), ("{}", "an object"), ("[\"a\"]", "a list")],
-    );
+    does_not_fit("String", &[("1", "an integer"), ("1.5", "a number"), ("true", "a boolean"), ("a", "an enum value"), ("{}", "an object"), ("[\"a\"]", "a list")]);
 }
 
 /// A `Boolean` is `true` or `false`.
 #[test]
 fn boolean() {
     fits("Boolean", &["true", "false", "null"]);
-    does_not_fit(
-        "Boolean",
-        &[("0", "an integer"), ("1.0", "a number"), ("\"true\"", "a string"), ("TRUE", "an enum value"), ("{}", "an object"), ("[true]", "a list")],
-    );
+    does_not_fit("Boolean", &[("0", "an integer"), ("1.0", "a number"), ("\"true\"", "a string"), ("TRUE", "an enum value"), ("{}", "an object"), ("[true]", "a list")]);
 }
 
 /// An `ID` is a string or an integer of any size, and not a number with a fraction.
@@ -400,8 +394,8 @@ fn numbers_given_in_code() {
     let ints = ["0", "-0", "7", "-7", "10", "1234567890123456789012345678901234567890"];
     let floats = ["0.0", "-0.0", "1.5", "10.05", "1e3", "1E3", "1e+3", "1e-3", "0e0", "1e007", "-1.50E+10", "0.00"];
     let neither = [
-        "", "-", "+1", "01", "-01", "00", "--1", " 1", "1 ", "1a", "a", "a b", "0x1", "1_000", ".5", "-.5", "1.", "1.e3", "1e", "1e+", "1e-", "1e+-3", "e3", "1.5.5",
-        "1e3.5", "1e3e3", "01.5", "00.5", "1.5a", "1e3a", "inf", "NaN", "Infinity", "\u{661}",
+        "", "-", "+1", "01", "-01", "00", "--1", " 1", "1 ", "1a", "a", "a b", "0x1", "1_000", ".5", "-.5", "1.", "1.e3", "1e", "1e+", "1e-", "1e+-3", "e3", "1.5.5", "1e3.5", "1e3e3",
+        "01.5", "00.5", "1.5a", "1e3a", "inf", "NaN", "Infinity", "\u{661}",
     ];
     for text in ints {
         any(Value::Int(text.into())).build().unwrap();

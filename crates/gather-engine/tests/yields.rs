@@ -664,10 +664,7 @@ fn each_item_says_its_type() {
             items.item().one(Object::from(&root.0[2]).of(OTHER))
         })
     };
-    let errors = [
-        r#"the resolver did not say which type of object it returned for field `v` @ ["v",1]"#,
-        r#"an object of type 102 is not a possible type of field `v` @ ["v",2]"#,
-    ];
+    let errors = [r#"the resolver did not say which type of object it returned for field `v` @ ["v",1]"#, r#"an object of type 102 is not a possible type of field `v` @ ["v",2]"#];
     check_everywhere(Ty::OBJECT.list(), &[ONE, OTHER], give, r#"{"v":[{"id":1},null,null,{"id":3}],"w":0}"#, &errors);
 }
 

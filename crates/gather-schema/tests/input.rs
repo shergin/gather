@@ -250,13 +250,7 @@ fn repeated_fields_for_a_custom_scalar() {
 /// is returned, as it is for any other type.
 #[test]
 fn the_first_repeated_field_for_a_custom_scalar() {
-    misfit(
-        "Any",
-        &[
-            ("[{a: 1, a: ‹2›}, {b: 1, b: 2}]", &["`a`", "twice"]),
-            ("{x: {a: 1, a: ‹2›}, y: {b: 1, b: 2}}", &["`a`", "twice"]),
-        ],
-    );
+    misfit("Any", &[("[{a: 1, a: ‹2›}, {b: 1, b: 2}]", &["`a`", "twice"]), ("{x: {a: 1, a: ‹2›}, y: {b: 1, b: 2}}", &["`a`", "twice"])]);
 }
 
 /// A value for a custom scalar is as deep as any value may be and no deeper, and a repeated

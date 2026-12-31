@@ -404,10 +404,7 @@ fn a_wrong_number_of_results_is_the_mistake_of_one_call() {
     for (wave, keys) in waves.iter().enumerate() {
         for (row, _) in keys.iter().enumerate().filter(|(_, key)| lost(**key)) {
             for field in ["user", "name"] {
-                errors.push(format!(
-                    r#"loader `{}` returned 0 results for 2 keys @ ["waves",{wave},"rows",{row},"{field}"]"#,
-                    std::any::type_name::<Loses>()
-                ));
+                errors.push(format!(r#"loader `{}` returned 0 results for 2 keys @ ["waves",{wave},"rows",{row},"{field}"]"#, std::any::type_name::<Loses>()));
             }
         }
     }
@@ -506,9 +503,7 @@ enum End {
 fn the_keys_of_a_call_go_with_the_call() {
     let op = waves_plan(|b, row| {
         let value = b.position::<i64>();
-        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Keyed>, cx: FieldCx<'_>| {
-            values.one(cx.context::<Keyed>().drops.key(row.key))
-        });
+        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Keyed>, cx: FieldCx<'_>| values.one(cx.context::<Keyed>().drops.key(row.key)));
         b.field(value, "id", Ty::INT, |value: &i64| *value);
     });
     for size in [3, 30] {

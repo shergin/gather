@@ -90,7 +90,10 @@ fn three(sorted: &[usize]) -> String {
 }
 
 fn calls(call: Duration, filter: &str) {
-    println!("{:<20} {:<8} {:>6} {:>5} {:>7} | {:>13} {:>6} {:>9} {:>26} | {:>13} {:>6} {:>9} {:>26}", "scenario", "runtime", "rows", "ideal", "patient", "calls", "polls", "waits/row", "time", "unconstrained", "polls", "waits/row", "time");
+    println!(
+        "{:<20} {:<8} {:>6} {:>5} {:>7} | {:>13} {:>6} {:>9} {:>26} | {:>13} {:>6} {:>9} {:>26}",
+        "scenario", "runtime", "rows", "ideal", "patient", "calls", "polls", "waits/row", "time", "unconstrained", "polls", "waits/row", "time"
+    );
     for name in scenarios(1).into_iter().map(|(name, ..)| name).filter(|name| name.contains(filter)) {
         for rows in [10, 100, 1_000, 10_000] {
             if rows == 10_000 && !name.starts_with('D') {
@@ -121,7 +124,10 @@ const BUSY: [(&str, Busy); 3] = [("idle", Busy::Idle), ("yielding", Busy::Yieldi
 
 fn turn(call: Duration, filter: &str) {
     const RUNS: usize = 400;
-    println!("{:<12} {:<8} {:>6} | {:>26} {:>5} | {:>26} {:>5} | {:>10} | {:>26}", "runtime is", "runtime", "rows", "at once", "polls", "after a turn", "polls", "difference", "the turn alone");
+    println!(
+        "{:<12} {:<8} {:>6} | {:>26} {:>5} | {:>26} {:>5} | {:>10} | {:>26}",
+        "runtime is", "runtime", "rows", "at once", "polls", "after a turn", "polls", "difference", "the turn alone"
+    );
     for (load, busy) in BUSY.into_iter().filter(|(name, _)| name.contains(filter)) {
         for (flavour, workers) in RUNTIMES {
             for rows in [1, 100, 1_000] {

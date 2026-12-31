@@ -166,7 +166,11 @@ impl Server {
             map.rows::<Thing>(ty.id());
             for field in ty.fields() {
                 let echo = Echo::of(&schema, field.id());
-                if effects.contains(&field.id()) { map.effect(field.id(), echo) } else { map.pure(field.id(), echo) };
+                if effects.contains(&field.id()) {
+                    map.effect(field.id(), echo)
+                } else {
+                    map.pure(field.id(), echo)
+                };
             }
         }
         more(&mut map);

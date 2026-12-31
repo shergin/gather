@@ -491,10 +491,16 @@ fn a_list_fits_the_budget_or_is_not_there() {
     let kinds: [Kind; 3] = [
         |log| marked_pure_kids(Ty::OBJECT.list(), one_by_one(), log),
         |log| marked_pure_kids(Ty::OBJECT.list(), together(), log),
-        |log| marked_kids(Ty::OBJECT.list(), effect(|frame, _| {
-            let n: &Node = frame.row(0).get();
-            let _ = frame.at(0).list(|items| items.extend(&n.kids));
-        }), log),
+        |log| {
+            marked_kids(
+                Ty::OBJECT.list(),
+                effect(|frame, _| {
+                    let n: &Node = frame.row(0).get();
+                    let _ = frame.at(0).list(|items| items.extend(&n.kids));
+                }),
+                log,
+            )
+        },
     ];
     for kind in kinds {
         for budget in 0..5 {
@@ -517,12 +523,14 @@ fn a_list_fits_the_budget_or_is_not_there() {
 #[test]
 fn a_list_that_is_extended_twice_is_not_kept_in_part() {
     let log = Log::default();
-    let twice = || pure_fn(|n: &Node, _, out| {
-        out.list(|items| {
-            items.extend(&n.kids[..1])?;
-            items.extend(&n.kids[1..])
+    let twice = || {
+        pure_fn(|n: &Node, _, out| {
+            out.list(|items| {
+                items.extend(&n.kids[..1])?;
+                items.extend(&n.kids[1..])
+            })
         })
-    });
+    };
     for (budget, fits) in [(2, false), (3, true)] {
         let (ready, root) = marked_pure_kids(Ty::OBJECT.list().non_null(), twice(), &log);
         let response = ready.run_with(root, &node(0, leaves([1, 2, 3])), objects(budget));
@@ -546,9 +554,7 @@ fn an_empty_list_needs_no_room() {
 
 #[test]
 fn a_list_around_a_list_without_room_is_not_there_either() {
-    let nested = || pure_fn(|n: &Node, _, out| {
-        out.list(|rows| n.kids.iter().try_for_each(|kid| rows.item().list(|items| items.extend(&kid.kids))))
-    });
+    let nested = || pure_fn(|n: &Node, _, out| out.list(|rows| n.kids.iter().try_for_each(|kid| rows.item().list(|items| items.extend(&kid.kids)))));
     let tree = node(0, vec![node(1, leaves([11, 12])), node(2, leaves([21, 22]))]);
     for budget in [3, 4] {
         let log = Log::default();
@@ -627,10 +633,17 @@ fn no_effect_starts_after_a_refusal() {
     let log = Log::default();
     let mut schema = Schema::new();
     let (root, kid) = (schema.position::<Node>(), schema.position::<Node>());
-    schema.effect(root, "kid", Ty::OBJECT, effect(|frame, _| {
-        let n: &Node = frame.row(0).get();
-        let _ = frame.at(0).one(&n.kids[0]);
-    })).child(kid);
+    schema
+        .effect(
+            root,
+            "kid",
+            Ty::OBJECT,
+            effect(|frame, _| {
+                let n: &Node = frame.row(0).get();
+                let _ = frame.at(0).one(&n.kids[0]);
+            }),
+        )
+        .child(kid);
     schema.effect(root, "mark", Ty::INT, mark(&log));
     schema.pure(kid, "id", Ty::INT, id(&Log::default()));
     let response = schema.build().run_with(root, &node(0, leaves([1])), objects(0));
@@ -1250,11 +1263,16 @@ fn a_stop_is_seen_between_pure_root_fields() {
         let mut schema = Schema::new();
         let root = schema.position::<Node>();
         let (stops, writes) = (stop.clone(), log.clone());
-        schema.pure(root, "a", Ty::INT, leaf(move |n: &Node, s| {
-            stops.now();
-            writes.push(n.id);
-            s.int(n.id)
-        }));
+        schema.pure(
+            root,
+            "a",
+            Ty::INT,
+            leaf(move |n: &Node, s| {
+                stops.now();
+                writes.push(n.id);
+                s.int(n.id)
+            }),
+        );
         schema.pure(root, "b", Ty::INT, id(&log));
         if before {
             stop.now();

@@ -664,16 +664,7 @@ impl Assembler {
             let (arguments, by_name) = self.inputs(argument.into_iter().collect());
             self.schema.meta[index] = FieldId::new(self.schema.fields.len());
             self.origins.fields.push(None);
-            self.schema.fields.push(FieldRecord {
-                name: name.into(),
-                parent,
-                description: None,
-                directives: Run::default(),
-                deprecation: None,
-                ty,
-                arguments,
-                by_name,
-            });
+            self.schema.fields.push(FieldRecord { name: name.into(), parent, description: None, directives: Run::default(), deprecation: None, ty, arguments, by_name });
         }
     }
 
@@ -804,16 +795,7 @@ impl Assembler {
             let directives = self.applied(field.meta.applied);
             let (arguments, by_name) = self.inputs(field.arguments);
             self.origins.fields.push(field.meta.origin);
-            self.schema.fields.push(FieldRecord {
-                name: field.name,
-                parent: id,
-                description: field.meta.description,
-                directives,
-                deprecation,
-                ty: field.ty,
-                arguments,
-                by_name,
-            });
+            self.schema.fields.push(FieldRecord { name: field.name, parent: id, description: field.meta.description, directives, deprecation, ty: field.ty, arguments, by_name });
         }
         let fields = Run::new(first, self.schema.fields.len());
 

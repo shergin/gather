@@ -188,11 +188,8 @@ fn a_violation_below_a_non_null_field_stops_the_operation() {
 
 #[test]
 fn an_excluded_root_field_does_not_run() {
-    for (conditions, expected, total) in [
-        (&[][..], r#"{"b":{"total":2}}"#, 2),
-        (&[0][..], r#"{"a":{"total":1},"b":{"total":3}}"#, 3),
-        (&[1][..], r#"{"b":{"total":2},"c":{"total":6}}"#, 6),
-    ] {
+    for (conditions, expected, total) in [(&[][..], r#"{"b":{"total":2}}"#, 2), (&[0][..], r#"{"a":{"total":1},"b":{"total":3}}"#, 3), (&[1][..], r#"{"b":{"total":2},"c":{"total":6}}"#, 6)]
+    {
         let mut mutation = Mutation::new();
         mutation.add("a", Ty::OBJECT, 1).when(When::bit(0));
         mutation.add("b", Ty::OBJECT, 2);

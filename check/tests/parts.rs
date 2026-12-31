@@ -110,10 +110,55 @@ fn values_are_parsed() {
 #[test]
 fn text_that_is_not_json_is_refused() {
     let texts = [
-        "", " ", "nul", "nulll", "True", "NaN", "inf", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "0x1", "1 2", "{}{}", "\u{feff}1", "1\u{a0}", "/**/1",
-        "[", "]", "[1", "[1,]", "[,1]", "[1 2]", "{", "{,}", r#"{"a"}"#, r#"{"a":}"#, r#"{"a":1,}"#, "{a:1}", r#"{"a" 1}"#, "{1:1}",
-        "'a'", "\"", "\"a", r#""\""#, r#""\x""#, r#""\u12""#, r#""\u12g4""#, r#""\ud800""#, r#""\ud800a""#, r#""\ud800\u0041""#, r#""\udc00""#,
-        "\"\n\"", "\"\u{0}\"", "\"\u{1f}\"",
+        "",
+        " ",
+        "nul",
+        "nulll",
+        "True",
+        "NaN",
+        "inf",
+        "-",
+        "+1",
+        "01",
+        "-01",
+        "1.",
+        ".5",
+        "1e",
+        "1e+",
+        "0x1",
+        "1 2",
+        "{}{}",
+        "\u{feff}1",
+        "1\u{a0}",
+        "/**/1",
+        "[",
+        "]",
+        "[1",
+        "[1,]",
+        "[,1]",
+        "[1 2]",
+        "{",
+        "{,}",
+        r#"{"a"}"#,
+        r#"{"a":}"#,
+        r#"{"a":1,}"#,
+        "{a:1}",
+        r#"{"a" 1}"#,
+        "{1:1}",
+        "'a'",
+        "\"",
+        "\"a",
+        r#""\""#,
+        r#""\x""#,
+        r#""\u12""#,
+        r#""\u12g4""#,
+        r#""\ud800""#,
+        r#""\ud800a""#,
+        r#""\ud800\u0041""#,
+        r#""\udc00""#,
+        "\"\n\"",
+        "\"\u{0}\"",
+        "\"\u{1f}\"",
     ];
     for text in texts {
         assert!(parse(text.as_bytes()).is_err(), "{text:?}");
@@ -204,7 +249,8 @@ fn leaves_are_coerced() {
 /// What each kind of leaf takes, and what is said of the rest.
 #[test]
 fn leaves_are_of_their_kind() {
-    let values = [(Outcome::Str("7".into()), "a string", r#""7""#), (Outcome::Int(7), "an integer", "7"), (Outcome::Float(1.5), "a float", "1.5"), (Outcome::Bool(true), "a boolean", "true")];
+    let values =
+        [(Outcome::Str("7".into()), "a string", r#""7""#), (Outcome::Int(7), "an integer", "7"), (Outcome::Float(1.5), "a float", "1.5"), (Outcome::Bool(true), "a boolean", "true")];
     for (kind, name, taken) in [
         (Kind::Str, "String", [true, false, false, false]),
         (Kind::Id, "ID", [true, true, false, false]),
@@ -280,12 +326,7 @@ fn lists_of_lists_of_objects_are_judged_level_by_level() {
     ] {
         let positions = vec![position(&[(ty(Kind::Object, marks), Some(1))]), position(&[(ty(Kind::Int, "?"), None)])];
         let children = [1, 2].map(|value| object(1, vec![(Outcome::Int(value), vec![])]));
-        let lists = Outcome::List(vec![
-            Outcome::List(vec![Outcome::Object(0), Outcome::Null]),
-            Outcome::Null,
-            error("x"),
-            Outcome::List(vec![Outcome::Object(1), error("y")]),
-        ]);
+        let lists = Outcome::List(vec![Outcome::List(vec![Outcome::Object(0), Outcome::Null]), Outcome::Null, error("x"), Outcome::List(vec![Outcome::Object(1), error("y")])]);
         check_reference(&model(positions, 0, object(0, vec![(lists, children.into())])), data, errors);
     }
 }
@@ -504,7 +545,13 @@ fn mistakes_are_errors_that_name_what_was_declared() {
         ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), instead("an object", "[Object!]"), None),
         ("?", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), None),
         ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), Some(0)),
-        ("??", Kind::Object, Outcome::Mistake(Mistake::Elsewhere(1)), "a row was returned for field `f0` that was filed for another field: it is at a position that this field has not".to_owned(), Some(0)),
+        (
+            "??",
+            Kind::Object,
+            Outcome::Mistake(Mistake::Elsewhere(1)),
+            "a row was returned for field `f0` that was filed for another field: it is at a position that this field has not".to_owned(),
+            Some(0),
+        ),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Two), "the resolver wrote more than one value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Nothing), "the resolver wrote no value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Unreported), "field `f0` was not resolved".to_owned(), None),

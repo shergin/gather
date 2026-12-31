@@ -179,11 +179,7 @@ impl<'a> Merger<'a, '_> {
         let first = ty(fields[0].0);
         for &(field, _) in &fields[1..] {
             if !same_shape(schema, first, ty(field)) {
-                let message = format!(
-                    "the fields under `{key}` cannot be merged: one is of type `{}`, and this one of type `{}`",
-                    schema.written(first),
-                    schema.written(ty(field))
-                );
+                let message = format!("the fields under `{key}` cannot be merged: one is of type `{}`, and this one of type `{}`", schema.written(first), schema.written(ty(field)));
                 self.wrong(field.span, message);
             }
         }
@@ -197,15 +193,10 @@ impl<'a> Merger<'a, '_> {
         let first = fields[0].0;
         for &(field, _) in &fields[1..] {
             if name(first) != name(field) {
-                let message = format!(
-                    "the fields under `{key}` cannot be merged: one is `{}`, and this one is `{}`; give one of them another alias",
-                    name(first),
-                    name(field)
-                );
+                let message = format!("the fields under `{key}` cannot be merged: one is `{}`, and this one is `{}`; give one of them another alias", name(first), name(field));
                 self.wrong(field.span, message);
             } else if !self.same_arguments(first, field) {
-                let message =
-                    format!("the fields under `{key}` cannot be merged: `{}` is given other arguments here; give one of them an alias", name(field));
+                let message = format!("the fields under `{key}` cannot be merged: `{}` is given other arguments here; give one of them an alias", name(field));
                 self.wrong(field.span, message);
             }
         }
@@ -227,8 +218,9 @@ impl<'a> Merger<'a, '_> {
 fn same_shape(schema: &Schema, a: TypeRef, b: TypeRef) -> bool {
     let wrappers = a.depth() == b.depth() && (0..=a.depth()).all(|level| a.nullable(level) == b.nullable(level));
     let (named_a, named_b) = (schema.type_definition(a.named()), schema.type_definition(b.named()));
-    wrappers && match named_a.is_leaf() || named_b.is_leaf() {
-        true => named_a.id() == named_b.id(),
-        false => true,
-    }
+    wrappers
+        && match named_a.is_leaf() || named_b.is_leaf() {
+            true => named_a.id() == named_b.id(),
+            false => true,
+        }
 }

@@ -78,10 +78,7 @@ fn refused(literal: &str, start: usize, wrong: &str) {
 #[test]
 fn quoted_strings_without_an_escape() {
     let long = "x".repeat(10_000);
-    let plain = [
-        "", " ", "a", "Hello, World!", "  spaces are kept  ", "# no comment", "{ } ( ) ... $", "'", "a, b", "\u{e9}",
-        "\u{416}\u{4e2d}", "\u{1f980}\u{10ffff}", "\u{feff}", &long,
-    ];
+    let plain = ["", " ", "a", "Hello, World!", "  spaces are kept  ", "# no comment", "{ } ( ) ... $", "'", "a, b", "\u{e9}", "\u{416}\u{4e2d}", "\u{1f980}\u{10ffff}", "\u{feff}", &long];
     for text in plain {
         quoted(text, text);
     }
@@ -113,9 +110,7 @@ fn quoted_strings_borrow_the_source_text() {
 /// Each escape of one character.
 #[test]
 fn simple_escapes() {
-    let escapes = [
-        (r#"\""#, "\""), (r"\\", "\\"), (r"\/", "/"), (r"\b", "\u{8}"), (r"\f", "\u{c}"), (r"\n", "\n"), (r"\r", "\r"), (r"\t", "\t"),
-    ];
+    let escapes = [(r#"\""#, "\""), (r"\\", "\\"), (r"\/", "/"), (r"\b", "\u{8}"), (r"\f", "\u{c}"), (r"\n", "\n"), (r"\r", "\r"), (r"\t", "\t")];
     for (raw, value) in escapes {
         quoted(raw, value);
         quoted(&format!("{raw}{raw}"), &format!("{value}{value}"));
@@ -194,9 +189,7 @@ fn escape_refused(escape: &str, after: &str) {
 /// nothing of what follows.
 #[test]
 fn surrogates_that_are_not_in_a_pair() {
-    let leading = [
-        "", "abcdef", " ", "\u{e9}", r"\n", r"\\uDCA9", r" \uDCA9", r"\u", r"\uDC", r"\u0041", r"\uD83D", r"\uDBFF", r"\uE000", r"\u{DCA9}",
-    ];
+    let leading = ["", "abcdef", " ", "\u{e9}", r"\n", r"\\uDCA9", r" \uDCA9", r"\u", r"\uDC", r"\u0041", r"\uD83D", r"\uDBFF", r"\uE000", r"\u{DCA9}"];
     for after in leading {
         escape_refused(r"\uD800", after);
         escape_refused(r"\ud83d", after);
@@ -218,9 +211,19 @@ fn surrogates_that_are_not_in_a_pair() {
 fn escapes_with_braces_that_name_no_character() {
     let many = format!("\\u{{1{}41}}", "0".repeat(1000));
     let escapes = [
-        r"\u{D800}", r"\u{dbff}", r"\u{DC00}", r"\u{DFFF}", r"\u{00D83D}", r"\u{110000}", r"\u{FFFFFF}",
+        r"\u{D800}",
+        r"\u{dbff}",
+        r"\u{DC00}",
+        r"\u{DFFF}",
+        r"\u{00D83D}",
+        r"\u{110000}",
+        r"\u{FFFFFF}",
         // Past 32, 64 and 128 bits. What is left of each in that many bits is `A`.
-        r"\u{100000041}", r"\u{100000000041}", r"\u{10000000000000041}", r"\u{100000000000000000000000000000041}", &many,
+        r"\u{100000041}",
+        r"\u{100000000041}",
+        r"\u{10000000000000041}",
+        r"\u{100000000000000000000000000000041}",
+        &many,
     ];
     for escape in escapes {
         for after in ["", "0", "}", r"\uDCA9", r"\u{DCA9}"] {
@@ -234,19 +237,29 @@ fn escapes_with_braces_that_name_no_character() {
 #[test]
 fn malformed_escapes() {
     // Neither four digits nor a brace.
-    let after = [
-        "", "1", "12", "123", "123g", "GHIJ", " 041", "+041", "-041", r"00\u0041", "00\u{e9}", "004\u{ff11}", "(41)", "}", " {41}",
-    ];
+    let after = ["", "1", "12", "123", "123g", "GHIJ", " 041", "+041", "-041", r"00\u0041", "00\u{e9}", "004\u{ff11}", "(41)", "}", " {41}"];
     for after in after {
         escape_refused(r"\u", after);
     }
     // No digits, something else among them, or no closing brace.
     let braces = [
-        (r"\u{", ""), (r"\u{", "}"), (r"\u{", " 12}"), (r"\u{", "+41}"), (r"\u{", "G}"), (r"\u{", "{41}}"), (r"\u{", "\u{1f980}}"),
-        (r"\u{12", ""), (r"\u{12", " }"), (r"\u{12", r"\}"), (r"\u{0", "x41}"), (r"\u{1", "_0}"), (r"\u{4", "\u{ff11}}"),
+        (r"\u{", ""),
+        (r"\u{", "}"),
+        (r"\u{", " 12}"),
+        (r"\u{", "+41}"),
+        (r"\u{", "G}"),
+        (r"\u{", "{41}}"),
+        (r"\u{", "\u{1f980}}"),
+        (r"\u{12", ""),
+        (r"\u{12", " }"),
+        (r"\u{12", r"\}"),
+        (r"\u{0", "x41}"),
+        (r"\u{1", "_0}"),
+        (r"\u{4", "\u{ff11}}"),
         (r"\u{0041", r"\u0041"),
         // Too large as well, but not closed is what is wrong first.
-        (r"\u{110000", ""), (r"\u{100000000041", "g}"),
+        (r"\u{110000", ""),
+        (r"\u{100000000041", "g}"),
     ];
     for (escape, after) in braces {
         escape_refused(escape, after);
@@ -436,9 +449,7 @@ fn block_strings_end_at_the_first_three_quotes() {
 /// it.
 #[test]
 fn block_strings_that_are_not_closed() {
-    let unclosed = [
-        "", "\"", "\"\"", "a", "a\n\n  b", "a\"", "a\"\"", "a\" \"\"", r#"\""""#, r#"a\""""#, r#"\\""""#, "\\", "\u{1f980}", ") }",
-    ];
+    let unclosed = ["", "\"", "\"\"", "a", "a\n\n  b", "a\"", "a\"\"", "a\" \"\"", r#"\""""#, r#"a\""""#, r#"\\""""#, "\\", "\u{1f980}", ") }"];
     for inside in unclosed {
         refused(&format!("\"\"\"{inside}"), 0, "\"\"\"");
     }
@@ -517,15 +528,24 @@ fn block_strings_that_are_their_own_value() {
 // ---------------------------------------------------------------------------------------
 
 /// The two kinds of string, each with what is between its quotes and its value.
-const KINDS: [(&str, bool, &str, &str); 2] =
-    [(r#""a \"b\"""#, false, r#"a \"b\""#, "a \"b\""), ("\"\"\"\n  a\n    b\n\"\"\"", true, "\n  a\n    b\n", "a\n  b")];
+const KINDS: [(&str, bool, &str, &str); 2] = [(r#""a \"b\"""#, false, r#"a \"b\""#, "a \"b\""), ("\"\"\"\n  a\n    b\n\"\"\"", true, "\n  a\n    b\n", "a\n  b")];
 
 /// A string of either kind describes any definition that takes a description.
 #[test]
 fn strings_as_descriptions_of_definitions() {
     let definitions = [
-        "query Q { a }", "mutation { a }", "subscription { a }", "fragment F on T { a }", "schema { query: Q }", "scalar S", "type T",
-        "interface I", "union U", "enum E", "input I", "directive @d on FIELD",
+        "query Q { a }",
+        "mutation { a }",
+        "subscription { a }",
+        "fragment F on T { a }",
+        "schema { query: Q }",
+        "scalar S",
+        "type T",
+        "interface I",
+        "union U",
+        "enum E",
+        "input I",
+        "directive @d on FIELD",
     ];
     for (literal, block, raw, value) in KINDS {
         for definition in definitions {

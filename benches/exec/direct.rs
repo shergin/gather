@@ -46,11 +46,7 @@ impl<P: 'static> Sel<P> {
         self
     }
 
-    pub fn r#async(
-        mut self,
-        key: &str,
-        f: impl for<'a> Fn(&'a P, &'a Ctx) -> Fut<'a, ()> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn r#async(mut self, key: &str, f: impl for<'a> Fn(&'a P, &'a Ctx) -> Fut<'a, ()> + Send + Sync + 'static) -> Self {
         self.0.push((self.key(key), Field::Async(Box::new(f))));
         self
     }
@@ -218,13 +214,7 @@ fn splice(state: &State, buf: &Buf, range: Range<usize>, out: &mut Vec<u8>) {
 
 type Queue<'a> = Vec<(usize, Fut<'a, ()>)>;
 
-fn start<'a, P>(
-    sel: &'static Sel<P>,
-    parent: &'a P,
-    ctx: &'a Ctx,
-    cx: &mut std::task::Context<'_>,
-    queue: &mut Queue<'a>,
-) {
+fn start<'a, P>(sel: &'static Sel<P>, parent: &'a P, ctx: &'a Ctx, cx: &mut std::task::Context<'_>, queue: &mut Queue<'a>) {
     let (checkpoint, holes, queued) = (ctx.out().len(), ctx.state().current.holes.len(), queue.len());
     for (key, field) in &sel.0 {
         ctx.out().extend_from_slice(key);
