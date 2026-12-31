@@ -18,6 +18,7 @@ use crate::error::{Budget, Error, ErrorList};
 use crate::kernels::KernelMap;
 use crate::operation::OperationSet;
 use crate::plan::OperationPlan;
+use crate::subscription::EventSource;
 use crate::variables::VariableSet;
 
 /// A GraphQL service: the code of a schema with the objects its operations start at, ready
@@ -45,8 +46,8 @@ use crate::variables::VariableSet;
 /// [`run`]: Service::run
 pub struct Service {
     kernels: KernelMap,
-    /// The object each kind of operation starts at: a query, a mutation.
-    roots: [Option<Box<dyn AnyRow>>; 2],
+    /// The object each kind of operation starts at: a query, a mutation, a subscription.
+    roots: [Option<Box<dyn AnyRow>>; 3],
     text: gather_syntax::Budget,
     binding: Budget,
     planning: Budget,
@@ -58,7 +59,7 @@ impl Service {
     pub fn builder(kernels: KernelMap) -> ServiceBuilder {
         ServiceBuilder {
             kernels,
-            roots: [None, None],
+            roots: [None, None, None],
             text: gather_syntax::Budget { bytes: 1 << 20, tokens: 100_000 },
             binding: Budget { work: 1_000_000, errors: 100 },
             planning: Budget { work: 1_000_000, errors: 100 },
@@ -105,10 +106,72 @@ impl Service {
         });
         async move {
             match prepared {
+                Ok((plan, _)) if plan.operation_type() == OperationType::Subscription => Reply::Refused(not_executed(&plan)),
                 Ok((plan, variables)) => Reply::Answered(self.start(&plan, variables, request).await),
                 Err(refusal) => Reply::Refused(refusal),
             }
         }
+    }
+
+    /// Starts what a request asks for as something that is answered more than once: a
+    /// subscription. The kernel that opens the subscription's field is run, with the
+    /// field's arguments and the request's context, and what it hands over is the source
+    /// of the subscription's events. [`Subscription::next`] then gives a reply for each
+    /// event, for as long as the source has events and the subscription is kept.
+    ///
+    /// A request that is wrong is refused as [`execute`](Service::execute) refuses it, and
+    /// so is a subscription that cannot be opened: its arguments cannot be made, or the
+    /// kernel that opens it fails ([`Step::Source`]).
+    ///
+    /// A query or a mutation is taken too, and is a subscription with one reply: so that
+    /// what carries subscriptions can carry every operation the same way.
+    ///
+    /// `request` is each event's: its context, with the event on top; its budget, which
+    /// every event has whole; its stop.
+    pub fn subscribe<'a>(
+        &'a self,
+        document: &str,
+        operation: Option<&str>,
+        variables: Option<&str>,
+        request: Request<'a>,
+    ) -> impl Future<Output = Result<Subscription<'a>, Refusal>> + Send + use<'a> {
+        let prepared = self.prepare(document, operation).and_then(|plan| {
+            let variables = self.variables(&plan, variables)?;
+            Ok((plan, variables))
+        });
+        async move {
+            let (plan, variables) = prepared?;
+            let rest = match plan.operation_type() {
+                OperationType::Subscription => {
+                    let root = self.root(OperationType::Subscription);
+                    match plan.open(&self.kernels, Row::from(root), variables.clone(), request).await {
+                        Ok(source) => Rest::Events(source),
+                        Err(errors) => {
+                            // Whatever went wrong, it went wrong at the subscription's field.
+                            let at = plan.opens_at();
+                            let placed = |error: ExecutionError| match at {
+                                Some((span, location)) => Error::new(error.message).placed(span, location),
+                                None => Error::new(error.message),
+                            };
+                            return Err(Refusal { step: Step::Source, errors: ErrorList::new(errors.into_iter().map(placed).collect()) });
+                        }
+                    }
+                }
+                _ => Rest::Once,
+            };
+            Ok(Subscription { service: self, plan, variables, request, rest })
+        }
+    }
+
+    /// The object that operations of one kind start at. A service is built with the object
+    /// of every kind of operation its schema has, and plans no operation of another kind.
+    fn root(&self, operation: OperationType) -> &dyn AnyRow {
+        let root = match operation {
+            OperationType::Query => &self.roots[0],
+            OperationType::Mutation => &self.roots[1],
+            OperationType::Subscription => &self.roots[2],
+        };
+        root.as_deref().expect("a service has the object that each of its operations starts at")
     }
 
     fn variables(&self, plan: &OperationPlan, json: Option<&str>) -> Result<VariableSet, Refusal> {
@@ -139,6 +202,7 @@ impl Service {
         let variables = self.variables(&plan, variables);
         async move {
             match variables {
+                Ok(_) if plan.operation_type() == OperationType::Subscription => Reply::Refused(not_executed(&plan)),
                 Ok(variables) => Reply::Answered(self.start(&plan, variables, request).await),
                 Err(refusal) => Reply::Refused(refusal),
             }
@@ -146,14 +210,79 @@ impl Service {
     }
 
     fn start<'a>(&'a self, plan: &'a OperationPlan, variables: VariableSet, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
-        let root = match plan.operation_type() {
-            OperationType::Mutation => &self.roots[1],
-            _ => &self.roots[0],
-        };
-        // A service is built with the object of every kind of operation its schema has, and
-        // plans no operation of another kind.
-        let root: &dyn AnyRow = root.as_deref().expect("a service has the object that each of its operations starts at");
-        plan.execute(&self.kernels, Row::from(root), variables, request)
+        plan.execute(&self.kernels, Row::from(self.root(plan.operation_type())), variables, request)
+    }
+}
+
+/// The refusal of a subscription that was asked for as an operation with one answer.
+fn not_executed(plan: &OperationPlan) -> Refusal {
+    let error = Error::new("a subscription is answered once for each event: it is started with `subscribe`, and not executed");
+    let error = match plan.opens_at() {
+        Some((span, location)) => error.placed(span, location),
+        None => error,
+    };
+    Refusal { step: Step::Operation, errors: ErrorList::new(vec![error]) }
+}
+
+/// What is left of a [`Subscription`].
+enum Rest {
+    /// A source of events, each of which the operation is run for.
+    Events(Box<dyn EventSource>),
+    /// A query or a mutation that has not run yet: one answer.
+    Once,
+    Ended,
+}
+
+/// An operation that is answered more than once: a subscription that was started
+/// ([`Service::subscribe`]), with the source of its events. Dropping it ends it: its source
+/// is dropped, and nothing more is asked of it.
+pub struct Subscription<'a> {
+    service: &'a Service,
+    plan: Arc<OperationPlan>,
+    variables: VariableSet,
+    request: Request<'a>,
+    rest: Rest,
+}
+
+impl Subscription<'_> {
+    /// The reply to the next event: waits for the source to have one, runs the operation
+    /// for it, and gives what it comes to. `None` when the source has ended, after which
+    /// there is nothing more.
+    ///
+    /// An event is asked for when this is called and not before, and the event before it
+    /// has been answered by then: events are answered one at a time, in order. A reply is
+    /// one the operation ran for ([`Reply::Answered`]), with the errors of the fields that
+    /// failed for this event; a field that fails for one event says nothing of the next.
+    ///
+    /// For a query or a mutation there is one reply, and then none.
+    pub async fn next(&mut self) -> Option<Reply> {
+        let root = self.service.root(self.plan.operation_type());
+        match &mut self.rest {
+            Rest::Events(source) => match std::future::poll_fn(|cx| source.poll_next(cx)).await {
+                Some(event) => Some(Reply::Answered(self.plan.execute_event(&self.service.kernels, Row::from(root), self.variables.clone(), event, self.request).await)),
+                None => {
+                    self.rest = Rest::Ended;
+                    None
+                }
+            },
+            Rest::Once => {
+                self.rest = Rest::Ended;
+                Some(Reply::Answered(self.plan.execute(&self.service.kernels, Row::from(root), self.variables.clone(), self.request).await))
+            }
+            Rest::Ended => None,
+        }
+    }
+
+    /// Whether this is a subscription in the schema's sense, with a source of events, and
+    /// not a query or a mutation with its one answer.
+    pub fn is_stream(&self) -> bool {
+        self.plan.operation_type() == OperationType::Subscription
+    }
+}
+
+impl std::fmt::Debug for Subscription<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscription").field("operation", &self.plan.operation_type()).finish_non_exhaustive()
     }
 }
 
@@ -166,7 +295,7 @@ impl std::fmt::Debug for Service {
 /// A [`Service`] while it is put together.
 pub struct ServiceBuilder {
     kernels: KernelMap,
-    roots: [Option<Box<dyn AnyRow>>; 2],
+    roots: [Option<Box<dyn AnyRow>>; 3],
     text: gather_syntax::Budget,
     binding: Budget,
     planning: Budget,
@@ -185,6 +314,14 @@ impl ServiceBuilder {
     /// The object that mutations start at, for a schema that has mutations.
     pub fn mutation(mut self, root: impl AnyRow) -> Self {
         self.roots[1] = Some(Box::new(root));
+        self
+    }
+
+    /// The object that subscriptions start at, for a schema that has subscriptions: what
+    /// the kernel that opens a subscription is handed as its row, and the kernel of the
+    /// subscription's field with every event.
+    pub fn subscription(mut self, root: impl AnyRow) -> Self {
+        self.roots[2] = Some(Box::new(root));
         self
     }
 
@@ -229,7 +366,8 @@ impl ServiceBuilder {
     pub fn build(self) -> Result<Service, ErrorList> {
         let schema = self.kernels.schema().clone();
         let mut errors = Vec::new();
-        for (root, operation, said) in [(&self.roots[0], OperationType::Query, "query"), (&self.roots[1], OperationType::Mutation, "mutation")] {
+        let kinds = [(OperationType::Query, "query"), (OperationType::Mutation, "mutation"), (OperationType::Subscription, "subscription")];
+        for (root, (operation, said)) in self.roots.iter().zip(kinds) {
             match (schema.root(operation), root) {
                 (Some(ty), Some(root)) => {
                     let (given, rows) = (Row::from(&**root).row_type(), self.kernels.rows(ty.id()));
@@ -267,6 +405,9 @@ pub enum Step {
     /// The variables are not JSON, or not values of the types the operation defines them
     /// with.
     Variables,
+    /// A subscription could not be opened: the arguments of its field could not be made,
+    /// or the kernel that opens it failed.
+    Source,
 }
 
 /// A request that was refused before anything ran: at which step, and every reason that was

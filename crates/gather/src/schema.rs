@@ -780,6 +780,8 @@ struct Declared {
     arguments: Vec<Given>,
     /// What resolves it. An interface's field has none.
     kernel: Option<Kernel>,
+    /// For a field of the subscription type: what opens a subscription to it.
+    source: Option<Kernel>,
     /// Tells the kernel map what the kernel reads its arguments as, if not by name.
     reads: Option<Reads>,
     cost: u32,
@@ -1074,6 +1076,23 @@ impl SchemaBuilder {
         self.declared(on.builder, on.id(), name, ty, Some(resolver.kernel()))
     }
 
+    /// Adds a field to the subscription type `on`, of type `ty`, which `open` opens a
+    /// subscription to: a resolver like any other, pure or `async`, of the object that
+    /// subscriptions start at, that returns the [`EventStream`](crate::EventStream) of one
+    /// subscription, or a `Result` of it. It is called once when a subscription starts, and
+    /// each event of its stream is then the value of the field for one answer: of the type
+    /// `ty`, and resolved further by what the operation selects of it.
+    ///
+    /// A resolver that returns a stream of events that do not resolve a field of the kind
+    /// of `ty` does not compile.
+    #[track_caller]
+    pub fn subscribe<P, K, Form>(&mut self, on: Type<Object<P>>, name: &str, ty: Type<K>, open: impl crate::subscribe::Opener<P, K, Form>) -> FieldBuilder<'_> {
+        let (opens, resolves) = open.kernels();
+        let field = self.declared(on.builder, on.id(), name, ty, Some(resolves));
+        field.schema.fields[field.field].source = Some(opens);
+        field
+    }
+
     /// Adds a field to the interface `on`, of type `ty`. Nothing answers it there: each
     /// object type that implements the interface has the field too, with a resolver.
     #[track_caller]
@@ -1108,7 +1127,7 @@ impl SchemaBuilder {
     fn declared<K>(&mut self, builder: u32, on: TypeId, name: &str, ty: Type<K>, kernel: Option<Kernel>) -> FieldBuilder<'_> {
         self.own(builder);
         self.own(ty.builder);
-        self.fields.push(Declared { on, name: name.into(), ty: ty.ty, description: None, deprecation: None, arguments: Vec::new(), kernel, reads: None, cost: 0 });
+        self.fields.push(Declared { on, name: name.into(), ty: ty.ty, description: None, deprecation: None, arguments: Vec::new(), kernel, source: None, reads: None, cost: 0 });
         let field = self.fields.len() - 1;
         FieldBuilder { schema: self, field }
     }
@@ -1131,6 +1150,16 @@ impl SchemaBuilder {
         self
     }
 
+    /// Says that subscriptions start at the object type `root`. Without this they start at
+    /// the one named `Subscription`, if there is one. Its fields are added with
+    /// [`subscribe`](SchemaBuilder::subscribe).
+    #[track_caller]
+    pub fn subscription<P>(&mut self, root: Type<Object<P>>) -> &mut Self {
+        self.own(root.builder);
+        self.data.root(OperationType::Subscription, root.id());
+        self
+    }
+
     /// The schema as data, while it is built: for what this builder has no word for, such
     /// as directives of the schema's own.
     pub fn data(&mut self) -> &mut data::SchemaBuilder {
@@ -1149,7 +1178,7 @@ impl SchemaBuilder {
                     // What is said of the field goes with it, its deprecation too: an object
                     // type may not deprecate a field that its interface does not.
                     let (ty, description, deprecation, arguments) = (field.ty, field.description.clone(), field.deprecation.clone(), field.arguments.clone());
-                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, arguments, kernel: None, reads: None, cost: 0 });
+                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, arguments, kernel: None, source: None, reads: None, cost: 0 });
                 }
                 None => {
                     let message =
@@ -1190,6 +1219,9 @@ impl SchemaBuilder {
                 if let Some(reads) = field.reads {
                     reads(&mut map, id);
                 }
+            }
+            if let Some(source) = field.source {
+                map.source(id, source);
             }
             // A cost where nothing resolves the field is a mistake, and the map says so.
             if field.cost != 0 {

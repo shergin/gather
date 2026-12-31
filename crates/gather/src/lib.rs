@@ -109,6 +109,7 @@ mod output;
 pub mod param;
 pub mod resolve;
 mod schema;
+pub mod subscribe;
 mod types;
 
 pub use build::{AnyTy, At, Declared, ListTy, ObjectTy, Operation, OperationBuilder, any_of};
@@ -120,6 +121,7 @@ pub use schema::{
     ArgumentList, Arguments, BOOLEAN, Declares, EnumType, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, InputObjectType, InterfaceType, Kinded, ObjectType, STRING, ScalarType,
     Schema, SchemaBuilder, SchemaError, Type, UnionType,
 };
+pub use subscribe::{EventStream, Opened, Opener};
 #[doc(hidden)]
 pub use types::__private;
 pub use types::{Id, InputType, OutputType, Resolvers, enum_type, input_object_type, interface_type, object_type, read_enum, read_input_object, read_scalar, scalar_type, union_type};
@@ -139,7 +141,7 @@ pub use gather_schema::Value;
 /// [`Schema`] is, as [`Schema::kernels`] has it, and what is above it.
 pub use gather_plan as plan;
 /// What a schema's code is planned and served by.
-pub use gather_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, Step};
+pub use gather_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, Step, Subscription};
 
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use gather_engine as engine;

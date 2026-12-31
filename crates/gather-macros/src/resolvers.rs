@@ -171,6 +171,18 @@ fn takes_rows(first: &[TokenTree], row: &[TokenTree]) -> Option<bool> {
     Some(of.iter().any(|token| is_word(Some(token), "mut")))
 }
 
+/// Whether a method returns the events of a subscription: an `EventStream`, by that name,
+/// or a `Result` of one.
+fn opens(returns: &[TokenTree]) -> bool {
+    let ty: Vec<TokenTree> = peel(returns.iter().cloned().collect()).into_iter().collect();
+    let (Some(name), inside) = named(&ty) else { return false };
+    match &*name {
+        "EventStream" => true,
+        "Result" => opens(&Cursor::new(inside.iter().cloned().collect(), Span::call_site()).until_comma()),
+        _ => false,
+    }
+}
+
 /// What a batch returns for one object: what its `Vec` is of, also where the `Vec` is what
 /// a `Result` is of.
 fn one_of(returns: &[TokenTree]) -> Option<Vec<TokenTree>> {
@@ -472,11 +484,14 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     }
     // The field is there under the conditions its method is there under.
     parts.push((format!("__Cfg{number}"), attributes.conditions()));
+    // A method that returns the stream of a subscription's events opens a subscription to
+    // the field, and is no resolver of the field's value.
+    let adds = if opens(returns) { "subscribe" } else { "field" };
     Ok(Some(format!(
         "__Cfg{number} {{
             {arguments}
             let __ty = <__Returns{number} as ::gather::OutputType>::ty(__schema);
-            let _ = __schema.field(__this, {field:?}, __ty, {resolver}){said};
+            let _ = __schema.{adds}(__this, {field:?}, __ty, {resolver}){said};
         }}\n"
     )))
 }

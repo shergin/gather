@@ -15,7 +15,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gather_engine::{FieldId as PlanField, Place, Plan, PlanBuilder, Pos, Request, Response, Row, Ty, When, execute, execute_serial};
+use gather_engine::{Context, Error as ExecutionError, FieldId as PlanField, Place, Plan, PlanBuilder, Pos, Request, Response, Row, Ty, When, execute, execute_serial};
 use gather_schema::{FieldDefinition, InputValueDefinition, InputValueId, MetaField, OperationType, Schema, TypeId, TypeKind, TypeRef, Value};
 use gather_syntax::{Location, Span};
 
@@ -23,6 +23,7 @@ use crate::arguments::{ArgumentRecipe, ArgumentSet, Source};
 use crate::error::{Budget, Error, locate, locate_places};
 use crate::kernels::{KernelMap, object_id, objects_of};
 use crate::operation::{Condition, FieldRecord, Input, Operation, OperationSet, SelectionRecord, VariableDefinition};
+use crate::subscription::{Event, EventSource, Opening};
 use crate::variables::VariableSet;
 
 /// One thing that a condition asks of a request: that a variable is true, or that it is
@@ -49,6 +50,10 @@ struct Literal {
 pub struct OperationPlan {
     plan: Plan,
     root: Pos,
+    /// For a subscription: the plan that opens it, which has its root field alone, with the
+    /// kernel that makes the source of its events; where that plan starts; and where the
+    /// field is written, which is where an error of opening is.
+    open: Option<(Plan, Pos, (Span, Location))>,
     operation: OperationType,
     variables: Box<[VariableDefinition]>,
     /// The plan's condition number `n` holds for a request if everything in entry `n` does.
@@ -111,24 +116,86 @@ impl OperationPlan {
     /// panics, when it is first polled: nothing is looked at before.
     pub fn execute<'a>(&'a self, kernels: &'a KernelMap, root: impl Into<Row<'a>>, variables: VariableSet, request: Request<'a>) -> impl Future<Output = Response> + Send + 'a {
         let conditions = self.conditions(&variables);
-        let root = root.into();
+        let context = request.context.clone().with(variables);
+        self.run(&self.plan, self.root, kernels, root.into(), context, conditions, request)
+    }
+
+    /// Runs a subscription for one event of its source: [`execute`](Self::execute), with
+    /// `event` in the context, where the kernel of the subscription's field finds it and
+    /// makes the field's value of it. Each event is a run of its own: what one loaded or
+    /// kept is gone before the next, and the request's budget is for each.
+    pub fn execute_event<'a>(
+        &'a self,
+        kernels: &'a KernelMap,
+        root: impl Into<Row<'a>>,
+        variables: VariableSet,
+        event: Event,
+        request: Request<'a>,
+    ) -> impl Future<Output = Response> + Send + 'a {
+        let conditions = self.conditions(&variables);
+        let context = request.context.clone().with(variables).with(event);
+        self.run(&self.plan, self.root, kernels, root.into(), context, conditions, request)
+    }
+
+    /// Opens a subscription: runs the kernel that its root field has for that
+    /// ([`KernelMapBuilder::source`](crate::KernelMapBuilder::source)), with the field's
+    /// arguments and the request's context, and returns the source of events that the
+    /// kernel handed over. If the kernel failed, or the field's arguments could not be made,
+    /// the errors are returned instead: the subscription does not start.
+    ///
+    /// # Panics
+    ///
+    /// If the operation is not a subscription, and as [`execute`](Self::execute) does.
+    pub fn open<'a>(
+        &'a self,
+        kernels: &'a KernelMap,
+        root: impl Into<Row<'a>>,
+        variables: VariableSet,
+        request: Request<'a>,
+    ) -> impl Future<Output = Result<Box<dyn EventSource>, Vec<ExecutionError>>> + Send + 'a {
+        let (plan, at, _) = self.open.as_ref().expect("only a subscription is opened");
+        let opening = Opening::default();
+        let context = request.context.clone().with(variables).with(opening.clone());
+        let running = self.run(plan, *at, kernels, root.into(), context, 0, request);
         async move {
-            let context = request.context.clone().with(variables);
-            let mut inner = Request::new(&context).budget(request.budget);
-            inner.conditions = conditions;
-            if let Some(stop) = request.stop {
-                inner = inner.stop(stop);
+            let response = running.await;
+            match opening.take() {
+                Some(source) if response.errors.is_empty() => Ok(source),
+                // A kernel that neither failed nor handed over a source made a mistake.
+                _ if response.errors.is_empty() => Err(vec![ExecutionError {
+                    message: "the kernel that opens the subscription handed over no source".to_owned(),
+                    path: Vec::new(),
+                    kind: gather_engine::ErrorKind::Mistake,
+                    source: None,
+                    place: None,
+                }]),
+                _ => Err(response.errors),
             }
-            if let Some(observer) = request.observer {
-                inner = inner.observer(observer);
-            }
-            if request.patient {
-                inner = inner.patient();
-            }
-            match self.operation {
-                OperationType::Mutation => execute_serial(kernels.kernels(), &self.plan, self.root, root, inner).await,
-                _ => execute(kernels.kernels(), &self.plan, self.root, root, inner).await,
-            }
+        }
+    }
+
+    /// Where the root field of a subscription is written: where an error of opening it is.
+    pub(crate) fn opens_at(&self) -> Option<(Span, Location)> {
+        self.open.as_ref().map(|(_, _, at)| *at)
+    }
+
+    /// Runs `plan` from `at` with a context of its own, and what `request` says of the rest.
+    #[allow(clippy::too_many_arguments)]
+    async fn run<'a>(&'a self, plan: &'a Plan, at: Pos, kernels: &'a KernelMap, root: Row<'a>, context: Context, conditions: u64, request: Request<'a>) -> Response {
+        let mut inner = Request::new(&context).budget(request.budget);
+        inner.conditions = conditions;
+        if let Some(stop) = request.stop {
+            inner = inner.stop(stop);
+        }
+        if let Some(observer) = request.observer {
+            inner = inner.observer(observer);
+        }
+        if request.patient {
+            inner = inner.patient();
+        }
+        match self.operation {
+            OperationType::Mutation => execute_serial(kernels.kernels(), plan, at, root, inner).await,
+            _ => execute(kernels.kernels(), plan, at, root, inner).await,
         }
     }
 
@@ -214,18 +281,22 @@ impl KernelMap {
             defaults: HashMap::new(),
             names: HashMap::new(),
             enumerations: HashMap::new(),
+            root_field: None,
+            subscribes: operation.operation_type() == OperationType::Subscription,
             written: Vec::new(),
         };
         // A plan keeps the defaults of its operation's variables.
         let defaults: usize = operation.variables().iter().filter_map(|variable| variable.default_value()).map(bytes_made).sum();
-        let planned = match operation.operation_type() {
-            OperationType::Subscription => Err(Error::new("a subscription is not planned yet: this version runs queries and mutations").at(operation.span())),
-            _ => planner.weigh(defaults, operation.span()).and_then(|()| planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span())),
-        };
-        let (root, _) = planned.map_err(|mut error| {
+        let planned = planner.weigh(defaults, operation.span()).and_then(|()| planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span()));
+        // A subscription has a second plan, which opens it.
+        let planned = planned.and_then(|(root, _)| Ok((root, if planner.subscribes { Some(planner.open(operation.root_type())?) } else { None })));
+        let (root, mut open) = planned.map_err(|mut error| {
             locate(std::slice::from_mut(&mut error), operation.set.source());
             error
         })?;
+        if let Some((_, _, at)) = &mut open {
+            locate_places(vec![at], operation.set.source());
+        }
         let Planner { mut builder, conjunctions, conditions, work, mut written, .. } = planner;
         // An error at a field says where the field is written, which is found now, while the
         // text is there: one walk through it for every field.
@@ -237,6 +308,7 @@ impl KernelMap {
             work: budget.work - work,
             plan: builder.build(),
             root,
+            open,
             operation: operation.operation_type(),
             variables: operation.variables().into(),
             conditions: conditions.iter().map(|conjunction| conjunctions[*conjunction as usize].iter().copied().collect()).collect(),
@@ -291,6 +363,10 @@ struct Planner<'a> {
     names: HashMap<gather_schema::FieldId, Arc<[Box<str>]>>,
     /// The type the plan has for each enum that a field of it is of.
     enumerations: HashMap<TypeId, Ty>,
+    /// The field that the operation selects at its root, if it is a subscription: its key
+    /// and the first of its selections, for the plan that opens the subscription.
+    root_field: Option<(&'a str, &'a FieldRecord)>,
+    subscribes: bool,
     /// Where each field of the plan is written: the first of its selections that was met
     /// when the fields of its position were collected, whether or not a condition leaves
     /// that one out for a request. Its line and column are found for all of them together,
@@ -607,6 +683,10 @@ impl<'a> Planner<'a> {
             }
         }
 
+        // The one field at the root of a subscription is also what opens it.
+        if depth == 0 && self.subscribes {
+            self.root_field = Some((group.key, first));
+        }
         let when = self.when(under, at)?;
         let mut field = self.builder.field(self.map.kernels(), pos, group.key, declared, kernel);
         for child in children {
@@ -631,6 +711,35 @@ impl<'a> Planner<'a> {
         let field = field.id();
         self.written.push((field, (at, Location { line: 1, column: 1 })));
         Ok((field, below))
+    }
+
+    /// The plan that opens a subscription: the field that it selects at its root, alone, as
+    /// a field of nothing in particular that the kernel of its source resolves, with the
+    /// field's arguments. With it, where it starts and where the field is written.
+    fn open(&mut self, object: TypeId) -> Result<(Plan, Pos, (Span, Location)), Error> {
+        let schema = self.schema;
+        let parent = schema.type_definition(object);
+        // Binding holds a subscription to one field at its root, which is none of
+        // introspection.
+        let Some((key, first)) = self.root_field else {
+            return Err(Error::new("a subscription selects one field at its root"));
+        };
+        let at = first.span;
+        let written = schema.field(first.definition);
+        let own = parent.field(written.name()).ok_or_else(|| Error::new(format!("type `{}` has no field `{}`", parent.name(), written.name())).at(at))?;
+        let no_source = || Error::new(format!("field `{}.{}` has no source: nothing opens a subscription to it", parent.name(), own.name())).at(at);
+        let source = self.map.source(own.id()).ok_or_else(no_source)?;
+        let rows = self.map.rows(object).ok_or_else(|| Error::new(format!("type `{}` has no rows in the kernel map", parent.name())).at(at))?;
+        let recipe = self.arguments(own, first)?;
+        let mut builder = PlanBuilder::new();
+        let pos = builder.position(object_id(object), rows);
+        let field = builder.field(self.map.kernels(), pos, key, Ty::SCALAR, source.kernel);
+        match (self.map.reader(own.id()), recipe.constant()) {
+            (Some(reader), _) => reader.give(field, recipe),
+            (None, Some(arguments)) => field.args(arguments),
+            (None, None) => field.args_from(recipe),
+        };
+        Ok((builder.build(), pos, (at, Location { line: 1, column: 1 })))
     }
 
     /// The type of a field as the engine declares it.

@@ -54,6 +54,7 @@ mod merge;
 mod operation;
 mod plan;
 mod service;
+mod subscription;
 mod variables;
 
 pub use arguments::ArgumentSet;
@@ -66,5 +67,6 @@ pub use gather_syntax::{Location, OperationType, Span};
 pub use kernels::{KernelMap, KernelMapBuilder, object_id};
 pub use operation::{Argument, Condition, Directive, Field, Fragment, Input, Operation, OperationSet, Selection, SelectionSet, VariableDefinition};
 pub use plan::OperationPlan;
-pub use service::{Refusal, Reply, Service, ServiceBuilder, Step};
+pub use service::{Refusal, Reply, Service, ServiceBuilder, Step, Subscription};
+pub use subscription::{Event, EventSource, Opening};
 pub use variables::VariableSet;

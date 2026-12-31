@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gather_engine::{
     Context, EffectKernel, Enumeration, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType, Yield,
 };
-use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
+use gather_schema::{FieldId, OperationType, Schema, TypeDefinition, TypeId, TypeKind};
 
 use crate::arguments::{ArgumentRecipe, ArgumentSet};
 use crate::error::{Error, ErrorList};
@@ -57,6 +57,9 @@ pub struct KernelMap {
     rows: Box<[Option<RowType>]>,
     /// By the number of a type, for object types: the kernel that answers `__typename`.
     typenames: Box<[Option<KernelId>]>,
+    /// By the number of a field, for the fields of the subscription type: the kernel that
+    /// opens a subscription to the field.
+    sources: Box<[Option<Entry>]>,
     /// By the number of a type, for enums: the enum as every plan declares it, so that what
     /// a kernel writes for a field of the enum is held to the enum's values.
     enumerations: Box<[Option<Arc<Enumeration>>]>,
@@ -81,6 +84,7 @@ impl KernelMap {
             schema,
             kernels: KernelSet::new(),
             fields: vec![None; own.len()],
+            sources: vec![None; own.len()],
             readers: Vec::new(),
             own,
             said: Vec::new(),
@@ -112,6 +116,11 @@ impl KernelMap {
 
     pub(crate) fn field(&self, field: FieldId) -> Option<Entry> {
         self.fields.get(field.index()).copied().flatten()
+    }
+
+    /// The kernel that opens a subscription to `field`, a field of the subscription type.
+    pub(crate) fn source(&self, field: FieldId) -> Option<Entry> {
+        self.sources.get(field.index()).copied().flatten()
     }
 
     pub(crate) fn rows(&self, object: TypeId) -> Option<RowType> {
@@ -156,6 +165,7 @@ pub struct KernelMapBuilder {
     schema: Arc<Schema>,
     kernels: KernelSet,
     fields: Vec<Option<Entry>>,
+    sources: Vec<Option<Entry>>,
     readers: Vec<Option<Box<dyn Reads>>>,
     /// By the number of a field: whether it is a field of an object type that takes a
     /// kernel.
@@ -266,6 +276,39 @@ impl KernelMapBuilder {
         }
     }
 
+    /// Gives `field`, a field of the subscription type, the kernel that opens a
+    /// subscription to it. It is run once when a subscription starts, as the kernel of that
+    /// field in a plan of its own: with the object that subscriptions start at, the field's
+    /// arguments and the request's context. It hands the source of the subscription's
+    /// events to the [`Opening`](crate::Opening) that it finds in the context, and yields
+    /// nothing else: null. If it fails the field instead, the subscription is refused with
+    /// what it says.
+    ///
+    /// The field also has a kernel like any other ([`pure`](KernelMapBuilder::pure)), which
+    /// resolves it for one event: it yields what it finds in the context as the
+    /// [`Event`](crate::Event).
+    pub fn source(&mut self, field: FieldId, kernel: Kernel) -> &mut Self {
+        let (says, effect) = match &kernel {
+            Kernel::Pure(pure) => (Says { reads: Some(pure.row_type()), yields: None, arguments: asked(|manifest| pure.describe(manifest)) }, false),
+            Kernel::Effect(effect) => (Says { reads: effect.parent(), yields: None, arguments: asked(|manifest| effect.describe(manifest)) }, true),
+        };
+        let root = self.schema.root(OperationType::Subscription).map(|root| root.id());
+        let of_root = self.own.get(field.index()).is_some_and(|own| *own) && Some(self.schema.field(field).parent().id()) == root;
+        if !of_root {
+            self.errors.push(Error::new("a source is given to something that is not a field of the schema's subscription type"));
+            return self;
+        }
+        if self.sources[field.index()].is_some() {
+            let message = format!("field `{}` is given a source twice", self.name(field));
+            self.errors.push(Error::new(message));
+            return self;
+        }
+        self.said.push((field, says));
+        let kernel = self.kernels.add(kernel);
+        self.sources[field.index()] = Some(Entry { kernel, effect, cost: 0 });
+        self
+    }
+
     /// Says that the kernel of `field` reads its arguments as an `A`, and how one is read
     /// from the arguments by name. Without this a kernel reads the [`ArgumentSet`] itself.
     /// A kernel that reads another type than its field is given is refused when the map is
@@ -353,6 +396,15 @@ impl KernelMapBuilder {
                 }
             }
         }
+        // A subscription is opened by the kernel that its field has for that.
+        if let Some(root) = schema.root(OperationType::Subscription) {
+            for field in root.fields() {
+                if self.sources[field.id().index()].is_none() {
+                    let message = format!("field `{}.{}` is given no source: a field of the subscription type has a kernel that opens it", root.name(), field.name());
+                    self.errors.push(Error::new(message));
+                }
+            }
+        }
         for (field, says) in std::mem::take(&mut self.said) {
             let definition = schema.field(field);
             let name = self.name(field);
@@ -407,6 +459,7 @@ impl KernelMapBuilder {
             readers: self.readers.into(),
             rows: self.rows.into(),
             typenames: self.typenames.into(),
+            sources: self.sources.into(),
             enumerations: enumerations.into(),
             introspection,
         })

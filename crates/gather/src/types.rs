@@ -121,6 +121,16 @@ where
     }
 }
 
+/// A stream of events is what one event is: a method that returns `EventStream<T>` opens a
+/// subscription to a field of the type that a `T` is.
+impl<T: OutputType> OutputType for crate::subscribe::EventStream<T> {
+    type Kind = T::Kind;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<T::Kind> {
+        T::ty(schema)
+    }
+}
+
 /// The type of a field that returns rows of the object type `T`: the type itself, non-null.
 /// A derive writes `OutputType` for an object type with this.
 pub fn object_type<T: ObjectType>(schema: &mut SchemaBuilder) -> Type<Object<T>> {

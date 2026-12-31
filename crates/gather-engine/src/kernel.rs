@@ -317,6 +317,13 @@ impl<'r> FieldCx<'r> {
         self.field.artifact.as_deref().and_then(|artifact| artifact.downcast_ref()).unwrap_or_else(|| panic!("field `{}` has no artifact of type `{}`", self.field.name, type_name::<T>()))
     }
 
+    /// A context value, by type, if the request has one: for a kernel that says itself what
+    /// it does without. Such a kernel does not say in its manifest that it needs the value,
+    /// and so no request is held to bringing it.
+    pub fn find<T: Any>(&self) -> Option<&'r T> {
+        self.env.context.get()
+    }
+
     /// A context value, by type. Panics if the request has none.
     #[track_caller]
     pub fn context<T: Any>(&self) -> &'r T {
