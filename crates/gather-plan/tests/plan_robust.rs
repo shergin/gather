@@ -193,7 +193,6 @@ fn one_field_many_times() {
 
 /// One selection set with many fields.
 #[test]
-#[ignore = "building a position in the engine takes time that grows with the square of its fields"]
 fn many_fields() {
     grows_with_the_size(4_000, circular, |n| format!("{{ {} }}", (0..n).map(|at| format!("a{at}: a ")).collect::<String>()));
 }

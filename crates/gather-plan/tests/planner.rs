@@ -1056,7 +1056,6 @@ fn more_fields_than_an_object_may_have() {
 
 /// One object with as many fields as a plan has room for.
 #[test]
-#[ignore = "takes most of a minute in a debug build: building a position in the engine takes time that grows with the square of its fields"]
 fn as_many_fields_as_an_object_may_have() {
     let data = NESTING.data(&with_fields(MOST_FIELDS), "{}");
     assert!(data.ends_with(&format!(r#""a{}":1}}}}"#, MOST_FIELDS - 1)));

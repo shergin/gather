@@ -638,6 +638,7 @@ impl PlanBuilder {
             look_below(positions, pos, &mut below, 0);
         }
         let below: Vec<bool> = below.iter().map(|below| matches!(below, Below::Known { stored: true, .. })).collect();
+        let mut seen: Vec<u64> = Vec::new();
         for pos in 0..positions.len() {
             let position = &mut positions[pos];
             position.stored = below[pos];
@@ -664,9 +665,16 @@ impl PlanBuilder {
                 position.fields[index].need_cols = cols;
             }
             let occurrences = std::mem::take(&mut position.occurrences);
-            for (at, &(index, when)) in occurrences.iter().enumerate() {
+            // For each field, the conditions of its occurrences so far. Kept beside the
+            // occurrences and not looked up among them: an operation may select as many
+            // fields of one object as a position has room for, and the time this takes
+            // must not grow faster than they do.
+            seen.clear();
+            seen.resize(position.fields.len(), 0);
+            for &(index, when) in &occurrences {
                 let field = &position.fields[usize::from(index)];
-                let earlier = occurrences[..at].iter().filter(|(other, _)| *other == index).fold(0, |bits, (_, when)| bits | when.0);
+                let earlier = seen[usize::from(index)];
+                seen[usize::from(index)] |= when.0;
                 position.entries.push(Entry { key: encode_key(&field.name), cur: Cur { ty: field.ty, seg: field.seg }, field: index, when, earlier });
             }
             position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
