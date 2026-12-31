@@ -242,8 +242,8 @@ pub trait Resolvers: ObjectType {
 /// A derive cannot see whether a block exists, and Rust has no way to ask whether a type
 /// implements a trait. But a method call prefers a method that takes its receiver as it is
 /// to one that takes a reference to it. So the derive calls `add` on a reference to a
-/// [`Block`], with both traits in scope: [`WithBlock`] takes that reference as it is, and is
-/// there if the type has [`Resolvers`]; [`WithoutBlock`] takes a reference to it, is always
+/// `Block`, with both traits in scope: `WithBlock` takes that reference as it is, and is
+/// there if the type has [`Resolvers`]; `WithoutBlock` takes a reference to it, is always
 /// there, and adds nothing.
 #[doc(hidden)]
 pub mod __private {

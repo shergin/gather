@@ -162,7 +162,7 @@ pub struct OneOf<C>(PhantomData<fn() -> C>);
 ///
 /// A resolver returns a row of any of them, and the engine finds the object type whose rows
 /// are of that Rust type: `&User`, or a `User` by value if the type says what it is the rows
-/// of ([`ObjectType`](crate::ObjectType)). For a list of rows of several types, each
+/// of ([`ObjectType`]). For a list of rows of several types, each
 /// is made the engine's [`Object`](gather_engine::Object): `vec![Object::from(&user),
 /// Object::from(&post)]`. Where two of the field's object types have rows of one Rust type,
 /// the type cannot say which, and the object does: `Object::from(&row).of(object_type)`.
