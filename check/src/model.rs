@@ -146,7 +146,7 @@ pub struct Field {
 }
 
 /// Where the argument of a field comes from. It is a number, and what it does to the field is
-/// told in [`reference`](crate::reference).
+/// told in [`reference`](mod@crate::reference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argument {
     /// The plan holds it.
