@@ -37,6 +37,7 @@
 //! |---|---|
 //! | an integer, a finite float | the sum of the two; that of integers wraps around |
 //! | a string | the string, `#` and `n` |
+//! | a name of the enum, at a field of an enum | the name `n` places further among those of the enum, and around |
 //! | a boolean | the other one if `n` is odd |
 //! | a failure | the message, `#` and `n` |
 //! | anything at a field of objects | a failure if `n` leaves 3 when it is divided by 4 |
@@ -71,13 +72,18 @@
 //!
 //! | Written | Taken for |
 //! |---|---|
-//! | a string | `String`, `ID`, custom scalar |
+//! | a string | `String`, `ID`, custom scalar, and an enum that has a value of that name |
 //! | an integer | `Int` in its 32-bit range, `Float`, `ID` as a string, custom scalar |
 //! | a float | `Float`, custom scalar; finite |
 //! | a boolean | `Boolean`, custom scalar |
 //!
 //! Anything else is an error that names the value's kind and the type declared there, as is a leaf
 //! where a list or an object is declared.
+//!
+//! Enums. A string where an enum is declared is the name of one of its values, letter for letter. One
+//! that is not is an error that quotes the string, its first 40 characters and `...` if it has more, and
+//! names the enum. A message that names a declared type calls an enum by its name. What an enum of the
+//! plan has says nothing about another one, whatever they are called. JSON text is not held to the names.
 //!
 //! Lists. An item is what a field may be: an object, a null, a failure, a leaf, text, or a list if the
 //! type has one there. Which way an item is handed over changes nothing, and an item that a kernel
@@ -109,7 +115,7 @@
 //! | `Null` | a null where none may be |
 //! | `Unrepresentable` | an integer out of the range of an `Int`, a float that is not finite |
 //! | `Cut` | a field that the request did not get to, and a response that is too long |
-//! | `Mistake` | everything else: another kind or shape than declared, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
+//! | `Mistake` | everything else: another kind or shape than declared, a string that an enum has not, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
 //!
 //! A kernel may say of a failure that it is of any kind, wherever it gives it: for a field, an item,
 //! a leaf, a key, or with text. A kernel that delivers a field of objects as text says of each error
@@ -441,17 +447,23 @@ pub fn under(argument: Option<i64>, kind: Kind, held: &Outcome) -> Cow<'_, Outco
         let number = usize::MAX - argument.rem_euclid(64) as usize;
         return Cow::Owned(Outcome::Error(Failing { message: format!("no objects under {argument}"), ..Failing::numbered(number) }));
     }
-    Cow::Owned(changed(argument, held))
+    Cow::Owned(changed(argument, kind, held))
 }
 
-fn changed(argument: i64, held: &Outcome) -> Outcome {
+fn changed(argument: i64, kind: Kind, held: &Outcome) -> Outcome {
+    if let (Kind::Enum(one), Outcome::Str(value)) = (kind, held)
+        && let Some(place) = one.of.values.iter().position(|name| name == value)
+    {
+        let count = one.of.values.len() as i64;
+        return Outcome::Str(one.of.values[(place as i64 + argument.rem_euclid(count)).rem_euclid(count) as usize].to_owned());
+    }
     match held {
         Outcome::Int(value) => Outcome::Int(value.wrapping_add(argument)),
         Outcome::Float(value) => Outcome::Float(if value.is_finite() { value + argument as f64 } else { *value }),
         Outcome::Str(value) => Outcome::Str(format!("{value}#{argument}")),
         Outcome::Bool(value) => Outcome::Bool(*value != (argument.rem_euclid(2) == 1)),
         Outcome::Error(failing) => Outcome::Error(Failing { message: format!("{}#{argument}", failing.message), ..failing.clone() }),
-        Outcome::List(items) => Outcome::List(items.iter().map(|item| changed(argument, item)).collect()),
+        Outcome::List(items) => Outcome::List(items.iter().map(|item| changed(argument, kind, item)).collect()),
         held => held.clone(),
     }
 }
@@ -482,7 +494,7 @@ fn string_size(text: &str) -> usize {
 }
 
 /// A declared type from one level on, as messages name it.
-fn type_name(ty: &Type, level: usize) -> String {
+pub fn type_name(ty: &Type, level: usize) -> String {
     let mark = |level: usize| if ty.non_null[level] { "!" } else { "" };
     if level < ty.depth() {
         return format!("[{}]{}", type_name(ty, level + 1), mark(level));
@@ -494,6 +506,7 @@ fn type_name(ty: &Type, level: usize) -> String {
         Kind::Bool => "Boolean",
         Kind::Id => "ID",
         Kind::Custom | Kind::Any => "Scalar",
+        Kind::Enum(one) => one.of.name,
         Kind::Object | Kind::Whole => "Object",
     };
     format!("{named}{}", mark(level))
@@ -698,7 +711,14 @@ impl<'m> Walk<'m> {
             },
             Outcome::Float(value) if value.is_finite() => self.written(Value::Float(*value)),
             Outcome::Float(value) => self.unrepresentable(format!("Float cannot represent the value {value}")),
-            Outcome::Str(value) => self.written(Value::Str(value.clone())),
+            Outcome::Str(value) => match at.ty.kind {
+                Kind::Enum(one) if !one.of.values.iter().any(|name| name == value) => {
+                    let start: String = value.chars().take(40).collect();
+                    let more = if value.chars().count() > 40 { "..." } else { "" };
+                    self.mistaken(format!("the resolver returned `{start}{more}`, and `{}` has no such value", one.of.name))
+                }
+                _ => self.written(Value::Str(value.clone())),
+            },
             Outcome::Bool(value) => self.written(Value::Bool(*value)),
             Outcome::Text(text) => {
                 let value = self.text(text, nullable, is_item);

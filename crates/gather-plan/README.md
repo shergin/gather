@@ -281,7 +281,9 @@ nest at most 128 levels deep.
 - Objects and lists nest at most 128 levels deep in a response, a type has at most 7 list wrappers,
   and one object has at most 65535 fields. An operation that goes beyond any of these is refused
   when it is planned.
-- The values of a custom scalar are not checked: only the code of the scalar knows what they are.
+- What a kernel writes for a custom scalar is not checked: only the code of the scalar knows what
+  its values are. What a request gives for one is held to the scalar's check, if the schema gave
+  it one (`gather_schema::TypeDraft::check`).
 - Kernels are written by hand against `gather-engine`. There is no typed layer over them here.
 
 ## Status

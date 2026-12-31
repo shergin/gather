@@ -322,3 +322,78 @@ type Query {
 }"#,
     );
 }
+
+/// The same of the derives of leaves and of inputs, under Clippy's stricter lints too.
+#[deny(clippy::pedantic)]
+pub mod documented_inputs {
+    use gather::{Arguments, Enum, Flow, InputObject, Scalar, ScalarType, Sink, Value};
+
+    /// An enum.
+    #[derive(Clone, Copy, Debug, Enum)]
+    pub enum Order {
+        /// A value.
+        Newest,
+        /// Another.
+        #[deprecated(since = "1.0.0")]
+        Oldest,
+    }
+
+    /// A scalar.
+    #[derive(Clone, Debug, Scalar)]
+    pub struct Cents(i32);
+
+    impl ScalarType for Cents {
+        const NAME: &'static str = "Cents";
+
+        fn read(value: &Value) -> Result<Self, String> {
+            value.as_i32().map(Self).ok_or_else(|| "it is no number".to_owned())
+        }
+
+        fn write(&self, sink: &mut Sink) -> Flow {
+            sink.int(self.0.into())
+        }
+    }
+
+    /// An input object.
+    #[derive(Clone, Debug, InputObject)]
+    #[deprecated(since = "1.0.0")]
+    pub struct Filter {
+        /// A field.
+        #[graphql(default = Order::Newest)]
+        pub order: Order,
+        /// A field that is not in the schema.
+        #[graphql(skip)]
+        pub hidden: Option<bool>,
+        /// Another.
+        #[deprecated(since = "1.0.0")]
+        #[allow(clippy::vec_box)]
+        pub prices: Vec<Box<Cents>>,
+    }
+
+    /// Arguments.
+    #[derive(Arguments, Debug)]
+    pub struct Page {
+        /// An argument.
+        #[graphql(default = 10)]
+        #[deprecated(since = "1.0.0")]
+        pub first: i32,
+        /// Another.
+        #[allow(deprecated)]
+        pub filter: Option<Filter>,
+    }
+}
+
+#[test]
+fn leaves_and_inputs_of_a_public_module() {
+    #[derive(Object)]
+    struct Query {
+        x: i32,
+    }
+    #[resolvers]
+    impl Query {
+        fn page(&self, args: gather::Args<documented_inputs::Page>) -> String {
+            format!("{} {:?}", self.x, args.0)
+        }
+    }
+    check(Query { x: 0 }, "{ page(filter: {prices: [1]}) }", r#"{"page":"0 Page { first: 10, filter: Some(Filter { order: Newest, hidden: None, prices: [Cents(1)] }) }"}"#);
+}

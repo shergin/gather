@@ -73,6 +73,16 @@ fn refused() -> Vec<Refused> {
         item("the_option_that_a_block_needed", "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }", "`resolvers` is not an option here: there is `name`"),
         item("a_name_said_twice", "#[derive(Object)] struct Query { #[graphql(name = \"a\")] #[graphql(/*^*/name = \"b\")] x: i32 }", "`name` is said twice"),
         item("a_skip_with_a_value", "#[derive(Object)] struct Query { #[graphql(/*^*/skip = \"no\")] x: i32 }", "`skip` is given nothing: `#[graphql(skip)]`"),
+        item(
+            "a_name_of_a_skipped_field",
+            "#[derive(Object)] struct Query { x: i32, #[graphql(skip, /*^*/name = \"b\")] y: i32 }",
+            "`name` is said of a field of the schema, and a field that is skipped is none",
+        ),
+        item(
+            "a_deprecation_of_a_skipped_field",
+            "#[derive(Object)] struct Query { x: i32, #[graphql(/*^*/deprecated, skip)] y: i32 }",
+            "`deprecated` is said of a field of the schema, and a field that is skipped is none",
+        ),
         item("a_deprecation_for_a_number", "#[derive(Object)] struct Query { #[graphql(/*^*/deprecated = 1)] x: i32 }", "`deprecated` is given a string"),
         item("a_name_without_a_value", "#[derive(Object)] struct Query { #[graphql(/*^*/name)] x: i32 }", "`name` is given a string: `name = \"...\"`"),
         item("a_name_that_is_a_number", "#[derive(Object)] struct Query { #[graphql(/*^*/name = 1)] x: i32 }", "`name` is given a string: `name = \"...\"`"),
@@ -156,6 +166,13 @@ fn refused() -> Vec<Refused> {
         // Options where there is no field.
         block("an_option_of_a_function", "#[graphql(/*^*/name = \"b\")] fn a() -> i32 { 1 }", "`name` is said of a field, and a function that does not take `&self` is none"),
         block("an_option_of_a_method_that_changes", "#[graphql(skip, /*^*/cost = 1)] fn a(&mut self) {}", "`cost` is said of a field, and a function that does not take `&self` is none"),
+        block("a_name_of_a_skipped_method", "#[graphql(skip, /*^*/name = \"b\")] fn a(&self) -> i32 { 1 }", "`name` is said of a field, and a method that is skipped is none"),
+        block("a_cost_of_a_skipped_method", "#[graphql(/*^*/cost = 1, skip)] async fn a(&self) -> i32 { 1 }", "`cost` is said of a field, and a method that is skipped is none"),
+        block(
+            "a_deprecation_of_a_skipped_batch",
+            "#[graphql(skip)] #[graphql(/*^*/deprecated)] async fn a(all: Vec<&Self>) -> Vec<i32> { vec![] }",
+            "`deprecated` is said of a field, and a method that is skipped is none",
+        ),
         block("an_option_of_a_constant", "#[graphql(/*^*/skip)] const A: i32 = 1;", "`skip` is said of a method, and this is none"),
         // Several mistakes of one block come together. The rest of the program uses the
         // block, documentation of parameters and all, and does not fail because of it.
@@ -238,6 +255,190 @@ fn rest(query: Query) -> i32 {{ query.a(1, 2) }}"
 impl ObjectType for Hand { const NAME: &'static str = \"Hand\"; fn fields(schema: &mut SchemaBuilder, this: Type<gather::Object<Self>>) { Hand::resolvers(schema, this) } }
 #[resolvers] impl Hand { #[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 } }",
             COSTS,
+        ),
+    ]
+}
+
+/// What makes `$name` a scalar, for a type that derives it.
+const SCALAR: &str = "macro_rules! scalar { ($name:ident $value:expr) => { impl ScalarType for $name {
+    const NAME: &'static str = \"Own\"; fn read(_: &Value) -> Result<Self, String> { Ok($value) } fn write(&self, sink: &mut Sink) -> Flow { sink.int(1) }
+} } }
+";
+
+/// What the derives of leaves and of inputs refuse.
+fn refused_leaves_and_inputs() -> Vec<Refused> {
+    const NO_INPUT: &str = "`InputObject` is derived for a struct with named fields";
+    const NO_ARGUMENTS: &str = "`Arguments` is derived for a struct with named fields";
+    const HOLDS: &str = "a value of an enum is a name and holds nothing";
+    const NAME: &str = "`name` is given a string: `name = \"...\"`";
+    const OF_A_FIELD: &str = "is not an option here: there is `name`, `default`, `skip`, `deprecated`";
+    let method = |name, items: &str, method: &str, says| item(name, &format!("{items}\n{QUERY}/*^*/#[resolvers] impl Query {{ {method} }}"), says);
+    vec![
+        // The item that each is derived for.
+        item("an_enum_that_is_a_struct", "#[derive(Enum)] /*^*/struct Color { red: i32 }", "`Enum` is derived for an `enum`"),
+        item("an_enum_that_is_a_union", "#[derive(Enum)] pub(crate) /*^*/union Color { red: i32 }", "`Enum` is derived for an `enum`"),
+        // Rust says something of the parameter as well.
+        by_the_compiler(item("a_generic_enum", "#[derive(Enum)] enum Color/*^*/<T> { Red }", "`Enum` is not derived for a type with parameters: a leaf of a schema is one Rust type")),
+        item("an_enum_of_a_number", "#[derive(Enum)] enum Color/*^*/<const N: usize> { Red }", "`Enum` is not derived for a type with parameters"),
+        item("an_enum_without_values", "#[derive(Enum)] enum /*^*/Color {}", "an enum of a schema has at least one value"),
+        item("a_value_with_a_part", "#[derive(Enum)] enum Color { Red, Rgb/*^*/(i32), Blue }", HOLDS),
+        item("a_value_with_a_named_part", "#[derive(Enum)] enum Color { Rgb /*^*/{ r: i32 } }", HOLDS),
+        item("a_value_with_no_part_in_parentheses", "#[derive(Enum)] enum Color { Red/*^*/() }", HOLDS),
+        item("a_scalar_that_is_a_union", "#[derive(Scalar)] /*^*/union Own { a: i32 }", "`Scalar` is derived for a `struct` or `enum`"),
+        item("a_generic_scalar", "#[derive(Scalar)] struct Own/*^*/<T>(T);", "`Scalar` is not derived for a type with parameters: a leaf of a schema is one Rust type"),
+        by_the_compiler(item("a_scalar_that_does_not_say_what_it_is", "#[derive(Scalar)] struct /*^*/Own(i32);", "the trait bound `Own: ScalarType` is not satisfied")),
+        item("an_input_that_is_an_enum", "#[derive(InputObject)] /*^*/enum Filter { A }", NO_INPUT),
+        item("an_input_that_is_a_tuple", "#[derive(InputObject)] struct Filter/*^*/(i32);", NO_INPUT),
+        item("an_input_that_is_a_unit", "#[derive(InputObject)] struct Filter/*^*/;", NO_INPUT),
+        item("a_generic_input", "#[derive(InputObject)] struct Filter/*^*/<T> { x: T }", "`InputObject` is not derived for a struct with parameters"),
+        item("an_input_with_a_lifetime", "#[derive(InputObject)] struct Filter/*^*/<'a> { x: &'a str }", "`InputObject` is not derived for a struct with parameters"),
+        item("arguments_that_are_an_enum", "#[derive(Arguments)] /*^*/enum Page { A }", NO_ARGUMENTS),
+        item("arguments_that_are_a_tuple", "#[derive(Arguments)] struct Page/*^*/(i32);", NO_ARGUMENTS),
+        item("arguments_that_are_a_unit", "#[derive(Arguments)] struct Page/*^*/;", NO_ARGUMENTS),
+        item("arguments_with_a_lifetime", "#[derive(Arguments)] struct Page/*^*/<'a> { x: &'a str }", "`Arguments` is not derived for a struct with parameters"),
+        // Options.
+        item("an_unknown_option_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/skip)] enum Color { Red }", "`skip` is not an option here: there is `name`"),
+        item("an_unknown_option_of_a_value", "#[derive(Enum)] enum Color { Red, #[graphql(/*^*/skip)] Blue }", "`skip` is not an option here: there is `name`, `deprecated`"),
+        item("a_name_of_an_enum_that_is_a_number", "#[derive(Enum)] #[graphql(/*^*/name = 1)] enum Color { Red }", NAME),
+        item("a_name_of_a_value_that_is_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/name = 1)] Red }", NAME),
+        item("a_name_of_a_value_without_a_value", "#[derive(Enum)] enum Color { #[graphql(/*^*/name)] Red }", NAME),
+        item("a_deprecation_of_a_value_for_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/deprecated = 1)] Red }", "`deprecated` is given a string"),
+        item("a_name_of_a_value_said_twice", "#[derive(Enum)] enum Color { #[graphql(name = \"a\", /*^*/name = \"b\")] Red }", "`name` is said twice"),
+        item(
+            "an_option_of_a_scalar",
+            "#[derive(Scalar)] #[graphql(/*^*/name = \"X\")] struct Own(i32);",
+            "`name` is not an option here: `Scalar` takes none, and the scalar's name is its `ScalarType`'s to say",
+        ),
+        item("an_unknown_option_of_an_input", "#[derive(InputObject)] #[graphql(/*^*/default = 1)] struct Filter { x: i32 }", "`default` is not an option here: there is `name`"),
+        item("an_unknown_option_of_an_input_field", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/cost = 1)] x: i32 }", OF_A_FIELD),
+        item("a_name_of_an_input_field_that_is_a_number", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/name = 1)] x: i32 }", NAME),
+        item("a_default_of_an_input_field_said_twice", "#[derive(InputObject)] struct Filter { #[graphql(default = 1)] #[graphql(/*^*/default = 2)] x: i32 }", "`default` is said twice"),
+        item(
+            "a_default_of_an_input_field_that_says_nothing",
+            "#[derive(InputObject)] struct Filter { #[graphql(/*^*/default)] x: i32 }",
+            "`default` is given the value that stands where a request gives none: `default = 1`",
+        ),
+        item("a_default_of_an_input_field_of_no_value", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/default = )] x: i32 }", "`default` is given nothing after its `=`"),
+        item("a_skip_of_an_input_field_with_a_value", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/skip = true)] x: i32 }", "`skip` is given nothing: `#[graphql(skip)]`"),
+        item("an_option_of_arguments", "#[derive(Arguments)] #[graphql(/*^*/name = \"P\")] struct Page { x: i32 }", "`name` is not an option here: there is none"),
+        item("a_name_of_an_input_that_is_a_number", "#[derive(InputObject)] #[graphql(/*^*/name = 1)] struct Filter { x: i32 }", NAME),
+        item("a_name_of_an_input_without_a_value", "#[derive(InputObject)] #[graphql(/*^*/name)] struct Filter { x: i32 }", NAME),
+        item(
+            "a_deprecated_argument",
+            "#[derive(Arguments)] struct Page { #[graphql(/*^*/deprecated)] x: Option<i32> }",
+            "`deprecated` is not an option here: there is `name`, `default`, `skip`",
+        ),
+        // A field that is skipped has nothing else to say.
+        item(
+            "a_name_of_a_skipped_input_field",
+            "#[derive(InputObject)] struct Filter { x: i32, #[graphql(skip, /*^*/name = \"b\")] y: i32 }",
+            "`name` is said of a field of the schema, and a field that is skipped is none",
+        ),
+        item(
+            "a_default_of_a_skipped_input_field",
+            "#[derive(InputObject)] struct Filter { x: i32, #[graphql(/*^*/default = 1, skip)] y: i32 }",
+            "`default` is said of a field of the schema, and a field that is skipped is none",
+        ),
+        item(
+            "a_default_of_a_skipped_argument",
+            "#[derive(Arguments)] struct Page { x: i32, #[graphql(skip)] #[graphql(/*^*/default = 1)] y: i32 }",
+            "`default` is said of a field of the schema, and a field that is skipped is none",
+        ),
+        item("an_unknown_option_of_an_argument", "#[derive(Arguments)] struct Page { #[graphql(/*^*/cost = 1)] x: i32 }", "`cost` is not an option here: there is `name`, `default`, `skip`"),
+        item(
+            "a_default_of_an_argument_that_says_nothing",
+            "#[derive(Arguments)] struct Page { #[graphql(/*^*/default)] x: i32 }",
+            "`default` is given the value that stands where a request gives none: `default = 1`",
+        ),
+        // What an input refers to. The compiler says it once more at the derive.
+        by_the_compiler(item("an_input_field_of_no_type", "struct Opaque;\n#[derive(InputObject)] struct Filter { x: /*^*/Opaque }", "`Opaque` has no GraphQL type as an argument")),
+        by_the_compiler(item("an_input_field_that_is_an_object", "#[derive(InputObject)] struct Filter { x: /*^*/Option<Post> }", "has no GraphQL type as an argument")),
+        by_the_compiler(item("an_input_field_that_is_a_reference", "#[derive(InputObject)] struct Filter { x: /*^*/&'static str }", "`&'static str` has no GraphQL type as an argument")),
+        by_the_compiler(item("an_argument_that_is_a_reference", "#[derive(Arguments)] struct Page { x: /*^*/&'static str }", "`&'static str` has no GraphQL type as an argument")),
+        item("an_input_in_itself", "#[derive(InputObject)] /*^*/struct Filter { not: Option<Filter> }", "recursive type `Filter` has infinite size"),
+        // The compiler names the type, and points at the derive.
+        item(
+            "a_skipped_field_without_a_default",
+            "struct Opaque;\n#[derive(/*^*/InputObject)] struct Filter { #[graphql(skip)] x: Opaque, y: i32 }",
+            "the trait bound `Opaque: Default` is not satisfied",
+        ),
+        item(
+            "a_default_that_is_no_value",
+            "struct Opaque;\n#[derive(/*^*/InputObject)] struct Filter { #[graphql(default = Opaque)] x: i32 }",
+            "the trait bound `gather::Value: From<Opaque>` is not satisfied",
+        ),
+        // Methods that take them.
+        by_the_compiler(method(
+            "an_enum_that_is_no_clone",
+            "#[derive(Enum)] enum Color { Red }",
+            "fn a(&self, color: Color) -> i32 { 1 }",
+            "the trait bound `Color: Clone` is not satisfied",
+        )),
+        by_the_compiler(method(
+            "an_input_that_is_no_clone",
+            "#[derive(InputObject)] struct Filter { x: i32 }",
+            "fn a(&self, filter: Filter) -> i32 { 1 }",
+            "the trait bound `Filter: Clone` is not satisfied",
+        )),
+        by_the_compiler(method(
+            "arguments_as_an_argument",
+            "#[derive(Arguments, Clone)] struct Page { x: i32 }",
+            "fn a(&self, page: Page) -> i32 { 1 }",
+            "`Page` has no GraphQL type as an argument",
+        )),
+        by_the_compiler(method(
+            "an_input_that_is_returned",
+            "#[derive(InputObject)] struct Filter { x: i32 }",
+            "fn a(&self) -> Filter { todo!() }",
+            "`Filter` has no GraphQL type as the result of a field",
+        )),
+        block(
+            "derived_arguments_and_one_by_name",
+            "fn a(&self, /*^*/page: Args<Page>, n: i32) -> i32 { 1 }\n}\n#[derive(Arguments)] struct Page { x: i32 }\nimpl Page {",
+            "a method takes its arguments by name, each as a parameter, or all of them as one value, `Args<A>`: not both",
+        ),
+    ]
+}
+
+/// Programs with leaves and inputs that are Rust: each has to compile, and with no warning
+/// where it is [`denied`].
+fn accepted_leaves_and_inputs() -> Vec<(&'static str, String)> {
+    let item = |name, source: &str| (name, source.to_owned());
+    vec![
+        item("numbers_of_values", "#[derive(Enum)] enum Color { Red = 1, Blue = (1 << 4), Green = { 1 << 5 }, Grey = 256 >> 2, Black = -1 }"),
+        item("shifts_as_numbers_of_values", "#[derive(Enum)] enum Color { Red = 1 << 0, Blue = 1 << 1, Green = 1 << 2 }"),
+        item("a_shift_of_a_macro", "macro_rules! color { ($e:expr) => { #[derive(Enum)] enum Color { Red = $e, Blue = 2 * $e } } }\ncolor!(1 << 3);"),
+        denied("two_values_of_one_name", "#[derive(Enum)] enum Color { DarkBlue, #[graphql(name = \"DARK_BLUE\")] Navy }"),
+        denied("a_deprecated_value", "#[derive(Enum)] pub enum Color { Red, #[deprecated] Blue }"),
+        denied("a_deprecated_enum", "#[deprecated] #[derive(Enum)] pub enum Color { Red, Blue }"),
+        denied("a_deprecated_scalar", &format!("{SCALAR}#[deprecated] #[derive(Scalar)] pub struct Own(i32);\n#[allow(deprecated)] mod of {{ use super::*; scalar!(Own Own(1)); }}")),
+        denied("a_deprecated_input", "#[deprecated] #[derive(InputObject)] pub struct Filter { #[deprecated] pub x: i32, #[deprecated] #[graphql(skip)] pub y: i32 }"),
+        denied("deprecated_arguments", "#[deprecated] #[derive(Arguments)] pub struct Page { #[deprecated] pub x: i32, #[deprecated] #[graphql(skip)] pub y: i32 }"),
+        denied("inputs_without_fields", "#[derive(InputObject)] struct Filter {}\n#[derive(Arguments)] struct Page {}"),
+        item(
+            "an_alias_of_result",
+            "type Result<T> = std::result::Result<T, ()>;\n#[derive(Enum)] enum Color { Red }\n#[derive(InputObject)] struct Filter { x: i32 }\n#[derive(Arguments)] struct Page { x: i32 }",
+        ),
+        item(
+            "types_named_as_those_of_the_language",
+            "mod own { pub struct Option; pub struct Result; pub struct Vec; pub struct Some; pub struct Ok; }\nuse own::*;
+#[derive(Enum)] enum Color { None, Some, Ok }\n#[derive(InputObject)] struct Filter { x: i32 }\n#[derive(Arguments)] struct Page { x: i32 }",
+        ),
+        item(
+            "constants_in_small_letters_beside_inputs",
+            "#[allow(non_upper_case_globals)] mod own { pub const name: i32 = 1; pub const schema: i32 = 1; pub const this: i32 = 1; pub static value: i32 = 1; pub const object: i32 = 1; }
+use own::*;\n#[derive(Enum)] enum Color { Red }\n#[derive(InputObject)] struct Filter { x: i32 }\n#[derive(Arguments)] struct Page { x: i32 }",
+        ),
+        // Of a sum behind a reference the macro has to keep the sum one thing.
+        item(
+            "a_given_sum_in_an_input",
+            "trait Shown {}\nmacro_rules! input { ($t:ty) => { #[derive(InputObject)] struct Filter { #[graphql(skip)] x: Option<&'static $t>, y: i32 } } }\ninput!(dyn Shown + Send);",
+        ),
+        item(
+            "slices_of_inputs",
+            &format!(
+                "#[derive(Enum, Clone)] enum Color {{ Red }}\n#[derive(InputObject, Clone)] struct Filter {{ x: i32 }}\n{QUERY}#[resolvers] impl Query {{ fn a(&self, colors: &[Color], filters: &[Filter]) -> i32 {{ 1 }} }}"
+            ),
         ),
     ]
 }
@@ -339,6 +540,11 @@ object!(dyn Shown + Send);"
         method("a_context_value_under_a_condition", "fn a(&self, #[cfg(any())] no: &NoSuchType, #[cfg(all())] mark: &Mark) -> i32 { 1 }"),
         // One that is no field may have any parameter under a condition.
         method("a_skipped_method_with_a_condition", "#[graphql(skip)] fn a(&self, #[cfg(any())] n: i32, m: i32) -> i32 { 1 }"),
+        // What is no field anyway may say so.
+        method(
+            "skipped_functions",
+            "#[graphql(skip)] fn a() -> i32 { 1 }\n    #[graphql(skip)] fn b(&mut self) {}\n    #[graphql(skip)] fn c(self) {}\n    #[graphql(skip)] fn d(all: Vec<&Self>) {}\n    #[graphql(skip)] async fn e(all: Vec<&mut Self>) {}\n    #[graphql(skip)] async fn f(all: Vec<&Self>) -> i32 { 1 }",
+        ),
         method("all_arguments_of_a_skipped_method", "#[graphql(skip)] fn a(&self, #[cfg(any())] no: Args<NoSuchType>, #[cfg(all())] args: Args<ArgumentSet>) -> i32 { 1 }"),
         method("all_arguments_of_a_function", "fn a(#[cfg(any())] no: Args<NoSuchType>, #[cfg(all())] args: Args<ArgumentSet>) -> i32 { 1 }"),
         // Lints of what a macro writes, and of what it gives back, are not the user's.
@@ -385,7 +591,7 @@ fn cargo(at: &Path) -> Option<Command> {
     }
     std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"), at.join("Cargo.lock")).unwrap();
     let mut command = Command::new(program);
-    command.arg("check").arg("--offline").current_dir(at).env("CARGO_TARGET_DIR", at.parent().unwrap().join("target"));
+    command.arg("check").args(["--offline", "--color", "never"]).current_dir(at).env("CARGO_TARGET_DIR", at.parent().unwrap().join("target"));
     // What a run of the tests is told by its own `cargo`, or by the user, is not for these.
     for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
         command.env_remove(name);
@@ -475,6 +681,28 @@ fn what_is_rust_compiles() {
 #[test]
 fn what_is_rust_in_parts_compiles() {
     check_accepted("accepted_in_parts", accepted_in_parts());
+}
+
+#[test]
+fn leaves_and_inputs_that_do_not_compile_say_why_and_where() {
+    check_refused("refused_leaves_and_inputs", refused_leaves_and_inputs());
+}
+
+#[test]
+fn leaves_and_inputs_that_are_rust_compile() {
+    check_accepted("accepted_leaves_and_inputs", accepted_leaves_and_inputs());
+}
+
+/// The examples in the readme of `gather-macros`, as they are written there.
+#[test]
+fn the_examples_of_the_readme_compile() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../gather-macros/README.md")).unwrap();
+    let examples = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap());
+    let programs: Vec<_> =
+        ["object", "methods", "leaves_and_inputs", "unions"].into_iter().zip(examples.map(|example| format!("#![allow(dead_code)]\n{example}\nfn main() {{}}\n"))).collect();
+    assert_eq!((programs.len(), readme.matches("```rust\n").count()), (4, 4));
+    let Some(found) = check("readme", &programs) else { return };
+    assert_eq!(found, [[""; 0]; 4]);
 }
 
 /// Reports how long a crate of many derived types takes to check. The time is the machine's,

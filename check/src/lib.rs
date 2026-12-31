@@ -8,9 +8,9 @@
 //! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is
 //! left of it gives fields of the model arguments, and the request variables to take them from, and
 //! says which limits the first rendering runs with once more, what fields and loaders cost, which
-//! objects one key finds, and last which recipes for arguments fail. The model alone decides the
-//! response, so every rendering must give the same one, and it must be the one that [`mod@reference`]
-//! gives.
+//! objects one key finds, which recipes for arguments fail, and last which leaves are enums. The
+//! model alone decides the response, so every rendering must give the same one, and it must be the one
+//! that [`mod@reference`] gives.
 //!
 //! | Module | What it is |
 //! |---|---|

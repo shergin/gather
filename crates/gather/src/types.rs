@@ -10,9 +10,11 @@ use std::sync::Arc;
 use gather_engine::{Flow, Sink};
 use gather_schema::Value;
 
+use crate::load::{Load, Loader};
 use crate::output::{Output, OutputRef};
-use crate::resolve::{Leaf, Object};
-use crate::schema::{BOOLEAN, FLOAT, ID, INT, InputKind, Kinded, ObjectType, STRING, SchemaBuilder, Type};
+use crate::resolve::{Leaf, Member, Object};
+use crate::schema::InterfaceType;
+use crate::schema::{BOOLEAN, EnumType, FLOAT, ID, INT, InputKind, InputObject, InputObjectType, Kinded, ObjectType, STRING, ScalarType, SchemaBuilder, Type, UnionType};
 
 /// A Rust type as the type of a field that returns it.
 ///
@@ -29,7 +31,7 @@ use crate::schema::{BOOLEAN, FLOAT, ID, INT, InputKind, Kinded, ObjectType, STRI
 /// is returned in an `Arc` or as a boxed slice, which the engine reads by reference too.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no GraphQL type as the result of a field",
-    note = "a struct that is an object type derives `Object`; a leaf of your own implements `OutputType` with `Kind = Leaf`"
+    note = "a struct that is an object type derives `Object`, an enum `Enum`, a scalar of your own `Scalar`, an enum of rows `Union` or `Interface`"
 )]
 pub trait OutputType {
     /// The kind of field that a value of this type makes: a leaf, an object, a list.
@@ -104,10 +106,75 @@ macro_rules! pointer_output {
 }
 pointer_output!(&T, Box<T>, Arc<T>);
 
+/// A load is what its loader finds, or nothing: a method that returns `Load<L>` resolves a
+/// field of the object type that the loader's values are the rows of, nullable. (A load
+/// resolves objects; a loader of anything else is asked from an `async` method, with
+/// `get(key).await`.)
+impl<L: Loader> OutputType for Load<L>
+where
+    L::Value: ObjectType,
+{
+    type Kind = Object<L::Value>;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> {
+        object_type::<L::Value>(schema).or_null()
+    }
+}
+
 /// The type of a field that returns rows of the object type `T`: the type itself, non-null.
 /// A derive writes `OutputType` for an object type with this.
 pub fn object_type<T: ObjectType>(schema: &mut SchemaBuilder) -> Type<Object<T>> {
     schema.register::<T>().non_null()
+}
+
+/// The type of a field that returns a value of the union `U`: the union itself, non-null. A
+/// derive writes `OutputType` for a union with this.
+pub fn union_type<U: UnionType>(schema: &mut SchemaBuilder) -> Type<Member> {
+    schema.register_union::<U>().non_null()
+}
+
+/// The type of a field that returns a value of the interface `I`: the interface itself,
+/// non-null. A derive writes `OutputType` for an interface with this.
+pub fn interface_type<I: InterfaceType>(schema: &mut SchemaBuilder) -> Type<Member> {
+    schema.register_interface::<I>().non_null()
+}
+
+/// The type of a field or an argument that is a value of the enum `T`: the enum itself,
+/// non-null. A derive writes `OutputType` and `InputType` for an enum with this.
+pub fn enum_type<T: EnumType>(schema: &mut SchemaBuilder) -> Type<Leaf> {
+    schema.register_enum::<T>().non_null()
+}
+
+/// Reads what an argument has as a value of the enum `T`. A derive writes
+/// [`InputType::read`] for an enum with this.
+pub fn read_enum<T: EnumType>(value: Option<&Value>) -> Result<T, String> {
+    let name = value.and_then(Value::as_enum).ok_or_else(|| format!("it is not a value of `{}`", T::NAME))?;
+    T::named(name).ok_or_else(|| format!("`{}` has no value `{name}`", T::NAME))
+}
+
+/// The type of a field or an argument that is a value of the scalar `T`: the scalar
+/// itself, non-null. A derive writes `OutputType` and `InputType` for a scalar with this.
+pub fn scalar_type<T: ScalarType>(schema: &mut SchemaBuilder) -> Type<Leaf> {
+    schema.register_scalar::<T>().non_null()
+}
+
+/// Reads what an argument has as a value of the scalar `T`. A derive writes
+/// [`InputType::read`] for a scalar with this.
+pub fn read_scalar<T: ScalarType>(value: Option<&Value>) -> Result<T, String> {
+    T::read(value.ok_or_else(|| format!("it is not a value of `{}`", T::NAME))?)
+}
+
+/// The type of an argument or of a field of an input object that is read as the input
+/// object `T`: the input object itself, non-null. A derive writes [`InputType`] for an input
+/// object with this.
+pub fn input_object_type<T: InputObjectType>(schema: &mut SchemaBuilder) -> Type<InputObject> {
+    schema.register_input_object::<T>().non_null()
+}
+
+/// What an argument has, as the input object `T` to read the fields of
+/// ([`Value::get`]). A derive writes [`InputType::read`] for an input object with this.
+pub fn read_input_object<T: InputObjectType>(value: Option<&Value>) -> Result<&Value, String> {
+    value.filter(|value| matches!(value, Value::Object(_))).ok_or_else(|| format!("it is not a value of `{}`", T::NAME))
 }
 
 /// A Rust type as the type of an argument that is read as it, and how it is read.
@@ -116,6 +183,7 @@ pub fn object_type<T: ObjectType>(schema: &mut SchemaBuilder) -> Type<Object<T>>
 /// null or not given.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no GraphQL type as an argument",
+    note = "what a request gives is read as a value that is owned: `String` and not `&str`, an enum that derives `Enum`, a scalar that derives `Scalar`, a struct that derives `InputObject`",
     note = "a parameter of a resolver that is no argument is a reference to a context value, `Args<A>`, a `Lookup<L>` or the `FieldCx`"
 )]
 pub trait InputType: Sized {
@@ -187,6 +255,20 @@ where
     }
 }
 
+/// What is read into a `Box` is what the box holds: for an input object that has a field of
+/// its own type.
+impl<T: InputType> InputType for Box<T> {
+    type Kind = T::Kind;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<T::Kind> {
+        T::ty(schema)
+    }
+
+    fn read(value: Option<&Value>) -> Result<Self, String> {
+        T::read(value).map(Box::new)
+    }
+}
+
 /// The built-in scalar `ID` as a Rust type: a string that names something, and is not for
 /// reading. An integer that a request gives for an `ID` arrives as its digits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -201,6 +283,14 @@ impl From<String> for Id {
 impl From<&str> for Id {
     fn from(id: &str) -> Id {
         Id(id.to_owned())
+    }
+}
+
+/// An `ID` as a value of the schema's language: the string that it is. For the default of
+/// an argument that is read as one.
+impl From<Id> for Value {
+    fn from(id: Id) -> Value {
+        Value::String(id.0.into())
     }
 }
 
@@ -231,6 +321,49 @@ impl OutputRef for Id {
 ///
 /// An [`ObjectType`] that is written by hand calls [`resolvers`](Resolvers::resolvers) from
 /// its [`fields`](ObjectType::fields), if it has a block.
+///
+/// A method that takes `&self` is called for one object. An `async` function of the block
+/// that takes `Vec<&Self>` first is a batch: it is called once, with every object that
+/// waits for the field, and returns one result for each, in order.
+///
+/// ```
+/// use gather::{Object, Request, Schema, resolvers};
+///
+/// #[derive(Object)]
+/// struct Post { title: String }
+///
+/// #[derive(Object)]
+/// struct Query { posts: Vec<Post> }
+///
+/// #[resolvers]
+/// impl Post {
+///     /// How long the title is: one call for all the posts of a request.
+///     #[graphql(cost = 1)]
+///     async fn title_length(posts: Vec<&Self>) -> Vec<i32> {
+///         posts.iter().map(|post| post.title.len() as i32).collect()
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let post = |title: &str| Post { title: title.into() };
+/// let service = b.build()?.serve().query(Query { posts: vec![post("Notes"), post("Letters")] }).build()?;
+/// let reply = pollster(service.execute("{ posts { titleLength } }", None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"posts":[{"titleLength":5},{"titleLength":7}]}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
 pub trait Resolvers: ObjectType {
     /// Adds the fields to `schema`, on the object type `this`.
     fn resolvers(schema: &mut SchemaBuilder, this: Type<Object<Self>>);
@@ -249,7 +382,47 @@ pub trait Resolvers: ObjectType {
 pub mod __private {
     use std::marker::PhantomData;
 
+    use gather_engine::{Flow, Yield};
+
     use super::{Object, ObjectType, Resolvers, SchemaBuilder, Type};
+    use crate::resolve::how;
+
+    /// What a value of a union or an interface may hold: a row of an object type, by
+    /// reference or by value, and nothing around it. A pointer, an `Option` or a list has a
+    /// GraphQL type too, and is no row that the engine finds an object type for.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a row of an object type",
+        note = "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`"
+    )]
+    pub trait Held<How> {
+        type Row: ObjectType;
+
+        fn row(&self) -> &Self::Row;
+    }
+
+    impl<T: ObjectType> Held<how::Plain> for T {
+        type Row = T;
+
+        fn row(&self) -> &T {
+            self
+        }
+    }
+
+    impl<T: ObjectType> Held<how::Lent> for &T {
+        type Row = T;
+
+        fn row(&self) -> &T {
+            self
+        }
+    }
+
+    /// Holds a derive to values that hold rows.
+    pub fn holds_a_row<T: Held<How>, How>() {}
+
+    /// Yields the row that a lent value holds.
+    pub fn lend_row<'a, T: Held<How>, How>(held: &'a T, out: Yield<'_, 'a>) -> Flow {
+        out.one(held.row())
+    }
 
     pub struct Block<T>(PhantomData<fn() -> T>);
 

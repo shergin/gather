@@ -140,7 +140,7 @@ use gather_engine::{self as engine, AnyRow, EffectKernel, ErrorKind, Failure, Fi
 use crate::load::{Load, LoadField, Loader};
 use crate::output::Output;
 use crate::param::{AsyncCall, BatchCall, Call, ParamList};
-use crate::schema::ObjectType;
+use crate::schema::{InterfaceType, ObjectType, UnionType};
 
 // ---------------------------------------------------------------------------------------
 // Kinds of field.
@@ -161,11 +161,20 @@ pub struct OneOf<C>(PhantomData<fn() -> C>);
 /// types are different structs.
 ///
 /// A resolver returns a row of any of them, and the engine finds the object type whose rows
-/// are of that Rust type: `&User`, or a `User` by value if the type says what it is the rows
-/// of ([`ObjectType`]). For a list of rows of several types, each
-/// is made the engine's [`Object`](gather_engine::Object): `vec![Object::from(&user),
-/// Object::from(&post)]`. Where two of the field's object types have rows of one Rust type,
-/// the type cannot say which, and the object does: `Object::from(&row).of(object_type)`.
+/// are of that Rust type: `&User`, or a `User` by value, for a type that says what it is the
+/// rows of ([`ObjectType`]). A row of a type that does not say so is made the engine's
+/// [`Object`](gather_engine::Object), `Object::from(&row)`, and so is each row of a list of
+/// several types: `vec![Object::from(&user), Object::from(&post)]`. Where two of the field's
+/// object types have rows of one Rust type, the type cannot say which, and the object does:
+/// `Object::from(&row).of(object_type)`.
+///
+/// A Rust enum whose values hold the rows is the union or the interface itself
+/// ([`UnionType`], [`InterfaceType`]), and a resolver returns it as it would a row: by value
+/// or by reference, alone or in a list.
+///
+/// A container is read through here as at any field of objects: an `Option`, a `Box` or an
+/// `Arc` of a row is the row. So a row that is itself one of those, for an object type
+/// whose rows are `Arc<Cat>`, say, is made the engine's object too.
 ///
 /// Nothing ties the rows to the field when it is declared, as [`Object`] and [`OneOf`] do.
 /// A row of a type that none of the field's object types has, or an object that names a
@@ -232,13 +241,17 @@ impl Objects for Member {}
 
 impl<K: Objects> Objects for List<K> {}
 
-/// A kind of field whose objects are rows of one Rust type, which the kind names: every kind
-/// that yields objects but [`Member`], whose rows are of whatever type arrives.
+/// A kind of field whose objects a container may hold: an `Option`, a `Box` or an `Arc` of
+/// one is the result that the one is, by value and by reference. Every kind that yields
+/// objects is such a kind. (When a reference to anything at all was a row of a [`Member`]
+/// field, a reference to a container had two readings there, and that kind was left out.)
 pub trait RowKind: Objects {}
 
 impl<C: 'static> RowKind for Object<C> {}
 
 impl<C: 'static> RowKind for OneOf<C> {}
+
+impl RowKind for Member {}
 
 impl<K: RowKind> RowKind for List<K> {}
 
@@ -265,6 +278,10 @@ pub mod how {
     pub struct Through<How = Plain>(PhantomData<fn() -> How>);
     /// `Vec<R>`: one result per parent, each read as `How`.
     pub struct Rows<How = Plain>(PhantomData<fn() -> How>);
+    /// A value of a union as a Rust type: the object that it holds, by value or lent.
+    pub struct OfUnion<How = Plain>(PhantomData<fn() -> How>);
+    /// A value of an interface as a Rust type: the object that it holds, by value or lent.
+    pub struct OfInterface<How = Plain>(PhantomData<fn() -> How>);
 }
 
 /// What a resolver may return for one object, for a field of kind `K`.
@@ -272,9 +289,10 @@ pub mod how {
 /// * A leaf: any [`Output`], which covers `Option` and `Result` by itself.
 /// * An object: `&C`, or `C` by value.
 /// * An object of an abstract type whose object types have rows of their own ([`Member`]):
-///   a row of any of them, by reference or by value, or the engine's
-///   [`Object`](gather_engine::Object); for a list, a `Vec` of those, or rows of one type
-///   together.
+///   a row of any of them, by reference or by value, the engine's
+///   [`Object`](gather_engine::Object), or a value of a Rust enum that is the union or the
+///   interface ([`UnionType`], [`InterfaceType`]); for a list, a `Vec` of those, or rows of
+///   one type together.
 /// * A list of objects that lie together: `&[C]`, `&Vec<C>`, or `Vec<C>` by value.
 /// * A list item by item: a `Vec` whose items are `&C`, `Option` or `Result` of an item, or
 ///   lists again: `Vec<&C>`, `Vec<Option<&C>>`, `Vec<Result<&C, E>>`, `Vec<Vec<C>>`,
@@ -287,8 +305,7 @@ pub mod how {
 ///   an `Arc` is what a reference to its content is, and a list of those is read item by
 ///   item, as a slice, a `Vec`, or a `Vec` of references to them. So `&Option<C>`,
 ///   `&Box<C>`, `&Vec<Option<C>>`, `&[Arc<C>]`, `Vec<&Arc<C>>` and `&Vec<Vec<C>>` are results
-///   as they are. (Not for a [`Member`] field, where a reference is taken for a row whatever
-///   it is to. And not a reference to a reference: `&&C`, `&Option<&C>`, `&Vec<&C>`.)
+///   as they are. (Not a reference to a reference: `&&C`, `&Option<&C>`, `&Vec<&C>`.)
 ///
 /// The same result serves a pure resolver and an effect. Where it ends up, in the response
 /// or in a frame, is the engine's business.
@@ -363,7 +380,7 @@ impl Yielded<Member, how::Lent> for engine::Object<'_> {
     }
 }
 
-impl<C: AnyRow> Yielded<Member, how::Lent> for &C {
+impl<C: ObjectType> Yielded<Member, how::Lent> for &C {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -385,6 +402,78 @@ impl<C: ObjectType> Yielded<Member> for C {
     }
 }
 
+// A union or an interface as a Rust type: the value holds the object. By value, alone and
+// in a list; and by reference, where the row that a value holds is lent with it. (A
+// reference to such a type is not also a reference to a row: a row by reference is of a
+// type that says it is an object type. Were it of any type, the two readings would both be
+// there for every such enum, since the compiler chooses a form without looking at
+// lifetimes, and it would ask which is meant.)
+macro_rules! member_forms {
+    ($kind:ident, $how:ident) => {
+        impl<U: $kind> Yielded<Member, how::$how> for U {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                self.yield_object(out)
+            }
+        }
+
+        impl<U: $kind> Yielded<List<Member>, how::Each<how::$how>> for Vec<U> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| self.into_iter().try_for_each(|object| object.yield_object(items.item())))
+            }
+        }
+
+        impl<U: $kind> Yielded<Member, how::$how<how::Lent>> for &U {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                self.lend_object(out)
+            }
+        }
+
+        impl<U: $kind> Yielded<List<Member>, how::Each<how::$how<how::Lent>>> for &[U] {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| self.iter().try_for_each(|object| object.lend_object(items.item())))
+            }
+        }
+
+        impl<U: $kind> Yielded<List<Member>, how::Each<how::$how<how::Lent>>> for &Vec<U> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| self.iter().try_for_each(|object| object.lend_object(items.item())))
+            }
+        }
+
+        impl<U: $kind> Yielded<List<Member>, how::Each<how::$how<how::Lent>>> for Vec<&U> {
+            #[inline]
+            fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
+            where
+                Self: 'a,
+            {
+                out.list(|items| self.into_iter().try_for_each(|object| object.lend_object(items.item())))
+            }
+        }
+    };
+}
+member_forms!(UnionType, OfUnion);
+member_forms!(InterfaceType, OfInterface);
+
 // Lists of them: objects of several types one by one, or rows of one type together.
 
 impl Yielded<List<Member>, how::Each<how::Lent>> for Vec<engine::Object<'_>> {
@@ -397,7 +486,7 @@ impl Yielded<List<Member>, how::Each<how::Lent>> for Vec<engine::Object<'_>> {
     }
 }
 
-impl<C: AnyRow> Yielded<List<Member>, how::Lent> for &[C] {
+impl<C: ObjectType> Yielded<List<Member>, how::Lent> for &[C] {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -407,7 +496,7 @@ impl<C: AnyRow> Yielded<List<Member>, how::Lent> for &[C] {
     }
 }
 
-impl<C: AnyRow> Yielded<List<Member>, how::Lent> for &Vec<C> {
+impl<C: ObjectType> Yielded<List<Member>, how::Lent> for &Vec<C> {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -430,7 +519,7 @@ impl<C: ObjectType> Yielded<List<Member>> for Vec<C> {
     }
 }
 
-impl<C: AnyRow> Yielded<List<Member>, how::Each<how::Lent>> for Vec<&C> {
+impl<C: ObjectType> Yielded<List<Member>, how::Each<how::Lent>> for Vec<&C> {
     #[inline]
     fn yielded<'a>(self, out: Yield<'_, 'a>) -> Flow
     where
@@ -836,7 +925,7 @@ impl<K, How, R: Yielded<K, How>, E: Into<Failure>> Batched<K, how::Tried<how::Ro
     label = "not a resolver for this field",
     note = "a leaf takes `fn(&{P}) -> T` or `async fn(&{P}) -> T` with `T: Output`",
     note = "an object takes a function of `&{P}` that returns `&C` or `C`; a list takes one that returns `&[C]` or `Vec<C>`, or a `Vec` of items: `&C`, `Option` or `Result` of an item, or lists again; `Option` and `Result` of these are accepted; a batch `async fn(Vec<&{P}>)` returns a `Vec` of them",
-    note = "a field of an interface or a union whose object types are different Rust types (`Member`) takes a row of any of them by reference, or `Object::from(&row)` of the engine, and a `Vec` of those for a list; a load does not resolve such a field yet",
+    note = "a field of an interface or a union whose object types are different Rust types (`Member`) takes a row, `&C` or `C`, of a type that says it is an object type (`ObjectType`, which `derive(Object)` writes); a row of any other type is made the engine's object, `Object::from(&row)`; a Rust enum that derives `Union` or `Interface` is taken by value or by reference; for a list, a `Vec` of these; a load does not resolve such a field yet",
     note = "an `async` resolver's future must be `Send`; a resolver takes at most four parameters after its parent; a batch takes its parents as `Vec<&{P}>`",
     note = "a closure needs its parameter types written out, and `by_ref(..)` if it returns a borrow of its argument; the module `resolve` lists every form"
 )]

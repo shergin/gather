@@ -66,8 +66,10 @@ impl Case {
                 rendering.load(&model, &decisions, turn);
             }
         }
-        // And which recipes fail at the very end.
+        // And which recipes fail after that.
         model.read_recipes(&mut choices);
+        // And which leaves are enums at the very end.
+        model.read_enums(&mut choices);
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
     }
 }

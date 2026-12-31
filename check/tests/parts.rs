@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use common::*;
 use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Argument, Condition, Entry, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
+use gather_check::model::{Argument, Condition, ENUMS, Entry, Enum, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
 use gather_check::reference::{self, Failed, execute, execute_with};
 use gather_check::runner::{Case, check};
 use gather_check::shrink::shrink;
@@ -272,6 +272,46 @@ fn leaves_are_of_their_kind() {
     }
 }
 
+/// The `Color` with `RED`, `GREEN` and `BLUE`.
+const COLOR: Kind = Kind::Enum(Enum { place: 0, of: &ENUMS[0] });
+
+fn string(text: &str) -> Outcome {
+    Outcome::Str(text.into())
+}
+
+/// A name of the enum is a string. Anything else is an error that names the enum.
+#[test]
+fn a_leaf_of_an_enum_is_one_of_its_names() {
+    let of = |marks, outcome| model(vec![position(&[(ty(COLOR, marks), None)])], 0, object(0, vec![(outcome, vec![])]));
+    let lacks = |quoted: &str| format!("the resolver returned `{quoted}`, and `Color` has no such value");
+    let instead = |what: &str, ty: &str| format!("the resolver returned {what} where the field is declared as `{ty}`");
+    check_reference(&of("!", string("GREEN")), r#"{"f0":"GREEN"}"#, &[]);
+    check_reference(&of("?", Outcome::Null), r#"{"f0":null}"#, &[]);
+    check_reference(&of("!", Outcome::Null), "null", &[(NULL_FIELD, &[key("f0")])]);
+    for (text, quoted) in [
+        ("green", "green".to_owned()),
+        ("", String::new()),
+        (&"é".repeat(40), "é".repeat(40)),
+        (&"é".repeat(41), "é".repeat(40) + "..."),
+        // A name of another enum.
+        ("PINK", "PINK".to_owned()),
+    ] {
+        check_reference(&of("?", string(text)), r#"{"f0":null}"#, &[(&lacks(&quoted), &[key("f0")])]);
+        check_reference(&of("!", string(text)), "null", &[(&lacks(&quoted), &[key("f0")])]);
+    }
+    for (outcome, what) in [(Outcome::Int(1), "an integer"), (Outcome::Float(f64::NAN), "a float"), (Outcome::Bool(true), "a boolean")] {
+        check_reference(&of("!", outcome), "null", &[(&instead(what, "Color!"), &[key("f0")])]);
+    }
+    check_reference(&of("?!", string("RED")), r#"{"f0":null}"#, &[(&instead("a string", "[Color!]"), &[key("f0")])]);
+    let items = || Outcome::List(vec![string("RED"), string("red"), Outcome::Int(1), string("BLUE")]);
+    let [first, second] = [[key("f0"), Index(1)], [key("f0"), Index(2)]];
+    check_reference(&of("!?", items()), r#"{"f0":["RED",null,null,"BLUE"]}"#, &[(&lacks("red"), &first), (&instead("an integer", "Color"), &second)]);
+    check_reference(&of("?!", items()), r#"{"f0":null}"#, &[(&lacks("red"), &first)]);
+    let text = Outcome::Text(Text { json: r#""red""#.into(), via: Via::Json, errors: vec![] });
+    check_reference(&of("!", text), r#"{"f0":"red"}"#, &[]);
+    assert_eq!(execute(&of("?", string("red"))).errors[0].kind, ErrorKind::Mistake);
+}
+
 /// `{ f0 { f0 f1 } f1 }`, where the first inner field violates and the second one fails.
 #[test]
 fn a_violation_stops_the_object_it_passes_through_and_nothing_else() {
@@ -394,6 +434,19 @@ fn an_argument_changes_what_a_field_yields() {
     check_reference(&model, r##"{"f0":[3,2.5,"a#2",true,null],"f1":null,"f2":{},"f3":{}}"##, &[("x#-5", &[key("f1")])]);
     let other = model.with_other_variables().expect("a field takes a variable");
     check_reference(&other, r##"{"f0":[4,3.5,"a#3",false,null],"f1":null,"f2":null,"f3":{}}"##, &[("x#-5", &[key("f1")]), ("no objects under 3", &[key("f2")])]);
+}
+
+/// A name of an enum becomes another one, around the end and the beginning. A string that is none stays
+/// none.
+#[test]
+fn an_argument_moves_a_name_among_those_of_the_enum() {
+    for (argument, data) in [(1, r#"["GREEN","RED",null]"#), (3, r#"["RED","BLUE",null]"#), (-1, r#"["BLUE","GREEN",null]"#), (-128, r#"["GREEN","RED",null]"#)] {
+        let mut fields = position(&[(ty(COLOR, "??"), None)]);
+        fields.fields[0].argument = Some(Argument::Constant(argument));
+        let items = Outcome::List(vec![string("RED"), string("BLUE"), string("PINK")]);
+        let error = format!("the resolver returned `PINK#{argument}`, and `Color` has no such value");
+        check_reference(&model(vec![fields], 0, object(0, vec![(items, vec![])])), &format!(r#"{{"f0":{data}}}"#), &[(&error, &[key("f0"), Index(2)])]);
+    }
 }
 
 /// An effect whose arguments cannot be made fails at its own field and at the one it provides, whatever

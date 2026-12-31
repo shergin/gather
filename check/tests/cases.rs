@@ -283,6 +283,33 @@ fn the_cases_of_a_seed_cover_every_field_without_arguments() {
     assert_eq!(missed, []);
 }
 
+/// And enums. A case in nine or so has some, so more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_enums() {
+    use Point::*;
+    let cover = run_cases_that(9, |bytes| !Case::read(bytes).model.enums.is_empty());
+    let points = [
+        EnumField,
+        EnumList,
+        EnumLists,
+        SeveralEnums,
+        EnumName,
+        EnumLacks,
+        EnumLacksLong,
+        EnumMisfit,
+        EnumProvided,
+        EnumNeeded,
+        EnumWritten,
+        EnumStored,
+        EnumTyped,
+        PlanEnumeration,
+        BuilderEnumeration,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
 /// And what costs points. A case in five or so has a budget of them, so more cases are looked at.
 #[test]
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]

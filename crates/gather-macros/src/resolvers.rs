@@ -132,9 +132,60 @@ impl Parameter {
     }
 }
 
-/// Reads the parameters of a method. Returns whether it takes `&self`, and what it takes
-/// after that. A method that takes itself in another way is not a field.
-fn parameters(group: &Group) -> Result<(bool, Vec<Parameter>), Error> {
+/// Whether `ty` is the type of the block, which is written `row`: `Self`, or the type by
+/// its name, with as much of its path as either has.
+fn is_row(ty: &[TokenTree], row: &[TokenTree]) -> bool {
+    let words = |tokens: &[TokenTree]| peel(tokens.iter().cloned().collect()).into_iter().map(|token| token.to_string()).filter(|word| word != ":").collect::<Vec<_>>();
+    let (ty, row) = (words(ty), words(row));
+    ty == ["Self"] || !ty.is_empty() && (row.ends_with(&ty) || ty.ends_with(&row))
+}
+
+/// Whether a first parameter is the parents of a batch, `posts: Vec<&Self>`, and if it is,
+/// whether it asks for them as `&mut`, which a batch is not given. The `Vec` may be written
+/// with its path, the type of the block by its name, and either may come from a
+/// `macro_rules!` in a group of its own.
+fn takes_rows(first: &[TokenTree], row: &[TokenTree]) -> Option<bool> {
+    let colon = first.iter().position(|token| is_punct(Some(token), ':'))?;
+    let ty: Vec<TokenTree> = peel(first[colon + 1..].iter().cloned().collect()).into_iter().collect();
+    let (Some(vec), inside) = named(&ty) else { return None };
+    let mut inside = Cursor::new(inside.iter().cloned().collect(), Span::call_site());
+    let of: Vec<TokenTree> = peel(inside.until_comma().into_iter().collect()).into_iter().collect();
+    if vec != "Vec" || !inside.is_empty() || !is_row(&referent(&of)?, row) {
+        return None;
+    }
+    Some(of.iter().any(|token| is_word(Some(token), "mut")))
+}
+
+/// What a batch returns for one object: what its `Vec` is of, also where the `Vec` is what
+/// a `Result` is of.
+fn one_of(returns: &[TokenTree]) -> Option<Vec<TokenTree>> {
+    let ty: Vec<TokenTree> = peel(returns.iter().cloned().collect()).into_iter().collect();
+    let (Some(name), inside) = named(&ty) else { return None };
+    let mut inside = Cursor::new(inside.iter().cloned().collect(), Span::call_site());
+    let first = inside.until_comma();
+    match &*name {
+        "Vec" if inside.is_empty() && !first.is_empty() => Some(first),
+        "Result" => one_of(&first),
+        _ => None,
+    }
+}
+
+/// What a function of the block takes first, which says whether it resolves a field.
+#[derive(Clone, Copy, PartialEq)]
+enum Parent {
+    /// `&self`: the function is called for one object.
+    One,
+    /// `Vec<&Self>`: it is called once, for all the objects that wait, if it is `async`.
+    Every,
+    /// `Vec<&mut Self>`: what a batch would take, but for the `mut`.
+    EveryMutably,
+    /// Anything else: it resolves no field.
+    None,
+}
+
+/// Reads the parameters of a method. Returns how it takes the object it is called for, and
+/// what it takes after that. A method that takes itself in another way is not a field.
+fn parameters(group: &Group, row: &[TokenTree]) -> Result<(Parent, Vec<Parameter>), Error> {
     let mut list = Cursor::new(group.stream(), group.span());
     // The receiver, if there is one: `&self`, with or without a lifetime.
     let first = list.until_comma();
@@ -143,9 +194,12 @@ fn parameters(group: &Group) -> Result<(bool, Vec<Parameter>), Error> {
         [TokenTree::Punct(and), TokenTree::Punct(tick), TokenTree::Ident(_), TokenTree::Ident(this)] => and.as_char() == '&' && tick.as_char() == '\'' && this.to_string() == "self",
         _ => false,
     };
-    if !by_reference {
-        return Ok((false, Vec::new()));
-    }
+    let parent = match (by_reference, takes_rows(&first, row)) {
+        (true, _) => Parent::One,
+        (false, Some(false)) => Parent::Every,
+        (false, Some(true)) => return Ok((Parent::EveryMutably, Vec::new())),
+        (false, None) => return Ok((Parent::None, Vec::new())),
+    };
     let mut found = Vec::new();
     while !list.is_empty() {
         let attributes = list.attributes();
@@ -166,7 +220,7 @@ fn parameters(group: &Group) -> Result<(bool, Vec<Parameter>), Error> {
         }
         found.push(Parameter { attributes, pattern, ty: closed(list.until_comma(), false) });
     }
-    Ok((true, found))
+    Ok((parent, found))
 }
 
 /// A method of the block, as far as a field is made of it.
@@ -176,7 +230,8 @@ struct Method {
     is_async: bool,
     /// Whether it has parameters of its own in angle brackets.
     generic: bool,
-    takes_self: bool,
+    /// How it takes the object that it resolves a field for, if it does.
+    parent: Parent,
     taken: Vec<Parameter>,
     returns: Vec<TokenTree>,
 }
@@ -193,7 +248,10 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     // the parameter that takes all the arguments be: the field is told of it either way.
     // (A method that is no field is left as it is.)
     let named = |parameter: &Parameter| !matches!(role(&parameter.ty), Role::Given | Role::Whole(_));
-    let is_field = method.takes_self && !method.attributes.has("skip");
+    // A batch is `async`: a function that takes every object and is not resolves no field.
+    let batch = method.parent == Parent::Every && method.is_async;
+    let takes_self = method.parent == Parent::One || batch;
+    let is_field = takes_self && !method.attributes.has("skip");
     let by_name = method.taken.iter().any(named);
     for parameter in &mut method.taken {
         errors.append(&mut parameter.attributes.wrong);
@@ -211,22 +269,43 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     if errors.len() > before {
         return Ok(None);
     }
-    let Method { attributes, name, is_async, generic, takes_self, taken, returns } = &*method;
+    let Method { attributes, name, is_async, generic, parent, taken, returns } = &*method;
     let skipped = attributes.flag("skip")?;
+    if *parent == Parent::EveryMutably && *is_async && !skipped {
+        return Err(Error::new(name.span(), "a batch is lent its objects, and does not change them: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`"));
+    }
     if !takes_self {
         // What does not take `&self` is no field, and may say that it is none.
+        let why = match parent {
+            Parent::Every | Parent::EveryMutably => "a function that takes `Vec<&Self>` is one only if it is `async`",
+            _ => "a function that does not take `&self` is none",
+        };
         return match attributes.options.iter().find(|option| option.name.to_string() != "skip") {
-            Some(option) => Err(Error::new(option.name.span(), format!("`{}` is said of a field, and a function that does not take `&self` is none", option.name))),
+            Some(option) => Err(Error::new(option.name.span(), format!("`{}` is said of a field, and {why}", option.name))),
             None => Ok(None),
         };
     }
     if skipped {
-        return Ok(None);
+        return match attributes.options.iter().find(|option| option.name.to_string() != "skip") {
+            Some(option) => Err(Error::new(option.name.span(), format!("`{}` is said of a field, and a method that is skipped is none", option.name))),
+            None => Ok(None),
+        };
     }
     if returns.is_empty() {
         return Err(Error::new(name.span(), "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`"));
     }
     let field = attributes.text("name")?.unwrap_or_else(|| camel(&name.to_string()));
+    // A batch returns one result for each object, and the field is of the type of one.
+    let one;
+    let returns = match batch {
+        false => returns.as_slice(),
+        true => {
+            let no_vec =
+                "a batch returns one result for each object, in a `Vec`: `async fn lengths(posts: Vec<&Self>) -> Vec<i32>`; a function that is no field is marked `#[graphql(skip)]`";
+            one = one_of(returns).ok_or_else(|| Error::new(name.span(), no_vec))?;
+            one.as_slice()
+        }
+    };
     let returned: TokenStream = without_self(returns.iter().cloned().collect(), row);
     parts.push((format!("__Method{number}"), TokenStream::from(TokenTree::Ident(name.clone()))));
     parts.push((format!("__Returns{number}"), with_lifetime(returned.clone(), "_", true)));
@@ -251,7 +330,17 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
 
     // The parameters that are arguments of the field are read from the request into one
     // value, and the method is called with them from a function that takes that value.
-    let (mut resolver, mut arguments) = (format!("__Row::__Method{number}"), String::new());
+    // The method is named where it is written, so that what the compiler says of it as a
+    // resolver it says there, and not at the type of the block.
+    let at_method = |mut token: TokenTree| {
+        token.set_span(token.span().located_at(name.span()));
+        token
+    };
+    parts.push((format!("__RowAt{number}"), row.clone().into_iter().map(at_method).collect()));
+    let (mut resolver, mut arguments) = (format!("__RowAt{number}::__Method{number}"), String::new());
+    if by_name && batch {
+        return Err(Error::new(name.span(), "a batch cannot take arguments by name yet: take them as one value, `Args<A>`"));
+    }
     if by_name {
         if *generic {
             return Err(Error::new(name.span(), "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`"));
@@ -467,7 +556,8 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
         let Some(list) = members.group(Delimiter::Parenthesis) else {
             return Err(Error::new(members.span(), "the parameters of the method are expected here").into());
         };
-        let (takes_self, taken) = parameters(&list)?;
+        let (parent, taken) = parameters(&list, &row.clone().into_iter().collect::<Vec<_>>())?;
+        let takes_self = parent == Parent::One || parent == Parent::Every && is_async;
         // The parameters go back without what was said of them for this macro, and without
         // their documentation, which Rust does not let a parameter have.
         let mut written = Cursor::new(list.stream(), list.span());
@@ -502,7 +592,7 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
             }
         }
 
-        let mut method = Method { attributes, name, is_async, generic, takes_self, taken, returns };
+        let mut method = Method { attributes, name, is_async, generic, parent, taken, returns };
         match field(&mut method, number, &row, &mut parts, &mut errors) {
             Ok(Some(written)) => {
                 fields.push_str(&written);

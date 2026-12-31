@@ -119,7 +119,7 @@ fn the_schema_is_what_was_said() {
         .describe_argument("first", "How many at most.")
         .description("Everyone.");
     b.field(root, "search", found.non_null().list(), |_: &Query| Vec::<Row<'_>>::new()).argument("filter", filter.non_null()).argument_or("since", date, "1970-01-01");
-    b.field(root, "node", node, |_: &Query| None::<&User>).argument("id", ID.non_null());
+    b.field(root, "node", node, |_: &Query| None::<Row<'_>>).argument("id", ID.non_null());
     b.field(root, "drawn", drawn.list().non_null().list(), |_: &Query| Vec::<Vec<&Shape>>::new());
     b.field(change, "nothing", BOOLEAN, |_: &()| true);
     b.field(user, "id", ID.non_null(), |user: &User| user.id);
@@ -611,8 +611,8 @@ fn an_interface_declares_arguments_as_one_value() {
     b.implement(user, author);
     b.declare(author, "titles", STRING.list()).args::<First>();
     b.field(user, "titles", STRING.list(), titles).args::<First>();
-    fn first(query: &Query) -> &User {
-        &query.users[0]
+    fn first(query: &Query) -> Row<'_> {
+        Row::from(&query.users[0])
     }
     b.field(query, "author", author, first);
     let service = service(b, blog());
@@ -906,7 +906,7 @@ fn members_and_interfaces_are_said_once() {
     let (any, node) = (b.union("Any"), b.interface("Node"));
     b.declare(node, "id", ID.non_null());
     b.member(any.non_null(), user.non_null()).implement(user.non_null(), node.non_null());
-    b.field(query, "any", any, |_: &Query| None::<&User>);
+    b.field(query, "any", any, |_: &Query| None::<Row<'_>>);
     let written = built(b).definition().to_string();
     assert!(written.contains("type User implements Node {") && written.contains("union Any = User"), "{written}");
 

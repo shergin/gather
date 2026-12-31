@@ -116,14 +116,19 @@ pub use load::{Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
 pub use resolve::{Leaf, List, Member, Object, OneOf, Resolver, RowKind, Typed, Yielded, by_ref};
-pub use schema::{ArgumentList, Arguments, BOOLEAN, Declares, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, Kinded, ObjectType, STRING, Schema, SchemaBuilder, SchemaError, Type};
+pub use schema::{
+    ArgumentList, Arguments, BOOLEAN, Declares, EnumType, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, InputObjectType, InterfaceType, Kinded, ObjectType, STRING, ScalarType,
+    Schema, SchemaBuilder, SchemaError, Type, UnionType,
+};
 #[doc(hidden)]
 pub use types::__private;
-pub use types::{Id, InputType, OutputType, Resolvers, object_type};
+pub use types::{Id, InputType, OutputType, Resolvers, enum_type, input_object_type, interface_type, object_type, read_enum, read_input_object, read_scalar, scalar_type, union_type};
 
-/// The derive of an object type from a struct, and the attribute that makes the methods of
-/// an `impl` block its fields.
-pub use gather_macros::{Object, resolvers};
+/// The derives. From a struct: an object type, an input object, the arguments of a field.
+/// From an enum: an enum, a union, an interface. For a type that reads and writes itself:
+/// what makes it a scalar. And the attribute that makes the methods of an `impl` block the
+/// fields of an object type.
+pub use gather_macros::{Arguments, Enum, InputObject, Interface, Object, Scalar, Union, resolvers};
 /// A schema as data: its types, fields and arguments, as [`Schema::definition`] has them
 /// and [`SchemaBuilder::data`] builds them.
 pub use gather_schema as data;
@@ -139,6 +144,6 @@ pub use gather_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, Step
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use gather_engine as engine;
 pub use gather_engine::{
-    AnyRow, Budget, Context, Cut, EffectKernel, Error, ErrorKind, Failure, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, KernelSet, Manifest, Needed, ObjectId, Observer, PathStep, Plan,
-    Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Stop, Ty, When, Yield,
+    AnyRow, Budget, Context, Cut, EffectKernel, Enumeration, Error, ErrorKind, Failure, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, KernelSet, Manifest, Needed, ObjectId, Observer,
+    PathStep, Plan, Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Stop, Ty, When, Yield,
 };

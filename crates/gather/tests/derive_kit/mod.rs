@@ -77,3 +77,14 @@ impl Arguments for Page {
         Ok(Page { first, after: arguments.get("after").and_then(Value::as_i32) })
     }
 }
+
+/// What a request is refused with before anything runs: the step that refuses it, and the
+/// line, the column and the message of each error.
+#[track_caller]
+pub fn refused<T: ObjectType>(root: T, document: &str, variables: Option<&str>) -> String {
+    let service = schema::<T>().serve().query(root).build().unwrap_or_else(|errors| panic!("{errors}"));
+    let Reply::Refused(refusal) = block_on(service.execute(document, None, variables, Request::default())) else { panic!("`{document}` is answered") };
+    let place = |error: &plan::Error| error.location().map_or("nowhere".to_owned(), |at| format!("{}:{}", at.line, at.column));
+    let errors: Vec<String> = refusal.errors.iter().map(|error| format!("{}: {}", place(error), error.message())).collect();
+    format!("{:?}: {}", refusal.step, errors.join("; "))
+}

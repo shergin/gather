@@ -23,6 +23,11 @@ impl Typed for Shape {
     fn object(&self) -> ObjectId { self.object }
 }
 
+impl ObjectType for User {
+    const NAME: &'static str = "User";
+    fn fields(_: &mut SchemaBuilder, _: Type<Object<User>>) {}
+}
+
 fn one(query: &Query) -> &User { &query.user }
 fn all(query: &Query) -> &[User] { &query.users }
 fn each(query: &Query) -> Vec<&User> { query.users.iter().collect() }
@@ -43,6 +48,9 @@ const RIGHT: &str = r#"
     b.field(query, "nested", user.list().list(), |_: &Query| Vec::<Vec<&User>>::new());
     b.field(query, "node", node, one);
     b.field(query, "nodes", node.list(), each);
+    b.field(query, "pointer", node, |_: &Query| None::<std::sync::Arc<User>>);
+    b.field(query, "other", node, |_: &Query| None::<engine::Object<'_>>);
+    b.field(query, "others", node.list(), |_: &Query| Vec::<engine::Object<'_>>::new());
     b.declare(node, "id", ID);
     b.member(found, user).member(found, post).implement(user, node).implement(node, node);
     b.field(query, "boxed", user, |_: &Query| None::<Box<User>>);
@@ -50,7 +58,7 @@ const RIGHT: &str = r#"
 "#;
 
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 19] = [
+const WRONG: [(&str, &str, &[&str]); 24] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -68,7 +76,40 @@ const WRONG: [(&str, &str, &[&str]); 19] = [
     ("an_object_type_implemented", r#"b.implement(user, post);"#, &["Object<Post>", "Declares"]),
     ("a_pointer_to_another_type", r#"b.field(query, "user", user, |_: &Query| None::<Box<Post>>);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("pointers_for_an_object", r#"b.field(query, "user", user, |_: &Query| Vec::<Box<User>>::new());"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
-    ("a_pointer_by_value_for_a_member", r#"b.field(query, "node", node, |_: &Query| None::<std::sync::Arc<User>>);"#, &["this does not resolve a field of `Query` declared as `Member`"]),
+    (
+        "a_pointer_to_a_row_that_does_not_say_what_it_is",
+        r#"b.field(query, "node", node, |_: &Query| None::<std::sync::Arc<Post>>);"#,
+        &["this does not resolve a field of `Query` declared as `Member`"],
+    ),
+    (
+        "a_load_of_no_objects",
+        r#"struct Names; impl Loader for Names { type Key = i32; type Value = String; async fn load(&self, _: &[i32]) -> Vec<Loaded<String>> { vec![] } }
+#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, names: Lookup<Names>) -> Load<Names> { names.one(self.id) } }"#,
+        &[
+            "String` is not the rows of an object type",
+            "a struct that is an object type derives `Object`",
+            "a method that returns `Load<L>` resolves a field of objects, which the loader's values are the rows of: a loader of anything else is asked from an `async` method, with `get(key).await`",
+        ],
+    ),
+    (
+        "a_pointer_in_a_value_of_a_union",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[derive(Union)] enum Found<'a> { Page(&'a Box<Page>) }"#,
+        &["`&'a Box<Page>` is not a row of an object type", "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`"],
+    ),
+    // `Post` is declared by hand here, and does not say what it is the rows of.
+    (
+        "a_row_that_does_not_say_what_it_is",
+        r#"b.field(query, "node", node, |_: &Query| None::<&Post>);"#,
+        &["this does not resolve a field of `Query` declared as `Member`", "not a resolver for this field", "`Object::from(&row)`"],
+    ),
+    (
+        "rows_that_do_not_say_what_they_are",
+        r#"b.field(query, "nodes", node.list(), |_: &Query| Vec::<&Post>::new());"#,
+        &["this does not resolve a field of `Query` declared as `List<Member>`"],
+    ),
+    ("a_row_by_value_that_does_not_say_what_it_is", r#"b.field(query, "node", node, |_: &Query| Post { id: 1 });"#, &["this does not resolve a field of `Query` declared as `Member`"]),
     ("an_object_type_declared_on", r#"b.declare(user, "id", ID);"#, &["Object<User>", "Declares"]),
 ];
 

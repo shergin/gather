@@ -31,9 +31,60 @@ pub enum Kind {
     Custom,
     /// A custom scalar whose values are any JSON.
     Any,
+    /// The names of the values of an enum.
+    Enum(Enum),
     /// Objects that a kernel delivers as JSON text, at a field without a position for them.
     Whole,
     Object,
+}
+
+/// An enum: its name, and the names of its values in the order in which they are declared.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Enumerated {
+    pub name: &'static str,
+    pub values: &'static [&'static str],
+}
+
+/// The enums that a plan may declare. Some have values in common, one has a value twice, one has names
+/// that JSON has to escape or that a message would cut, and one has none at all.
+pub const ENUMS: [Enumerated; 7] = [
+    Enumerated { name: "Color", values: &["RED", "GREEN", "BLUE"] },
+    Enumerated { name: "Mood", values: &["CALM", "BLUE", "red", "BLUE", "RED_"] },
+    Enumerated { name: "One", values: &["ONE"] },
+    Enumerated { name: "Digit", values: &["ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"] },
+    Enumerated { name: "Odd", values: &["", "a\"b\\", "漢字", "A_NAME_OF_MORE_THAN_THE_FORTY_CHARACTERS_THAT_A_MESSAGE_QUOTES", "\n"] },
+    Enumerated { name: "Never", values: &[] },
+    // Another one of the same name.
+    Enumerated { name: "Color", values: &["PINK", "GREEN"] },
+];
+
+/// Strings that few of the enums have, or none.
+const LACKED: [&str; 10] = [
+    "PINK",
+    "red",
+    "RED ",
+    "RE",
+    "REDD",
+    "",
+    "ONE",
+    "THIS_ONE_HAS_THE_FORTY_CHARACTERS_QUOTED",
+    "THIS_ONE_HAS_FORTY_ONE_OF_THEM_WHICH_IS_1",
+    "é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀é漢😀",
+];
+
+/// One of the enums that a plan declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Enum {
+    /// Its place among those of the plan.
+    pub place: usize,
+    pub of: &'static Enumerated,
+}
+
+/// Its values are printed with the model.
+impl fmt::Debug for Enum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.place)
+    }
 }
 
 /// A declared type: a named type under list wrappers.
@@ -45,11 +96,12 @@ pub struct Type {
 }
 
 impl Kind {
-    /// Whether a leaf like `outcome` may be written where the kind is declared.
+    /// Whether a leaf like `outcome` may be written where the kind is declared. Which strings an enum
+    /// takes is another question.
     pub fn takes(self, outcome: &Outcome) -> bool {
         use Kind::*;
         match outcome {
-            Outcome::Str(_) => matches!(self, Str | Id | Custom | Any),
+            Outcome::Str(_) => matches!(self, Str | Id | Custom | Any | Enum(_)),
             Outcome::Int(_) => matches!(self, Int | Float | Id | Custom | Any),
             Outcome::Float(_) => matches!(self, Float | Custom | Any),
             Outcome::Bool(_) => matches!(self, Bool | Custom | Any),
@@ -64,8 +116,8 @@ impl Type {
         self.non_null.len() - 1
     }
 
-    /// The same type in the engine's terms.
-    pub fn ty(&self) -> Ty {
+    /// The same type in the engine's terms. `enums` are the types of the plan's enums.
+    pub fn ty(&self, enums: &[Ty]) -> Ty {
         let named = match self.kind {
             Kind::Int => Ty::INT,
             Kind::Float => Ty::FLOAT,
@@ -73,6 +125,7 @@ impl Type {
             Kind::Bool => Ty::BOOLEAN,
             Kind::Id => Ty::ID,
             Kind::Custom | Kind::Any => Ty::SCALAR,
+            Kind::Enum(one) => enums[one.place],
             Kind::Object | Kind::Whole => Ty::OBJECT,
         };
         let marked = |ty: Ty, non_null: bool| if non_null { ty.non_null() } else { ty };
@@ -434,6 +487,8 @@ pub struct Model {
     pub keys: Vec<usize>,
     /// By key and position: what the key's object is there, if that is another object.
     pub others: Arc<HashMap<(usize, usize), Obj>>,
+    /// The enums that the plan declares, in order. One may be there twice.
+    pub enums: Vec<&'static Enumerated>,
 }
 
 impl Model {
@@ -484,6 +539,7 @@ impl Model {
             catalog: catalog(&node, nodes),
             keys: (0..nodes).collect(),
             others: Arc::default(),
+            enums: Vec::new(),
             data: Obj { node, token: None },
             nodes,
             shares,
@@ -540,8 +596,8 @@ impl Model {
         }
     }
 
-    /// Says which recipes fail, and for which variables. This is read last of all: whether any does,
-    /// and eight decisions that the fields share in turns.
+    /// Says which recipes fail, and for which variables. This is read after everything else in a case,
+    /// keys and all: whether any does, and eight decisions that the fields share in turns.
     pub fn read_recipes(&mut self, choices: &mut Choices<'_>) {
         if !choices.odds(150) {
             return;
@@ -555,6 +611,53 @@ impl Model {
                 field.refuses = Some(decision);
             }
         }
+    }
+
+    /// Makes enums of leaf fields, and names of what they hold. This is read last of all: whether there
+    /// are any, which ones the plan declares, eight decisions that the leaf fields share in turns, and
+    /// eight that the leaves share.
+    ///
+    /// Nulls, failures, mistakes, text, and leaves where lists are declared stay what they are.
+    pub fn read_enums(&mut self, choices: &mut Choices<'_>) {
+        if !choices.odds(150) {
+            return;
+        }
+        let count = 1 + choices.below(4);
+        self.enums = (0..count).map(|_| &ENUMS[choices.below(ENUMS.len())]).collect();
+        let wrong = choices.pick(&[0, 10, 40, 120]);
+        let fields = [(); 8].map(|()| choices.byte());
+        let leaves = [(); 8].map(|()| choices.byte());
+        let positions = Arc::get_mut(&mut self.positions).expect("the model was just made");
+        let leaf_fields = positions.iter_mut().flat_map(|position| &mut position.fields).filter(|field| !matches!(field.ty.kind, Kind::Object | Kind::Whole));
+        for (found, field) in leaf_fields.enumerate() {
+            let decision = usize::from(fields[found % fields.len()]) + found / fields.len();
+            if decision % 4 == 3 {
+                continue;
+            }
+            let place = (decision >> 2) % count;
+            hit(match field.ty.depth() {
+                0 => Point::EnumField,
+                1 => Point::EnumList,
+                _ => Point::EnumLists,
+            });
+            if field.links.provided_by.is_some() {
+                hit(Point::EnumProvided);
+            }
+            if field.links.needed {
+                hit(Point::EnumNeeded);
+            }
+            field.ty.kind = Kind::Enum(Enum { place, of: self.enums[place] });
+        }
+        if count > 1 {
+            hit(Point::SeveralEnums);
+        }
+        let mut naming = Naming { positions: &self.positions, leaves, wrong, count: 0, known: HashMap::new() };
+        self.data.node = naming.node(&self.data.node);
+        for node in &mut self.catalog {
+            *node = naming.node(node);
+        }
+        let others = self.others.iter().map(|(at, obj)| (*at, Obj { node: naming.node(&obj.node), token: None })).collect();
+        self.others = Arc::new(others);
     }
 
     /// Whether anything has a cost.
@@ -688,6 +791,7 @@ impl Model {
             catalog: self.catalog.clone(),
             keys: self.keys.clone(),
             others: self.others.clone(),
+            enums: self.enums.clone(),
             ..*self
         })
     }
@@ -750,6 +854,63 @@ fn catalog(root: &Arc<Node>, count: usize) -> Vec<Arc<Node>> {
     let mut found = vec![None; count];
     add(root, &mut found);
     found.into_iter().map(|node| node.unwrap_or_else(|| root.clone())).collect()
+}
+
+/// What makes names of the leaves that fields of enums hold.
+struct Naming<'m> {
+    positions: &'m [Position],
+    leaves: [u8; 8],
+    /// How many of the 256 bytes make a leaf that is no name of the enum.
+    wrong: u8,
+    /// The number of leaves so far.
+    count: usize,
+    /// The objects that are done, by number: one that is shared stays one.
+    known: HashMap<usize, Arc<Node>>,
+}
+
+impl Naming<'_> {
+    fn node(&mut self, node: &Arc<Node>) -> Arc<Node> {
+        if let Some(known) = self.known.get(&node.id) {
+            return known.clone();
+        }
+        let types = self.positions.get(node.position).map_or(&[][..], |position| &position.fields);
+        let outcomes = node.outcomes.iter().enumerate().map(|(index, outcome)| self.outcome(outcome, &types[index].ty, 0)).collect();
+        let children = node.children.iter().map(|objects| objects.iter().map(|obj| Obj { node: self.node(&obj.node), token: None }).collect()).collect();
+        let made = Arc::new(Node { id: node.id, position: node.position, outcomes, children, weight: node.weight });
+        self.known.insert(node.id, made.clone());
+        made
+    }
+
+    fn outcome(&mut self, outcome: &Outcome, ty: &Type, level: usize) -> Outcome {
+        let Kind::Enum(one) = ty.kind else { return outcome.clone() };
+        match outcome {
+            Outcome::List(items) => Outcome::List(items.iter().map(|item| self.outcome(item, ty, level + 1)).collect()),
+            Outcome::Int(_) | Outcome::Float(_) | Outcome::Str(_) | Outcome::Bool(_) if level == ty.depth() => self.leaf(outcome, one.of),
+            _ => outcome.clone(),
+        }
+    }
+
+    fn leaf(&mut self, held: &Outcome, of: &Enumerated) -> Outcome {
+        // The decisions are gone through with another step each time around.
+        let decision = self.leaves[(self.count + self.count / self.leaves.len()) % self.leaves.len()];
+        let pick = usize::from(decision) + self.count;
+        self.count += 1;
+        let made = match pick % 8 {
+            _ if decision <= 255 - self.wrong && !of.values.is_empty() => Outcome::Str(of.values[pick % of.values.len()].to_owned()),
+            0..=2 => Outcome::Str(LACKED[pick / 8 % LACKED.len()].to_owned()),
+            3 => Outcome::Int(pick as i64),
+            4 => Outcome::Float(1.5),
+            5 => Outcome::Bool(pick / 8 % 2 == 1),
+            _ => held.clone(),
+        };
+        hit(match &made {
+            Outcome::Str(name) if of.values.contains(&&**name) => Point::EnumName,
+            Outcome::Str(name) if name.chars().count() > 40 => Point::EnumLacksLong,
+            Outcome::Str(_) => Point::EnumLacks,
+            _ => Point::EnumMisfit,
+        });
+        made
+    }
 }
 
 /// How often things happen in one case, as numbers of bytes out of 256.
@@ -1101,6 +1262,7 @@ impl Reader<'_, '_> {
         }
         match shape.kind {
             Kind::Any | Kind::Whole => Outcome::Text(self.json()),
+            Kind::Enum(_) => unreachable!("fields are made enums when the data is there"),
             Kind::Object => {
                 if self.nodes >= 3 * ENOUGH_NODES {
                     return Outcome::Null;
@@ -1386,10 +1548,13 @@ impl fmt::Display for Condition {
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (place, of) in self.enums.iter().enumerate() {
+            writeln!(f, "enum {place}, {}: {:?}", of.name, of.values)?;
+        }
         for (index, position) in self.positions.iter().enumerate() {
             writeln!(f, "position {index}{}", if index == self.root { ", the root" } else { "" })?;
             for field in &position.fields {
-                write!(f, "  {:?}: {} ({:?})", field.key, field.ty.ty(), field.ty.kind)?;
+                write!(f, "  {:?}: {} ({:?})", field.key, reference::type_name(&field.ty, 0), field.ty.kind)?;
                 if !field.children.is_empty() {
                     write!(f, " -> positions {:?}{}", field.children, if field.shared { ", shared" } else { "" })?;
                 }

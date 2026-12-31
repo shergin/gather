@@ -66,6 +66,73 @@ pub trait Loader: Send + Sync + 'static {
 }
 
 /// A load, as data: the key, and through its type the loader it is for.
+///
+/// A method of a `#[resolvers]` block that returns one resolves a field of the object type
+/// that the loader's values are the rows of, nullable: what the loader does not find is
+/// null.
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// use gather::{Context, Load, Loaded, Loader, Lookup, Object, Request, Schema, resolvers};
+///
+/// #[derive(Object)]
+/// struct User { name: String }
+///
+/// #[derive(Object)]
+/// struct Post { title: String, #[graphql(skip)] author_id: i64 }
+///
+/// #[derive(Object)]
+/// struct Query { posts: Vec<Post> }
+///
+/// struct UserById { names: HashMap<i64, String> }
+///
+/// impl Loader for UserById {
+///     type Key = i64;
+///     type Value = User;
+///
+///     async fn load(&self, ids: &[i64]) -> Vec<Loaded<User>> {
+///         let find = |id: &i64| self.names.get(id).map_or(Loaded::Missing, |name| Loaded::Found(User { name: name.clone() }));
+///         ids.iter().map(find).collect()
+///     }
+/// }
+///
+/// #[resolvers]
+/// impl Post {
+///     /// Who wrote it: one call of the loader for all the posts of a request.
+///     fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
+///         users.one(self.author_id)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let schema = b.build()?;
+/// let author = schema.definition().type_named("Post").unwrap().field("author").unwrap();
+/// assert_eq!(schema.definition().written(author.ty()).to_string(), "User");
+///
+/// let post = |title: &str, author_id| Post { title: title.into(), author_id };
+/// let service = schema.serve().query(Query { posts: vec![post("Notes", 1), post("Letters", 2)] }).build()?;
+/// let context = Context::new().with(UserById { names: HashMap::from([(1, "Ada".to_owned())]) });
+/// let reply = pollster(service.execute("{ posts { title author { name } } }", None, None, Request::new(&context)));
+/// assert_eq!(
+///     String::from_utf8(reply.to_json())?,
+///     r#"{"data":{"posts":[{"title":"Notes","author":{"name":"Ada"}},{"title":"Letters","author":null}]}}"#
+/// );
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
 pub struct Load<L: Loader>(pub(crate) Asked<L::Key>);
 
 /// What a load asks for.

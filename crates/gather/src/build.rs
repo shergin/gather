@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use std::future::Future;
 
-use gather_engine::{AnyRow, FieldId, FieldRef, KernelSet, ObjectId, Plan, PlanBuilder, Pos, Request, Response, RowType, Ty, When};
+use gather_engine::{AnyRow, Enumeration, FieldId, FieldRef, KernelSet, ObjectId, Plan, PlanBuilder, Pos, Request, Response, RowType, Ty, When};
 
 use crate::resolve::{Leaf, List, Object, OneOf, Resolver};
 
@@ -208,6 +208,14 @@ impl OperationBuilder {
     pub fn position_of<P: AnyRow>(&mut self, object: ObjectId) -> At<P> {
         self.positions += 1;
         At { pos: self.plan.position(object, RowType::of::<P>()), rows: PhantomData }
+    }
+
+    /// Declares an enum called `name` with `values`, and gives the type of a field that is
+    /// one of them. A resolver returns the name of a value as a string, and a name that the
+    /// enum has not is an error of the field.
+    #[track_caller]
+    pub fn enumeration<'v>(&mut self, name: &str, values: impl IntoIterator<Item = &'v str>) -> Ty {
+        self.plan.enumeration(Enumeration::new(name, values))
     }
 
     /// Adds a field to position `at`, declared as `ty` and resolved by `resolver`.

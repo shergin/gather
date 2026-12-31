@@ -180,6 +180,18 @@ mod one {
     pub fn tried_owned(_: &Zoo) -> Result<Cat, String> {
         Err("no cat of its own".into())
     }
+    pub fn arc(zoo: &Zoo) -> Arc<Cat> {
+        Arc::new(zoo.cats[0].clone())
+    }
+    pub fn boxed(zoo: &Zoo) -> Box<Dog> {
+        Box::new(zoo.dogs[0].clone())
+    }
+    pub fn no_arc(_: &Zoo) -> Option<Arc<Cat>> {
+        None
+    }
+    pub fn tried_boxed(zoo: &Zoo) -> Result<Option<Box<Cat>>, String> {
+        Ok(zoo.cats.last().cloned().map(Box::new))
+    }
 }
 
 const ONE: &[Case] = &[
@@ -198,6 +210,10 @@ const ONE: &[Case] = &[
     ("owned", "Rex", &[]),
     ("some_owned", "Tom", &[]),
     ("tried_owned", "null", &[("no cat of its own", "")]),
+    ("arc", "Tom", &[]),
+    ("boxed", "Rex", &[]),
+    ("no_arc", "null", &[]),
+    ("tried_boxed", "Kit", &[]),
 ];
 
 /// Adds a field for each function of a module, named as the function is.
@@ -211,7 +227,7 @@ macro_rules! fields {
 fn a_pure_resolver_returns_one_object_in_every_form() {
     check_forms(
         |b, query, pet| {
-            fields!(b, query, pet, one: lent some none ok err found missing object some_object no_object tried_object failed_object owned some_owned tried_owned);
+            fields!(b, query, pet, one: lent some none ok err found missing object some_object no_object tried_object failed_object owned some_owned tried_owned arc boxed no_arc tried_boxed);
         },
         ONE,
     );
@@ -237,10 +253,11 @@ fn an_async_resolver_returns_one_object_in_every_form() {
         object: Row<'_>; some_object: Option<Row<'_>>; no_object: Option<Row<'_>>;
         tried_object: Result<Row<'_>, String>; failed_object: Result<Row<'_>, Failure>;
         owned: Dog; some_owned: Option<Cat>; tried_owned: Result<Cat, String>;
+        arc: Arc<Cat>; boxed: Box<Dog>; no_arc: Option<Arc<Cat>>; tried_boxed: Result<Option<Box<Cat>>, String>;
     }
     check_forms(
         |b, query, pet| {
-            fields!(b, query, pet, later: lent some none ok err found missing object some_object no_object tried_object failed_object owned some_owned tried_owned);
+            fields!(b, query, pet, later: lent some none ok err found missing object some_object no_object tried_object failed_object owned some_owned tried_owned arc boxed no_arc tried_boxed);
         },
         ONE,
     );
@@ -273,6 +290,15 @@ mod many {
     }
     pub fn owned(zoo: &Zoo) -> Vec<Cat> {
         zoo.cats.clone()
+    }
+    pub fn arcs(zoo: &Zoo) -> Vec<Arc<Cat>> {
+        zoo.cats.iter().cloned().map(Arc::new).collect()
+    }
+    pub fn boxes(zoo: &Zoo) -> Vec<Option<Box<Dog>>> {
+        vec![None, zoo.dogs.first().cloned().map(Box::new)]
+    }
+    pub fn arc_slice(zoo: &Zoo) -> Arc<[Cat]> {
+        zoo.cats.clone().into()
     }
     pub fn owned_empty(_: &Zoo) -> Vec<Dog> {
         vec![]
@@ -315,6 +341,9 @@ const MANY: &[Case] = &[
     ("lent", "[Kit,Tom]", &[]),
     ("owned", "[Tom,Kit]", &[]),
     ("owned_empty", "[]", &[]),
+    ("arcs", "[Tom,Kit]", &[]),
+    ("boxes", "[null,Rex]", &[]),
+    ("arc_slice", "[Tom,Kit]", &[]),
     ("some", "[Tom,Rex,Kit]", &[]),
     ("none", "null", &[]),
     ("none_owned", "null", &[]),
@@ -330,7 +359,7 @@ const MANY: &[Case] = &[
 fn a_pure_resolver_returns_a_list_in_every_form() {
     check_forms(
         |b, query, pet| {
-            fields!(b, query, pet.list(), many: objects no_objects slice empty_slice vec lent owned owned_empty some none none_owned ok err holes holes_lent tried tried_owned);
+            fields!(b, query, pet.list(), many: objects no_objects slice empty_slice vec lent owned owned_empty arcs boxes arc_slice some none none_owned ok err holes holes_lent tried tried_owned);
         },
         MANY,
     );
@@ -351,13 +380,13 @@ fn an_async_resolver_returns_a_list_in_every_form() {
     }
     later! {
         objects: Vec<Row<'_>>; no_objects: Vec<Row<'_>>; slice: &[Cat]; empty_slice: &[Cat]; vec: &Vec<Dog>; lent: Vec<&Cat>;
-        owned: Vec<Cat>; owned_empty: Vec<Dog>; some: Option<Vec<Row<'_>>>; none: Option<Vec<Row<'_>>>; none_owned: Option<Vec<Cat>>;
+        owned: Vec<Cat>; owned_empty: Vec<Dog>; arcs: Vec<Arc<Cat>>; boxes: Vec<Option<Box<Dog>>>; arc_slice: Arc<[Cat]>; some: Option<Vec<Row<'_>>>; none: Option<Vec<Row<'_>>>; none_owned: Option<Vec<Cat>>;
         ok: Result<&[Dog], String>; err: Result<Vec<Row<'_>>, String>; holes: Vec<Option<Row<'_>>>; holes_lent: Vec<Option<&Cat>>;
         tried: Vec<Result<Row<'_>, String>>; tried_owned: Vec<Result<Dog, String>>;
     }
     check_forms(
         |b, query, pet| {
-            fields!(b, query, pet.list(), later: objects no_objects slice empty_slice vec lent owned owned_empty some none none_owned ok err holes holes_lent tried tried_owned);
+            fields!(b, query, pet.list(), later: objects no_objects slice empty_slice vec lent owned owned_empty arcs boxes arc_slice some none none_owned ok err holes holes_lent tried tried_owned);
         },
         MANY,
     );
@@ -689,11 +718,11 @@ fn a_row_that_names_a_type_it_is_not_of_is_not_taken_for_it() {
     }
 }
 
-/// At a field of several types a reference is a row whatever it is to: a `Box`, an `Arc`, an
-/// `Option` or a `Vec` that an object type has for its rows is one row, as any other type
-/// is, and is not looked into.
+/// The engine's object is of a row whatever its type is: a `Box`, an `Arc`, an `Option` or a
+/// `Vec` that an object type has for its rows is one row, as any other type is, and is not
+/// looked into.
 #[test]
-#[allow(clippy::borrowed_box, clippy::ptr_arg, clippy::ref_option)]
+#[allow(clippy::borrowed_box)]
 fn a_container_is_a_row_like_any_other() {
     struct Query {
         arc: Arc<Cat>,
@@ -702,26 +731,23 @@ fn a_container_is_a_row_like_any_other() {
         vec: Vec<Cat>,
         arcs: Vec<Arc<Cat>>,
     }
-    fn arc(query: &Query) -> &Arc<Cat> {
-        &query.arc
+    fn arc(query: &Query) -> Row<'_> {
+        Row::from(&query.arc)
     }
-    fn boxed(query: &Query) -> &Box<Dog> {
-        &query.boxed
+    fn boxed(query: &Query) -> Row<'_> {
+        Row::from(&query.boxed)
     }
-    fn option(query: &Query) -> &Option<Cat> {
-        &query.option
+    fn option(query: &Query) -> Row<'_> {
+        Row::from(&query.option)
     }
-    fn vec(query: &Query) -> &Vec<Cat> {
-        &query.vec
+    fn vec(query: &Query) -> Row<'_> {
+        Row::from(&query.vec)
     }
-    fn arcs(query: &Query) -> &Vec<Arc<Cat>> {
-        &query.arcs
+    fn arcs(query: &Query) -> Vec<Row<'_>> {
+        query.arcs.iter().map(Row::from).collect()
     }
-    fn arc_slice(query: &Query) -> &[Arc<Cat>] {
-        &query.arcs
-    }
-    fn arcs_lent(query: &Query) -> Vec<Option<&Arc<Cat>>> {
-        vec![None, query.arcs.first()]
+    fn some_arcs(query: &Query) -> Vec<Option<Row<'_>>> {
+        vec![None, query.arcs.first().map(Row::from)]
     }
     // First without object types for two of the containers, whose rows are of no type then.
     for all in [false, true] {
@@ -743,15 +769,14 @@ fn a_container_is_a_row_like_any_other() {
         b.field(query, "option", any, option);
         b.field(query, "vec", any, vec);
         b.field(query, "arcs", any.list(), arcs);
-        b.field(query, "arcSlice", any.list(), arc_slice);
-        b.field(query, "arcsLent", any.list(), arcs_lent);
+        b.field(query, "someArcs", any.list(), some_arcs);
         let tom = Cat { name: "Tom" };
         let rows = Query { arc: Arc::new(tom.clone()), boxed: Box::new(Dog { name: "Rex", tricks: 3 }), option: Some(tom.clone()), vec: vec![tom.clone()], arcs: vec![Arc::new(tom)] };
         let service = service(b, rows);
         let select = "{ __typename ... on OfArc { name } ... on OfBox { name } }";
         let tom = r#"{"__typename":"OfArc","name":"Tom"}"#;
         data(&service, &format!("{{ arc {select} boxed {select} }}"), &format!(r#"{{"arc":{tom},"boxed":{{"__typename":"OfBox","name":"Rex"}}}}"#));
-        data(&service, &format!("{{ arcs {select} arcSlice {select} arcsLent {select} }}"), &format!(r#"{{"arcs":[{tom}],"arcSlice":[{tom}],"arcsLent":[null,{tom}]}}"#));
+        data(&service, &format!("{{ arcs {select} someArcs {select} }}"), &format!(r#"{{"arcs":[{tom}],"someArcs":[null,{tom}]}}"#));
         for (field, ty) in [("option", "OfOption"), ("vec", "OfVec")] {
             let document = format!("{{ {field} {{ __typename }} }}");
             if all {

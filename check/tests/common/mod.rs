@@ -54,5 +54,6 @@ pub fn model(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
         catalog: vec![],
         keys: vec![0],
         others: Arc::default(),
+        enums: vec![],
     }
 }

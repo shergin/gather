@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["graphql", "derive"]
 categories = ["web-programming"]
-description = "Derives for Gather: object types from structs, fields from methods. Used through the crate `gather`."
+description = "Derives for Gather: the types of a GraphQL schema from structs and enums, fields from methods. Used through the crate `gather`."
 readme = "README.md"
 
 [lib]

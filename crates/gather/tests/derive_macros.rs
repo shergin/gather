@@ -5,7 +5,7 @@
 mod derive_kit;
 
 use derive_kit::*;
-use gather::{Args, Object, resolvers};
+use gather::{Args, Arguments, Enum, Flow, InputObject, Object, Scalar, ScalarType, Sink, resolvers};
 
 #[derive(Object)]
 struct Post {
@@ -349,4 +349,181 @@ fn an_expression_in_a_constant() {
     }
     block!(1 + 2);
     check(Query { x: 0 }, "{ x a }", r#"{"x":0,"a":6}"#);
+}
+
+/// An enum, an input object and a struct of arguments with everything a macro can be given.
+#[test]
+fn leaves_and_inputs() {
+    macro_rules! items {
+        ($(#[$meta:meta])* $v:vis $color:ident $($(#[$of_value:meta])* $value:ident)*; $number:expr, $name:literal, $what:literal, $ty:ty, $default:expr) => {
+            #[derive(Enum, Clone, Debug)]
+            $(#[$meta])*
+            $v enum $color {
+                $($(#[$of_value])* $value,)*
+                #[doc = $what]
+                #[graphql(name = $name, deprecated = $what)]
+                Last = 2 * $number,
+            }
+
+            #[derive(InputObject, Clone, Debug)]
+            #[graphql(name = $name)]
+            #[allow(dead_code)]
+            $v struct Filter {
+                #[doc = $what]
+                $v some: $ty,
+                boxed: Option<Box<$ty>>,
+                #[graphql(default = $default)]
+                alone: $ty,
+                #[graphql(default = vec![2 * $number, -$number], name = $what)]
+                list: Vec<i32>,
+                color: Option<$color>,
+            }
+
+            #[derive(Arguments)]
+            $v struct Page {
+                #[doc = $what]
+                $v some: Option<$ty>,
+                #[graphql(default = 2 * $number, name = $what)]
+                twice: i32,
+                filter: Option<Filter>,
+            }
+        };
+    }
+    items! {
+        /// Said of the enum.
+        #[graphql(name = "Paint")]
+        pub(crate) Color
+        /// Said of a value.
+        Red
+        #[graphql(name = "navy")] #[allow(dead_code)] Blue;
+        1 + 2, "last", "said", Vec<Option<i32>>, vec![Some(1), None]
+    }
+    #[derive(Object)]
+    struct Query {
+        colors: Vec<Color>,
+    }
+    #[resolvers]
+    impl Query {
+        fn page(&self, Args(page): Args<Page>) -> String {
+            format!("{:?} {} {:?}", page.some, page.twice, page.filter)
+        }
+    }
+    check_schema::<Query>(
+        r#"
+type Query {
+  colors: [Paint!]!
+  page(
+    """said"""
+    some: [Int]
+    said: Int! = 6
+    filter: last
+  ): String!
+}
+
+"""Said of the enum."""
+enum Paint {
+  """Said of a value."""
+  RED
+  navy
+  """said"""
+  last @deprecated(reason: "said")
+}
+
+input last {
+  """said"""
+  some: [Int]!
+  boxed: [Int]
+  alone: [Int]! = [1, null]
+  said: [Int!]! = [6, -3]
+  color: Paint
+}"#,
+    );
+    assert_eq!(Color::Last as i32, 6);
+    check(
+        Query { colors: vec![Color::Red, Color::Last] },
+        "{ colors page(some: 1, filter: {some: [2], color: navy}) }",
+        r#"{"colors":["RED","last"],"page":"Some([Some(1)]) 6 Some(Filter { some: [Some(2)], boxed: None, alone: [Some(1), None], list: [6, -3], color: Some(Blue) })"}"#,
+    );
+}
+
+/// Each of them passed on as one thing.
+#[test]
+fn whole_leaves_and_inputs() {
+    macro_rules! as_they_are {
+        ($color:item $own:item $filter:item $page:item) => {
+            #[derive(Enum, Clone, Debug)]
+            $color
+            #[derive(Scalar, Clone, Debug)]
+            $own
+            #[derive(InputObject, Clone, Debug)]
+            $filter
+            #[derive(Arguments)]
+            $page
+        };
+    }
+    // Once more through another macro: a group in a group.
+    macro_rules! again {
+        ($($item:item)*) => { as_they_are! { $($item)* } };
+    }
+    again! {
+        /// An enum.
+        #[graphql(name = "Paint")]
+        pub enum Color { Red, #[graphql(name = "navy")] Blue }
+
+        /// A scalar.
+        #[allow(dead_code)]
+        pub struct Own(String);
+
+        /// An input.
+        #[graphql(name = "Where")]
+        #[allow(dead_code)]
+        pub struct Filter { #[graphql(default = 1)] x: i32, own: Option<Own>, color: Option<Color> }
+
+        pub struct Page { filter: Filter }
+    }
+    impl ScalarType for Own {
+        const NAME: &'static str = "Own";
+
+        fn read(value: &gather::Value) -> Result<Own, String> {
+            Ok(Own(value.to_string()))
+        }
+
+        fn write(&self, sink: &mut Sink) -> Flow {
+            sink.str(&self.0)
+        }
+    }
+    #[derive(Object)]
+    struct Query {
+        color: Color,
+    }
+    #[resolvers]
+    impl Query {
+        fn page(&self, args: Args<Page>) -> String {
+            format!("{:?}", args.0.filter)
+        }
+    }
+    check_schema::<Query>(
+        r#"
+type Query {
+  color: Paint!
+  page(filter: Where!): String!
+}
+
+"""An enum."""
+enum Paint {
+  RED
+  navy
+}
+
+"""An input."""
+input Where {
+  x: Int! = 1
+  own: Own
+  color: Paint
+}
+
+"""A scalar."""
+scalar Own"#,
+    );
+    check(Query { color: Color::Blue }, "{ color page(filter: {own: [1], color: RED}) }", r#"{"color":"navy","page":"Filter { x: 1, own: Some(Own(\"[1]\")), color: Some(Red) }"}"#);
 }

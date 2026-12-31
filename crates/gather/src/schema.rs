@@ -14,7 +14,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use gather_engine::{self as engine, AnyRow, Kernel};
+use gather_engine::{self as engine, AnyRow, Flow, Kernel, Yield};
 use gather_plan::{ArgumentSet, KernelMap, KernelMapBuilder, OperationType, ServiceBuilder, object_id};
 use gather_schema::{self as data, TypeId, TypeKind, TypeRef, Value};
 
@@ -181,6 +181,11 @@ pub const ID: Type<Leaf> = built_in(TypeId::ID);
 /// let user = b.register::<User>();
 /// assert_eq!(user.id(), b.register::<User>().id());
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not the rows of an object type",
+    note = "a struct that is an object type derives `Object`",
+    note = "a method that returns `Load<L>` resolves a field of objects, which the loader's values are the rows of: a loader of anything else is asked from an `async` method, with `get(key).await`"
+)]
 pub trait ObjectType: AnyRow + Sized {
     /// The name of the object type in a schema.
     const NAME: &'static str;
@@ -189,13 +194,443 @@ pub trait ObjectType: AnyRow + Sized {
     fn fields(schema: &mut SchemaBuilder, this: Type<Object<Self>>);
 }
 
+/// A Rust enum that is an enum of a schema, and says so itself: the enum's name, its values,
+/// and which value of the one is which value of the other. `derive(Enum)` writes this, with
+/// what makes the type the result of a field and an argument
+/// ([`OutputType`](crate::OutputType), [`InputType`](crate::InputType),
+/// [`Output`](crate::Output)).
+///
+/// A builder is told of such a type by [`SchemaBuilder::register_enum`], once, however many
+/// fields and arguments are of it.
+///
+/// ```
+/// use gather::{EnumType, Leaf, Schema, SchemaBuilder, Type};
+///
+/// #[derive(Debug, PartialEq)]
+/// enum Color { Red, Green }
+///
+/// impl EnumType for Color {
+///     const NAME: &'static str = "Color";
+///
+///     fn values(schema: &mut SchemaBuilder, color: Type<Leaf>) {
+///         let _ = schema.data().ty(color.id()).value("RED").description("The colour of a rose.");
+///         schema.data().ty(color.id()).value("GREEN");
+///     }
+///
+///     fn name(&self) -> &'static str {
+///         match self {
+///             Color::Red => "RED",
+///             Color::Green => "GREEN",
+///         }
+///     }
+///
+///     fn named(name: &str) -> Option<Color> {
+///         match name {
+///             "RED" => Some(Color::Red),
+///             "GREEN" => Some(Color::Green),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let mut b = Schema::builder();
+/// let color = b.register_enum::<Color>();
+/// assert_eq!(color.id(), b.register_enum::<Color>().id());
+/// assert_eq!(Color::named(Color::Green.name()), Some(Color::Green));
+/// ```
+///
+/// Derived, the enum is the type of the fields that return it and of the arguments that are
+/// read as it:
+///
+/// ```
+/// use gather::{Enum, Object, Request, Schema, resolvers};
+///
+/// #[derive(Enum, Clone, Copy, PartialEq)]
+/// enum Color { Red, DarkBlue }
+///
+/// #[derive(Object)]
+/// struct Query { favourite: Color }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn all(&self) -> Vec<Color> {
+///         vec![Color::Red, Color::DarkBlue]
+///     }
+///
+///     fn is_favourite(&self, #[graphql(default = Color::Red)] color: Color) -> bool {
+///         self.favourite == color
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let service = b.build()?.serve().query(Query { favourite: Color::DarkBlue }).build()?;
+///
+/// let document = "{ favourite all isFavourite(color: DARK_BLUE) red: isFavourite }";
+/// let reply = pollster(service.execute(document, None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"favourite":"DARK_BLUE","all":["RED","DARK_BLUE"],"isFavourite":true,"red":false}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+pub trait EnumType: Sized + 'static {
+    /// The name of the enum in a schema.
+    const NAME: &'static str;
+
+    /// Adds the enum's values to `schema`, on the enum `this`, in their order, each with
+    /// what is said of it: `schema.data().ty(this.id()).value("RED")`.
+    fn values(schema: &mut SchemaBuilder, this: Type<Leaf>);
+
+    /// The name of this value, which is one of those that [`values`](EnumType::values) adds.
+    fn name(&self) -> &'static str;
+
+    /// The value of this name, if the enum has one.
+    fn named(name: &str) -> Option<Self>;
+}
+
+/// A Rust type that is a scalar of a schema's own, and says so itself: the scalar's name,
+/// how a value that a request gives is read as it, and how it is written. `derive(Scalar)`
+/// writes what makes such a type the result of a field and an argument
+/// ([`OutputType`](crate::OutputType), [`InputType`](crate::InputType),
+/// [`Output`](crate::Output)); this is written by hand, since only the type knows what its
+/// values are.
+///
+/// What is given for the scalar is read when a request is checked, before anything runs: a
+/// variable or a value in the document that [`read`](ScalarType::read) refuses is refused
+/// with the request, and with what `read` says is wrong. (A value that is written with a
+/// variable inside it, for a scalar that takes lists or objects, is read when the variable
+/// has its value: what `read` refuses then is an error of the field.)
+///
+/// ```
+/// use gather::engine::{Flow, Sink};
+/// use gather::{Object, Reply, Request, Scalar, ScalarType, Schema, Value, resolvers};
+///
+/// /// A whole number of cents.
+/// #[derive(Scalar, Clone)]
+/// struct Cents(i64);
+///
+/// impl ScalarType for Cents {
+///     const NAME: &'static str = "Cents";
+///
+///     fn read(value: &Value) -> Result<Cents, String> {
+///         value.as_i32().map(|cents| Cents(cents.into())).ok_or("it is not a whole number of cents".to_owned())
+///     }
+///
+///     fn write(&self, sink: &mut Sink) -> Flow {
+///         sink.int(self.0)
+///     }
+/// }
+///
+/// #[derive(Object)]
+/// struct Query { price: Cents }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn doubled(&self, price: Cents) -> Cents {
+///         Cents(price.0 * 2)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let service = b.build()?.serve().query(Query { price: Cents(250) }).build()?;
+///
+/// let document = "query ($price: Cents!) { price doubled(price: $price) }";
+/// let reply = pollster(service.execute(document, None, Some(r#"{ "price": 4 }"#), Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"price":250,"doubled":8}}"#);
+///
+/// // What the scalar does not read is refused with the request, and nothing runs.
+/// let reply = pollster(service.execute(document, None, Some(r#"{ "price": "a lot" }"#), Request::default()));
+/// assert!(matches!(reply, Reply::Refused(_)));
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+pub trait ScalarType: Sized + 'static {
+    /// The name of the scalar in a schema.
+    const NAME: &'static str;
+
+    /// Reads a value that was given for the scalar, or says what is wrong with it. The
+    /// value is as it was given: a number, a string, a list or an object of the schema's
+    /// language, and not null.
+    fn read(value: &Value) -> Result<Self, String>;
+
+    /// Writes the value: one leaf, as any of the sink's leaves, or as JSON.
+    fn write(&self, sink: &mut engine::Sink) -> engine::Flow;
+}
+
+/// A Rust enum that is a union of a schema, and says so itself: the union's name, its object
+/// types, and which of them a value is an object of. `derive(Union)` writes this for an enum
+/// whose values each hold a row of one object type, by reference or by value, and makes the
+/// enum the type of a field that returns it ([`OutputType`](crate::OutputType)).
+///
+/// A field of the union then returns a value of the enum, alone or in an `Option`, a
+/// `Result` or a `Vec`, where without one it returns the rows themselves, each made the
+/// engine's object ([`Member`]). By reference the enum is taken as well, as a struct that
+/// keeps one lends it: `&Found`, `&[Found]`, `Vec<&Found>`.
+///
+/// A builder is told of such a type by [`SchemaBuilder::register_union`], once.
+///
+/// ```
+/// use gather::{Object, Request, Schema, Union, resolvers};
+///
+/// #[derive(Object)]
+/// struct User { name: String }
+///
+/// #[derive(Object)]
+/// struct Post { title: String }
+///
+/// /// What a search finds.
+/// #[derive(Union)]
+/// enum Found<'a> {
+///     User(&'a User),
+///     Post(&'a Post),
+/// }
+///
+/// #[derive(Object)]
+/// struct Query {
+///     #[graphql(skip)]
+///     users: Vec<User>,
+///     #[graphql(skip)]
+///     posts: Vec<Post>,
+/// }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn search(&self, word: &str) -> Vec<Found<'_>> {
+///         let users = self.users.iter().filter(|user| user.name.contains(word)).map(Found::User);
+///         users.chain(self.posts.iter().filter(|post| post.title.contains(word)).map(Found::Post)).collect()
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let query = Query { users: vec![User { name: "Ada".into() }], posts: vec![Post { title: "Adages".into() }, Post { title: "Notes".into() }] };
+/// let service = b.build()?.serve().query(query).build()?;
+///
+/// let document = r#"{ search(word: "Ada") { __typename ... on User { name } ... on Post { title } } }"#;
+/// let reply = pollster(service.execute(document, None, None, Request::default()));
+/// assert_eq!(
+///     String::from_utf8(reply.to_json())?,
+///     r#"{"data":{"search":[{"__typename":"User","name":"Ada"},{"__typename":"Post","title":"Adages"}]}}"#
+/// );
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+pub trait UnionType: Sized {
+    /// The name of the union in a schema.
+    const NAME: &'static str;
+
+    /// Adds the union's object types to `schema`, on the union `this`
+    /// ([`SchemaBuilder::member`]).
+    fn members(schema: &mut SchemaBuilder, this: Type<Member>);
+
+    /// Yields the object that this value is: a row of one of the union's object types, as
+    /// a field of the union yields one ([`Yielded`](crate::Yielded) for [`Member`]).
+    fn yield_object<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a;
+
+    /// The same of a value that is lent: the row that it holds is lent in turn.
+    fn lend_object<'a>(&'a self, out: Yield<'_, 'a>) -> Flow;
+}
+
+/// A Rust enum that is an interface of a schema, and says so itself: the interface's name,
+/// the object types that implement it, its fields, and which object a value holds.
+/// `derive(Interface)` writes this for an enum whose values each hold a row of one object
+/// type, by reference or by value, and makes the enum the type of a field that returns it
+/// ([`OutputType`](crate::OutputType)).
+///
+/// The fields of the interface are fields that its object types have, by name: the
+/// interface has each as the first of its object types has it, with that type, those
+/// arguments, that description and that deprecation ([`SchemaBuilder::declare_like`]). The
+/// others have it as the specification lets an object type have a field of its interface:
+/// with a type that can stand for the interface's, `Int!` for `Int`, and with arguments
+/// besides that need not be given. So the object type that has the field most loosely
+/// goes first; a schema in which one of the others does not fit is refused.
+///
+/// A builder is told of such a type by [`SchemaBuilder::register_interface`], once.
+///
+/// ```
+/// use gather::{Interface, Object, Request, Schema, resolvers};
+///
+/// #[derive(Object)]
+/// struct User { id: i32, name: String }
+///
+/// #[derive(Object)]
+/// struct Post { id: i32, title: String }
+///
+/// /// What has an id.
+/// #[derive(Interface)]
+/// #[graphql(fields = ["id"])]
+/// enum Node<'a> {
+///     User(&'a User),
+///     Post(&'a Post),
+/// }
+///
+/// #[derive(Object)]
+/// struct Query {
+///     #[graphql(skip)]
+///     users: Vec<User>,
+///     #[graphql(skip)]
+///     posts: Vec<Post>,
+/// }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn node(&self, id: i32) -> Option<Node<'_>> {
+///         let user = self.users.iter().find(|user| user.id == id).map(Node::User);
+///         user.or_else(|| self.posts.iter().find(|post| post.id == id).map(Node::Post))
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let schema = b.build()?;
+/// let node = schema.definition().type_named("Node").unwrap();
+/// assert_eq!(schema.definition().written(node.field("id").unwrap().ty()).to_string(), "Int!");
+///
+/// let query = Query { users: vec![User { id: 1, name: "Ada".into() }], posts: vec![Post { id: 2, title: "Notes".into() }] };
+/// let service = schema.serve().query(query).build()?;
+/// let document = "{ a: node(id: 1) { id ... on User { name } } b: node(id: 2) { id __typename } c: node(id: 3) { id } }";
+/// let reply = pollster(service.execute(document, None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"a":{"id":1,"name":"Ada"},"b":{"id":2,"__typename":"Post"},"c":null}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+pub trait InterfaceType: Sized {
+    /// The name of the interface in a schema.
+    const NAME: &'static str;
+
+    /// Says on `schema` which object types implement the interface `this`
+    /// ([`SchemaBuilder::implement`]) and what its fields are
+    /// ([`SchemaBuilder::declare`], [`SchemaBuilder::declare_like`]).
+    fn declare(schema: &mut SchemaBuilder, this: Type<Member>);
+
+    /// Yields the object that this value is: a row of one of the object types that
+    /// implement the interface, as a field of the interface yields one
+    /// ([`Yielded`](crate::Yielded) for [`Member`]).
+    fn yield_object<'a>(self, out: Yield<'_, 'a>) -> Flow
+    where
+        Self: 'a;
+
+    /// The same of a value that is lent: the row that it holds is lent in turn.
+    fn lend_object<'a>(&'a self, out: Yield<'_, 'a>) -> Flow;
+}
+
+/// A Rust struct that is an input object of a schema, and says so itself: the type's name,
+/// and its fields. `derive(InputObject)` writes this, with how a value that a request gives
+/// is read as the struct ([`InputType`](crate::InputType)).
+///
+/// A builder is told of such a type by [`SchemaBuilder::register_input_object`], once,
+/// however many arguments and fields of other input objects are of it.
+///
+/// ```
+/// use gather::{InputObject, Object, Request, Schema, resolvers};
+///
+/// /// Which posts are wanted.
+/// #[derive(InputObject, Clone)]
+/// struct Filter {
+///     /// A word that the title has.
+///     word: Option<String>,
+///     #[graphql(default = 1)]
+///     min_length: i32,
+/// }
+///
+/// #[derive(Object)]
+/// struct Query { titles: Vec<String> }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn posts(&self, filter: Filter) -> Vec<&str> {
+///         let wanted = |title: &&String| title.len() as i32 >= filter.min_length && filter.word.as_ref().is_none_or(|word| title.contains(word));
+///         self.titles.iter().filter(wanted).map(String::as_str).collect()
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let schema = b.build()?;
+/// assert_eq!(schema.definition().type_named("Filter").unwrap().input_fields().len(), 2);
+///
+/// let service = schema.serve().query(Query { titles: vec!["Notes".into(), "On".into(), "Notable".into()] }).build()?;
+/// let document = r#"{ posts(filter: { word: "Not", minLength: 6 }) all: posts(filter: {}) }"#;
+/// let reply = pollster(service.execute(document, None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"posts":["Notable"],"all":["Notes","On","Notable"]}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+pub trait InputObjectType: Sized + 'static {
+    /// The name of the input object in a schema.
+    const NAME: &'static str;
+
+    /// Adds the type's fields to `schema`, on the input object `this`, each with what is
+    /// said of it ([`SchemaBuilder::input_field`], or the draft of the type in
+    /// [`SchemaBuilder::data`]).
+    fn fields(schema: &mut SchemaBuilder, this: Type<InputObject>);
+}
+
 /// The arguments of a field as one Rust value: what a resolver takes as
 /// [`Args<A>`](crate::Args).
 ///
 /// It says two things: what the arguments are, for the schema, and how the value is read
 /// from the arguments a request gives, which arrive by name and as values of their declared
 /// types ([`ArgumentSet`]). For a method that takes its arguments by name, `#[resolvers]`
-/// writes both; for a struct of one's own they are written by hand, as below.
+/// writes both; for a struct of one's own `derive(Arguments)` does, or they are written by
+/// hand, as below.
 ///
 /// ```
 /// use gather::{ArgumentList, ArgumentSet, Arguments, INT, SchemaBuilder};
@@ -212,6 +647,51 @@ pub trait ObjectType: AnyRow + Sized {
 ///         Ok(Page { first, after: arguments.get("after").and_then(|after| after.as_i32()) })
 ///     }
 /// }
+/// ```
+///
+/// Derived, with a resolver that takes it:
+///
+/// ```
+/// use gather::{Args, Arguments, Object, Request, Schema, resolvers};
+///
+/// #[derive(Arguments)]
+/// struct Page {
+///     /// How many numbers are wanted.
+///     #[graphql(default = 2)]
+///     first: i32,
+///     after: Option<i32>,
+/// }
+///
+/// #[derive(Object)]
+/// struct Query { numbers: Vec<i32> }
+///
+/// #[resolvers]
+/// impl Query {
+///     fn page(&self, Args(page): Args<Page>) -> Vec<i32> {
+///         let after = page.after.map_or(0, |after| after as usize);
+///         self.numbers.iter().skip(after).take(page.first as usize).copied().collect()
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let service = b.build()?.serve().query(Query { numbers: vec![1, 2, 3, 4] }).build()?;
+///
+/// let reply = pollster(service.execute("{ page(after: 1) all: page(first: 10) }", None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"page":[2,3],"all":[1,2,3,4]}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
 /// ```
 pub trait Arguments: Sized + Send + Sync + 'static {
     /// Says what the arguments are: each with its name and its type, and its default if it
@@ -274,6 +754,7 @@ fn describe(arguments: &mut [Given], name: &str, text: &str) {
 }
 
 /// An argument, or a field of an input object, as it was declared.
+#[derive(Clone)]
 struct Given {
     name: Box<str>,
     ty: TypeRef,
@@ -335,8 +816,19 @@ pub struct SchemaBuilder {
     /// Gives the kernel map the rows of each object type.
     rows: Vec<Rows>,
     fields: Vec<Declared>,
-    /// The object type of each Rust type that was registered as one.
-    registered: HashMap<std::any::TypeId, TypeId>,
+    /// The type of each Rust type that was registered as one, by the kind of type it was
+    /// registered as: an object type, an enum, a scalar or an input object. One Rust type
+    /// may be an object type and an input object.
+    registered: HashMap<(std::any::TypeId, TypeKind), TypeId>,
+    /// The union or the interface of each Rust type that was registered as one, by its name
+    /// in the schema and its own name: such a type may borrow, and then has no identity to
+    /// be known by. Two types that come to one name in the schema are two types of it, and
+    /// the schema says that the name is defined twice.
+    unions: HashMap<(&'static str, &'static str), TypeId>,
+    /// The fields that an interface has as an object type has them: the interface, the
+    /// field's name, the object type. They are declared when the schema is built, when the
+    /// object type has all its fields.
+    alike: Vec<(TypeId, Box<str>, TypeId)>,
 }
 
 impl Default for SchemaBuilder {
@@ -348,7 +840,15 @@ impl Default for SchemaBuilder {
 impl SchemaBuilder {
     pub fn new() -> Self {
         static BUILDERS: AtomicU32 = AtomicU32::new(1);
-        SchemaBuilder { number: BUILDERS.fetch_add(1, Relaxed), data: data::Schema::builder(), rows: Vec::new(), fields: Vec::new(), registered: HashMap::new() }
+        SchemaBuilder {
+            number: BUILDERS.fetch_add(1, Relaxed),
+            data: data::Schema::builder(),
+            rows: Vec::new(),
+            fields: Vec::new(),
+            registered: HashMap::new(),
+            unions: HashMap::new(),
+            alike: Vec::new(),
+        }
     }
 
     fn handle<K>(&self, id: TypeId) -> Type<K> {
@@ -372,12 +872,12 @@ impl SchemaBuilder {
     /// has. The first time this is asked for a type, the type is added to the schema; after
     /// that, the same type is returned.
     pub fn register<T: ObjectType>(&mut self) -> Type<Object<T>> {
-        if let Some(&id) = self.registered.get(&std::any::TypeId::of::<T>()) {
+        if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Object)) {
             return self.handle(id);
         }
         let this = self.object::<T>(T::NAME);
         // Known before its fields are added, which may be of this very type.
-        self.registered.insert(std::any::TypeId::of::<T>(), this.id());
+        self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Object), this.id());
         T::fields(self, this);
         this
     }
@@ -402,6 +902,34 @@ impl SchemaBuilder {
     pub fn union(&mut self, name: &str) -> Type<Member> {
         let id = self.data.define(TypeKind::Union, name).id();
         self.handle(id)
+    }
+
+    /// The union that the Rust type `U` is the values of, with the object types `U` says it
+    /// has. The first time this is asked for a type, the union is added to the schema; after
+    /// that, the same one is returned.
+    pub fn register_union<U: UnionType>(&mut self) -> Type<Member> {
+        if let Some(&id) = self.unions.get(&(U::NAME, std::any::type_name::<U>())) {
+            return self.handle(id);
+        }
+        let this = self.union(U::NAME);
+        // Known before its object types are added, which may have fields of this very type.
+        self.unions.insert((U::NAME, std::any::type_name::<U>()), this.id());
+        U::members(self, this);
+        this
+    }
+
+    /// The interface that the Rust type `I` is the values of, with the object types and the
+    /// fields `I` says it has. The first time this is asked for a type, the interface is
+    /// added to the schema; after that, the same one is returned.
+    pub fn register_interface<I: InterfaceType>(&mut self) -> Type<Member> {
+        if let Some(&id) = self.unions.get(&(I::NAME, std::any::type_name::<I>())) {
+            return self.handle(id);
+        }
+        let this = self.interface(I::NAME);
+        // Known before its object types are added, which may have fields of this very type.
+        self.unions.insert((I::NAME, std::any::type_name::<I>()), this.id());
+        I::declare(self, this);
+        this
     }
 
     /// A union named `name`, whose object types all have rows of the Rust type `C`, each row
@@ -432,15 +960,54 @@ impl SchemaBuilder {
         self
     }
 
-    /// A scalar of the schema's own, named `name`. What a resolver writes for it, and what a
-    /// request gives for it, is whatever its code makes of it.
+    /// A scalar of the schema's own, named `name`. What a resolver writes for it is whatever
+    /// its code makes of it, and so is what a request gives for it, unless the scalar is
+    /// given a check ([`check`](SchemaBuilder::check)).
     pub fn scalar(&mut self, name: &str) -> Type<Leaf> {
         let id = self.data.define(TypeKind::Scalar, name).id();
         self.handle(id)
     }
 
-    /// An enum named `name`, with `values`. A resolver writes one of them as a string;
-    /// that what it writes is one of them is not checked yet.
+    /// Gives the scalar `scalar` the code that says whether a value is one of its values,
+    /// and what is wrong with one that is not. What a request gives for the scalar is then
+    /// held to it before anything runs, and so is what the schema itself has for it as a
+    /// default. For a type that is not a scalar of the schema's own, this is an error of
+    /// the schema.
+    #[track_caller]
+    pub fn check(&mut self, scalar: Type<Leaf>, check: impl Fn(&Value) -> Result<(), String> + Send + Sync + 'static) -> &mut Self {
+        self.own(scalar.builder);
+        let _ = self.data.ty(scalar.id()).check(check);
+        self
+    }
+
+    /// The scalar that the Rust type `T` is the values of, read as `T` reads them. The
+    /// first time this is asked for a type, the scalar is added to the schema; after that,
+    /// the same one is returned.
+    pub fn register_scalar<T: ScalarType>(&mut self) -> Type<Leaf> {
+        if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Scalar)) {
+            return self.handle(id);
+        }
+        let id = self.data.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id();
+        self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Scalar), id);
+        self.handle(id)
+    }
+
+    /// The enum that the Rust type `T` is the values of, with the values `T` says it has.
+    /// The first time this is asked for a type, the enum is added to the schema; after
+    /// that, the same one is returned.
+    pub fn register_enum<T: EnumType>(&mut self) -> Type<Leaf> {
+        if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Enum)) {
+            return self.handle(id);
+        }
+        let id = self.data.define(TypeKind::Enum, T::NAME).id();
+        self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Enum), id);
+        let this = self.handle(id);
+        T::values(self, this);
+        this
+    }
+
+    /// An enum named `name`, with `values`. A resolver returns the name of one of them as a
+    /// string, and a name that the enum has not is an error of the field.
     pub fn enumeration<'v>(&mut self, name: &str, values: impl IntoIterator<Item = &'v str>) -> Type<Leaf> {
         let mut draft = self.data.define(TypeKind::Enum, name);
         for value in values {
@@ -455,6 +1022,20 @@ impl SchemaBuilder {
     pub fn input_object(&mut self, name: &str) -> Type<InputObject> {
         let id = self.data.define(TypeKind::InputObject, name).id();
         self.handle(id)
+    }
+
+    /// The input object that the Rust type `T` is read from, with the fields `T` says it
+    /// has. The first time this is asked for a type, the input object is added to the
+    /// schema; after that, the same one is returned.
+    pub fn register_input_object<T: InputObjectType>(&mut self) -> Type<InputObject> {
+        if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::InputObject)) {
+            return self.handle(id);
+        }
+        let this = self.input_object(T::NAME);
+        // Known before its fields are added, which may be of this very type.
+        self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::InputObject), this.id());
+        T::fields(self, this);
+        this
     }
 
     /// Adds a field to the input object `on`, with the value that stands where none is
@@ -500,6 +1081,29 @@ impl SchemaBuilder {
         self.declared(on.builder, on.id(), name, ty, None)
     }
 
+    /// Adds to the interface `on` the field named `name` as the object type `like` has it:
+    /// of that type, with those arguments, and with what is said of it there. The object
+    /// type may be given the field before this or after it; if it never is, the schema is
+    /// refused when it is built.
+    ///
+    /// So an interface whose fields are fields of its object types says each of them once,
+    /// where it is resolved.
+    #[track_caller]
+    pub fn declare_like<I: Declares, P>(&mut self, on: Type<I>, name: &str, like: Type<Object<P>>) -> &mut Self {
+        self.own(like.builder);
+        self.declare_as(on, name, like.id())
+    }
+
+    /// [`declare_like`](SchemaBuilder::declare_like), for an object type that is known by
+    /// its number in the schema and not by the Rust type of its rows: what a derive has of
+    /// the object types of an interface.
+    #[track_caller]
+    pub fn declare_as<I: Declares>(&mut self, on: Type<I>, name: &str, like: TypeId) -> &mut Self {
+        self.own(on.builder);
+        self.alike.push((on.id(), name.into(), like));
+        self
+    }
+
     #[track_caller]
     fn declared<K>(&mut self, builder: u32, on: TypeId, name: &str, ty: Type<K>, kernel: Option<Kernel>) -> FieldBuilder<'_> {
         self.own(builder);
@@ -539,6 +1143,21 @@ impl SchemaBuilder {
     /// resolver, rows of one type yielded where another type's are due, a resolver that
     /// takes its arguments as another type than its field has them.
     pub fn build(mut self) -> Result<Schema, SchemaError> {
+        for (interface, name, like) in std::mem::take(&mut self.alike) {
+            match self.fields.iter().find(|field| field.on == like && field.name == name) {
+                Some(field) => {
+                    // What is said of the field goes with it, its deprecation too: an object
+                    // type may not deprecate a field that its interface does not.
+                    let (ty, description, deprecation, arguments) = (field.ty, field.description.clone(), field.deprecation.clone(), field.arguments.clone());
+                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, arguments, kernel: None, reads: None, cost: 0 });
+                }
+                None => {
+                    let message =
+                        format!("interface `{}` has field `{name}` as `{}` has it, and `{}` has no such field", self.data.name(interface), self.data.name(like), self.data.name(like));
+                    self.data.refuse(message);
+                }
+            }
+        }
         for field in &mut self.fields {
             let mut on = self.data.ty(field.on);
             let mut draft = on.field(&field.name, field.ty);

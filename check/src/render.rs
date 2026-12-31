@@ -18,7 +18,7 @@ use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
 use crate::limits::Shape;
-use crate::model::{Argument, Condition, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
+use crate::model::{Argument, Condition, Enumerated, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
 use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
@@ -317,7 +317,13 @@ impl Rendering {
             hit(Point::PurePlan);
         }
         for (position, ways) in self.ways.iter().enumerate() {
-            for (way, field) in ways.iter().zip(&model.positions[position].fields) {
+            for (index, (way, field)) in ways.iter().zip(&model.positions[position].fields).enumerate() {
+                if matches!(field.ty.kind, Kind::Enum(_)) {
+                    hit(if self.is_stored(model, position, index) { Point::EnumStored } else { Point::EnumWritten });
+                    if way.typed {
+                        hit(Point::EnumTyped);
+                    }
+                }
                 if field.links.provided_by.is_some() {
                     continue;
                 }
@@ -401,6 +407,7 @@ impl Rendering {
 
     fn build_with(&self, model: &Model, mistyped: Option<(usize, usize)>) -> Built {
         let mut maker = if self.builder { Maker::Typed(Operation::builder()) } else { Maker::Plain(KernelSet::new(), PlanBuilder::new()) };
+        let enums: Vec<Ty> = model.enums.iter().map(|of| maker.enumeration(of)).collect();
         let count = model.positions.len();
         let places: Vec<Handle> = (0..count).map(|place| maker.position(ObjectId(self.place(place) as u32))).collect();
         let handles: Vec<Handle> = (0..count).map(|position| places[self.place(position)]).collect();
@@ -419,7 +426,8 @@ impl Rendering {
                     position: index,
                     field: entry.field,
                     key: field.key.clone(),
-                    ty: field.ty.ty(),
+                    ty: field.ty.ty(&enums),
+                    kind: field.ty.kind,
                     leaf: field.ty.kind != Kind::Object,
                     children: field.children.iter().map(|child| (at[*child], ObjectId(*child as u32))).collect(),
                     shared: field.shared,
@@ -502,6 +510,20 @@ impl Maker {
                 hit(Point::BuilderPositionOf);
                 let at = builder.position_of::<Obj>(object);
                 (at.pos(), Some(at))
+            }
+        }
+    }
+
+    fn enumeration(&mut self, of: &Enumerated) -> Ty {
+        let values = of.values.iter().copied();
+        match self {
+            Maker::Plain(_, plan) => {
+                hit(Point::PlanEnumeration);
+                plan.enumeration(Enumeration::new(of.name, values))
+            }
+            Maker::Typed(builder) => {
+                hit(Point::BuilderEnumeration);
+                builder.enumeration(of.name, values)
             }
         }
     }
@@ -645,6 +667,7 @@ pub(crate) struct Spec {
     pub(crate) field: usize,
     pub(crate) key: String,
     pub(crate) ty: Ty,
+    pub(crate) kind: Kind,
     pub(crate) leaf: bool,
     /// Where its objects go, and the object type of each place.
     pub(crate) children: Vec<(Pos, ObjectId)>,
@@ -1302,8 +1325,7 @@ impl Given {
 
     /// What the field yields for `obj`.
     pub(crate) fn outcome<'o>(&self, obj: &'o Obj) -> Cow<'o, Outcome> {
-        let kind = if self.leaf { Kind::Any } else { Kind::Object };
-        reference::under(self.argument, kind, &obj.node.outcomes[self.field])
+        reference::under(self.argument, self.kind, &obj.node.outcomes[self.field])
     }
 
     /// Yields what the field holds for `obj`. `given` says how each of the field's objects is
@@ -1621,6 +1643,9 @@ fn answer_all<'s>(run: &'s Run, frame: &mut Frame<'_, 's>) {
     }
 }
 
+/// A form that no way has: two values, of which the second is a string.
+const STRING_SECOND: u8 = 4;
+
 /// Writes a leaf, or a list of leaves.
 pub(crate) fn write(run: &Run, sink: &mut Sink, outcome: &Outcome, form: u8) -> Flow {
     hit(Point::SinkTy);
@@ -1640,7 +1665,9 @@ pub(crate) fn write(run: &Run, sink: &mut Sink, outcome: &Outcome, form: u8) -> 
         }
         _ if form == 2 => {
             hit(Point::SinkLeaf);
-            sink.leaf(|sink| write(run, sink, outcome, 0))
+            // The second of two values is a string there.
+            let form = if *outcome == Outcome::Mistake(Mistake::Two) { STRING_SECOND } else { 0 };
+            sink.leaf(|sink| write(run, sink, outcome, form))
         }
         Outcome::Int(value) => {
             hit(Point::SinkInt);
@@ -1673,7 +1700,7 @@ pub(crate) fn write(run: &Run, sink: &mut Sink, outcome: &Outcome, form: u8) -> 
                 match form {
                     0 => write_something(sink),
                     1 => sink.int(1),
-                    2 => sink.str("other half"),
+                    STRING_SECOND => sink.str("other half"),
                     _ => sink.list([()], |sink, ()| write_something(sink)),
                 }
             }

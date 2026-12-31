@@ -85,19 +85,21 @@ The form of a resolver is read from its signature. Nothing else marks it.
 |---|---|---|
 | `fn(&P, ..)` | pure: when the writer reaches the field, for each object | yes |
 | `async fn(&P, ..)` | one future for each object | yes |
-| `async fn(Vec<&P>, ..)` | a batch: one call for all the objects that arrived together | not yet |
-| `fn(&P, ..) -> Load<L>` | a load: only a key, and no future for each object | not yet |
+| `async fn(Vec<&P>, ..)` | a batch: one call for all the objects that arrived together | yes |
+| `fn(&P, ..) -> Load<L>` | a load: only a key, and no future for each object | yes |
 
-The two forms that are not methods of a block are added with `SchemaBuilder::field`, to a type that
-derives `Object` or to one that is declared by hand. This program has all four:
+In a block, a batch is an `async` function that takes `Vec<&Self>` first, and it takes its arguments
+as one value. The values of a load's loader are rows of an object type. Any of the four can also be
+added with `SchemaBuilder::field`, to a type that derives `Object` or to one that is declared by
+hand. This program has all four:
 
 ```rust
 use std::collections::HashMap;
 
 use futures::executor::block_on;
 use gather::{
-    Args, ArgumentList, ArgumentSet, Arguments, Context, Failure, INT, Load, Loaded, Loader, Lookup,
-    Object, Request, Resource, Schema, SchemaBuilder, resolvers,
+    Args, Arguments, Context, Failure, Load, Loaded, Loader, Lookup, Object, Request, Resource,
+    Schema, resolvers,
 };
 
 #[derive(Object)]
@@ -110,27 +112,19 @@ struct Post { title: String, #[graphql(skip)] author_id: i64 }
 struct User { id: i64, name: String }
 
 /// The arguments of `Query.posts`, as one value.
-struct Page { skip: usize, first: usize }
-
-impl Arguments for Page {
-    fn declare(_: &mut SchemaBuilder, arguments: &mut ArgumentList) {
-        arguments.argument_or("skip", INT.non_null(), 0).argument_or("first", INT.non_null(), 10);
-    }
-
-    fn read(arguments: &ArgumentSet) -> Result<Page, String> {
-        let number = |name| {
-            let value = arguments.get(name).and_then(|value| value.as_i32());
-            value.and_then(|value| usize::try_from(value).ok()).ok_or(format!("`{name}` is negative"))
-        };
-        Ok(Page { skip: number("skip")?, first: number("first")? })
-    }
+#[derive(Arguments)]
+struct Page {
+    #[graphql(default = 0)]
+    skip: u32,
+    #[graphql(default = 10)]
+    first: u32,
 }
 
 #[resolvers]
 impl Query {
     /// Pure, with its arguments as one value.
     fn posts(&self, Args(page): Args<Page>) -> Vec<&Post> {
-        self.posts.iter().skip(page.skip).take(page.first).collect()
+        self.posts.iter().skip(page.skip as usize).take(page.first as usize).collect()
     }
 }
 
@@ -155,16 +149,17 @@ impl Post {
         let author = users.get(self.author_id).await?;
         Ok(author.map(|user| format!("{} by {}", self.title, user.name)))
     }
-}
 
-/// A load: the key of the post's author.
-fn author(post: &Post, users: Lookup<UserById>) -> Load<UserById> {
-    users.one(post.author_id)
-}
+    /// A load: the key of the post's author.
+    fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
+        users.one(self.author_id)
+    }
 
-/// A batch: called once, with every post.
-async fn title_lengths(posts: Vec<&Post>) -> Vec<i32> {
-    posts.iter().map(|post| post.title.len() as i32).collect()
+    /// A batch: called once, with every post.
+    #[graphql(cost = 5)]
+    async fn title_length(posts: Vec<&Self>) -> Vec<i32> {
+        posts.iter().map(|post| post.title.len() as i32).collect()
+    }
 }
 
 struct UserById { names: HashMap<i64, String> }
@@ -185,9 +180,6 @@ impl Loader for UserById {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Schema::builder();
     b.register::<Query>();
-    let (post, user) = (b.register::<Post>(), b.register::<User>());
-    b.field(post, "author", user, author);
-    b.field(post, "titleLength", INT.non_null(), title_lengths).cost(5);
     let schema = b.build()?;
 
     let post = |title: &str, author_id| Post { title: title.into(), author_id };
@@ -237,8 +229,9 @@ pure can have one. See [Limits](#limits).
 The module documentation of `gather::resolve` lists what a resolver may return: objects by reference
 or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
 `gather-macros`](https://github.com/shergin/gather/blob/main/crates/gather-macros/README.md) has the
-options of the two macros. Interfaces, unions, enums, input objects and scalars are declared with
-`SchemaBuilder`.
+options of the macros. Interfaces, unions, enums, input objects and scalars are derived from Rust
+types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
+`SchemaBuilder`. `Arguments` is derived for a struct of arguments.
 
 ## Over HTTP
 
@@ -410,9 +403,12 @@ goes deeper before it runs.
 - **The response is valid JSON of the declared shape, or the field has an error with a path.**
   Lists, objects, leaves and nullability are enforced as values are written, and a null in a
   non-null place moves up to the nearest nullable level. A leaf is held to its declared type, so a
-  string returned for an `Int` field is an error. There are two limits. A `Json` value, which
-  delivers a scalar or a whole object or list as text, is checked to be JSON but not to be of the
-  declared type. And a field of an enum or a custom scalar takes any leaf value.
+  string returned for an `Int` field is an error. An enum's value is checked both ways: a name that
+  the enum does not have is refused in a request, and is an error of the field that returns it.
+  There are two limits. A `Json` value, which delivers a leaf or a whole object or list as text, is
+  checked to be JSON but not to be of the declared type. And a custom scalar is checked on the way
+  in only, by `ScalarType::read` or by the check that `SchemaBuilder::check` gives it, if it has
+  either: what it writes is its own.
 - **A resolver that does not fit its field does not compile.** This covers a resolver for another
   parent type, objects of another type than the field's, a list where one object is declared, and
   objects where a leaf is declared. Which leaf type is declared is not part of this check. For an
@@ -493,7 +489,7 @@ for each request from its context, when the field is first resolved; the documen
 
 ```text
 crates/gather/          the typed side: a schema as Rust types, resolvers, typed parameters, loads
-crates/gather-macros/   #[derive(Object)] and #[resolvers]
+crates/gather-macros/   the derives and #[resolvers]
 crates/gather-http/     GraphQL over HTTP, without a server
 crates/gather-plan/     validation, planning, introspection, variables, and the service
 crates/gather-schema/   a schema as data, built in code or read from SDL, and checked
@@ -505,7 +501,7 @@ probes/compile-time/    measures what a schema costs to compile
 ```
 
 `gather` uses only the public interfaces of the crates below it. It re-exports `gather-engine` as
-`gather::engine`, `gather-plan` as `gather::plan`, `gather-schema` as `gather::data`, and both
+`gather::engine`, `gather-plan` as `gather::plan`, `gather-schema` as `gather::data`, and the
 macros. `gather-http` is a dependency of its own. Each crate but `gather` has a README in its
 directory, and the crate documentation of `gather-engine` lists its modules.
 
@@ -517,8 +513,8 @@ cargo +nightly miri test -p gather-engine
 ```
 
 `rust-toolchain.toml` selects stable. The libraries need Rust 1.86 or later, for trait upcasting.
-Miri needs a nightly toolchain with the `miri` component. It cannot run all of `gather`'s tests: two
-of the test files start `cargo`.
+Miri needs a nightly toolchain with the `miri` component. It cannot run all of `gather`'s tests:
+five of the test files start `cargo`.
 
 `check/` makes up plans, data and schedules, and compares what the engine answers with what a naive
 executor does. A few thousand cases run with the other tests; for longer campaigns, on one thread
@@ -551,13 +547,9 @@ say nothing about any published library's speed.
   `crates/gather/tests/events.rs` serves them from outside, with a plan built by hand that is run
   once for each event.
 - Incremental delivery: `@defer` and `@stream`.
-- Derives for input objects, argument structs, enums, interfaces and unions. `SchemaBuilder`
-  declares the types, and `Arguments` and `InputType` are implemented by hand.
-- Batches and loads as methods of a `#[resolvers]` block.
+- Arguments by name for a batch in a `#[resolvers]` block, and loads of anything but objects.
 - Loads for a field of an interface or a union whose object types are different Rust types.
 - Object types with type parameters or lifetimes, in the derive.
-- Checks of custom scalars and enums. The value of a custom scalar is not checked on the way in, and
-  the value of an enum is not checked on the way out.
 - An estimate of what a request will cost, made before it runs.
 - An adapter for any HTTP server.
 - A panic policy. A panic in a resolver unwinds through the request.

@@ -181,7 +181,7 @@ impl Cursor {
 
     /// The same for an expression, where a `<` is a bracket after `::` or as the first
     /// token, and says "less" or shifts anywhere else.
-    fn expression(&mut self) -> Vec<TokenTree> {
+    pub(crate) fn expression(&mut self) -> Vec<TokenTree> {
         self.up_to_comma(true)
     }
 
@@ -271,7 +271,7 @@ impl Setting {
 
 /// The literal that `tokens` are, as the compiler writes it, if they are one and nothing
 /// else.
-fn literal(tokens: &[TokenTree]) -> Option<String> {
+pub(crate) fn literal(tokens: &[TokenTree]) -> Option<String> {
     let mut tokens = peel(tokens.iter().cloned().collect()).into_iter();
     match (tokens.next(), tokens.next()) {
         (Some(TokenTree::Literal(literal)), None) => Some(literal.to_string()),
@@ -390,6 +390,7 @@ impl Attributes {
     /// Refuses an option that is none of `known`.
     pub(crate) fn only(&self, known: &[&str]) -> Result<(), Error> {
         match self.options.iter().find(|option| !known.contains(&&*option.name.to_string())) {
+            Some(option) if known.is_empty() => Err(Error::new(option.name.span(), format!("`{}` is not an option here: there is none", option.name))),
             Some(option) => Err(Error::new(
                 option.name.span(),
                 format!("`{}` is not an option here: there is {}", option.name, known.iter().map(|known| format!("`{known}`")).collect::<Vec<_>>().join(", ")),
@@ -550,6 +551,25 @@ pub(crate) fn camel(name: &str) -> String {
             }
             c => out.push(c),
         }
+    }
+    out
+}
+
+/// The name of a value as GraphQL writes one: `DarkBlue` is `DARK_BLUE`, `HttpError` is
+/// `HTTP_ERROR`, `Rgb8` is `RGB8`. A word starts at a capital that follows a small letter or
+/// a digit, and at the last capital of a run of them that a small letter follows.
+pub(crate) fn shout(name: &str) -> String {
+    let letters: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (at, &c) in letters.iter().enumerate() {
+        let before = at.checked_sub(1).map(|before| letters[before]);
+        let after = letters.get(at + 1);
+        let starts =
+            c.is_uppercase() && before.is_some_and(|before| before.is_lowercase() || before.is_ascii_digit() || before.is_uppercase() && after.is_some_and(|after| after.is_lowercase()));
+        if starts {
+            out.push('_');
+        }
+        out.extend(c.to_uppercase());
     }
     out
 }

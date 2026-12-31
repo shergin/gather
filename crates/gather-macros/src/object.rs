@@ -47,6 +47,9 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         }
         let ty = members.until_comma();
         if attributes.flag("skip")? {
+            if let Some(option) = attributes.options.iter().find(|option| option.name.to_string() != "skip") {
+                return Err(Error::new(option.name.span(), format!("`{}` is said of a field of the schema, and a field that is skipped is none", option.name)));
+            }
             continue;
         }
         let field = attributes.text("name")?.unwrap_or_else(|| camel(&member.to_string()));
@@ -78,7 +81,7 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         "#[automatically_derived]
         #[allow(deprecated, clippy::all)]
         impl ::gather::ObjectType for __Row {{
-            const NAME: &str = {object:?};
+            const NAME: &'static str = {object:?};
 
             fn fields(__schema: &mut ::gather::SchemaBuilder, __this: ::gather::Type<::gather::Object<Self>>) {{
                 {fields}
