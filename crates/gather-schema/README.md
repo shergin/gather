@@ -4,8 +4,8 @@ The type system layer of [Gather](https://github.com/shergin/gather), a GraphQL 
 schema as data, built in code or read from the type system's language (SDL), checked, and printed.
 
 A schema holds types, fields, arguments, directives and root types, as the September 2026 edition
-of the GraphQL specification describes them. It holds no code and knows no Rust type. The engine
-crates of Gather do not use it yet. It can be used on its own.
+of the GraphQL specification describes them. It holds no code and knows no Rust type.
+`gather-plan` and `gather` are built on it, and it can be used on its own.
 
 ```rust
 use gather_schema::{ErrorList, Schema, TypeId, TypeKind, TypeRef, Value};

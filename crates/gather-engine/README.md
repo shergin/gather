@@ -18,8 +18,9 @@ implement `PureKernel` or `EffectKernel` and are kept in a `KernelSet`.
 
 ## Status
 
-This is an early release, and the API will change. There is no parser, schema, validation or
-planner: a plan is built by hand with `PlanBuilder`. It is not usable as a GraphQL server yet.
+This is an early release, and the API will change. This crate has no parser, schema, validation or
+planner, and is not a GraphQL server by itself. A plan is built by hand with `PlanBuilder`, or from
+a document and a schema by `gather-plan`, a crate of the same project.
 
 The crate needs Rust 1.86 or later. It has no `unsafe` code, and no dependencies outside the
 standard library.

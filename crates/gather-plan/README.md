@@ -6,7 +6,7 @@ and its operations made into plans that the engine runs.
 
 `gather-syntax` reads a document, `gather-schema` holds a schema, and `gather-engine` runs a plan.
 This crate is what is between them. It follows the September 2026 edition of the GraphQL
-specification. The `gather` crate, the typed layer for writing resolvers, does not use it yet.
+specification. The `gather` crate, the typed layer for writing resolvers, is built on it.
 
 ## Binding
 

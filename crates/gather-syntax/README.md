@@ -4,8 +4,8 @@ The syntax layer of [Gather](https://github.com/shergin/gather), a GraphQL engin
 parser, the document it makes, and a printer.
 
 It reads the whole language of the September 2026 edition of the GraphQL specification: operations
-and fragments, and the definitions and extensions of a type system. The other crates of Gather do
-not use it yet. It can be used on its own.
+and fragments, and the definitions and extensions of a type system. `gather-schema`, `gather-plan`
+and `gather-http` are built on it, and it can be used on its own.
 
 ```rust
 use gather_syntax::{Definition, Document, Error, ErrorKind, Location, OperationType, Selection};

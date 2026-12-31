@@ -98,6 +98,11 @@
 // What a derive writes names this crate as `::gather`, also where it is used in this crate.
 extern crate self as gather;
 
+/// The readme's examples, so that they are compiled and run with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
+
 mod build;
 mod load;
 mod output;

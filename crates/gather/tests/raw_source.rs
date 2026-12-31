@@ -1,7 +1,7 @@
 //! A source: an effect that compiles the whole selection below its field into one query, and
 //! delivers finished JSON or typed rows. Written against the public interface alone.
 //!
-//! There is no planner yet, so a test does its part: it hands the source the selection when it
+//! The planner does not hand a source its selection yet, so a test does that part when it
 //! builds the plan. The source compiles it to a [`Statement`], which is plain data and is kept
 //! with the plan, as the artifact of the field. The kernels hold none.
 

@@ -194,7 +194,8 @@ pub trait ObjectType: AnyRow + Sized {
 ///
 /// It says two things: what the arguments are, for the schema, and how the value is read
 /// from the arguments a request gives, which arrive by name and as values of their declared
-/// types ([`ArgumentSet`]). A derive writes both from a struct.
+/// types ([`ArgumentSet`]). For a method that takes its arguments by name, `#[resolvers]`
+/// writes both; for a struct of one's own they are written by hand, as below.
 ///
 /// ```
 /// use gather::{ArgumentList, ArgumentSet, Arguments, INT, SchemaBuilder};
