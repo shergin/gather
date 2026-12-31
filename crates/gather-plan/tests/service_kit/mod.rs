@@ -219,6 +219,8 @@ pub fn kernels(calls: &Calls, introspection: bool, boxed: bool) -> KernelMap {
     code.pure("Query.fails", |_: &Root, arguments, out| out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}")))));
     code.pure("Query.deep", |root: &Root, _, out| out.one(root));
     code.pure("Subscription.ticks", |_: &Root, _, out| out.null());
+    let opens = Resolver { name: "a source", calls: calls.clone(), give: |_: &Root, _: &ArgumentSet, out: Yield<'_, '_>| out.null(), rows: PhantomData };
+    code.map.source(field(&schema, "Subscription.ticks"), Kernel::Pure(Box::new(opens)));
     code.pure("User.id", |user: &User, _, out| out.leaf(|sink| sink.int(user.id)));
     code.pure("User.name", |user: &User, _, out| out.leaf(|sink| sink.str(user.name)));
     code.pure("User.mail", |user: &User, _, out| match user.name {
@@ -268,7 +270,10 @@ impl Kit {
     #[track_caller]
     fn over(introspection: bool, boxed: bool, more: impl FnOnce(ServiceBuilder) -> ServiceBuilder) -> Kit {
         let calls = Calls::default();
-        let builder = Service::builder(kernels(&calls, introspection, boxed)).query(Root { seat: "the query's" }).mutation(Root { seat: "the mutation's" });
+        let builder = Service::builder(kernels(&calls, introspection, boxed))
+            .query(Root { seat: "the query's" })
+            .mutation(Root { seat: "the mutation's" })
+            .subscription(Root { seat: "the subscription's" });
         Kit { service: more(builder).build().unwrap_or_else(|errors| panic!("{errors}")), calls }
     }
 
@@ -296,7 +301,10 @@ impl Kit {
         match self.service.prepare(document, operation) {
             Err(other) => assert_eq!(refusal, other),
             Ok(plan) => match block_on(self.service.run(plan, variables, Request::default())) {
-                Reply::Refused(other) => assert_eq!((refusal.step, &refusal), (Step::Variables, &other)),
+                Reply::Refused(other) => {
+                    assert!(matches!(refusal.step, Step::Variables | Step::Operation), "{refusal:?}");
+                    assert_eq!(refusal, other);
+                }
                 Reply::Answered(_) => panic!("`run` answers what `execute` refuses: {refusal:?}"),
             },
         }

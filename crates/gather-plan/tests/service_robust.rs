@@ -7,7 +7,7 @@ mod reference;
 mod service_kit;
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -45,6 +45,7 @@ struct Server {
     service: Service,
     map: KernelMap,
     world: Arc<World>,
+    feed: Arc<Feed>,
 }
 
 impl Server {
@@ -53,19 +54,21 @@ impl Server {
         let kinds = Kinds::Mixed(random.next());
         let [served, map] = [(); 2].map(|()| kernels(&schema, kinds, &Arc::default()));
         let world = Arc::new(World::random(&schema, random));
+        let feed = Arc::new(Feed::random(&schema, &world, random));
         let root = |operation| {
             let node = &world.nodes[world.first(schema.root(operation).unwrap().id())];
             Node { ty: node.ty, number: node.number, values: node.values.clone() }
         };
-        let builder = Service::builder(served).query(root(OperationType::Query)).mutation(root(OperationType::Mutation)).cache(ROOM, 64 << 20);
+        let builder =
+            Service::builder(served).query(root(OperationType::Query)).mutation(root(OperationType::Mutation)).subscription(root(OperationType::Subscription)).cache(ROOM, 64 << 20);
         let service = builder.build().unwrap_or_else(|errors| panic!("{errors}"));
-        Server { schema, service, map, world }
+        Server { schema, service, map, world, feed }
     }
 
     /// Runs the request that `make` makes of a context over this world.
     fn run<'a, F: Future>(&self, context: &'a mut Option<Context>, errors: usize, make: impl FnOnce(Request<'a>) -> F) -> F::Output {
         let clock = Arc::new(Clock::default());
-        let context = context.insert(Context::new().with(self.world.clone()).with(clock.clone()));
+        let context = context.insert(Context::new().with(self.world.clone()).with(self.feed.clone()).with(clock.clone()));
         run(&clock, make(Request::new(context).budget(Points { errors, ..Points::UNLIMITED })))
     }
 
@@ -78,12 +81,88 @@ impl Server {
         self.map.plan(operation, Budget::UNLIMITED).map_err(|error| one(Step::Planning, error))
     }
 
+    /// The object that an operation of a kind starts at.
+    fn root(&self, operation: OperationType) -> &Node {
+        &self.world.nodes[self.world.first(self.schema.root(operation).unwrap().id())]
+    }
+
+    fn variables(&self, plan: &OperationPlan, sent: &Sent) -> Result<VariableSet, Refused> {
+        VariableSet::read(&self.schema, plan.variables(), sent.variables.as_deref().unwrap_or("null")).map_err(|errors| refused(Step::Variables, &errors))
+    }
+
+    /// Where the document selects the one field of a subscription first.
+    fn root_field(&self, sent: &Sent) -> Location {
+        fn first(set: SelectionSet<'_>) -> Option<gather_syntax::Span> {
+            set.selections().find_map(|selection| match selection {
+                Selection::Field(field) => Some(field.span()),
+                Selection::Fragment(fragment) => first(fragment.selection_set()),
+            })
+        }
+        let set = OperationSet::bind(&self.schema, &sent.document.parse().unwrap(), Budget::UNLIMITED).unwrap();
+        let span = first(set.operation(sent.name.as_deref()).unwrap().selection_set()).expect("a subscription selects a field");
+        Location::of(&sent.document, span.start)
+    }
+
     /// What is to come of a request, without the service.
     fn by_hand(&self, sent: &Sent) -> Result<Response, Refused> {
         let plan = self.plan(sent)?;
-        let variables = VariableSet::read(&self.schema, plan.variables(), sent.variables.as_deref().unwrap_or("null")).map_err(|errors| refused(Step::Variables, &errors))?;
-        let root = &self.world.nodes[self.world.first(self.schema.root(plan.operation_type()).unwrap().id())];
+        let variables = self.variables(&plan, sent)?;
+        if plan.operation_type() == OperationType::Subscription {
+            let message = "a subscription is answered once for each event: it is started with `subscribe`, and not executed";
+            return Err((Step::Operation, vec![(message.to_owned(), Some(self.root_field(sent)))]));
+        }
+        let root = self.root(plan.operation_type());
         Ok(self.run(&mut None, sent.errors, |request| plan.execute(&self.map, root, variables, request)))
+    }
+
+    /// The replies to a request that subscribes, or why it is refused.
+    fn subscribe(&self, sent: &Sent) -> Result<Vec<Response>, Refused> {
+        self.run(&mut None, sent.errors, |request| async move {
+            let subscribed = self.service.subscribe(&sent.document, sent.name.as_deref(), sent.variables.as_deref(), request).await;
+            let mut subscription = subscribed.map_err(|refusal| refused(refusal.step, &refusal.errors))?;
+            let mut replies = Vec::new();
+            while let Some(reply) = subscription.next().await {
+                written(&reply);
+                let Reply::Answered(response) = reply else { panic!("an event is refused") };
+                replies.push(response);
+                assert!(replies.len() < 100, "no source here has so many events");
+            }
+            Ok(replies)
+        })
+    }
+
+    /// The same without the service.
+    fn subscribe_by_hand(&self, sent: &Sent) -> Result<Vec<Response>, Refused> {
+        let plan = self.plan(sent)?;
+        let variables = self.variables(&plan, sent)?;
+        let root = self.root(plan.operation_type());
+        self.run(&mut None, sent.errors, |request| async move {
+            if plan.operation_type() != OperationType::Subscription {
+                return Ok(vec![plan.execute(&self.map, root, variables, request).await]);
+            }
+            let opened = plan.open(&self.map, root, variables.clone(), request).await;
+            let at = Some(self.root_field(sent));
+            let mut source = opened.map_err(|errors| (Step::Source, errors.into_iter().map(|error| (error.message, at)).collect()))?;
+            let mut replies = Vec::new();
+            while let Some(event) = poll_fn(|cx| source.poll_next(cx)).await {
+                replies.push(plan.execute_event(&self.map, root, variables.clone(), event, request).await);
+            }
+            Ok(replies)
+        })
+    }
+
+    /// Sends a request to `subscribe` and checks the replies. Returns what came of it.
+    #[track_caller]
+    fn check_subscribe(&self, sent: &Sent) -> &'static str {
+        let said = |response: &Response| (String::from_utf8(response.data.clone()).unwrap(), response.errors.clone(), response.unlisted, response.cut);
+        let [replies, expected] = [self.subscribe(sent), self.subscribe_by_hand(sent)].map(|replies| replies.map(|replies| replies.iter().map(said).collect::<Vec<_>>()));
+        assert_eq!(replies, expected);
+        match replies {
+            Err((Step::Source, _)) => "subscribed: refused by the source",
+            Err(_) => "subscribed: refused",
+            Ok(replies) if replies.len() == 1 => "subscribed: one reply",
+            Ok(_) => "subscribed: none or several",
+        }
     }
 
     /// Sends a request and checks its reply. Returns what came of it.
@@ -101,6 +180,7 @@ impl Server {
                     Step::Operation => "refused: operation",
                     Step::Planning => "refused: planning",
                     Step::Variables => "refused: variables",
+                    Step::Source => panic!("nothing is opened to be executed"),
                 }
             }
             (Reply::Answered(response), Ok(expected)) => {
@@ -210,8 +290,8 @@ fn every_request_is_replied_to() {
             let name = name(&document, &mut random);
             let mut sent = Sent { document, name, variables: None, errors: random.pick(&[usize::MAX, usize::MAX, 1, 0]) };
             sent.variables = variables(&server, &sent, &mut random);
-            match catch_unwind(AssertUnwindSafe(|| server.check(&sent))) {
-                Ok(what) => *tally.entry(what).or_default() += 1,
+            match catch_unwind(AssertUnwindSafe(|| [server.check(&sent), server.check_subscribe(&sent)])) {
+                Ok(both) => both.into_iter().for_each(|what| *tally.entry(what).or_default() += 1),
                 Err(_) => panic!("request {number} of seed {seed} fails, as said above: {:?} with {:?}\n{:?}\n{}", sent.name, sent.variables, sent.document, sent.document),
             }
         }
@@ -224,8 +304,10 @@ fn every_request_is_replied_to() {
         ("refused: syntax", 50),
         ("refused: validation", 100),
         ("refused: operation", 100),
-        ("refused: planning", 50),
         ("refused: variables", 50),
+        ("subscribed: refused by the source", 1_000),
+        ("subscribed: one reply", 5),
+        ("subscribed: none or several", 50),
     ] {
         assert!(tally.get(what).copied().unwrap_or(0) >= servers * requests / share, "too few are {what}: {tally:?}");
     }

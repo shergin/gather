@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{Random, cases, generate, text};
 use gather_plan::*;
-use gather_schema::{OperationType, Schema, TypeKind, TypeRef};
+use gather_schema::{Schema, TypeKind, TypeRef};
 use plan_kit::*;
 
 // ---- Random documents -------------------------------------------------------------------
@@ -52,8 +52,8 @@ fn json(schema: &Schema, ty: TypeRef, depth: usize, random: &mut Random) -> Stri
     }
 }
 
-/// Every random document that binds is planned, or refused for something that this version does
-/// not plan. What is planned runs with random variables, and answers the same whether its
+/// Every random document that binds is planned, whichever kind of operation it has. It runs with
+/// random variables, a subscription as it does for one event, and answers the same whether its
 /// kernels are pure or effects.
 #[test]
 fn random_documents_are_planned_and_executed() {
@@ -68,12 +68,9 @@ fn random_documents_are_planned_and_executed() {
             let plans = [&kit.pure, &kit.effect].map(|map| (map, map.plan(operation, Budget::UNLIMITED)));
             let [(_, Ok(pure)), (_, Ok(_))] = &plans else {
                 let [(_, Err(error)), (_, Err(other))] = plans else { panic!("seed {seed} is planned for one map and not for the other:\n{text}") };
-                assert_eq!(error, other);
-                let known = operation.operation_type() == OperationType::Subscription && error.message().contains("a subscription is not planned yet");
-                assert!(known && error.location().is_some(), "seed {seed}: {error}\n{text}");
-                *tally.entry("refused").or_default() += 1;
-                continue;
+                panic!("seed {seed} is not planned: {error}, and for the other map: {other}\n{text}");
             };
+            *tally.entry(operation.operation_type().as_str()).or_default() += 1;
             assert!(pure.to_string().starts_with("P0 "));
             for _ in 0..3 {
                 let given: Vec<String> = pure
@@ -96,7 +93,7 @@ fn random_documents_are_planned_and_executed() {
         }
     }
     eprintln!("{tally:?}");
-    for (what, share) in [("refused", 10), ("answered", 1), ("answered with errors", 100)] {
+    for (what, share) in [("query", 2), ("mutation", 10), ("subscription", 10), ("answered", 1), ("answered with errors", 100)] {
         assert!(tally.get(what).copied().unwrap_or(0) >= most / share, "too few are {what}: {tally:?}");
     }
 }

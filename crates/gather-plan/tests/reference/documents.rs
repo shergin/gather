@@ -53,35 +53,85 @@ struct Stands {
 
 /// A random document with one operation, a query or a mutation.
 pub fn document(schema: &Schema, seed: u64) -> String {
-    let mut random = Random::new(seed);
-    let boolean = TypeRef::new(TypeId::BOOLEAN);
-    let conditions = 1 + random.below(4);
-    let variables = (0..conditions).map(|number| {
-        let (ty, default) = random.pick(&[(boolean.non_null(), None), (boolean.non_null(), None), (boolean.non_null(), Some("true")), (boolean, Some("false")), (boolean, Some("true"))]);
-        Variable { name: format!("c{number}"), ty, default: default.map(str::to_owned) }
-    });
-    let variables = variables.collect();
-    let conditioned = random.pick(&[2, 3, 3, 5, 20]);
-    let loose = random.once_in(5);
-    let mut writer = Writer { schema, random, fragments: Vec::new(), definitions: String::new(), variables, used: BTreeSet::new(), conditions, conditioned, keys: HashMap::new(), loose };
+    let mut writer = Writer::new(schema, seed);
     let operation = if writer.random.once_in(4) { OperationType::Mutation } else { OperationType::Query };
     let root = schema.root(operation).expect("the schema has the root");
     let mut set = String::new();
     writer.set(root, 4, &mut set);
+    writer.finish(operation, set, seed)
+}
 
-    let mut text = operation.as_str().to_owned();
-    if !writer.used.is_empty() {
-        text.push('(');
-        for variable in writer.used.iter().map(|number| &writer.variables[*number]) {
-            write!(text, "${}: {}", variable.name, schema.written(variable.ty)).expect("a string takes text");
-            if let Some(default) = &variable.default {
-                write!(text, " = {default}").expect("a string takes text");
-            }
-            text.push(' ');
-        }
-        text.push(')');
+/// A random document with one subscription. Its one root field is selected once or twice, as it
+/// stands or in a fragment, and under no condition.
+pub fn subscription(schema: &Schema, seed: u64) -> String {
+    let mut writer = Writer::new(schema, seed);
+    let mut set = String::new();
+    writer.subscription(schema.root(OperationType::Subscription).expect("the schema has the root"), &mut set);
+    writer.finish(OperationType::Subscription, set, seed)
+}
+
+impl<'a> Writer<'a> {
+    fn new(schema: &'a Schema, seed: u64) -> Self {
+        let mut random = Random::new(seed);
+        let boolean = TypeRef::new(TypeId::BOOLEAN);
+        let conditions = 1 + random.below(4);
+        let variables = (0..conditions).map(|number| {
+            let (ty, default) = random.pick(&[(boolean.non_null(), None), (boolean.non_null(), None), (boolean.non_null(), Some("true")), (boolean, Some("false")), (boolean, Some("true"))]);
+            Variable { name: format!("c{number}"), ty, default: default.map(str::to_owned) }
+        });
+        let variables = variables.collect();
+        let conditioned = random.pick(&[2, 3, 3, 5, 20]);
+        let loose = random.once_in(5);
+        Writer { schema, random, fragments: Vec::new(), definitions: String::new(), variables, used: BTreeSet::new(), conditions, conditioned, keys: HashMap::new(), loose }
     }
-    scattered(&format!("{text}{set}{}", writer.definitions), &mut Random::new(!seed))
+
+    fn finish(self, operation: OperationType, set: String, seed: u64) -> String {
+        let mut text = operation.as_str().to_owned();
+        if !self.used.is_empty() {
+            text.push('(');
+            for variable in self.used.iter().map(|number| &self.variables[*number]) {
+                write!(text, "${}: {}", variable.name, self.schema.written(variable.ty)).expect("a string takes text");
+                if let Some(default) = &variable.default {
+                    write!(text, " = {default}").expect("a string takes text");
+                }
+                text.push(' ');
+            }
+            text.push(')');
+        }
+        scattered(&format!("{text}{set}{}", self.definitions), &mut Random::new(!seed))
+    }
+
+    fn subscription(&mut self, root: TypeDefinition<'a>, out: &mut String) {
+        let names: Vec<&str> = root.fields().iter().map(|field| field.name()).collect();
+        let name = self.random.pick(&names);
+        let field = root.field(name).expect("the type has the field");
+        let (key, arguments) = (if self.random.once_in(3) { "a" } else { name }, self.arguments(field));
+        self.keys.insert(key.to_owned(), Stands { field: name.to_owned(), ty: field.ty(), arguments: arguments.clone() });
+        let given: Vec<String> = arguments.iter().map(|(name, value)| format!("{name}: {value}")).collect();
+        let given = if given.is_empty() { String::new() } else { format!("({})", given.join(", ")) };
+        let returns = self.schema.type_definition(field.ty().named());
+        out.push_str(" {");
+        for _ in 0..self.random.pick(&[1, 1, 2]) {
+            let mut one = if key == name { format!(" {name}{given}") } else { format!(" {key}: {name}{given}") };
+            if returns.is_composite() {
+                self.set(returns, 3, &mut one);
+            }
+            match self.random.below(5) {
+                0 => write!(out, " ... {{{one} }}"),
+                1 => write!(out, " ... on {} {{{one} }}", root.name()),
+                2 => {
+                    let name = format!("F{}", self.fragments.len());
+                    write!(self.definitions, "\nfragment {name} on {} {{{one} }}", root.name()).expect("a string takes text");
+                    // It is too deep for any other place.
+                    self.fragments.push(Written { name: name.clone(), on: root.id(), depth: usize::MAX });
+                    write!(out, " ...{name}")
+                }
+                _ => write!(out, "{one}"),
+            }
+            .expect("a string takes text");
+        }
+        out.push_str(" }");
+    }
 }
 
 /// The same document with other white space between its tokens, so that its fields are on many

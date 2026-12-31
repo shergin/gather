@@ -1094,11 +1094,14 @@ fn a_budget_of_work() {
     assert!(twice < once + 10, "{once} for one place, {twice} for two");
 }
 
-/// What this version does not plan is an error, and not something else.
+/// The plan of a subscription is the one that each event is run with: that of its selection,
+/// as for a query. What its opening does is not printed.
 #[test]
-fn what_is_not_planned_yet() {
-    let kit = Kit::new("type Query { a: Int } type Subscription { a: Int }");
-    refuses_in(&kit, "subscription S { a }", "subscription", "a subscription is not planned yet: this version runs queries and mutations");
+fn a_subscription_is_planned_as_a_query_is() {
+    let kit = Kit::new("type Query { a: Int user: User } type User { name: String } type Subscription { a: Int user: User }");
+    assert_eq!(kit.printed("subscription S { x: a }").trim_end(), "P0 Subscription\n  x: Int  Subscription.a");
+    assert_eq!(kit.printed("subscription { ... { user { name } } }"), kit.printed("query { ... { user { name } } }").replace("Query", "Subscription"));
+    assert_eq!(kit.plan("subscription S { a }").operation_type(), OperationType::Subscription);
 }
 
 // ---- An operation plan ------------------------------------------------------------------

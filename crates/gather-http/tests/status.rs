@@ -182,8 +182,8 @@ fn a_body_that_is_refused() {
         (r#"{"query": "query ($id: ID!) { user(id: $id) { name } }", "variables": {"id": null}}"#, 422, "`$id`"),
         (r#"{"query": "query ($id: ID!) { user(id: $id) { name } }", "variables": {"id": [true]}}"#, 422, "`$id`"),
         (r#"{"query": "mutation ($by: Int!) { add(by: $by) }", "variables": {"by": "1"}}"#, 422, "`$by`"),
-        // This version runs no subscriptions.
-        (r#"{"query": "subscription { ticks }"}"#, 422, "subscription"),
+        // A subscription is not answered once.
+        (r#"{"query": "subscription { ticks }"}"#, 422, "a subscription is answered once for each event: it is started with `subscribe`, and not executed"),
     ] {
         refused(&kit, post(body), status, says);
     }

@@ -24,6 +24,7 @@ use gather_plan::*;
 use gather_schema::{Json as FromJson, OperationType, Schema, TypeId, TypeKind, TypeRef, Value};
 
 pub use data::*;
+#[allow(unused_imports)]
 pub use documents::*;
 
 // ---- JSON -------------------------------------------------------------------------------
@@ -232,13 +233,17 @@ fn written(path: &[PathStep]) -> String {
 }
 
 impl Raised {
-    fn is(&self, error: &gather_engine::Error) -> bool {
-        let message = match &self.message {
-            Message::Is(message) => *message == error.message,
-            Message::Starts(start) => error.message.starts_with(start),
+    /// Whether `message` is what the reference says it to be.
+    pub fn says(&self, message: &str) -> bool {
+        match &self.message {
+            Message::Is(is) => is == message,
+            Message::Starts(start) => message.starts_with(start),
             Message::Any => true,
-        };
-        message && self.path == error.path && self.kind == error.kind && error.place.map(|place| (place.line, place.column)) == Some(self.place.planned)
+        }
+    }
+
+    fn is(&self, error: &gather_engine::Error) -> bool {
+        self.says(&error.message) && self.path == error.path && self.kind == error.kind && error.place.map(|place| (place.line, place.column)) == Some(self.place.planned)
     }
 }
 
@@ -417,13 +422,67 @@ struct Executor<'a> {
 /// `source` is the text of the document that `operation` is in.
 pub fn execute(schema: &Schema, source: &str, operation: Operation<'_>, variables: &Variables, world: &World, root: usize) -> Expected {
     assert_ne!(operation.operation_type(), OperationType::Subscription);
-    let mut executor = Executor { operation, source, entered: Vec::new(), schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new() };
+    run_root(schema, source, operation, variables, world, root)
+}
+
+/// What the reference makes of a subscription.
+pub enum Subscribed {
+    /// The source stream was not created, for this error at the root field.
+    Refused(Raised),
+    Opened {
+        /// The arguments of the root field, as one string.
+        arguments: String,
+        /// The response to each event.
+        responses: Vec<Expected>,
+    },
+}
+
+/// `Subscribe`: `CreateSourceEventStream`, and `ExecuteSubscriptionEvent` for each event that
+/// `feed` has for the root field.
+///
+/// The initial value of an event's execution is object `root` with the event as what it holds
+/// for the root field.
+pub fn subscribe(schema: &Schema, source: &str, operation: Operation<'_>, variables: &Variables, world: &World, root: usize, feed: &Feed) -> Subscribed {
+    assert_eq!(operation.operation_type(), OperationType::Subscription);
+    let ty = operation.root_type();
+    let mut executor = Executor::new(schema, source, operation, variables, world);
+    let collected = executor.collect_fields(ty, operation.selection_set(), &mut HashSet::new());
+    let [(key, fields)] = &collected.0[..] else { panic!("a subscription has one field at its root") };
+    executor.entered.push(Entered { object: ty, key, first: fields[0] });
+    let name = schema.field(fields[0].definition()).name();
+    let at = schema.type_definition(ty).fields().iter().position(|field| field.name() == name).expect("the subscription type has the field");
+    let refused = |mut executor: Executor<'_>, message| {
+        executor.raise(ErrorKind::Failed, message);
+        Subscribed::Refused(executor.errors.remove(0))
+    };
+    let arguments = match executor.coerce_argument_values(ty, fields[0]) {
+        Ok(arguments) => say(arguments.iter().map(|(name, value)| (*name, value))),
+        Err(argument) => return refused(executor, Message::Starts(format!("argument `{argument}`"))),
+    };
+    let events = match &feed.fields[at] {
+        Ok(events) => events,
+        Err(message) => return refused(executor, Message::Is(message.clone())),
+    };
+    let responses = events.iter().map(|event| {
+        let mut nodes: Vec<Node> = world.nodes.iter().map(|node| Node { ty: node.ty, number: node.number, values: node.values.clone() }).collect();
+        nodes[root].values[at] = event.clone();
+        run_root(schema, source, operation, variables, &World { nodes, salt: world.salt }, root)
+    });
+    Subscribed::Opened { arguments, responses: responses.collect() }
+}
+
+fn run_root(schema: &Schema, source: &str, operation: Operation<'_>, variables: &Variables, world: &World, root: usize) -> Expected {
+    let mut executor = Executor::new(schema, source, operation, variables, world);
     let collected = executor.collect_fields(operation.root_type(), operation.selection_set(), &mut HashSet::new());
     let data = executor.execute_collected_fields(collected, operation.root_type(), root);
     Expected { data: data.unwrap_or(Json::Null), errors: executor.errors, null_conditions: executor.null_conditions }
 }
 
 impl<'a> Executor<'a> {
+    fn new(schema: &'a Schema, source: &'a str, operation: Operation<'a>, variables: &'a Variables, world: &'a World) -> Self {
+        Executor { operation, source, entered: Vec::new(), schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new() }
+    }
+
     /// Whether the argument `if` of `directive` is true, or a variable with the value true.
     /// A variable that is null is not.
     fn is_true(&mut self, directive: &'static str, condition: &Condition) -> bool {

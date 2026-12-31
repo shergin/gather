@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather_engine::{EffectKernel, FieldCx, Flow, Frame, PureKernel, Request, Row, RowType, Yield};
+use gather_engine::{EffectKernel, FieldCx, Flow, Frame, Kernel, PureKernel, Request, Row, RowType, Yield};
 use gather_http::{Endpoint, HttpRequest, HttpResponse};
 use gather_plan::{ArgumentSet, KernelMap, KernelMapBuilder, Service};
 use gather_schema::Schema;
@@ -191,6 +191,9 @@ fn kernels(root: &Root) -> KernelMap {
     });
     pure(&mut map, calls, "Query.fails", |_: &Root, arguments, out| out.list(|items| (0..number(arguments, "times")).try_for_each(|time| items.item().fail(format!("failure {time}")))));
     pure(&mut map, calls, "Subscription.ticks", |_: &Root, _, out| out.null());
+    let ticks = map.schema().type_named("Subscription").unwrap().field("ticks").unwrap().id();
+    let opens = Resolver { calls: calls.clone(), give: |_: &Root, _: &ArgumentSet, out: Yield<'_, '_>| out.null(), rows: PhantomData };
+    map.source(ticks, Kernel::Pure(Box::new(opens)));
     pure(&mut map, calls, "User.id", |user: &User, _, out| out.leaf(|sink| sink.str(user.id)));
     pure(&mut map, calls, "User.name", |user: &User, _, out| out.leaf(|sink| sink.str(user.name)));
     map.build().unwrap_or_else(|errors| panic!("{errors}"))
@@ -257,7 +260,7 @@ impl Kit {
     /// The same, with something more said of the endpoint.
     pub fn with(more: impl FnOnce(Endpoint) -> Endpoint) -> Kit {
         let root = Root::default();
-        let service = Service::builder(kernels(&root)).query(root.clone()).mutation(root.clone()).build();
+        let service = Service::builder(kernels(&root)).query(root.clone()).mutation(root.clone()).subscription(root.clone()).build();
         Kit { endpoint: more(Endpoint::new(service.unwrap_or_else(|errors| panic!("{errors}")))), root }
     }
 

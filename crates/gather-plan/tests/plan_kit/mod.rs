@@ -16,9 +16,9 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather_engine::{Context, EffectKernel, FieldCx, Flow, Frame, Object, PureKernel, Request, Row, RowType, Yield};
+use gather_engine::{Context, EffectKernel, FieldCx, Flow, Frame, Kernel, Object, PureKernel, Request, Row, RowType, Yield};
 use gather_plan::{ArgumentSet, Budget, Error, KernelMap, OperationPlan, OperationSet, VariableSet, object_id};
-use gather_schema::{FieldDefinition, Schema, TypeId, TypeKind, TypeRef};
+use gather_schema::{FieldDefinition, OperationType, Schema, TypeId, TypeKind, TypeRef};
 
 /// Runs a future that never has to wait for anything outside.
 pub fn block_on<F: Future>(future: F) -> F::Output {
@@ -174,6 +174,12 @@ impl Kit {
             pure.pure(field.id(), Pure(answer.clone()));
             effect.effect(field.id(), Effect(answer.clone()));
             names.push(name.clone());
+            if schema.root(OperationType::Subscription).is_some_and(|root| root.id() == field.parent().id()) {
+                // Nothing here opens a subscription: what is run is what an event is run with.
+                pure.source(field.id(), Kernel::Pure(Box::new(Pure(always(Give::Null)))));
+                effect.source(field.id(), Kernel::Pure(Box::new(Pure(always(Give::Null)))));
+                names.push(format!("{name} (source)"));
+            }
             answers.insert(name, answer);
         }
         assert!(special.is_empty(), "the schema has no {:?}", special.keys());

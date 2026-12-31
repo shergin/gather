@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed, Ordering::Se
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use gather_engine::{EffectKernel, FieldCx, Flow, Frame, Manifest, Object, PureKernel, Row, RowType, Yield};
+use gather_engine::{EffectKernel, FieldCx, Flow, Frame, Kernel, Manifest, Object, PureKernel, Row, RowType, Yield};
 use gather_plan::*;
-use gather_schema::{Schema, TypeDefinition, TypeId, TypeKind, TypeRef, Value};
+use gather_schema::{OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef, Value};
 
 use crate::common::Random;
 
@@ -128,6 +128,32 @@ impl World {
     }
 }
 
+/// What whoever subscribes is told, a context value of a request that does.
+pub struct Feed {
+    /// For each field of the subscription type, in the order of the schema: the events of its
+    /// source, each what the field holds for one answer, or the message that it is not opened
+    /// with.
+    pub fields: Vec<Result<Vec<Held>, String>>,
+    /// The arguments that each source was opened with, as one string.
+    pub opened: Mutex<Vec<String>>,
+}
+
+impl Feed {
+    /// Random events that lead to the objects of `world`.
+    pub fn random(schema: &Schema, world: &World, random: &mut Random) -> Feed {
+        let rare = random.pick(&[None, Some(40), Some(15)]);
+        let mut maker = Maker { schema, objects: world.nodes.iter().map(|node| node.ty).collect(), rare, failures: 0, random };
+        let root = schema.root(OperationType::Subscription).expect("the schema has subscriptions");
+        let events = root.fields().iter().map(|field| {
+            if maker.random.once_in(12) {
+                return Err(format!("nobody opens `{}`", field.name()));
+            }
+            Ok((0..maker.random.below(5)).map(|_| maker.held(field.ty(), !field.arguments().is_empty())).collect())
+        });
+        Feed { fields: events.collect(), opened: Mutex::default() }
+    }
+}
+
 struct Maker<'a> {
     schema: &'a Schema,
     /// The type of each object.
@@ -215,6 +241,8 @@ struct Resolver {
     field: usize,
     /// Whether an object that is yielded says its type.
     says: bool,
+    /// Whether it is a field of the subscription type, whose value is the event if there is one.
+    fed: bool,
     seed: u64,
     answers: Arc<Answers>,
 }
@@ -229,9 +257,12 @@ fn arguments(cx: FieldCx<'_>) -> String {
 }
 
 impl Resolver {
-    fn held<'a>(&self, row: Row<'a>) -> &'a Held {
+    fn held<'a>(&self, row: Row<'a>, cx: FieldCx<'a>) -> &'a Held {
         let node = row.get::<Node>();
         assert_eq!(node.ty, self.parent, "a kernel is given an object of another type than its field's");
+        if let Some(event) = cx.find::<Event>().filter(|_| self.fed) {
+            return event.get().expect("a source gives what a field holds");
+        }
         &node.values[self.field]
     }
 
@@ -270,7 +301,7 @@ impl PureKernel for Resolver {
     }
 
     fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
-        self.give(world(cx), self.held(row), &arguments(cx), out)
+        self.give(world(cx), self.held(row, cx), &arguments(cx), out)
     }
 }
 
@@ -289,7 +320,7 @@ impl EffectKernel for Resolver {
         let when = mix([self.seed, world.salt, frame.row(0).get::<Node>().number as u64]);
         // A result says nothing of what is above it: a stored one never travels up.
         let answer = move |frame: &mut Frame<'_, 's>, row: usize| {
-            let held = self.held(frame.row(row));
+            let held = self.held(frame.row(row), cx);
             let _ = self.give(world, held, &arguments, frame.at(row));
         };
         let how = [0, 0, 1, 2][(when % 4) as usize];
@@ -301,6 +332,70 @@ impl EffectKernel for Resolver {
             1 => frame.once(clock.wait(when >> 3 & 3), move |frame, ()| (0..frame.len()).for_each(|row| answer(frame, row))),
             _ => frame.each(|row| clock.wait(mix([when, row.get::<Node>().number as u64]) & 3), move |frame, row, ()| answer(frame, row)),
         }
+    }
+}
+
+/// Opens a subscription to one field to the events that the request's [`Feed`] has for it.
+struct Opener {
+    parent: TypeId,
+    field: usize,
+    seed: u64,
+}
+
+impl Opener {
+    fn open<'a>(&self, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        let feed = cx.context::<Arc<Feed>>();
+        feed.opened.lock().unwrap().push(arguments(cx));
+        match &feed.fields[self.field] {
+            Ok(events) => {
+                cx.context::<Opening>().open(Given { events: events.clone().into_iter(), clock: cx.context::<Arc<Clock>>().clone(), seed: self.seed, until: None });
+                out.null()
+            }
+            Err(message) => out.fail(message.as_str()),
+        }
+    }
+}
+
+impl PureKernel for Opener {
+    fn row_type(&self) -> RowType {
+        RowType::of::<Node>()
+    }
+
+    fn resolve<'a>(&self, row: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        assert_eq!(row.get::<Node>().ty, self.parent, "a subscription starts at an object of another type");
+        self.open(cx, out)
+    }
+}
+
+impl EffectKernel for Opener {
+    fn parent(&self) -> Option<RowType> {
+        Some(RowType::of::<Node>())
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        assert_eq!((frame.len(), frame.row(0).get::<Node>().ty), (1, self.parent), "a subscription starts at an object of another type, or at several");
+        frame.once(cx.context::<Arc<Clock>>().wait(self.seed & 3), move |frame, ()| {
+            let _ = self.open(cx, frame.at(0));
+        });
+    }
+}
+
+/// A source of events that are there already, and lets each be waited for or not.
+struct Given {
+    events: std::vec::IntoIter<Held>,
+    clock: Arc<Clock>,
+    seed: u64,
+    /// When the next is there, once it was asked for.
+    until: Option<u64>,
+}
+
+impl EventSource for Given {
+    fn poll_next(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<Event>> {
+        let ticks = mix([self.seed, self.events.len() as u64]) & 3;
+        let mut wait = Wait { clock: &self.clock, ticks, until: self.until };
+        let polled = Pin::new(&mut wait).poll(cx);
+        self.until = wait.until.filter(|_| polled.is_pending());
+        polled.map(|()| self.events.next().map(Event::new))
     }
 }
 
@@ -320,11 +415,13 @@ pub fn kernels(schema: &Arc<Schema>, kinds: Kinds, answers: &Arc<Answers>) -> Ke
         Kinds::Mixed(seed) => seed,
         _ => 0,
     });
+    let subscription = schema.root(OperationType::Subscription).map(|root| root.id());
     for ty in object_types(schema) {
         map.rows::<Node>(ty.id());
+        let fed = subscription == Some(ty.id());
         for (at, field) in ty.fields().iter().enumerate() {
             let says = schema.type_definition(field.ty().named()).is_abstract() || random.maybe();
-            let resolver = Resolver { parent: ty.id(), field: at, says, seed: random.next(), answers: answers.clone() };
+            let resolver = Resolver { parent: ty.id(), field: at, says, fed, seed: random.next(), answers: answers.clone() };
             let effect = match kinds {
                 Kinds::Pure => false,
                 Kinds::Effect => true,
@@ -334,6 +431,12 @@ pub fn kernels(schema: &Arc<Schema>, kinds: Kinds, answers: &Arc<Answers>) -> Ke
                 true => map.effect(field.id(), resolver),
                 false => map.pure(field.id(), resolver),
             };
+            if fed {
+                let opener = Opener { parent: ty.id(), field: at, seed: random.next() };
+                // One kind of kernel or the other, whichever resolves the field.
+                let kernel: Kernel = if opener.seed & 4 == 0 { Kernel::Pure(Box::new(opener)) } else { Kernel::Effect(Box::new(opener)) };
+                map.source(field.id(), kernel);
+            }
         }
     }
     map.build().unwrap_or_else(|errors| panic!("{errors}"))

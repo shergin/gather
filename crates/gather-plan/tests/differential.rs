@@ -5,8 +5,13 @@
 //!
 //! A few requests with their responses written out by hand hold both to account.
 //!
+//! Subscriptions are held against the specification's `Subscribe` in the same way, through a
+//! service: the arguments that a source is opened with, or the error that it is refused with,
+//! and the response to every event.
+//!
 //! A case that fails says its seed. `DIFFERENTIAL_SEED=17 cargo test -p gather-plan --test
-//! differential replay -- --nocapture` runs that case alone and shows it.
+//! differential replay -- --nocapture` runs that case alone and shows it. A subscription is
+//! `DIFFERENTIAL_SUBSCRIPTION=17`.
 
 mod common;
 mod reference;
@@ -167,6 +172,8 @@ impl Tally {
 
 /// Says which case it is that panics, whoever panics.
 struct Case {
+    /// The variable of the environment that runs a case like it.
+    replay: &'static str,
     seed: u64,
     said: String,
 }
@@ -174,7 +181,7 @@ struct Case {
 impl Drop for Case {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("in the case of DIFFERENTIAL_SEED={}:\n{}", self.seed, self.said);
+            eprintln!("in the case of {}={}:\n{}", self.replay, self.seed, self.said);
         }
     }
 }
@@ -185,7 +192,7 @@ fn case(seed: u64, tally: &mut Tally) {
     let number = (seed % SCHEMAS.len() as u64) as usize;
     let (schema, unchecked) = (&schemas()[number], &unchecked()[number]);
     let text = document(schema, random.next());
-    let mut case = Case { seed, said: text.clone() };
+    let mut case = Case { replay: "DIFFERENTIAL_SEED", seed, said: text.clone() };
     let set = match OperationSet::bind(schema, &parse(&text), Budget::UNLIMITED) {
         Ok(set) => set,
         Err(errors) => {
@@ -354,12 +361,140 @@ fn enums_and_checked_scalars() {
 /// The one case that `DIFFERENTIAL_SEED` says, if it says one.
 #[test]
 fn replay() {
+    if let Ok(seed) = std::env::var("DIFFERENTIAL_SUBSCRIPTION") {
+        let mut tally = Tally::default();
+        subscription_case(seed.parse().expect("the seed is a number"), &mut tally);
+        eprintln!("the executors agree about the subscription {seed}: {:?}", tally.0);
+    }
     let Ok(seed) = std::env::var("DIFFERENTIAL_SEED") else { return };
     let seed = seed.parse().expect("the seed is a number");
     let mut tally = Tally::default();
     case(seed, &mut tally);
     let schema = &schemas()[(seed % SCHEMAS.len() as u64) as usize];
     eprintln!("the executors agree about {seed}: {:?}\n{}", tally.0, document(schema, Random::new(seed).next()));
+}
+
+// ---- Subscriptions ----------------------------------------------------------------------
+
+/// The schema of `text` with a subscription type that has the fields of its query type.
+fn with_subscriptions(text: &str) -> String {
+    const QUERY: &str = "type Query ";
+    let fields = &text[text.find(QUERY).expect("a schema has queries") + QUERY.len()..];
+    let mut open = 0;
+    let end = fields.bytes().position(|byte| {
+        open += i32::from(byte == b'{') - i32::from(byte == b'}');
+        open == 0
+    });
+    let fields = &fields[..=end.expect("the type ends")];
+    let root = "mutation: Mutation }";
+    assert!(text.contains(root));
+    text.replacen(root, "mutation: Mutation subscription: Subscription }", 1) + &format!("    type Subscription {fields}\n")
+}
+
+/// Each schema with subscriptions, with the checks of its scalars and without them.
+fn subscribing() -> &'static [(Arc<Schema>, Schema); 6] {
+    static READ: OnceLock<[(Arc<Schema>, Schema); 6]> = OnceLock::new();
+    READ.get_or_init(|| SCHEMAS.map(with_subscriptions).map(|text| (Arc::new(with_rules(&text)), read(&text))))
+}
+
+/// Runs the subscription of `seed`: one document, for two requests to each of two services,
+/// which have a world and the events in it to themselves.
+fn subscription_case(seed: u64, tally: &mut Tally) {
+    let mut random = Random::new(!seed);
+    let (schema, unchecked) = &subscribing()[(seed % SCHEMAS.len() as u64) as usize];
+    let text = subscription(schema, random.next());
+    let mut case = Case { replay: "DIFFERENTIAL_SUBSCRIPTION", seed, said: text.clone() };
+    let Ok(set) = OperationSet::bind(schema, &parse(&text), Budget::UNLIMITED) else { return tally.count("document that does not bind") };
+    tally.count("document");
+    let operation = set.operation(None).expect("there is one operation");
+    let kinds = random.pick(&[Kinds::Pure, Kinds::Effect, Kinds::Mixed(seed), Kinds::Mixed(!seed)]);
+    for number in 0..2 {
+        let world = Arc::new(World::random(schema, &mut random));
+        let feed = Arc::new(Feed::random(schema, &world, &mut random));
+        let root = |operation| {
+            let node = &world.nodes[world.first(schema.root(operation).unwrap().id())];
+            Node { ty: node.ty, number: node.number, values: node.values.clone() }
+        };
+        let builder = Service::builder(kernels(schema, kinds, &Arc::default()));
+        let builder = builder.query(root(OperationType::Query)).mutation(root(OperationType::Mutation)).subscription(root(OperationType::Subscription));
+        let service = builder.build().unwrap_or_else(|errors| panic!("{errors}"));
+        for request in 0..2 {
+            let definitions = operation.variables().iter().map(|variable| (variable.name(), variable.ty(), variable.default_value().is_some()));
+            let given = given(schema, definitions, &mut random);
+            case.said = format!("{text}\nvariables: {}\nkernels: {kinds:?}, service {number}, request {request}", given.text);
+            let clock = Arc::new(Clock::default());
+            let context = Context::new().with(world.clone()).with(feed.clone()).with(clock.clone());
+            let subscribed = run(&clock, service.subscribe(&text, None, Some(&given.text), Request::new(&context)));
+            let opened = std::mem::take(&mut *feed.opened.lock().unwrap());
+
+            let Some(variables) = coerce_variables(unchecked, operation, &given.values) else {
+                let refusal = subscribed.expect_err("the reference refuses the variables");
+                assert_eq!((refusal.step, opened.len()), (Step::Variables, 0), "{refusal:?}");
+                tally.count("request error");
+                continue;
+            };
+            let expected = subscribe(unchecked, set.source(), operation, &variables, &world, world.first(operation.root_type()), &feed);
+            let (mut subscription, arguments, responses) = match (subscribed, expected) {
+                (Ok(subscription), Subscribed::Opened { arguments, responses }) => (subscription, arguments, responses),
+                (Err(refusal), Subscribed::Refused(raised)) => {
+                    assert_eq!((refusal.step, refusal.errors.len()), (Step::Source, 1), "{refusal:?}");
+                    let error = &refusal.errors[0];
+                    assert!(raised.says(error.message()), "{error} and {raised:?}");
+                    // No condition is at the root, so there is one reading of where it is.
+                    assert_eq!(raised.place.collected, raised.place.planned);
+                    assert_eq!(error.location().map(|at| (at.line, at.column)), Some(raised.place.planned), "{error}");
+                    // The kernel is not called where the arguments are wrong.
+                    let arguments = matches!(raised.message, Message::Starts(_));
+                    assert_eq!(opened.len(), usize::from(!arguments));
+                    tally.count(if arguments { "refused for an argument" } else { "refused by the source" });
+                    continue;
+                }
+                (Ok(_), Subscribed::Refused(raised)) => panic!("the reference refuses the subscription: {raised:?}"),
+                (Err(refusal), Subscribed::Opened { .. }) => panic!("the library refuses the subscription, and the reference does not: {refusal:?}"),
+            };
+            assert_eq!(opened, [arguments]);
+            assert!(subscription.is_stream());
+            tally.count("subscription");
+            for expected in &responses {
+                let Some(Reply::Answered(response)) = run(&clock, subscription.next()) else { panic!("an event has no answer") };
+                if let Err(difference) = compare(&response, expected) {
+                    panic!("{difference}");
+                }
+                tally.count("event");
+                if expected.data == Json::Null {
+                    tally.count("data is null");
+                }
+                if !expected.errors.is_empty() {
+                    tally.count("event with errors");
+                }
+            }
+            for _ in 0..2 {
+                assert!(run(&clock, subscription.next()).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn subscriptions() {
+    let (mut tally, most) = (Tally::default(), cases(6_000, 120_000));
+    for seed in 0..most {
+        subscription_case(seed, &mut tally);
+    }
+    eprintln!("subscriptions: {:?}", tally.0);
+    let most = most as usize;
+    for (what, share) in [
+        ("document", 2),
+        ("subscription", 1),
+        ("event", 1),
+        ("event with errors", 10),
+        ("data is null", 30),
+        ("request error", 50),
+        ("refused for an argument", 200),
+        ("refused by the source", 20),
+    ] {
+        tally.has(what, most / share);
+    }
 }
 
 // ---- Responses written out by hand ------------------------------------------------------

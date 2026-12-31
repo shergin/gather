@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use gather_engine::{Context, FieldCx, Flow, PureKernel, Request, Row, RowType, Yield};
+use gather_engine::{Context, FieldCx, Flow, Kernel, PureKernel, Request, Row, RowType, Yield};
 use gather_plan::{Budget, Error, KernelMap, KernelMapBuilder, OperationPlan, OperationSet, VariableSet};
 use gather_schema::{EnumValueDefinition, FieldDefinition, InputValueDefinition, OperationType, Schema, TypeDefinition, TypeKind, TypeRef, Value};
 
@@ -41,6 +41,9 @@ pub fn nulls(schema: &Arc<Schema>) -> KernelMapBuilder {
         map.rows::<Nothing>(ty.id());
         for field in ty.fields() {
             map.pure(field.id(), Null);
+            if schema.root(OperationType::Subscription).is_some_and(|root| root.id() == ty.id()) {
+                map.source(field.id(), Kernel::Pure(Box::new(Null)));
+            }
         }
     }
     map

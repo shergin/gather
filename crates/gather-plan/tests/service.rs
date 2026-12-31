@@ -341,17 +341,26 @@ fn variables_that_are_wrong() {
 
 #[test]
 fn what_is_not_planned() {
-    let kit = Kit::new();
-    assert_eq!(
-        kit.refused("subscription { ticks }", None, None),
-        (Step::Planning, vec!["a subscription is not planned yet: this version runs queries and mutations, at line 1, column 1".to_owned()])
-    );
     let kit = Kit::without_introspection();
     assert_eq!(
         kit.refused("{ seat\n __schema { __typename } }", None, None),
         (Step::Planning, vec!["field `__schema` is not answered: this schema does not answer for itself, at line 2, column 2".to_owned()])
     );
     assert_eq!(kit.json("{ __typename }", None), r#"{"data":{"__typename":"Query"}}"#);
+}
+
+/// A subscription is planned, and has no one answer that `execute` and `run` could give. It is
+/// refused at the field that it subscribes to, once its variables are read.
+#[test]
+fn a_subscription_is_not_executed() {
+    let kit = Kit::new();
+    let refusal = |place: &str| (Step::Operation, vec![format!("a subscription is answered once for each event: it is started with `subscribe`, and not executed, at {place}")]);
+    assert_eq!(kit.refused("subscription { ticks }", None, None), refusal("line 1, column 16"));
+    assert_eq!(kit.refused("subscription {\n  ...F\n}\nfragment F on Subscription {\n  often: ticks\n}", None, None), refusal("line 5, column 3"));
+    // The name says which operation it is, and a query beside it is executed.
+    let both = "query Q { seat } subscription S { ticks }";
+    assert_eq!(kit.refused(both, Some("S"), None), refusal("line 1, column 35"));
+    assert_eq!(written(&kit.execute(both, Some("Q"), None)), r#"{"data":{"seat":"the query's"}}"#);
 }
 
 /// Where several things are wrong, the request is refused at the first step that finds one.
@@ -362,11 +371,12 @@ fn the_first_step_that_refuses() {
         ("{ nothing ", Some("A"), Step::Syntax),
         ("{ nothing }", Some("A"), Step::Validation),
         ("subscription S { ticks }", Some("A"), Step::Operation),
-        ("subscription S { ticks }", Some("S"), Step::Planning),
+        ("subscription S { ticks }", Some("S"), Step::Variables),
         ("query A { seat }", Some("A"), Step::Variables),
     ] {
         assert_eq!(kit.refused(text, name, Some("[")).0, step, "{text}");
     }
+    assert_eq!(Kit::without_introspection().refused("{ __schema { __typename } }", None, Some("[")).0, Step::Planning);
 }
 
 /// A document is refused the same way each time it comes.
@@ -707,12 +717,13 @@ fn a_cache_without_room_keeps_nothing() {
 
 #[test]
 fn a_refused_document_takes_no_room() {
-    let kit = Kit::with(|builder| builder.cache(2, 64 << 20));
+    let kit = Kit::with(|builder| builder.cache(2, 64 << 20).planning(Budget { work: 200, errors: 1 }));
     let plans = ["{ a: seat }", "query ($v: Int!) { users(first: $v) { id } }"].map(|text| plan(&kit, text));
     for number in 0..10 {
         kit.refused(&format!("{{ a{number}: "), None, None);
         kit.refused(&format!("{{ a{number}: nothing }}"), None, None);
-        kit.refused(&format!("subscription S{number} {{ ticks }}"), None, None);
+        // It is too much to plan.
+        assert_eq!(kit.refused(&format!("{{ a{number}: seat {} }}", "seat ".repeat(200)), None, None).0, Step::Planning);
         kit.refused("{ a: seat }", Some(&format!("A{number}")), None);
         // The document is right here, and only what the request brings to it is not.
         kit.refused("query ($v: Int!) { users(first: $v) { id } }", None, Some("{}"));
