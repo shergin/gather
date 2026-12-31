@@ -136,6 +136,32 @@ impl Post {
 }
 ```
 
+A method of the subscription type returns `EventStream<T>`, or that in a `Result`, and may be
+`async`. It opens a subscription to the field, which is of the type of `T`: each event is the
+field's value for one answer. Every field of the subscription type is one of these, and no field of
+another type is. The return type is written by the name `EventStream`, with or without a path, and
+not by an alias. A field that is opened has no `cost`.
+
+```rust
+use gather::{EventStream, Object, resolvers};
+
+#[derive(Object)]
+struct Tick {
+    number: i32,
+}
+
+#[derive(Object)]
+struct Subscription;
+
+#[resolvers]
+impl Subscription {
+    /// The field is `ticks(from: Int!): Tick!`.
+    fn ticks(&self, from: i32) -> EventStream<Tick> {
+        EventStream::of((from..).map(|number| Tick { number }))
+    }
+}
+```
+
 After `&self`, or after the `Vec<&Self>` of a batch, a method takes, in any order:
 
 - Arguments of the field. Each is a parameter of a type that implements `gather::InputType`,
@@ -463,7 +489,7 @@ For `Object` and `#[resolvers]`:
 | method | `name = ".."` | the name of the field |
 | method | `skip` | the method is no field |
 | method | `deprecated = ".."` | the field is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
-| method | `cost = 1` | what the field takes from a request's budget for each object; only for a field that is not pure: an `async` method, a batch or a load |
+| method | `cost = 1` | what the field takes from a request's budget for each object; only for a field that is not pure: an `async` method that opens no subscription, a batch or a load |
 | parameter | `name = ".."` | the name of the argument |
 | parameter | `default = ..` | the value that stands where a request gives none: a literal, or an expression that `gather::Value` is made from |
 

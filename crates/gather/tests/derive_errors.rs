@@ -817,10 +817,10 @@ fn the_examples_of_the_readme_compile() {
     let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../gather-macros/README.md")).unwrap();
     let examples = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap());
     let programs: Vec<_> =
-        ["object", "methods", "leaves_and_inputs", "unions"].into_iter().zip(examples.map(|example| format!("#![allow(dead_code)]\n{example}\nfn main() {{}}\n"))).collect();
-    assert_eq!((programs.len(), readme.matches("```rust\n").count()), (4, 4));
+        ["object", "methods", "subscriptions", "leaves_and_inputs", "unions"].into_iter().zip(examples.map(|example| format!("#![allow(dead_code)]\n{example}\nfn main() {{}}\n"))).collect();
+    assert_eq!((programs.len(), readme.matches("```rust\n").count()), (5, 5));
     let Some(found) = check("readme", &programs) else { return };
-    assert_eq!(found, [[""; 0]; 4]);
+    assert_eq!(found, [[""; 0]; 5]);
 }
 
 /// Reports how long a crate of many derived types takes to check. The time is the machine's,

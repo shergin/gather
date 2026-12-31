@@ -88,6 +88,9 @@ The form of a resolver is read from its signature. Nothing else marks it.
 | `async fn(Vec<&P>, ..)` | a batch: one call for all the objects that arrived together | yes |
 | `fn(&P, ..) -> Load<L>` | a load: only a key, and no future for each object | yes |
 
+The fields of the subscription type are apart: their methods return a stream of events
+([Subscriptions](#subscriptions)).
+
 In a block, a batch is an `async` function that takes `Vec<&Self>` first, and it takes its arguments
 as one value. The values of a load's loader are rows of an object type. Any of the four can also be
 added with `SchemaBuilder::field`, to a type that derives `Object` or to one that is declared by
@@ -238,6 +241,84 @@ or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
 options of the macros. Interfaces, unions, enums, input objects and scalars are derived from Rust
 types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
+
+## Subscriptions
+
+A method of the subscription type returns an `EventStream`: the events of one subscription. Each
+event is the value of the field for one answer, so a stream of `Tick`s is a field of type `Tick!`.
+
+```rust
+use futures::executor::block_on;
+use gather::{EventStream, Object, Request, Schema, resolvers};
+
+#[derive(Object)]
+struct Query { version: i32 }
+
+#[derive(Object)]
+struct Tick { number: i32 }
+
+#[resolvers]
+impl Tick {
+    fn odd(&self) -> bool { self.number % 2 == 1 }
+}
+
+/// The object that subscriptions start at.
+#[derive(Object)]
+struct Subscription;
+
+#[resolvers]
+impl Subscription {
+    /// Two numbers, starting with `from`.
+    fn ticks(&self, from: i32) -> EventStream<Tick> {
+        EventStream::of((from..from + 2).map(|number| Tick { number }))
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    b.register::<Subscription>();
+    let service = b.build()?.serve();
+    let service = service.query(Query { version: 1 }).subscription(Subscription).build()?;
+
+    let document = "subscription { ticks(from: 7) { number odd } }";
+    let started = block_on(service.subscribe(document, None, None, Request::default()));
+    let mut subscription = started.map_err(|refusal| refusal.errors)?;
+    let mut replies = Vec::new();
+    while let Some(reply) = block_on(subscription.next()) {
+        replies.push(String::from_utf8(reply.to_json())?);
+    }
+    assert_eq!(
+        replies,
+        [
+            r#"{"data":{"ticks":{"number":7,"odd":true}}}"#,
+            r#"{"data":{"ticks":{"number":8,"odd":false}}}"#,
+        ]
+    );
+    Ok(())
+}
+```
+
+A stream is made in one of three ways:
+
+- `EventStream::of(events)`, from events that are there already: anything that can be iterated over.
+- `EventStream::from_fn(next)`, from a function that returns the future of the next event, or of
+  `None` when there are no more. It is called again when an event was handed over.
+- `EventStream::poll_fn(poll)`, from a function that is polled: a channel's `poll_recv`, or the
+  `poll_next` of a stream of another library.
+
+The method is called once, when the subscription starts. It takes what any resolver of one object
+does: arguments, context values and loaders. It may be `async`, and it may return a `Result` of the
+stream. An `Err` refuses the subscription, as `Step::Source`, with what it says. An event is `Send +
+Sync + 'static`. The macro goes by the name `EventStream` in the return type, and does not see
+through a type alias. Without the macro, `SchemaBuilder::subscribe` adds such a field.
+
+`next` asks for one event, runs the operation for it and gives the reply. Events are answered one at
+a time, in order. Each is a run of its own: loaders are called again, the whole budget of the
+`Request` is there again, and a field that fails for one event says nothing of the next. Dropping
+the `Subscription` drops the stream.
+
+`subscribe` takes a query or a mutation too, which has one reply. `execute` refuses a subscription.
 
 ## Over HTTP
 
@@ -620,9 +701,8 @@ say nothing about any published library's speed.
 
 ## Not there yet
 
-- Subscriptions, through the service or over HTTP. A service refuses one before it runs. The test
-  `crates/gather/tests/events.rs` serves them from outside, with a plan built by hand that is run
-  once for each event.
+- Subscriptions over HTTP. An `Endpoint` refuses one. A service runs them
+  ([Subscriptions](#subscriptions)).
 - Incremental delivery: `@defer` and `@stream`.
 - Arguments by name for a batch in a `#[resolvers]` block, and loads of anything but objects.
 - Loads for a field of an interface or a union whose object types are different Rust types.

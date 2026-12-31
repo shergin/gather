@@ -258,9 +258,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A subscription is started with `Service::subscribe`, and `execute` refuses it. A field of the
+subscription type has two kernels. The one that every field has resolves it for one event, which it
+finds in the context as an `Event`. The other is its source (`KernelMapBuilder::source`): it is run
+once, when a subscription starts, with the field's arguments, and hands an `EventSource` to the
+`Opening` that it finds in the context. If it fails instead, the subscription is refused, at
+`Step::Source`. `Subscription::next` then asks the source for an event, runs the operation for it,
+and gives the reply, until the source has ended. Each event is a run of its own, with the whole
+budget of the `Request`. A query or a mutation is taken by `subscribe` as well, and has one reply.
+
 A reply is `Refused`, with the step that refused the request and every error found there, or
 `Answered`, with the engine's `Response`. `Service::prepare` and `Service::run` are the two halves of
-`execute`, for a caller that has to know whether an operation is a query or a mutation before it runs.
+`execute`, for a caller that has to know which kind of operation it is before it runs.
 
 `Reply::to_json` writes the reply as a GraphQL response. `Reply::to_json_with` also gives the errors
 of fields their `extensions`: it takes a function from the engine's `Error` to a `Value`, which is
@@ -304,7 +313,6 @@ nest at most 128 levels deep.
 
 ## What it does not do
 
-- Subscriptions are bound and not planned.
 - `@skip` and `@include` can be given variables in at most 63 combinations in one operation.
 - Objects and lists nest at most 128 levels deep in a response, a type has at most 7 list wrappers,
   and one object has at most 65535 fields. An operation that goes beyond any of these is refused
