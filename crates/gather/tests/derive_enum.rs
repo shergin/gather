@@ -244,6 +244,61 @@ enum Color {
     check(Root { all: vec![Said::A, Said::B, Said::C, Said::D, Said::E] }, "{ all }", r#"{"all":["A","B","C","D","E"]}"#);
 }
 
+/// A `description` stands in place of the documentation, of the enum and of a value.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    /// For who reads the code.
+    #[derive(Enum)]
+    #[graphql(description = "For who reads the schema.")]
+    enum Size {
+        /// For who reads the code.
+        #[graphql(description = "Said.")]
+        Small,
+        #[graphql(name = "BIG", description = "Alone.", deprecated)]
+        Large,
+        /// For who reads the code.
+        #[graphql(description = "")]
+        Silent,
+        /// For both.
+        Documented,
+    }
+    /// For who reads the code.
+    #[derive(Enum)]
+    #[graphql(description = "")]
+    enum Quiet {
+        Yes,
+    }
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Root {
+        all: Vec<Size>,
+        quiet: Quiet,
+    }
+    check_schema::<Root>(
+        r#"
+type Query {
+  all: [Size!]!
+  quiet: Quiet!
+}
+
+"""For who reads the schema."""
+enum Size {
+  """Said."""
+  SMALL
+  """Alone."""
+  BIG @deprecated(reason: "No longer supported")
+  SILENT
+  """For both."""
+  DOCUMENTED
+}
+
+enum Quiet {
+  YES
+}"#,
+    );
+    check(Root { all: vec![Size::Small, Size::Large, Size::Silent, Size::Documented], quiet: Quiet::Yes }, "{ all quiet }", r#"{"all":["SMALL","BIG","SILENT","DOCUMENTED"],"quiet":"YES"}"#);
+}
+
 // ---- Going out --------------------------------------------------------------------------
 
 #[test]
@@ -366,7 +421,7 @@ fn as_what_a_method_returns() {
         "{ color one later lent maybe none list holes slice right }",
         r#"{"color":"DARK_BLUE","one":"DARK_BLUE","later":"DARK_BLUE","lent":"DARK_BLUE","maybe":"DARK_BLUE","none":null,"list":["RED","DARK_BLUE"],"holes":[null,"verde"],"slice":["RED","verde"],"right":"verde"}"#,
     );
-    assert_eq!(ask(query(), "{ wrong }"), r#"{"errors":[{"message":"no colour","path":["wrong"]}],"data":{"wrong":null}}"#);
+    assert_eq!(ask(query(), "{ wrong }"), r#"{"errors":[{"message":"no colour","locations":[{"line":1,"column":3}],"path":["wrong"]}],"data":{"wrong":null}}"#);
 }
 
 // ---- Coming in --------------------------------------------------------------------------

@@ -542,18 +542,20 @@ fn refused_arguments_fail_the_field() {
     let ask = |document: &str, variables: Option<&str>| ask_with(&service, document, variables, Request::new(&context));
     let message = "`first` is -1, and cannot be negative";
     for field in ["titles", "later"] {
-        let refused =
-            failed(&[(message, &format!(r#"["users",0,"{field}"]"#)), (message, &format!(r#"["users",1,"{field}"]"#))], &format!(r#"{{"users":[{{"{field}":null}},{{"{field}":null}}]}}"#));
+        let refused = |column| {
+            let paths = [0, 1].map(|user| format!(r#"["users",{user},"{field}"]"#));
+            failed(&[(message, column, &paths[0]), (message, column, &paths[1])], &format!(r#"{{"users":[{{"{field}":null}},{{"{field}":null}}]}}"#))
+        };
         let variable = format!("query ($n: Int!) {{ users {{ {field}(first: $n) }} }}");
-        assert_eq!(ask(&format!("{{ users {{ {field}(first: -1) }} }}"), None), refused);
-        assert_eq!(ask(&variable, Some(r#"{"n": -1}"#)), refused);
+        assert_eq!(ask(&format!("{{ users {{ {field}(first: -1) }} }}"), None), refused(11));
+        assert_eq!(ask(&variable, Some(r#"{"n": -1}"#)), refused(28));
         assert_eq!(calls(), 0);
         // The same plan answers a request that can be read.
         assert_eq!(ask(&variable, Some(r#"{"n": 1}"#)), format!(r#"{{"data":{{"users":[{{"{field}":["notes"]}},{{"{field}":[]}}]}}}}"#));
         assert_eq!(calls(), 2);
     }
     // The null of a non-null field goes up to the first value that may be null.
-    let up = failed(&[(message, r#"["users",0,"must"]"#)], "null");
+    let up = failed(&[(message, 11, r#"["users",0,"must"]"#)], "null");
     assert_eq!(ask("{ users { must(first: -1) } }", None), up);
     assert_eq!(calls(), 0);
 
@@ -617,7 +619,7 @@ fn an_interface_declares_arguments_as_one_value() {
     b.field(query, "author", author, first);
     let service = service(b, blog());
     data(&service, "{ author { titles(first: 1) all: titles } }", r#"{"author":{"titles":["notes"],"all":["notes","looms"]}}"#);
-    let refused = [("`first` is -3, and cannot be negative", r#"["author","titles"]"#)];
+    let refused = [("`first` is -3, and cannot be negative", 12, r#"["author","titles"]"#)];
     fails(&service, "{ author { titles(first: -3) } }", &refused, r#"{"author":{"titles":null}}"#);
 }
 

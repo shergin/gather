@@ -94,6 +94,80 @@ type Query {
     check(query, "{ plainName renamed costly type(in: 4) }", r#"{"plainName":"ada","renamed":1,"costly":3,"type":4}"#);
 }
 
+/// A `description` stands in place of the documentation, of a method and of a parameter that
+/// is an argument.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    query!();
+
+    #[resolvers]
+    impl Query {
+        /// For who reads the code.
+        #[graphql(description = "Said.")]
+        fn pure(
+            &self,
+            /// For who reads the code.
+            #[graphql(description = "Said of n.", default = 1)]
+            n: i32,
+            #[graphql(name = "other", description = "Alone.")] m: Option<i32>,
+            /// For who reads the code.
+            #[graphql(description = "")]
+            silent: Option<&str>,
+            /// For both.
+            documented: Option<i32>,
+        ) -> i32 {
+            n + m.unwrap_or(0) + silent.map_or(0, |text| text.len() as i32) + documented.unwrap_or(0)
+        }
+
+        /// For who reads the code.
+        #[graphql(cost = 1, description = "")]
+        async fn silent(&self) -> i32 {
+            2
+        }
+
+        #[graphql(description = "Of a batch.")]
+        async fn batch(all: Vec<&Self>) -> Vec<i32> {
+            vec![3; all.len()]
+        }
+
+        #[graphql(description = "Of a load.")]
+        fn load(&self, posts: Lookup<PostByTitle>) -> gather::Load<PostByTitle> {
+            posts.one(self.name.clone())
+        }
+    }
+    struct PostByTitle;
+    impl Loader for PostByTitle {
+        type Key = String;
+        type Value = Post;
+        async fn load(&self, titles: &[String]) -> Vec<Loaded<Post>> {
+            titles.iter().map(|title| Loaded::Found(Post { title: title.clone() })).collect()
+        }
+    }
+    check_schema::<Query>(&format!(
+        r#"
+type Query {{
+  """Said."""
+  pure(
+    """Said of n."""
+    n: Int! = 1
+    """Alone."""
+    other: Int
+    silent: String
+    """For both."""
+    documented: Int
+  ): Int!
+  silent: Int!
+  """Of a batch."""
+  batch: Int!
+  """Of a load."""
+  load: Post
+}}
+
+{POST}"#
+    ));
+    check(Query::sample(), r#"{ pure(other: 10, silent: "abc", documented: 100) silent batch }"#, r#"{"pure":114,"silent":2,"batch":3}"#);
+}
+
 #[test]
 fn a_cost_is_taken_from_the_budget() {
     query!();
@@ -523,7 +597,7 @@ type Query {
     );
     assert_eq!(
         ask(Query::sample(), "{ owned text string maybe maybeString fixed float id list slice right wrong maybeList nested later }"),
-        r#"{"errors":[{"message":"it is wrong","path":["wrong"]}],"data":{"owned":"ada","text":"ada","string":"ada","maybe":null,"maybeString":"ada","fixed":"fixed","float":0.5,"id":"1","list":["ada","b"],"slice":[],"right":"ada","wrong":null,"maybeList":[true,null],"nested":[[1],[]],"later":"ada"}}"#
+        r#"{"errors":[{"message":"it is wrong","locations":[{"line":1,"column":71}],"path":["wrong"]}],"data":{"owned":"ada","text":"ada","string":"ada","maybe":null,"maybeString":"ada","fixed":"fixed","float":0.5,"id":"1","list":["ada","b"],"slice":[],"right":"ada","wrong":null,"maybeList":[true,null],"nested":[[1],[]],"later":"ada"}}"#
     );
 }
 
@@ -612,7 +686,7 @@ type Query {{
     assert_eq!(
         ask(Query::sample(), &format!("{{ {document} }}")),
         format!(
-            r#"{{"errors":[{{"message":"no","path":["triedMaybe"]}}],"data":{{"one":{a},"made":{{"title":"made"}},"first":{a},"none":null,"slice":[{a},{b}],"whole":[{a},{b}],"picked":[{b},{a}],"allMade":[{a},{b}],"holes":[{a},null],"maybe":null,"nested":[[{a},{b}],[]],"tried":{b},"triedList":[{b}],"triedMaybe":null,"later":{b},"laterList":[{a},{b}]}}}}"#
+            r#"{{"errors":[{{"message":"no","locations":[{{"line":1,"column":215}}],"path":["triedMaybe"]}}],"data":{{"one":{a},"made":{{"title":"made"}},"first":{a},"none":null,"slice":[{a},{b}],"whole":[{a},{b}],"picked":[{b},{a}],"allMade":[{a},{b}],"holes":[{a},null],"maybe":null,"nested":[[{a},{b}],[]],"tried":{b},"triedList":[{b}],"triedMaybe":null,"later":{b},"laterList":[{a},{b}]}}}}"#
         )
     );
 }
@@ -724,9 +798,111 @@ fn integers_of_other_sizes() {
     check_schema::<Query>("type Query {\n  long(n: Int!): Int!\n  count(n: Int): Int\n}");
     assert_eq!(
         ask(Query::sample(), "{ count(n: 7) wrong: count(n: -1) }"),
-        r#"{"errors":[{"message":"argument `n`: it is not an integer of 32 bits that is not negative","path":["wrong"]}],"data":{"count":7,"wrong":null}}"#
+        r#"{"errors":[{"message":"argument `n`: it is not an integer of 32 bits that is not negative","locations":[{"line":1,"column":15}],"path":["wrong"]}],"data":{"count":7,"wrong":null}}"#
     );
     check(Query::sample(), "{ long(n: 0) }", r#"{"long":0}"#);
+}
+
+/// An `f32` is a `Float`: as a result, as an argument, and in a list of either.
+#[test]
+fn floats_of_the_other_size() {
+    query!();
+
+    #[resolvers]
+    impl Query {
+        fn half(&self, #[graphql(default = 0.5)] of: f32) -> f32 {
+            of / 2.0
+        }
+
+        async fn later(&self, of: Option<f32>) -> Option<f32> {
+            of
+        }
+
+        fn list(&self, of: &[f32], more: Vec<Option<f32>>) -> Vec<Option<f32>> {
+            of.iter().copied().map(Some).chain(more).collect()
+        }
+
+        /// Each as an `f32` is written, and not as the `f64` that is equal to it.
+        fn written(&self, #[graphql(default = THIRD)] third: f32) -> Vec<f32> {
+            vec![0.1, 1.5, third, WHOLE, f32::MAX, f32::MIN_POSITIVE]
+        }
+
+        async fn written_later(&self) -> f32 {
+            0.1
+        }
+    }
+    const THIRD: f32 = 0.3;
+    // One more than an `f32` counts to in ones, so it is the number before.
+    #[allow(clippy::excessive_precision)]
+    const WHOLE: f32 = 16777217.0;
+    check_schema::<Query>(
+        r#"
+type Query {
+  half(of: Float! = 0.5): Float!
+  later(of: Float): Float
+  list(of: [Float!]!, more: [Float]!): [Float]!
+  """Each as an `f32` is written, and not as the `f64` that is equal to it."""
+  written(third: Float! = 0.3): [Float!]!
+  writtenLater: Float!
+}"#,
+    );
+    check(
+        Query::sample(),
+        "{ half quarter: half(of: 0.25) one: half(of: 2) later null: later(of: null) max: later(of: 3.4028234e38) list(of: [1, 1.5], more: [null, -0.125]) written writtenLater }",
+        r#"{"half":0.25,"quarter":0.125,"one":1,"later":null,"null":null,"max":340282350000000000000000000000000000000,"list":[1,1.5,null,-0.125],"written":[0.1,1.5,0.3,16777216,340282350000000000000000000000000000000,0.000000000000000000000000000000000000011754944],"writtenLater":0.1}"#,
+    );
+}
+
+/// What a `Float` of the schema holds and an `f32` does not is an error of the field.
+#[test]
+fn floats_that_do_not_fit() {
+    query!();
+
+    #[resolvers]
+    impl Query {
+        fn echo(&self, x: Option<f32>) -> Option<f32> {
+            x
+        }
+
+        fn list(&self, xs: &[f32]) -> Option<i32> {
+            Some(xs.len() as i32)
+        }
+
+        fn infinite(&self) -> Option<f32> {
+            Some(f32::MAX * 2.0)
+        }
+
+        async fn none(&self) -> Option<f32> {
+            Some(f32::NAN)
+        }
+
+        fn holes(&self) -> Vec<Option<f32>> {
+            vec![Some(1.0), Some(f32::NEG_INFINITY)]
+        }
+    }
+    // One that is too small for an `f32` is zero, as Rust has it.
+    check(Query::sample(), "{ echo(x: 1e-60) }", r#"{"echo":0}"#);
+    let error = |message: &str, column: usize, path: &str| format!(r#"{{"message":"{message}","locations":[{{"line":1,"column":{column}}}],"path":[{path}]}}"#);
+    let answer = |errors: &[String], data: &str| format!(r#"{{"errors":[{}],"data":{data}}}"#, errors.join(","));
+    let wrong = "it is not a number that an `f32` has";
+    for number in ["1e39", "-1e39", "3.5e38", "1e308"] {
+        assert_eq!(ask(Query::sample(), &format!("{{ echo(x: {number}) }}")), answer(&[error(&format!("argument `x`: {wrong}"), 3, r#""echo""#)], r#"{"echo":null}"#), "{number}");
+    }
+    assert_eq!(
+        ask_with(Query::sample(), "query ($x: Float!) { list(xs: [1, $x]) }", Some(r#"{"x":1e39}"#)),
+        answer(&[error(&format!("argument `xs`: in item 2, {wrong}"), 22, r#""list""#)], r#"{"list":null}"#)
+    );
+    assert_eq!(
+        ask(Query::sample(), "{ infinite none holes }"),
+        answer(
+            &[
+                error("Float cannot represent the value inf", 3, r#""infinite""#),
+                error("Float cannot represent the value NaN", 12, r#""none""#),
+                error("Float cannot represent the value -inf", 17, r#""holes",1"#)
+            ],
+            r#"{"infinite":null,"none":null,"holes":[1,null]}"#
+        )
+    );
 }
 
 /// A string that may be null, taken as it is without a copy.
@@ -912,7 +1088,7 @@ fn a_value_that_is_refused_fails_the_field() {
     check_schema::<Query>("type Query {\n  even(word: String!): String\n  evens(words: [String!]!): Int\n}");
     assert_eq!(
         ask(Query::sample(), r#"{ even(word: "ab") odd: even(word: "abc") evens(words: ["ab", "", "x"]) }"#),
-        r#"{"errors":[{"message":"argument `word`: `abc` is of odd length","path":["odd"]},{"message":"argument `words`: in item 3, `x` is of odd length","path":["evens"]}],"data":{"even":"ab","odd":null,"evens":null}}"#
+        r#"{"errors":[{"message":"argument `word`: `abc` is of odd length","locations":[{"line":1,"column":20}],"path":["odd"]},{"message":"argument `words`: in item 3, `x` is of odd length","locations":[{"line":1,"column":43}],"path":["evens"]}],"data":{"even":"ab","odd":null,"evens":null}}"#
     );
 }
 

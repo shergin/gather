@@ -65,7 +65,7 @@ fn derive(input: TokenStream, interface: bool) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(if interface { &["name", "fields"] } else { &["name"] })?;
+    attributes.only(if interface { &["name", "description", "fields"] } else { &["name", "description"] })?;
     item.visibility();
     let no_enum = format!("`{derive}` is derived for an `enum` whose values each hold a row of one object type: `enum Found<'a> {{ User(&'a User), Post(&'a Post) }}`");
     if !item.eat_ident("enum") {

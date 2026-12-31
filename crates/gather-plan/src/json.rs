@@ -3,6 +3,7 @@
 //! The text is lexed by `hifijson`, which this module drives a token at a time. A number is
 //! kept as its text, so that none is rounded before the type it is given for is known.
 
+use gather_engine::json::write_json_str;
 use gather_schema::Value;
 use gather_syntax::Location;
 use hifijson::num::LexWrite as _;
@@ -180,5 +181,46 @@ fn integer(text: &str) -> Option<String> {
     match written.trim_start_matches('0') {
         "" => None,
         written => Some(format!("{sign}{written}")),
+    }
+}
+
+/// Writes `value` as JSON, to the end of `out`: a number as its text, the name of an enum's
+/// value as a string, and what lies more than `depth` lists and objects down as null. A
+/// number whose text is no number of JSON, which only a value made in code can have, is
+/// written as a string.
+pub(crate) fn write(out: &mut Vec<u8>, value: &Value, depth: usize) {
+    let inside = |out: &mut Vec<u8>, open: u8, close: u8, items: &mut dyn FnMut(&mut Vec<u8>, usize)| match depth.checked_sub(1) {
+        Some(depth) => {
+            out.push(open);
+            items(out, depth);
+            out.push(close);
+        }
+        None => out.extend_from_slice(b"null"),
+    };
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Boolean(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+        Value::Int(text) | Value::Float(text) if text.starts_with(|first: char| first == '-' || first.is_ascii_digit()) && gather_engine::json::is_json(text) => {
+            out.extend_from_slice(text.as_bytes())
+        }
+        Value::Int(text) | Value::Float(text) | Value::String(text) | Value::Enum(text) => write_json_str(out, text),
+        Value::List(items) => inside(out, b'[', b']', &mut |out, depth| {
+            for (number, item) in items.iter().enumerate() {
+                if number > 0 {
+                    out.push(b',');
+                }
+                write(out, item, depth);
+            }
+        }),
+        Value::Object(fields) => inside(out, b'{', b'}', &mut |out, depth| {
+            for (number, (name, field)) in fields.iter().enumerate() {
+                if number > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, name);
+                out.push(b':');
+                write(out, field, depth);
+            }
+        }),
     }
 }

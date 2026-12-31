@@ -57,7 +57,7 @@ pub use exec::{Budget, Cut, Error, Observer, PathStep, Request, Response, Stop, 
 pub use frame::{Encoded, Frame, ItemList, Needed, Object, Raw, RowId, Scope, Target, Yield};
 pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, PureKernel, Requirement};
 pub use owners::{KeptId, OwnerSet};
-pub use plan::{Field, FieldId, FieldRef, ObjectId, Plan, PlanBuilder, Pos, Recipe, When};
+pub use plan::{Field, FieldId, FieldRef, ObjectId, Place, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};
 pub use scope::Context;
 pub use sink::{Bubble, ErrorKind, Failure, Flow, Sink, Source};

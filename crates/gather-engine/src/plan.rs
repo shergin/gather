@@ -18,7 +18,7 @@ use crate::json::write_json_str;
 use crate::kernel::{KernelId, KernelSet, Manifest, Requirement};
 use crate::row::{Row, RowType};
 use crate::scope::Context;
-use crate::sink::{Cur, Failure, Seg};
+use crate::sink::{Cur, Failure, Seg, Step};
 use crate::ty::{Enumeration, Ty};
 
 /// A position of a plan. It belongs to the plan it was made for; using it with another
@@ -114,6 +114,16 @@ pub(crate) enum FieldKind {
     Effect(u32),
     /// Filled by the effect of another field of the position, in the same call.
     Provided,
+}
+
+/// Where a field was written in the text that its plan was made from: a line and a column,
+/// as whoever made the plan counts them. The engine does not read it. It keeps it for the
+/// field ([`PlanBuilder::place`]) and gives it to every error at the field
+/// ([`Error::place`](crate::Error)), for the layer that writes the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub line: u32,
+    pub column: u32,
 }
 
 /// One merged field of a position.
@@ -269,6 +279,9 @@ pub struct Plan {
     /// The enums that fields are declared as, if there are any: a type says which of them
     /// it is of by its place here.
     pub(crate) enumerations: Option<Arc<[Arc<Enumeration>]>>,
+    /// Where each field was written, by the number of its key, for the fields that were
+    /// said to be written anywhere: as long as the highest such number asks.
+    places: Vec<Option<Place>>,
 }
 
 /// What a plan holds for a field whose arguments depend on the request: plain data, such as
@@ -412,6 +425,11 @@ impl Plan {
         assert!(field.pos.plan == self.id, "this field belongs to another plan");
     }
 
+    /// Where the field whose key has number `key` was written, if its plan was told.
+    pub(crate) fn place_of(&self, key: u32) -> Option<Place> {
+        self.places.get(key as usize).copied().flatten()
+    }
+
     /// The number of positions.
     pub fn positions(&self) -> usize {
         self.positions.len()
@@ -463,7 +481,7 @@ impl Default for PlanBuilder {
 impl PlanBuilder {
     pub fn new() -> Self {
         static PLANS: AtomicU32 = AtomicU32::new(1);
-        let plan = Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0, enumerations: None };
+        let plan = Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0, enumerations: None, places: Vec::new() };
         PlanBuilder { plan, enumerations: Vec::new() }
     }
 
@@ -599,6 +617,20 @@ impl PlanBuilder {
         let merged = self.field_mut(field);
         merged.run = merged.run.or(when);
         self.plan.positions[field.pos.index()].occurrences.push((field.index, when));
+    }
+
+    /// Says where `field` was written in the text that the plan is made from. An error at
+    /// the field then says so too ([`Error::place`](crate::Error)): at the field itself, at
+    /// an item of its list, or inside a value that its kernel delivered whole.
+    #[track_caller]
+    pub fn place(&mut self, field: FieldId, place: Place) {
+        self.plan.own_field(field);
+        let Step::Key(key) = self.field_mut(field).seg.get() else { unreachable!("a field's step is its key") };
+        let places = &mut self.plan.places;
+        if places.len() <= key as usize {
+            places.resize(key as usize + 1, None);
+        }
+        places[key as usize] = Some(place);
     }
 
     /// Declares that effect `effect` reads the stored result of `needed`, a field of the

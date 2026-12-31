@@ -31,6 +31,52 @@ use crate::load::{Loader, Lookup};
 /// A context value that a resolver may take by reference: `cdn: &Cdn`.
 ///
 /// A type opts in, so that `&T` as a parameter cannot be mistaken for anything else.
+///
+/// What a resolver returns may be borrowed from a context value, where the data of a schema
+/// lives if it is not in the objects. The method then names the lifetime that the two
+/// share, as Rust has it for a result that is not borrowed from `self`:
+///
+/// ```
+/// use gather::{Context, Object, Request, Resource, Schema, resolvers};
+///
+/// struct Shelf { titles: Vec<String> }
+///
+/// impl Resource for Shelf {}
+///
+/// #[derive(Object)]
+/// struct Query;
+///
+/// #[resolvers]
+/// impl Query {
+///     fn titles<'a>(&self, first: i32, shelf: &'a Shelf) -> Vec<&'a str> {
+///         shelf.titles.iter().take(first.max(0) as usize).map(String::as_str).collect()
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let service = b.build()?.serve().query(Query).build()?;
+///
+/// let context = Context::new().with(Shelf { titles: vec!["Notes".into(), "Letters".into()] });
+/// assert!(service.lacking(&Context::new()).iter().any(|lacking| lacking.contains("Shelf")));
+/// assert!(service.lacking(&context).is_empty());
+///
+/// let reply = pollster(service.execute("{ titles(first: 1) }", None, None, Request::new(&context)));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"titles":["Notes"]}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a context value",
     label = "a parameter `&{Self}` is looked up among the request's context values",
@@ -38,6 +84,10 @@ use crate::load::{Loader, Lookup};
     note = "if it is the field's arguments, take it as `Args<{Self}>` instead"
 )]
 pub trait Resource: Any + Send + Sync {}
+
+/// A context value that is shared is one where it is kept in an `Arc`: a store that the
+/// request's loaders hold too is given to the context as it is, and taken as `&Arc<Store>`.
+impl<T: Resource> Resource for std::sync::Arc<T> {}
 
 /// The field's arguments, as a resolver takes them: `Args(size): Args<Size>`.
 ///

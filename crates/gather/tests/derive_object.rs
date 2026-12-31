@@ -200,10 +200,15 @@ fn a_struct_with_no_fields_to_show_is_no_object_type() {
         _x: i32,
     }
 
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Unit;
+
     // The specification has no object type without fields, and the schema says so.
-    let expected = mistake::<Query>();
-    assert!(expected.contains("`Query`") && expected.contains("field"), "{expected}");
+    let expected = "type `Query` has no fields";
+    assert_eq!(mistake::<Query>(), expected);
     assert_eq!(mistake::<AllSkipped>(), expected);
+    assert_eq!(mistake::<Unit>(), expected);
 }
 
 #[test]
@@ -320,6 +325,163 @@ fn escapes_in_a_description() {
     assert_eq!(description::<Query>("x").as_deref(), Some("a\nb\tc\\d\"e'fA\u{e9}\u{1F980}"));
 }
 
+/// A `description` stands in place of the documentation, whichever comes first.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    /// For who reads the code.
+    #[derive(Object)]
+    #[graphql(description = "For who reads the schema.\nIn \"two\" lines.")]
+    struct Query {
+        #[graphql(description = "Alone.")]
+        alone: i32,
+        /// For who reads the code.
+        #[graphql(description = r#"Raw, with "quotes" and a \."#, name = "renamed")]
+        before: i32,
+        #[graphql(deprecated = "it is old", description = "  With blanks around.  ")]
+        /// For who reads the code.
+        after: i32,
+        /// For who reads the code.
+        #[graphql(description = "")]
+        nothing: i32,
+        /// For who reads the code.
+        #[graphql(description = " \n ")]
+        blank: i32,
+        /// For both.
+        documented: i32,
+    }
+    check_schema::<Query>(
+        r#"
+"""
+For who reads the schema.
+In "two" lines.
+"""
+type Query {
+  """Alone."""
+  alone: Int!
+  """Raw, with "quotes" and a \."""
+  renamed: Int!
+  """With blanks around."""
+  after: Int! @deprecated(reason: "it is old")
+  nothing: Int!
+  blank: Int!
+  """For both."""
+  documented: Int!
+}"#,
+    );
+    check(
+        Query { alone: 1, before: 2, after: 3, nothing: 4, blank: 5, documented: 6 },
+        "{ alone renamed after nothing blank documented }",
+        r#"{"alone":1,"renamed":2,"after":3,"nothing":4,"blank":5,"documented":6}"#,
+    );
+
+    /// For who reads the code.
+    #[derive(Object)]
+    #[graphql(name = "Query", description = "")]
+    struct Silent {
+        x: i32,
+    }
+    check_schema::<Silent>("type Query {\n  x: Int!\n}");
+    check(Silent { x: 1 }, "{ x }", r#"{"x":1}"#);
+}
+
+/// The text is a literal that a `macro_rules!` was given.
+#[test]
+fn a_description_that_a_macro_was_given() {
+    macro_rules! object {
+        ($said:literal $of_field:literal) => {
+            #[derive(Object)]
+            #[graphql(description = $said)]
+            struct Query {
+                #[graphql(description = $of_field)]
+                x: i32,
+            }
+        };
+    }
+    object!("Said." "Said of x.");
+    check_schema::<Query>("\"\"\"Said.\"\"\"\ntype Query {\n  \"\"\"Said of x.\"\"\"\n  x: Int!\n}");
+    let _ = Query { x: 1 }.x;
+}
+
+// ---- A struct with nothing in it --------------------------------------------------------
+
+/// Its fields are those of its block, with braces or without.
+#[test]
+fn a_struct_with_nothing_in_it() {
+    use gather::resolvers;
+
+    /// Where queries start.
+    #[derive(Object)]
+    pub(crate) struct Query;
+
+    #[resolvers]
+    impl Query {
+        fn plain(&self) -> i32 {
+            1
+        }
+
+        async fn later(&self, n: i32) -> i32 {
+            n
+        }
+
+        fn braces(&self) -> Braces {
+            Braces {}
+        }
+    }
+
+    #[derive(Object)]
+    #[graphql(name = "Empty", description = "Said.")]
+    struct Braces {}
+
+    #[resolvers]
+    impl Braces {
+        fn itself(&self) -> &Self {
+            self
+        }
+
+        fn unit(&self) -> Option<Query> {
+            Some(Query)
+        }
+
+        fn bounded(&self) -> Bounded {
+            Bounded
+        }
+    }
+
+    #[derive(Object)]
+    struct Bounded
+    where
+        i32: Copy;
+
+    #[resolvers]
+    impl Bounded {
+        fn three(&self) -> i32 {
+            3
+        }
+    }
+
+    check_schema::<Query>(
+        r#"
+"""Where queries start."""
+type Query {
+  plain: Int!
+  later(n: Int!): Int!
+  braces: Empty!
+}
+
+"""Said."""
+type Empty {
+  itself: Empty!
+  unit: Query
+  bounded: Bounded!
+}
+
+type Bounded {
+  three: Int!
+}"#,
+    );
+    check(Query, "{ plain later(n: 2) braces { itself { unit { plain } bounded { three } } } }", r#"{"plain":1,"later":2,"braces":{"itself":{"unit":{"plain":1},"bounded":{"three":3}}}}"#);
+}
+
 // ---- Types ------------------------------------------------------------------------------
 
 #[test]
@@ -330,6 +492,9 @@ fn leaves() {
         unsigned: u32,
         long: i64,
         float: f64,
+        short_float: f32,
+        maybe_short: Option<f32>,
+        shorts: Vec<f32>,
         boolean: bool,
         string: String,
         id: Id,
@@ -353,6 +518,9 @@ type Query {
   unsigned: Int!
   long: Int!
   float: Float!
+  shortFloat: Float!
+  maybeShort: Float
+  shorts: [Float!]!
   boolean: Boolean!
   string: String!
   id: ID!
@@ -374,6 +542,9 @@ type Query {
         unsigned: 2,
         long: 3,
         float: 1.5,
+        short_float: -0.25,
+        maybe_short: None,
+        shorts: vec![0.1, 1.5, 1e10, 3.0],
         boolean: true,
         string: "s".to_owned(),
         id: Id::from("7"),
@@ -391,8 +562,8 @@ type Query {
     };
     check(
         root,
-        "{ int unsigned long float boolean string id maybe absent list holes maybeList allMaybe nested twice byStd byCore byRoot }",
-        r#"{"int":-1,"unsigned":2,"long":3,"float":1.5,"boolean":true,"string":"s","id":"7","maybe":4,"absent":null,"list":[5,6],"holes":["a",null],"maybeList":null,"allMaybe":[null,1],"nested":[[1],[],[2,3]],"twice":null,"byStd":"std","byCore":null,"byRoot":["root"]}"#,
+        "{ int unsigned long float shortFloat maybeShort shorts boolean string id maybe absent list holes maybeList allMaybe nested twice byStd byCore byRoot }",
+        r#"{"int":-1,"unsigned":2,"long":3,"float":1.5,"shortFloat":-0.25,"maybeShort":null,"shorts":[0.1,1.5,10000000000,3],"boolean":true,"string":"s","id":"7","maybe":4,"absent":null,"list":[5,6],"holes":["a",null],"maybeList":null,"allMaybe":[null,1],"nested":[[1],[],[2,3]],"twice":null,"byStd":"std","byCore":null,"byRoot":["root"]}"#,
     );
 }
 

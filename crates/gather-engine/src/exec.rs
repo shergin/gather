@@ -11,7 +11,7 @@ use crate::driver::Driver;
 use crate::json::write_json_str;
 use crate::kernel::KernelSet;
 use crate::owners::OwnerSet;
-use crate::plan::{FieldKind, Plan, Pos, When};
+use crate::plan::{FieldKind, Place, Plan, Pos, When};
 use crate::row::Row;
 use crate::scope::{Context, Env, Made, Shared};
 use crate::sink::{ErrorKind, RawError, Sink, Source, Step};
@@ -78,6 +78,10 @@ impl Default for Budget {
 /// [`ErrorKind::Cut`]. Pure fields of the objects that were resolved are still computed.
 ///
 /// A `Stop` is for one request at a time: it is that request's task that `now` wakes.
+///
+/// A host that has a timer races it against the request and calls `now` when the timer is
+/// first. One that has none, with an executor of its own, polls the request until its
+/// deadline, calls `now`, and polls the same future again: it is ready then.
 #[derive(Default)]
 pub struct Stop {
     set: AtomicBool,
@@ -229,10 +233,19 @@ pub struct Error {
     /// the layer that writes the response to make extensions of, or to log. Errors that one
     /// failure caused share one value.
     pub source: Option<Source>,
+    /// Where the field that the error is at was written, if its plan was told
+    /// ([`PlanBuilder::place`](crate::PlanBuilder::place)): the field of the plan that is
+    /// innermost in the path. An error with no path is at no field: a response that is
+    /// found to be too large only when it is whole. (Found at an object on the way, that
+    /// error has the path and the place of where it was found.)
+    pub place: Option<Place>,
 }
 
 impl Error {
-    /// The value the failure came from, if it was kept and is an `E`.
+    /// The value the failure came from, if it was kept and is an `E`. It was kept if the
+    /// resolver, or the kernel that was written by hand, failed with
+    /// [`Failure::of`](crate::Failure::of): what a layer that writes the response makes a
+    /// client's error code of.
     pub fn source<E: Any>(&self) -> Option<&E> {
         self.source.as_deref().and_then(|source| source.downcast_ref())
     }
@@ -240,7 +253,12 @@ impl Error {
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Error").field("message", &self.message).field("path", &self.path).field("kind", &self.kind).field("source", &self.source.is_some()).finish()
+        let mut error = f.debug_struct("Error");
+        error.field("message", &self.message).field("path", &self.path).field("kind", &self.kind).field("source", &self.source.is_some());
+        if let Some(place) = &self.place {
+            error.field("place", place);
+        }
+        error.finish()
     }
 }
 
@@ -253,7 +271,7 @@ impl PartialEq for Error {
             (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
             _ => false,
         };
-        self.message == other.message && self.path == other.path && self.kind == other.kind && same_source
+        self.message == other.message && self.path == other.path && self.kind == other.kind && self.place == other.place && same_source
     }
 }
 
@@ -316,6 +334,9 @@ fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>, spent: u64) -> Respons
         message: error.raised.message,
         kind: error.raised.kind,
         source: error.raised.source,
+        // The path has its innermost step first: the first that is a key of the plan is
+        // the field the error is at.
+        place: error.path.iter().find_map(|seg| if let Step::Key(key) = seg.get() { Some(key) } else { None }).and_then(|key| plan.place_of(key)),
         path: error
             .path
             .into_iter()

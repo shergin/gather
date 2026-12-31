@@ -58,7 +58,7 @@ const RIGHT: &str = r#"
 "#;
 
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 24] = [
+const WRONG: [(&str, &str, &[&str]); 25] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -96,7 +96,17 @@ const WRONG: [(&str, &str, &[&str]); 24] = [
         "a_pointer_in_a_value_of_a_union",
         r#"#[derive(Object)] struct Page { id: i32 }
 #[derive(Union)] enum Found<'a> { Page(&'a Box<Page>) }"#,
-        &["`&'a Box<Page>` is not a row of an object type", "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`"],
+        &[
+            "`&'a Box<Page>` is not a row of an object type",
+            "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`",
+            "a row that is shared or boxed is held as it is: `User(Arc<User>)`, `Post(Box<Post>)`",
+        ],
+    ),
+    (
+        "an_rc_in_a_value_of_a_union",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[derive(Union)] enum Found { Page(std::rc::Rc<Page>) }"#,
+        &["`Rc<Page>` is not a row of an object type", "a row that is shared or boxed is held as it is: `User(Arc<User>)`, `Post(Box<Post>)`"],
     ),
     // `Post` is declared by hand here, and does not say what it is the rows of.
     (

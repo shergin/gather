@@ -191,6 +191,10 @@ impl<'a, L: Loader> Lookup<'a, L> {
     /// of the objects beside it. Loads written as data ([`Lookup::one`]) and resolvers that
     /// take all their parents together do not depend on timing.
     ///
+    /// Awaited, it gives `Result<Option<&'a L::Value>, Failure>`: `None` for a key that the
+    /// loader says is missing. In an `async fn` the handle is written with its lifetime,
+    /// `users: Lookup<'_, UserById>`, as Rust asks of a type that borrows.
+    ///
     /// A failed load is the loader's [`Failure`]. A resolver that returns
     /// `Result<_, Failure>` passes it on with `?`, with what it kept; `?` also turns it into
     /// a `String` or a boxed error, which keep its message.

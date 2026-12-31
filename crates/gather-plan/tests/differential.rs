@@ -1,7 +1,7 @@
 //! Planned execution against a second executor, which does for every object what the
 //! specification says and plans nothing (`reference`). Both run the same random documents
 //! over the same random data with the same random variables, and have to answer the same:
-//! the data, and every error with its place.
+//! the data, and every error with its path and with the place of its field in the document.
 //!
 //! A few requests with their responses written out by hand hold both to account.
 //!
@@ -234,7 +234,7 @@ fn case(seed: u64, tally: &mut Tally) {
         let clock = Arc::new(Clock::default());
         let context = Context::new().with(world.clone()).with(clock.clone());
         let response = run(&clock, plan.execute(&map, &world.nodes[root], variables, Request::new(&context)));
-        let expected = execute(unchecked, operation, &expected, world, root);
+        let expected = execute(unchecked, set.source(), operation, &expected, world, root);
         if let Err(difference) = compare(&response, &expected) {
             panic!("{difference}");
         }
@@ -268,6 +268,12 @@ fn case(seed: u64, tally: &mut Tally) {
             }
         }
         for error in &expected.errors {
+            tally.count("error");
+            if error.place.collected != error.place.planned {
+                // Only a condition that a request settles can part the two readings.
+                assert!(!plan.variables().is_empty(), "{error:?}");
+                tally.count("error whose first selection is left out");
+            }
             tally.count(match (error.kind, &error.message) {
                 (gather_engine::ErrorKind::Null, _) => "null error",
                 (gather_engine::ErrorKind::Failed, Message::Starts(_)) => "argument error",
@@ -302,6 +308,8 @@ fn differential(schema: usize) -> Tally {
     for what in ["effect at once", "effect after a wait", "effect row by row"] {
         tally.has(what, most / 10);
     }
+    // The place of an error by the specification is another than the library's now and then.
+    tally.has("error whose first selection is left out", most / 200);
     tally.has("wrong value", most / 200);
     tally.has("data is null", most / 200);
     tally
@@ -422,7 +430,7 @@ fn answers(text: &str, given: &str, data: &str, errors: &[&str]) {
         let context = Context::new().with(world.clone()).with(clock.clone());
         let response = run(&clock, plan.execute(&map, &world.nodes[root], variables, Request::new(&context)));
 
-        let expected = execute(schema, operation, &known, &world, root);
+        let expected = execute(schema, set.source(), operation, &known, &world, root);
         assert_eq!(expected.data, Json::read(data), "the reference is wrong about\n{text}");
         if let Err(difference) = compare(&response, &expected) {
             panic!("{difference}in the document:\n{text}\n{plan}");
@@ -565,20 +573,23 @@ fn a_default_that_only_the_interface_has() {
 /// The comparison sees each way in which a response can differ.
 #[test]
 fn a_response_that_differs_is_told() {
-    use gather_engine::{Error, ErrorKind, PathStep, Response};
+    use gather_engine::{Error, ErrorKind, PathStep, Place, Response};
     let key = |key: &str| PathStep::Key(key.to_owned());
+    // It is the library's reading that counts.
+    let here = |planned| Written { collected: (9, 9), planned };
+    let place = |line, column| Some(Place { line, column });
     let expected = Expected {
         data: Json::read(r#"{"a": 1, "b": [null, "x"], "c": null}"#),
         errors: vec![
-            Raised { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: Message::Is("why".to_owned()) },
-            Raised { path: vec![key("c")], kind: ErrorKind::Null, message: Message::Any },
+            Raised { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: Message::Is("why".to_owned()), place: here((2, 3)) },
+            Raised { path: vec![key("c")], kind: ErrorKind::Null, message: Message::Any, place: here((4, 5)) },
         ],
         null_conditions: BTreeSet::new(),
     };
     let response = |data: &str, change: fn(&mut Vec<Error>)| {
         let mut errors = vec![
-            Error { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: "why".to_owned(), source: None },
-            Error { path: vec![key("c")], kind: ErrorKind::Null, message: "in any words".to_owned(), source: None },
+            Error { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: "why".to_owned(), source: None, place: place(2, 3) },
+            Error { path: vec![key("c")], kind: ErrorKind::Null, message: "in any words".to_owned(), source: None, place: place(4, 5) },
         ];
         change(&mut errors);
         compare(&Response { data: data.into(), errors, cut: None, unlisted: 0, spent: 0 }, &expected).is_ok()
@@ -588,13 +599,16 @@ fn a_response_that_differs_is_told() {
     for other in [r#"{"b":[null,"x"],"a":1,"c":null}"#, r#"{"a":1,"b":["x",null],"c":null}"#, r#"{"a":1,"b":[null,"x"]}"#, r#"{"a":1,"b":[null,"x"],"c":null,"c":null}"#, "null"] {
         assert!(!response(other, |_| {}), "{other}");
     }
-    let changes: [fn(&mut Vec<Error>); 6] = [
+    let changes: [fn(&mut Vec<Error>); 9] = [
         |errors| errors.truncate(1),
         |errors| errors.push(errors[0].clone()),
         |errors| errors[0].message.push('?'),
         |errors| errors[1].kind = ErrorKind::Failed,
         |errors| errors[0].path.truncate(1),
         |errors| errors[0].path[1] = PathStep::Index(1),
+        |errors| errors[0].place = None,
+        |errors| errors[0].place = Some(Place { line: 2, column: 4 }),
+        |errors| errors[1].place = Some(Place { line: 9, column: 9 }),
     ];
     for change in changes {
         assert!(!response(data, change));

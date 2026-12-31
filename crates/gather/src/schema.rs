@@ -1286,7 +1286,8 @@ impl Schema {
         SchemaBuilder::new()
     }
 
-    /// The schema as data.
+    /// The schema as data. Written with `{}`, it is the schema's text in the type system's
+    /// language: `schema.definition().to_string()`.
     pub fn definition(&self) -> &Arc<data::Schema> {
         self.kernels.schema()
     }

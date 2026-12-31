@@ -1413,7 +1413,11 @@ const REFUSED: &[(&str, &str, &[&str])] = &[
     ("an_option_of_a_function_of_a_slice", "#[graphql(/*^*/name = \"b\")] async fn a(all: &[&Self]) -> Vec<i32> { vec![] }", &[NO_FIELD]),
     ("a_function_that_changes_them", "async fn /*^*/a(all: Vec<&mut Self>) -> Vec<i32> { vec![] }", &[NO_CHANGE]),
     ("an_option_of_a_function_that_changes_them", "#[graphql(name = \"b\")] async fn /*^*/a(all: Vec<&mut Query>) -> Vec<i32> { vec![] }", &[NO_CHANGE]),
-    ("an_unknown_option", "#[graphql(/*^*/batch)] async fn a(all: Vec<&Self>) -> Vec<i32> { vec![] }", &["`batch` is not an option here: there is `name`, `skip`, `deprecated`, `cost`"]),
+    (
+        "an_unknown_option",
+        "#[graphql(/*^*/batch)] async fn a(all: Vec<&Self>) -> Vec<i32> { vec![] }",
+        &["`batch` is not an option here: there is `name`, `description`, `skip`, `deprecated`, `cost`"],
+    ),
     (
         "a_name_of_a_context_value",
         "async fn a(all: Vec<&Self>, #[graphql(/*^*/name = \"m\")] mark: &Mark) -> Vec<i32> { vec![] }",

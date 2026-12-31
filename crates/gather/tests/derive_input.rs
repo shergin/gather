@@ -257,6 +257,49 @@ input Filter {
     );
 }
 
+/// A `description` stands in place of the documentation, of the struct and of a field.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    /// For who reads the code.
+    #[derive(InputObject)]
+    #[graphql(description = "For who reads the schema.")]
+    #[allow(dead_code)]
+    struct Filter {
+        /// For who reads the code.
+        #[graphql(description = "Said.", default = 3)]
+        said: i32,
+        #[graphql(name = "other", description = "Alone.", deprecated)]
+        alone: Option<i32>,
+        /// For who reads the code.
+        #[graphql(description = "")]
+        silent: Option<i32>,
+        /// For both.
+        documented: Option<i32>,
+    }
+    check_input::<Filter>(
+        r#"
+"""For who reads the schema."""
+input Filter {
+  """Said."""
+  said: Int! = 3
+  """Alone."""
+  other: Int @deprecated(reason: "No longer supported")
+  silent: Int
+  """For both."""
+  documented: Int
+}"#,
+    );
+
+    /// For who reads the code.
+    #[derive(InputObject)]
+    #[graphql(description = "")]
+    #[allow(dead_code)]
+    struct Quiet {
+        x: Option<i32>,
+    }
+    check_input::<Quiet>("input Quiet {\n  x: Int\n}");
+}
+
 #[test]
 fn defaults() {
     #[derive(InputObject, Debug, PartialEq)]
@@ -662,7 +705,7 @@ fn a_variable_that_is_wrong() {
 fn a_value_that_the_rust_type_refuses() {
     assert_eq!(
         ask(QUERY, "{ x first(sort: [{by: NEWEST, skip: 0}, {by: NEWEST, skip: -1}]) }"),
-        r#"{"errors":[{"message":"argument `sort`: in item 2, in field `skip`, it is not an integer of 32 bits that is not negative","path":["first"]}],"data":{"x":0,"first":null}}"#
+        r#"{"errors":[{"message":"argument `sort`: in item 2, in field `skip`, it is not an integer of 32 bits that is not negative","locations":[{"line":1,"column":5}],"path":["first"]}],"data":{"x":0,"first":null}}"#
     );
 }
 

@@ -4,7 +4,7 @@ The procedural macros of Gather, a GraphQL engine. They are used through the cra
 which exports them; what they write refers to that crate by its name, so a crate that uses
 them has `gather` among its dependencies under that name.
 
-- `#[derive(Object)]` makes a struct with named fields an object type.
+- `#[derive(Object)]` makes a struct with named fields, or with nothing in it, an object type.
 - `#[resolvers]` makes the methods of an `impl` block fields of that type.
 - `#[derive(Enum)]` makes an `enum` whose values hold nothing an enum.
 - `#[derive(Scalar)]` makes a type that says how it is read and written a scalar.
@@ -69,6 +69,14 @@ Each field of the struct is a field of the object type. Its GraphQL type is the 
 Rust type has (`gather::OutputType`): `String` is `String!`, `Option<i32>` is `Int`,
 `Vec<Post>` is `[Post!]!`. A `Box`, an `Arc` and a `&'static str` are what they point at, and all of
 these may be in one another. A resolver lends the field and does not copy it.
+
+An `f32` is a `Float` as an `f64` is, here and as an argument. It is written with the digits that an
+`f32` has, so `0.1_f32` is `0.1`. An argument that is too large for an `f32` is an error of its
+field.
+
+A struct with nothing in it, `struct Query;`, has the fields of its `#[resolvers]` block and no
+others. The block is needed then: an object type without fields is an error when the schema is
+built.
 
 Two things cannot be fields of the struct. A `Result` is what a method returns. A reference to an
 object, such as `&'static Post` or `Vec<&'static Post>`, is not kept: use an `Arc`.
@@ -139,6 +147,9 @@ After `&self`, or after the `Vec<&Self>` of a batch, a method takes, in any orde
   no arguments.
 - What the engine hands a resolver by its type: a reference to a context value, a
   `Lookup<L>`, the `FieldCx`.
+
+A method may name lifetimes, to say that its result is borrowed from a context value or from what a
+loader found: `fn titles<'a>(&self, first: i32, shelf: &'a Shelf) -> Vec<&'a str>`.
 
 Any other function is left as it is and is no field. That includes a method that takes `self` or
 `&mut self`, and a function that takes `Vec<&Self>` and is not `async`. An `async` function that
@@ -404,8 +415,8 @@ is built.
 
 These hold for both:
 
-- A value holds `User` or `&'a User`, and nothing around it: no `Box`, `Arc`, `Option` or `Vec`,
-  and no other union or interface.
+- A value holds a row as `User`, `&'a User`, `Arc<User>` or `Box<User>`. It holds nothing else
+  around one: no `Option`, `Vec` or `Rc`, no pointer in a pointer, and no other union or interface.
 - Lifetimes are the only parameters of the enum. They have no bounds in the angle brackets; a
   `where` clause may give them some.
 - A method returns the enum by value or by reference, alone or in an `Option`, a `Result` or a
@@ -431,6 +442,11 @@ Documentation comments are descriptions in the schema: those of a type that is i
 fields or values, of methods, of parameters that are arguments, and of the fields of a struct of
 arguments.
 
+The option `description` says something else to who reads the schema than the documentation says to
+who reads the code: `#[graphql(description = "Where queries start.")]`. It stands wherever
+documentation would be a description, and in its place. An empty one, `description = ""`, keeps the
+documentation out of the schema. It is given a string literal, and no constant or `concat!`.
+
 ## Options
 
 Options are written in `#[graphql(..)]`, separated by commas.
@@ -440,6 +456,7 @@ For `Object` and `#[resolvers]`:
 | Where | Option | Meaning |
 |---|---|---|
 | struct | `name = ".."` | the name of the object type |
+| struct, field, method, parameter | `description = ".."` | the description, in place of the documentation; empty for none |
 | field | `name = ".."` | the name of the field |
 | field | `skip` | the field is not in the schema |
 | field | `deprecated = ".."` | the field is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
@@ -450,10 +467,13 @@ For `Object` and `#[resolvers]`:
 | parameter | `name = ".."` | the name of the argument |
 | parameter | `default = ..` | the value that stands where a request gives none: a literal, or an expression that `gather::Value` is made from |
 
-For the other derives (`Scalar` has no options):
+For the other derives:
 
 | Derive | Where | Option | Meaning |
 |---|---|---|---|
+| `Enum`, `Scalar`, `Union`, `Interface`, `InputObject` | type | `description = ".."` | the description, in place of the documentation; empty for none |
+| `Enum` | value | `description = ".."` | the same, of the value |
+| `InputObject`, `Arguments` | field | `description = ".."` | the same, of the field or of the argument |
 | `Enum` | enum | `name = ".."` | the name of the enum |
 | `Enum` | value | `name = ".."` | the name of the value |
 | `Enum` | value | `deprecated = ".."` | the value is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
@@ -479,8 +499,7 @@ there for the rest of the program.
 - Types with parameters: `struct Page<T>`, or a struct with a lifetime.
 - Arguments by name for a batch. It takes them as one value, `Args<A>`.
 - Loads of anything but objects.
-- Named arguments on a method that has parameters of its own in angle brackets, a lifetime
-  included.
+- Arguments by name on a method that has a type or a constant as a parameter of its own.
 
 ## Dependencies
 

@@ -197,6 +197,29 @@ pub struct Raised {
     pub path: Vec<PathStep>,
     pub kind: ErrorKind,
     pub message: Message,
+    /// Where the field is written that the error is at.
+    pub place: Written,
+}
+
+/// Where a field is written: a line and a column, both from 1.
+pub type At = (u32, u32);
+
+/// The place of a field by two readings. They are the same unless the first selection of the
+/// field has a condition, or stands under one, that leaves it out for the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// By the specification: the first of the selections that were collected for the request.
+    pub collected: At,
+    /// By the library, which finds places with the plan, for every request: the first of the
+    /// selections that some request can have.
+    pub planned: At,
+}
+
+/// The line and the column of the byte at `offset`, counted from what stands before it.
+fn at(source: &str, offset: u32) -> At {
+    let before = source[..offset as usize].replace("\r\n", "\n").replace('\r', "\n");
+    let line = before.rsplit('\n').next().expect("a text has a last line");
+    (1 + before.matches('\n').count() as u32, 1 + line.chars().count() as u32)
 }
 
 /// The path as it stands in a response: `["me","friends",1]`.
@@ -215,7 +238,7 @@ impl Raised {
             Message::Starts(start) => error.message.starts_with(start),
             Message::Any => true,
         };
-        message && self.path == error.path && self.kind == error.kind
+        message && self.path == error.path && self.kind == error.kind && error.place.map(|place| (place.line, place.column)) == Some(self.place.planned)
     }
 }
 
@@ -233,7 +256,8 @@ pub struct Expected {
 /// if anything is.
 ///
 /// `data` is to be the same, the order of keys included. The errors are to be the same in the
-/// same order, which the specification leaves open and the engine promises.
+/// same order, which the specification leaves open and the engine promises. Their places are to
+/// be those the library promises ([`Written::planned`]).
 pub fn compare(response: &Response, expected: &Expected) -> Result<(), String> {
     let text = std::str::from_utf8(&response.data).map_err(|_| "the response is not UTF-8".to_owned())?;
     let data = Json::read(text);
@@ -252,11 +276,11 @@ pub fn compare(response: &Response, expected: &Expected) -> Result<(), String> {
     }
     said += "errors, planned:\n";
     for error in &response.errors {
-        said += &format!("  {} {:?} {}\n", written(&error.path), error.kind, error.message);
+        said += &format!("  {} {:?} {} {:?}\n", written(&error.path), error.kind, error.message, error.place);
     }
     said += "errors, reference:\n";
     for raised in &expected.errors {
-        said += &format!("  {} {:?} {:?}\n", written(&raised.path), raised.kind, raised.message);
+        said += &format!("  {} {:?} {:?} {:?}\n", written(&raised.path), raised.kind, raised.message, raised.place);
     }
     Err(said)
 }
@@ -342,7 +366,40 @@ impl<'a> Collected<'a> {
     }
 }
 
+/// What the conditions on the way to a selection ask: variables, each with whether it has to be
+/// true.
+type Asks<'a> = BTreeSet<(&'a str, bool)>;
+
+/// `asks` and what a selection's own `@skip` and `@include` ask. `None` if no request has the
+/// selection.
+fn asking<'a>(asks: &Asks<'a>, skip: Option<&'a Condition>, include: Option<&'a Condition>) -> Option<Asks<'a>> {
+    let mut asks = asks.clone();
+    for (condition, holds) in [(skip, false), (include, true)] {
+        match condition {
+            Some(Condition::Constant(value)) if *value != holds => return None,
+            Some(Condition::Variable(name)) => _ = asks.insert((name, holds)),
+            _ => {}
+        }
+    }
+    let both = asks.iter().any(|(name, holds)| asks.contains(&(name, !holds)));
+    (!both).then_some(asks)
+}
+
+/// A field of the response that is being executed.
+struct Entered<'a> {
+    /// The type of the object it is a field of.
+    object: TypeId,
+    key: &'a str,
+    /// The first of its selections that were collected.
+    first: Field<'a>,
+}
+
 struct Executor<'a> {
+    operation: Operation<'a>,
+    /// The text of the document.
+    source: &'a str,
+    /// The fields from the root down to the one that is executed.
+    entered: Vec<Entered<'a>>,
     schema: &'a Schema,
     world: &'a World,
     variables: &'a Variables,
@@ -356,9 +413,11 @@ struct Executor<'a> {
 /// Fields are executed one after another, each to completion, in a query as in a mutation.
 /// Where an error propagates out of a selection set or a list, what comes after the position
 /// it came from is not executed. The specification allows that and does not ask for it.
-pub fn execute(schema: &Schema, operation: Operation<'_>, variables: &Variables, world: &World, root: usize) -> Expected {
+///
+/// `source` is the text of the document that `operation` is in.
+pub fn execute(schema: &Schema, source: &str, operation: Operation<'_>, variables: &Variables, world: &World, root: usize) -> Expected {
     assert_ne!(operation.operation_type(), OperationType::Subscription);
-    let mut executor = Executor { schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new() };
+    let mut executor = Executor { operation, source, entered: Vec::new(), schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new() };
     let collected = executor.collect_fields(operation.root_type(), operation.selection_set(), &mut HashSet::new());
     let data = executor.execute_collected_fields(collected, operation.root_type(), root);
     Expected { data: data.unwrap_or(Json::Null), errors: executor.errors, null_conditions: executor.null_conditions }
@@ -425,7 +484,9 @@ impl<'a> Executor<'a> {
         let mut result = Vec::with_capacity(collected.0.len());
         for (name, fields) in collected.0 {
             self.path.push(PathStep::Key(name.to_owned()));
+            self.entered.push(Entered { object, key: name, first: fields[0] });
             let value = self.execute_field(object, value, &fields);
+            self.entered.pop();
             self.path.pop();
             result.push((name.to_owned(), value?));
         }
@@ -486,7 +547,67 @@ impl<'a> Executor<'a> {
     }
 
     fn raise(&mut self, kind: ErrorKind, message: Message) {
-        self.errors.push(Raised { path: self.path.clone(), kind, message });
+        let first = self.entered.last().expect("an error is at a field").first;
+        let place = Written { collected: at(self.source, first.span().start), planned: at(self.source, self.first_planned().span().start) };
+        self.errors.push(Raised { path: self.path.clone(), kind, message, place });
+    }
+
+    /// The first selection of the field that is executed among those that some request can have:
+    /// collects the fields on the way to it once more, with what each asks of the variables in
+    /// place of what they say.
+    ///
+    /// What all the selections of a field ask is no longer asked below it, where it is known to
+    /// hold. So a selection below that asks for the opposite counts as one that can be there.
+    /// That is what the library does, and no request has the selection.
+    fn first_planned(&self) -> Field<'a> {
+        let mut sets = vec![(self.operation.selection_set(), Asks::new())];
+        let mut first = None;
+        for entered in &self.entered {
+            let mut selections = Vec::new();
+            let mut visited = Vec::new();
+            for (set, asks) in &sets {
+                self.collect_planned(entered.object, *set, asks, &mut visited, &mut |field, asks| {
+                    if field.key() == entered.key {
+                        selections.push((field, asks));
+                    }
+                });
+            }
+            first = Some(selections.first().expect("what is collected for a request can be there").0);
+            sets = selections.into_iter().filter_map(|(field, asks)| Some((field.selection_set()?, asks))).collect();
+            let shared = sets.iter().map(|(_, asks)| asks.clone()).reduce(|shared, asks| &shared & &asks).unwrap_or_default();
+            for (_, asks) in &mut sets {
+                *asks = &*asks - &shared;
+            }
+        }
+        first.expect("an error is at a field")
+    }
+
+    /// Hands to `found` every field that is selected of an `object` in `set`, with what it asks.
+    /// `visited` has the fragments that were gone into for the same objects, and what was asked
+    /// there: a second time that asks as much or more brings nothing that is new.
+    fn collect_planned(&self, object: TypeId, set: SelectionSet<'a>, asks: &Asks<'a>, visited: &mut Vec<(&'a str, Asks<'a>)>, found: &mut dyn FnMut(Field<'a>, Asks<'a>)) {
+        for selection in set.selections() {
+            match selection {
+                Selection::Field(field) => {
+                    if let Some(asks) = asking(asks, field.skip(), field.include()) {
+                        found(field, asks);
+                    }
+                }
+                Selection::Fragment(fragment) => {
+                    let Some(asks) = asking(asks, fragment.skip(), fragment.include()) else { continue };
+                    if !self.applies(object, fragment.on()) {
+                        continue;
+                    }
+                    if let Some(name) = fragment.name() {
+                        if visited.iter().any(|(there, before)| *there == name && before.is_subset(&asks)) {
+                            continue;
+                        }
+                        visited.push((name, asks.clone()));
+                    }
+                    self.collect_planned(object, fragment.selection_set(), &asks, visited, found);
+                }
+            }
+        }
     }
 
     /// `CompleteValue`, with the handling of execution errors at one response position: a

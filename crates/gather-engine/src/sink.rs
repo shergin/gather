@@ -99,6 +99,12 @@ pub struct Failure {
 
 impl Failure {
     /// A failure with the message `error` displays, which keeps `error` itself.
+    ///
+    /// Only this keeps the value. A failure made by `?` or by `into()` from something that
+    /// can be displayed has its message alone, and so has what a resolver fails with as the
+    /// `E` of a `Result<T, E>`, unless that `E` is a `Failure` made this way:
+    /// [`Error::source`](crate::Error::source) finds nothing there, and neither do
+    /// `extensions` that are made from it.
     pub fn of<E: Display + Any + Send + Sync>(error: E) -> Self {
         Failure { message: error.to_string(), kind: ErrorKind::Failed, source: Some(Arc::new(error)) }
     }

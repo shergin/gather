@@ -427,6 +427,84 @@ fn load_as_data_with_arguments() {
     assert_eq!(calls, [[1, 2, 3]]);
 }
 
+// ---- A context value in an `Arc` --------------------------------------------------------
+
+/// What everything that needs it holds: resolvers from the context, and a loader for itself.
+struct Names(Vec<&'static str>);
+
+impl Resource for Names {}
+
+struct NameById(Arc<Names>);
+
+impl Loader for NameById {
+    type Key = i64;
+    type Value = &'static str;
+
+    async fn load(&self, keys: &[i64]) -> Vec<Loaded<&'static str>> {
+        keys.iter().map(|key| self.0.0.get(*key as usize).map_or(Loaded::Missing, |name| Loaded::Found(*name))).collect()
+    }
+}
+
+#[test]
+fn a_context_value_in_an_arc_is_one() {
+    fn pure<'a>(u: &User, names: &'a Arc<Names>) -> &'a str {
+        names.0[u.id as usize]
+    }
+
+    /// It is the value itself, which may be kept for longer than the request.
+    async fn count(_: &User, names: &Arc<Names>) -> i64 {
+        pause().await;
+        Arc::strong_count(&Arc::clone(names)) as i64
+    }
+
+    async fn found(u: &User, names: Lookup<'_, NameById>) -> Result<Option<String>, Failure> {
+        Ok(names.get(u.boss).await?.map(|name| (*name).to_owned()))
+    }
+
+    let names = Arc::new(Names(vec!["nobody", "a", "b", "c"]));
+    let context = context().with(Arc::clone(&names)).with(NameById(Arc::clone(&names)));
+    let (text, errors) = run(&context, |b, user| {
+        b.field(user, "pure", Ty::STRING, pure);
+        b.field(user, "count", Ty::INT, count);
+        b.field(user, "found", Ty::STRING, found);
+    });
+    // This test's, the context's, the loader's, and the one that `count` makes.
+    assert_eq!(text, r#"[{"pure":"a","count":4,"found":"b"},{"pure":"b","count":4,"found":"nobody"},{"pure":"c","count":4,"found":null}]"#);
+    assert_eq!(errors, [""; 0]);
+    drop(context);
+    assert_eq!(Arc::strong_count(&names), 1);
+}
+
+/// `Names` and `Arc<Names>` are two types, and each is what a resolver says it takes.
+#[test]
+fn a_context_value_and_an_arc_of_one_are_two() {
+    let build = |arc: bool| {
+        users_plan(|b, user| {
+            if arc {
+                b.field(user, "name", Ty::STRING, |u: &User, names: &Arc<Names>| names.0[u.id as usize]);
+            } else {
+                b.field(user, "name", Ty::STRING, |u: &User, names: &Names| names.0[u.id as usize]);
+            }
+        })
+    };
+    let names = || Names(vec!["nobody", "a", "b", "c"]);
+    let refusal = |arc: bool, context: Context| {
+        let (built, query) = build(arc);
+        message(catch_unwind(AssertUnwindSafe(|| drop(built.execute(query, &Root, Request::new(&context))))).expect_err("the request lacks the value"))
+    };
+    assert_eq!(refusal(false, Context::new().with(Arc::new(names()))), "the request has no context value of type `params::Names`, which field `name` needs");
+    let arc = std::any::type_name::<Arc<Names>>();
+    assert_eq!(refusal(true, Context::new().with(names())), format!("the request has no context value of type `{arc}`, which field `name` needs"));
+
+    // A context may have both.
+    let both = Context::new().with(names()).with(Arc::new(names()));
+    for arc in [false, true] {
+        let (built, query) = build(arc);
+        let response = block_on(built.execute(query, &Root, Request::new(&both)));
+        assert_eq!(response.data, br#"{"users":[{"name":"a"},{"name":"b"},{"name":"c"}]}"#);
+    }
+}
+
 // ---- Closures ---------------------------------------------------------------------------
 
 #[test]

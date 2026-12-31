@@ -30,6 +30,36 @@ enum Own {
 
 lent_forms!(owned: Own, Own = vec![Own::User(user(1, "Ada")), Own::Post(post(2, "Notes"))]);
 
+/// What holds its rows as a store that shares them has them: one in an `Arc`, one in a `Box`.
+mod shared {
+    use super::*;
+
+    #[derive(Union)]
+    enum Shared {
+        User(Arc<User>),
+        Post(Box<Post>),
+    }
+
+    fn ada(rows: &Rows) -> Shared {
+        Shared::User(Arc::new(rows.users[0].clone()))
+    }
+
+    fn notes(rows: &Rows) -> Shared {
+        Shared::Post(Box::new(rows.posts[0].clone()))
+    }
+
+    forms!(Shared: ada, notes);
+
+    lent_forms!(lent: Shared, Shared = vec![Shared::User(Arc::new(user(1, "Ada"))), Shared::Post(Box::new(post(2, "Notes")))]);
+
+    #[test]
+    fn rows_in_an_arc_and_in_a_box_in_every_form() {
+        let selection = "__typename ... on User { id name NAP } ... on Post { id title NAP }";
+        check_forms(|document| ask(root(), document), selection);
+        lent::check(selection);
+    }
+}
+
 /// The object types `User` and `Post`, as a schema has them.
 const USER_AND_POST: &str = "type User {
   id: Int!
@@ -73,6 +103,97 @@ fn a_union_that_is_lent_in_every_form() {
     owned::check(selection);
 }
 
+/// Every way to hold a row in one enum. Nothing is copied: `Tag` and `Page` have no `Clone`,
+/// and the `Arc` is the one that the object keeps.
+#[test]
+fn rows_held_in_every_way_at_once() {
+    #[derive(Object)]
+    struct Tag {
+        id: i32,
+        text: String,
+    }
+
+    #[derive(Object)]
+    struct Page {
+        id: i32,
+        number: i32,
+    }
+
+    #[resolvers]
+    impl Tag {
+        async fn nap(&self) -> String {
+            Pause(1).await;
+            format!("{} naps", self.text)
+        }
+    }
+
+    #[resolvers]
+    impl Page {
+        async fn nap(&self) -> String {
+            format!("page {} naps", self.number)
+        }
+    }
+
+    #[derive(Union)]
+    enum Found<'a> {
+        User(&'a User),
+        Post(Post),
+        Tag(Arc<Tag>),
+        Page(Box<Page>),
+    }
+
+    #[derive(Object)]
+    struct Query {
+        #[graphql(skip)]
+        rows: Rows,
+        #[graphql(skip)]
+        tag: Arc<Tag>,
+        #[graphql(skip)]
+        kept: Vec<Found<'static>>,
+    }
+
+    #[resolvers]
+    impl Query {
+        fn made(&self) -> Vec<Found<'_>> {
+            let page = Found::Page(Box::new(Page { id: 4, number: 7 }));
+            vec![Found::Tag(self.tag.clone()), Found::User(&self.rows.users[0]), page, Found::Post(self.rows.posts[0].clone())]
+        }
+
+        async fn later(&self) -> Vec<Option<Found<'_>>> {
+            Pause(1).await;
+            vec![Some(Found::Tag(self.tag.clone())), None, Some(Found::User(&self.rows.users[0]))]
+        }
+
+        fn lent(&self) -> &[Found<'_>] {
+            &self.kept
+        }
+    }
+
+    let tag = Arc::new(Tag { id: 3, text: "New".to_owned() });
+    let query = || Query { rows: rows(), tag: tag.clone(), kept: vec![Found::Page(Box::new(Page { id: 5, number: 8 })), Found::Tag(tag.clone())] };
+    for nap in [false, true] {
+        let object = |ty: &str, id: i32, member: &str, naps: &str| {
+            let nap = if nap { format!(r#","nap":"{naps}""#) } else { String::new() };
+            format!(r#"{{"__typename":"{ty}","id":{id},{member}{nap}}}"#)
+        };
+        let [user, post] = [object("User", 1, r#""name":"Ada""#, "Ada naps"), object("Post", 2, r#""title":"Notes""#, "Notes does not nap")];
+        let new = object("Tag", 3, r#""text":"New""#, "New naps");
+        let [seven, eight] = [(4, 7), (5, 8)].map(|(id, number)| object("Page", id, &format!(r#""number":{number}"#), &format!("page {number} naps")));
+        let nap = if nap { "nap" } else { "" };
+        let selected = format!("__typename ... on User {{ id name {nap} }} ... on Post {{ id title {nap} }} ... on Tag {{ id text {nap} }} ... on Page {{ id number {nap} }}");
+        check(
+            query(),
+            &format!("{{ made {{ {selected} }} later {{ {selected} }} lent {{ {selected} }} }}"),
+            &format!(r#"{{"made":[{new},{user},{seven},{post}],"later":[{new},null,{user}],"lent":[{eight},{new}]}}"#),
+        );
+    }
+    // What the requests held of the tag they let go.
+    assert_eq!(Arc::strong_count(&tag), 1);
+
+    let ty = schema::<Query>().definition().to_string();
+    assert!(ty.contains("union Found = User | Post | Tag | Page"), "{ty}");
+}
+
 /// The types of the fields, which are the same whichever kind of resolver answers them.
 #[test]
 fn the_types_of_every_form() {
@@ -106,7 +227,7 @@ fn a_batch_that_fails_as_a_whole() {
     assert_eq!(answer(1), r#"{"data":{"batches":[{"found":{"name":"Ada"}}]}}"#);
     assert_eq!(
         answer(2),
-        r#"{"errors":[{"message":"2 are too many","path":["batches",0,"found"]},{"message":"2 are too many","path":["batches",1,"found"]}],"data":{"batches":[{"found":null},{"found":null}]}}"#
+        r#"{"errors":[{"message":"2 are too many","locations":[{"line":1,"column":13}],"path":["batches",0,"found"]},{"message":"2 are too many","locations":[{"line":1,"column":13}],"path":["batches",1,"found"]}],"data":{"batches":[{"found":null},{"found":null}]}}"#
     );
 }
 
@@ -305,6 +426,32 @@ union type = Post"#
     );
 }
 
+/// A `description` stands in place of the documentation.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    /// For who reads the code.
+    #[derive(Union)]
+    #[graphql(description = "For who reads the schema.")]
+    enum Said {
+        /// For who reads the code: a value has no description.
+        _User(User),
+    }
+    /// For who reads the code.
+    #[derive(Union)]
+    #[graphql(name = "Quiet", description = "")]
+    enum Silent {
+        _User(User),
+    }
+    query! {
+        fn said(&self) -> Option<Said> { None }
+        fn silent(&self) -> Option<Silent> { None }
+    }
+    let _ = Query { rows: rows() }.rows;
+    let text = schema::<Query>().definition().to_string();
+    assert!(text.contains("\n}\n\n\"\"\"For who reads the schema.\"\"\"\nunion Said = User\n") && text.contains("\n}\n\nunion Quiet = User"), "{text}");
+    assert!(!text.contains("the code"), "{text}");
+}
+
 /// A value under a condition is an object type of the union under the same.
 #[test]
 fn values_under_conditions() {
@@ -445,8 +592,12 @@ fn what_is_refused_says_why_and_where() {
     let mut cases = no_such_enum("Union", "a union", "");
     cases.extend(no_such_use("#[derive(Union)] enum Found<'a> { User(&'a User) }"));
     cases.extend([
-        by_the_macro("an_unknown_option", "#[derive(Union)] #[graphql(/*^*/names = \"A\")] enum Found { User(User) }", "`names` is not an option here: there is `name`"),
-        by_the_macro("the_fields_of_an_interface", "#[derive(Union)] #[graphql(/*^*/fields = [\"id\"])] enum Found { User(User) }", "`fields` is not an option here: there is `name`"),
+        by_the_macro("an_unknown_option", "#[derive(Union)] #[graphql(/*^*/names = \"A\")] enum Found { User(User) }", "`names` is not an option here: there is `name`, `description`"),
+        by_the_macro(
+            "the_fields_of_an_interface",
+            "#[derive(Union)] #[graphql(/*^*/fields = [\"id\"])] enum Found { User(User) }",
+            "`fields` is not an option here: there is `name`, `description`",
+        ),
         // Rows and values of a union at once, by hand: the two ways to yield it are both there.
         by_the_compiler(
             "an_object_type_that_is_a_union",

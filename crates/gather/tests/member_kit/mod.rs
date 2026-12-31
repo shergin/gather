@@ -102,36 +102,50 @@ pub const FORMS: &[Case] = &[
 
 /// `Root`, whose fields are of object types with every form in which a resolver returns a
 /// value of the enum `$of`: from pure methods, from `async` ones, and from functions that
-/// are called once for all parents. The enum has the values `User(&User)` and `Post(Post)`.
+/// are called once for all parents. The enum has the values `User(&User)` and `Post(Post)`,
+/// or it is given as a type, with a function that makes the value that holds Ada and one that
+/// makes the value that holds the notes.
 macro_rules! forms {
     ($of:ident) => {
-        forms! { $of
-            one: $of<'_> = |rows| $of::User(&rows.users[0]);
-            owned: $of<'_> = |rows| $of::Post(rows.posts[0].clone());
-            some: Option<$of<'_>> = |rows| rows.posts.first().cloned().map($of::Post);
-            none: Option<$of<'_>> = |_rows| None;
-            ok: Result<$of<'_>, String> = |rows| Ok($of::User(&rows.users[0]));
-            err: Result<$of<'_>, String> = |_rows| Err("no one".to_owned());
-            found: Result<Option<$of<'_>>, String> = |rows| Ok(Some($of::Post(rows.posts[0].clone())));
-            missing: Result<Option<$of<'_>>, String> = |_rows| Ok(None);
-            lost: Result<Option<$of<'_>>, String> = |_rows| Err("lost it".to_owned());
-            list: Vec<$of<'_>> = |rows| vec![$of::User(&rows.users[0]), $of::Post(rows.posts[0].clone()), $of::User(&rows.users[0])];
-            empty: Vec<$of<'_>> = |_rows| vec![];
-            listed: Option<Vec<$of<'_>>> = |rows| Some(vec![$of::Post(rows.posts[0].clone())]);
-            unlisted: Option<Vec<$of<'_>>> = |_rows| None;
-            tried: Result<Vec<$of<'_>>, String> = |rows| Ok(vec![$of::User(&rows.users[0])]);
-            failed: Result<Option<Vec<$of<'_>>>, String> = |_rows| Err("no list".to_owned());
-            holes: Vec<Option<$of<'_>>> = |rows| vec![None, Some($of::User(&rows.users[0])), None, Some($of::Post(rows.posts[0].clone()))];
-            sound: Vec<Result<$of<'_>, String>> = |rows| vec![Ok($of::Post(rows.posts[0].clone())), Ok($of::User(&rows.users[0]))];
-            broken: Vec<Result<$of<'_>, String>> = |rows| vec![Ok($of::User(&rows.users[0])), Err("gone".to_owned())];
-            gaps: Vec<Result<Option<$of<'_>>, String>> =
-                |rows| vec![Ok(Some($of::User(&rows.users[0]))), Ok(None), Err("gone".to_owned()), Ok(Some($of::Post(rows.posts[0].clone())))];
-            lists: Vec<Vec<$of<'_>>> = |rows| vec![vec![$of::User(&rows.users[0]), $of::Post(rows.posts[0].clone())], vec![], vec![$of::Post(rows.posts[0].clone())]];
-            layers: Vec<Option<Vec<$of<'_>>>> = |rows| vec![None, Some(vec![$of::User(&rows.users[0])])];
-            boxed: Box<$of<'_>> = |rows| Box::new($of::User(&rows.users[0]));
-            boxable: Option<Box<$of<'_>>> = |rows| Some(Box::new($of::Post(rows.posts[0].clone())));
-            unboxed: Option<Box<$of<'_>>> = |_rows| None;
-            boxes: Vec<Box<$of<'_>>> = |rows| vec![Box::new($of::Post(rows.posts[0].clone())), Box::new($of::User(&rows.users[0]))];
+        mod given {
+            use super::*;
+            pub fn ada(rows: &Rows) -> $of<'_> {
+                $of::User(&rows.users[0])
+            }
+            pub fn notes(rows: &Rows) -> $of<'_> {
+                $of::Post(rows.posts[0].clone())
+            }
+        }
+        forms! { $of<'_>: given::ada, given::notes }
+    };
+    ($of:ty: $ada:path, $notes:path) => {
+        forms! { Of
+            one: $of = |rows| $ada(rows);
+            owned: $of = |rows| $notes(rows);
+            some: Option<$of> = |rows| Some($notes(rows));
+            none: Option<$of> = |_rows| None;
+            ok: Result<$of, String> = |rows| Ok($ada(rows));
+            err: Result<$of, String> = |_rows| Err("no one".to_owned());
+            found: Result<Option<$of>, String> = |rows| Ok(Some($notes(rows)));
+            missing: Result<Option<$of>, String> = |_rows| Ok(None);
+            lost: Result<Option<$of>, String> = |_rows| Err("lost it".to_owned());
+            list: Vec<$of> = |rows| vec![$ada(rows), $notes(rows), $ada(rows)];
+            empty: Vec<$of> = |_rows| vec![];
+            listed: Option<Vec<$of>> = |rows| Some(vec![$notes(rows)]);
+            unlisted: Option<Vec<$of>> = |_rows| None;
+            tried: Result<Vec<$of>, String> = |rows| Ok(vec![$ada(rows)]);
+            failed: Result<Option<Vec<$of>>, String> = |_rows| Err("no list".to_owned());
+            holes: Vec<Option<$of>> = |rows| vec![None, Some($ada(rows)), None, Some($notes(rows))];
+            sound: Vec<Result<$of, String>> = |rows| vec![Ok($notes(rows)), Ok($ada(rows))];
+            broken: Vec<Result<$of, String>> = |rows| vec![Ok($ada(rows)), Err("gone".to_owned())];
+            gaps: Vec<Result<Option<$of>, String>> =
+                |rows| vec![Ok(Some($ada(rows))), Ok(None), Err("gone".to_owned()), Ok(Some($notes(rows)))];
+            lists: Vec<Vec<$of>> = |rows| vec![vec![$ada(rows), $notes(rows)], vec![], vec![$notes(rows)]];
+            layers: Vec<Option<Vec<$of>>> = |rows| vec![None, Some(vec![$ada(rows)])];
+            boxed: Box<$of> = |rows| Box::new($ada(rows));
+            boxable: Option<Box<$of>> = |rows| Some(Box::new($notes(rows)));
+            unboxed: Option<Box<$of>> = |_rows| None;
+            boxes: Vec<Box<$of>> = |rows| vec![Box::new($notes(rows)), Box::new($ada(rows))];
         }
     };
     ($of:ident $($name:ident: $ty:ty = |$rows:ident| $body:expr;)*) => {
@@ -412,10 +426,14 @@ pub fn check_cases(cases: &[Case], ask: impl Fn(&str) -> String, selection: &str
             for (of, times) in [("pure", 1), ("later", 1), ("batches", 2)] {
                 let list = of == "batches";
                 let data = if list { format!("[{value},{value}]") } else { value.clone() };
+                // The field stands after `{ pure { `, or what is asked in place of `pure`.
+                let column = of.len() + 6;
                 let mut said = Vec::new();
                 for at in 0..times {
                     let at = if list { format!(",{at}") } else { String::new() };
-                    said.extend(errors.iter().map(|(message, below)| format!(r#"{{"message":"{message}","path":["{of}"{at},"{field}"{below}]}}"#)));
+                    said.extend(
+                        errors.iter().map(|(message, below)| format!(r#"{{"message":"{message}","locations":[{{"line":1,"column":{column}}}],"path":["{of}"{at},"{field}"{below}]}}"#)),
+                    );
                 }
                 let said = if said.is_empty() { String::new() } else { format!(r#""errors":[{}],"#, said.join(",")) };
                 let document = format!("{{ {of} {{ {field} {{ {selected} }} }} }}");
@@ -493,14 +511,25 @@ pub fn no_such_enum(derive: &str, what: &str, options: &str) -> Vec<Refused> {
         by_the_macro("a_name_that_is_no_string", item("#[graphql(/*^*/name = 1)] enum Found { User(User) }"), "`name` is given a string: `name = \"...\"`"),
         by_the_macro("a_name_said_twice", item("#[graphql(name = \"A\", /*^*/name = \"B\")] enum Found { User(User) }"), "`name` is said twice"),
         by_the_macro("a_name_of_a_value", item("enum Found { #[graphql(/*^*/name = \"Someone\")] User(User) }"), value("name")),
+        by_the_macro("a_description_that_is_no_string", item("#[graphql(/*^*/description = 1)] enum Found { User(User) }"), "`description` is given a string: `description = \"...\"`"),
+        by_the_macro("a_description_of_a_value", item("enum Found { #[graphql(/*^*/description = \"Someone.\")] User(User) }"), value("description")),
         by_the_macro("a_skipped_value", item("enum Found { User(User), #[graphql(/*^*/skip)] Post(Post) }"), value("skip")),
         by_the_macro("an_option_of_what_a_value_holds", item("enum Found { User(#[graphql(/*^*/x)] User) }"), format!("`x` is not an option here: what a value of {what} holds takes none")),
         held("a_type_that_is_no_object_type", "&'a std::time::Duration", "&'a Duration"),
         held("a_number", "i32", "i32"),
         held("a_string", "String", "std::string::String"),
         held("a_list", "Vec<User>", "Vec<User>"),
-        held("a_row_in_a_box", "Box<User>", "Box<User>"),
-        held("a_row_in_an_arc", "Arc<User>", "Arc<User>"),
+        // An `Arc` and a `Box` hold a row themselves, and nothing around one.
+        held("a_row_in_an_rc", "std::rc::Rc<User>", "Rc<User>"),
+        held("a_row_in_a_weak_arc", "std::sync::Weak<User>", "std::sync::Weak<User>"),
+        held("an_arc_of_no_object_type", "Arc<std::time::Duration>", "Arc<Duration>"),
+        held("a_box_of_a_number", "Box<i32>", "Box<i32>"),
+        held("an_arc_in_an_arc", "Arc<Arc<User>>", "Arc<Arc<User>>"),
+        held("a_box_in_an_arc", "Arc<Box<User>>", "Arc<Box<User>>"),
+        held("an_arc_of_a_reference", "Arc<&'a User>", "Arc<&'a User>"),
+        held("an_arc_of_a_list", "Arc<Vec<User>>", "Arc<Vec<User>>"),
+        held("an_option_of_an_arc", "Option<Arc<User>>", "Option<Arc<User>>"),
+        held("an_arc_of_a_union", "Arc<Other<'a>>", "Arc<Other<'a>>"),
         held("a_reference_to_a_number", "&'a i32", "&'a i32"),
         held("a_reference_to_a_list", "&'a Vec<User>", "&'a Vec<User>"),
         held("a_reference_to_an_arc", "&'a Arc<User>", "&'a Arc<User>"),

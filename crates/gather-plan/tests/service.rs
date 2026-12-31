@@ -397,20 +397,20 @@ fn the_bytes_of_an_answer() {
         ("{ b: seat a: hello }", r#"{"data":{"b":"the query's","a":"hello, world"}}"#),
         ("{ user(id: 9) { name } }", r#"{"data":{"user":null}}"#),
         // A field that may be null is, and the rest is there.
-        ("{ seat fail(with: \"no\") }", r#"{"errors":[{"message":"no","path":["fail"]}],"data":{"seat":"the query's","fail":null}}"#),
+        ("{ seat fail(with: \"no\") }", r#"{"errors":[{"message":"no","locations":[{"line":1,"column":8}],"path":["fail"]}],"data":{"seat":"the query's","fail":null}}"#),
         // Several errors, in the order of the response, by the keys of the response.
         (
             "{ x: fail(with: \"one\") all: users { name m: mail age } }",
-            r#"{"errors":[{"message":"one","path":["x"]},{"message":"bob has no mail","path":["all",1,"m"]},{"message":"bob does not say","path":["all",1,"age"]}],"data":{"x":null,"all":[{"name":"ada","m":"ada@example.com","age":31},null,{"name":"cy","m":"cy@example.com","age":33}]}}"#,
+            r#"{"errors":[{"message":"one","locations":[{"line":1,"column":3}],"path":["x"]},{"message":"bob has no mail","locations":[{"line":1,"column":42}],"path":["all",1,"m"]},{"message":"bob does not say","locations":[{"line":1,"column":50}],"path":["all",1,"age"]}],"data":{"x":null,"all":[{"name":"ada","m":"ada@example.com","age":31},null,{"name":"cy","m":"cy@example.com","age":33}]}}"#,
         ),
         (
             "{ user(id: 1) { friends { friends { mail } } } fails(times: 2) }",
-            r#"{"errors":[{"message":"failure 0","path":["fails",0]},{"message":"failure 1","path":["fails",1]}],"data":{"user":{"friends":[{"friends":[{"mail":"ada@example.com"}]},{"friends":[]}]},"fails":[null,null]}}"#,
+            r#"{"errors":[{"message":"failure 0","locations":[{"line":1,"column":48}],"path":["fails",0]},{"message":"failure 1","locations":[{"line":1,"column":48}],"path":["fails",1]}],"data":{"user":{"friends":[{"friends":[{"mail":"ada@example.com"}]},{"friends":[]}]},"fails":[null,null]}}"#,
         ),
         // Where the root cannot do without the field there is no data, which is still said.
-        ("{ must(with: \"no\") }", r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),
-        ("mutation { must(with: \"no\") }", r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),
-        ("{ deep { must(with: \"no\") } }", r#"{"errors":[{"message":"no","path":["deep","must"]}],"data":{"deep":null}}"#),
+        ("{ must(with: \"no\") }", r#"{"errors":[{"message":"no","locations":[{"line":1,"column":3}],"path":["must"]}],"data":null}"#),
+        ("mutation { must(with: \"no\") }", r#"{"errors":[{"message":"no","locations":[{"line":1,"column":12}],"path":["must"]}],"data":null}"#),
+        ("{ deep { must(with: \"no\") } }", r#"{"errors":[{"message":"no","locations":[{"line":1,"column":10}],"path":["deep","must"]}],"data":{"deep":null}}"#),
     ] {
         assert_eq!(kit.json(text, None), response, "{text}");
         assert_eq!(format!("{:?}", kit.execute(text, None, None)), response, "a reply prints as its JSON");
@@ -475,7 +475,7 @@ fn errors_that_are_not_listed() {
         written(&block_on(kit.service.execute("{ fails(times: 4) }", None, None, Request::default().budget(budget))))
     };
     let data = r#""data":{"fails":[null,null,null,null]}"#;
-    let entry = |number: usize| format!(r#"{{"message":"failure {number}","path":["fails",{number}]}}"#);
+    let entry = |number: usize| format!(r#"{{"message":"failure {number}","locations":[{{"line":1,"column":3}}],"path":["fails",{number}]}}"#);
     let all = [0, 1, 2, 3].map(entry).join(",");
     assert_eq!(reply(5), format!(r#"{{"errors":[{all}],{data}}}"#));
     assert_eq!(reply(4), format!(r#"{{"errors":[{all}],{data}}}"#));

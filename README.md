@@ -215,13 +215,19 @@ loader that returns another number of results than it was given keys fails every
 as a batch does. Inside an `async` resolver, `users.get(key).await` joins the same queue.
 
 **Context values** and loaders are given to the request. A type that is a context value says so with
-`Resource`. If an operation selects a field whose resolver takes one that the request does not
-bring, that is a panic, before any resolver runs.
+`Resource`. An `Arc` of one is one too, taken as `&Arc<Store>`. If an operation selects a field
+whose resolver takes one that the request does not bring, that is a panic, before any resolver runs.
+`Service::lacking` tells a server so when it starts: it lists everything that the schema's resolvers
+take and a given context does not have.
 
 **Arguments** of a method are its parameters by name, or one value that it takes as `Args<A>`. For a
 function that is given to `SchemaBuilder::field`, the field is told its arguments:
 `.args::<Page>()`, or `.argument("px", INT)` for each, which the function reads by name from
 `Args<ArgumentSet>`. Such a function takes up to four parameters after its parent.
+
+An argument may be read as a Rust type that takes less than its GraphQL type does, such as `u32` for
+`Int`. The request is checked against the GraphQL type. The Rust type is read when the arguments of
+the field are, so `first: -1` for a `u32` is an error of that field, and the request is not refused.
 
 **A cost** is what a field takes from a request's budget for each object. Only a field that is not
 pure can have one. See [Limits](#limits).
@@ -237,9 +243,15 @@ types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declare
 
 `gather-http` answers GraphQL requests over HTTP and is not a server. An `Endpoint` holds a
 `Service`. It takes the method, the query of the URL, two headers and the body, and gives the
-status, the content type and the body to send back. The server is yours. The [README of
+status, the content type and the body to send back. It can be told what an error has as its
+`extensions`. The server is yours. The [README of
 `gather-http`](https://github.com/shergin/gather/blob/main/crates/gather-http/README.md) has an
 example, and says what it does and does not do. The crate is not published yet either.
+
+[`examples/server`](https://github.com/shergin/gather/tree/main/examples/server) is a small lending
+library served over HTTP, on `gather`, `gather-http` and the standard library alone. It uses every
+part of the typed front end: each derive, each form of a resolver, loaders, context values, limits
+and codes of errors. `cargo run -p gather-example` starts it, and its README has requests to send.
 
 ## The model
 
@@ -423,8 +435,72 @@ goes deeper before it runs.
   represent, and from a mistake of a resolver or a plan. A resolver can say otherwise of its own
   failure, with `Failure::kind`. Whatever a resolver fails with becomes the message if it implements
   `Display`. `Failure::of` also keeps the value itself, for the code that writes the response to
-  make extensions of, or to log: `Error::source` gives it back. `Reply::to_json` writes the message
-  and the path. The rows of a batch that failed as a whole share one value.
+  make extensions of, or to log: `Error::source` gives it back. Nothing else keeps it. A resolver
+  that returns `Result<T, MyError>`, or that turns a `MyError` into a `Failure` with `?`, gives the
+  message alone, so `extensions` that are made from `Error::source` need `Failure::of(value)`
+  wherever a resolver fails. The rows of a batch that failed as a whole share one value.
+- **An error says where its field is.** `Reply::to_json` writes the message, the line and the column
+  of the field in the document as `locations`, and the `path` in the response. A field that is
+  selected several times is where its first selection is, also in a request that leaves that one out
+  with `@skip` or `@include`. The `extensions` of an error are the host's to give
+  ([Extensions of an error](#extensions-of-an-error)).
+
+### Extensions of an error
+
+`Reply::to_json_with` takes a function that is called for each listed error of a request that ran.
+If it returns an object, that is written as the error's `extensions`. An `Endpoint` of `gather-http`
+is given the same function once, with `Endpoint::extensions`. The errors of a request that was
+refused have none.
+
+```rust
+use std::fmt;
+
+use futures::executor::block_on;
+use gather::{Error, Failure, Object, Request, Schema, Value, resolvers};
+
+/// The error of an application.
+struct Denied { code: &'static str }
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "this is not yours to read")
+    }
+}
+
+#[derive(Object)]
+struct Query { version: i32 }
+
+#[resolvers]
+impl Query {
+    fn secret(&self) -> Result<Option<String>, Failure> {
+        Err(Failure::of(Denied { code: "FORBIDDEN" }))
+    }
+}
+
+/// The code of an error that has one.
+fn extensions(error: &Error) -> Option<Value> {
+    let denied = error.source::<Denied>()?;
+    Some(Value::Object(vec![("code".into(), denied.code.into())]))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let service = b.build()?.serve().query(Query { version: 7 }).build()?;
+
+    let reply = block_on(service.execute("{ version secret }", None, None, Request::default()));
+    assert_eq!(
+        String::from_utf8(reply.to_json_with(&extensions))?,
+        concat!(
+            r#"{"errors":[{"message":"this is not yours to read","#,
+            r#""locations":[{"line":1,"column":11}],"path":["secret"],"#,
+            r#""extensions":{"code":"FORBIDDEN"}}],"#,
+            r#""data":{"version":7,"secret":null}}"#
+        )
+    );
+    Ok(())
+}
+```
 
 ### Panics
 
@@ -495,6 +571,7 @@ crates/gather-plan/     validation, planning, introspection, variables, and the 
 crates/gather-schema/   a schema as data, built in code or read from SDL, and checked
 crates/gather-syntax/   the lexer, the parser and the printer of GraphQL documents and SDL
 crates/gather-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
+examples/server/        a server on the standard library that uses the typed side and gather-http
 benches/                a benchmark against hand-written executors; not part of the library
 check/                  a reference executor and a fuzzer that compares the engine with it
 probes/compile-time/    measures what a schema costs to compile
@@ -551,7 +628,7 @@ say nothing about any published library's speed.
 - Loads for a field of an interface or a union whose object types are different Rust types.
 - Object types with type parameters or lifetimes, in the derive.
 - An estimate of what a request will cost, made before it runs.
-- An adapter for any HTTP server.
+- An adapter for any HTTP server. `examples/server/` has a server on the standard library to read.
 - A panic policy. A panic in a resolver unwinds through the request.
 - The writer as an explicit stack. It is recursive now, and how deep it goes is bounded when a plan
   is built.

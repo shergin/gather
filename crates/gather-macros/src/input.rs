@@ -29,7 +29,7 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(if named { &["name"] } else { &[] })?;
+    attributes.only(if named { &["name", "description"] } else { &[] })?;
     let renamed = attributes.text("name")?;
     item.visibility();
     let no_struct = format!("`{derive}` is derived for a struct with named fields");
@@ -59,7 +59,7 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
         attributes.check()?;
         // An argument of a field is not said to be deprecated here: a list of arguments has
         // no way to say it.
-        attributes.only(if named { &["name", "default", "skip", "deprecated"] } else { &["name", "default", "skip"] })?;
+        attributes.only(if named { &["name", "description", "default", "skip", "deprecated"] } else { &["name", "description", "default", "skip"] })?;
         fields.visibility();
         let member = fields.ident("the name of a field")?;
         if !fields.eat_punct(':') {

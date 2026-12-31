@@ -111,16 +111,16 @@ fn a_name_is_the_whole_name() {
 /// The message quotes 40 characters at most, however many bytes each of them has.
 #[test]
 fn a_long_name_is_cut_between_characters() {
-    for (text, quoted) in [
-        ("x".repeat(40), "x".repeat(40)),
-        ("x".repeat(41), "x".repeat(40) + "..."),
-        ("é漢😀x".repeat(10), "é漢😀x".repeat(10)),
-        ("é漢😀x".repeat(10) + "é", "é漢😀x".repeat(10) + "..."),
-        ("漢".repeat(500), "漢".repeat(40) + "..."),
+    // The name is `part` over and over, and then `rest`: each kernel makes it for itself.
+    for (part, times, rest, quoted) in [
+        ("x", 40, "", "x".repeat(40)),
+        ("x", 41, "", "x".repeat(40) + "..."),
+        ("é漢😀x", 10, "", "é漢😀x".repeat(10)),
+        ("é漢😀x", 10, "é", "é漢😀x".repeat(10) + "..."),
+        ("漢", 500, "", "漢".repeat(40) + "..."),
     ] {
-        let text: &'static str = text.leak();
         let message = format!("the resolver returned `{quoted}`, and `Color` has no such value");
-        check_color(|ty| ty, move |s| s.str(text), r#"{"a":{"v":null}}"#, &[(Mistake, &message, r#"["a","v"]"#)]);
+        check_color(|ty| ty, move |s| s.str(&(part.repeat(times) + rest)), r#"{"a":{"v":null}}"#, &[(Mistake, &message, r#"["a","v"]"#)]);
     }
 }
 
@@ -578,6 +578,7 @@ fn a_plan_prints_the_names_of_its_enums() {
 /// A plan with as many enums as there may be: the first, one in the middle and the last are told apart,
 /// also under as many lists as there may be.
 #[test]
+#[cfg_attr(miri, ignore = "it makes thousands of enums, which takes Miri minutes")]
 fn a_plan_takes_as_many_enums_as_it_may_have() {
     assert_eq!(Plan::MAX_ENUMERATIONS, 8192);
     for stored in [false, true] {

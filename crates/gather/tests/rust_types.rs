@@ -249,9 +249,9 @@ fn a_resolver_fits_the_type_of_what_it_returns() {
     let service = service(b, Query { library: library(), id: Id::from(7.to_string()) });
     data(&service, "{ numbers id sameId most }", r#"{"numbers":[1,null],"id":"a\"b","sameId":"7","most":2147483647}"#);
     data(&service, "{ first { name } nested { name } }", r#"{"first":{"name":"Ada"},"nested":[[],[{"name":"Ada"},{"name":"Bob"}]]}"#);
-    fails(&service, "{ failing }", &[("no", r#"["failing"]"#)], r#"{"failing":null}"#);
+    fails(&service, "{ failing }", &[("no", 3, r#"["failing"]"#)], r#"{"failing":null}"#);
     // An integer that is no `Int` is an error of the field.
-    fails(&service, "{ wide }", &[("Int cannot represent the value 2147483648", r#"["wide"]"#)], r#"{"wide":null}"#);
+    fails(&service, "{ wide }", &[("Int cannot represent the value 2147483648", 3, r#"["wide"]"#)], r#"{"wide":null}"#);
 }
 
 // ---- What a struct keeps ----------------------------------------------------------------
@@ -481,9 +481,9 @@ fn a_hole_in_what_a_struct_keeps_is_a_null() {
     let a = Item { name: "a", object: ObjectId(0) };
     let service = service(b, Query { holes: vec![Some(Arc::new(a.clone())), None], rows: vec![vec![Some(a.clone())], vec![Some(a), None]], none: None });
     let no_item = "a non-null list item resolved to null";
-    fails(&service, "{ holes { name } }", &[(no_item, r#"["holes",1]"#)], r#"{"holes":null}"#);
-    fails(&service, "{ rows { name } }", &[(no_item, r#"["rows",1,1]"#)], r#"{"rows":[[{"name":"a"}],null]}"#);
-    fails(&service, "{ none { name } }", &[("a non-null field resolved to null", r#"["none"]"#)], "null");
+    fails(&service, "{ holes { name } }", &[(no_item, 3, r#"["holes",1]"#)], r#"{"holes":null}"#);
+    fails(&service, "{ rows { name } }", &[(no_item, 3, r#"["rows",1,1]"#)], r#"{"rows":[[{"name":"a"}],null]}"#);
+    fails(&service, "{ none { name } }", &[("a non-null field resolved to null", 3, r#"["none"]"#)], "null");
 }
 
 /// A row that is itself a `Box`, an `Arc`, an `Option` or a `Vec` is a row, and what is
@@ -674,6 +674,8 @@ fn an_argument_has_the_type_it_is_read_as() {
         (input::<u32>(), "Int!"),
         (input::<Option<Vec<u32>>>(), "[Int!]"),
         (input::<f64>(), "Float!"),
+        (input::<Option<f32>>(), "Float"),
+        (input::<Vec<f32>>(), "[Float!]!"),
         (input::<bool>(), "Boolean!"),
         (input::<String>(), "String!"),
         (input::<Id>(), "ID!"),
@@ -739,6 +741,16 @@ fn a_leaf_is_read_from_a_value_of_its_type() {
     reads::<f64>([(Value::from(0.25), 0.25), (Value::Float("-1e3".into()), -1000.0), (int("3"), 3.0)]);
     refuses::<f64>(not, [Value::Float("1e999".into()), Value::from("3"), Value::from(false)]);
     refuses_nothing::<f64>(not);
+
+    let not = "it is not a number that an `f32` has";
+    reads::<f32>([(Value::from(0.25), 0.25), (Value::from(0.1), 0.1), (int("3"), 3.0), (Value::from(f64::from(f32::MAX)), f32::MAX), (Value::from(1e-60), 0.0)]);
+    // What a default is made from is the number as it is written, which is read as the same `f32`.
+    for (number, written) in [(0.1, "0.1"), (-1.5, "-1.5"), (16777217.0, "16777216"), (f32::MAX, "3.4028235e38")] {
+        assert_eq!(Value::from(number).to_string().trim_end_matches(".0"), written);
+        reads::<f32>([(Value::from(number), number)]);
+    }
+    refuses::<f32>(not, [Value::from(1e39), Value::from(-1e39), Value::Float("1e999".into()), Value::from("3"), Value::from(false)]);
+    refuses_nothing::<f32>(not);
 
     let not = "it is not true or false";
     reads::<bool>([(Value::from(true), true), (Value::from(false), false)]);

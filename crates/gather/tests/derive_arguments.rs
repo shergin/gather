@@ -100,6 +100,47 @@ input Range {{
     );
 }
 
+/// A `description` stands in place of the documentation of an argument.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    #[derive(Arguments)]
+    struct Page {
+        /// For who reads the code.
+        #[graphql(description = "Said.", default = 3)]
+        said: i32,
+        #[graphql(name = "other", description = "Alone.")]
+        alone: Option<i32>,
+        /// For who reads the code.
+        #[graphql(description = "")]
+        silent: Option<i32>,
+        /// For both.
+        documented: Option<i32>,
+    }
+    #[derive(Object)]
+    struct Query;
+    #[resolvers]
+    impl Query {
+        fn sum(&self, Args(page): Args<Page>) -> i32 {
+            page.said + page.alone.unwrap_or(0) + page.silent.unwrap_or(0) + page.documented.unwrap_or(0)
+        }
+    }
+    check_schema::<Query>(
+        r#"
+type Query {
+  sum(
+    """Said."""
+    said: Int! = 3
+    """Alone."""
+    other: Int
+    silent: Int
+    """For both."""
+    documented: Int
+  ): Int!
+}"#,
+    );
+    check(Query, "{ sum(other: 10, silent: 100, documented: 1000) }", r#"{"sum":1113}"#);
+}
+
 #[test]
 fn what_is_refused() {
     let of = |document| refused(QUERY, document, None);
@@ -108,7 +149,10 @@ fn what_is_refused() {
     assert_eq!(of("{ pure(by: OLDEST) }"), "Validation: 1:12: `OLDEST` is not a value of `Order!`: `Order` has no value `OLDEST`");
     assert_eq!(of("{ pure(hidden: 1) }"), "Validation: 1:8: field `Query.pure` has no argument `hidden`");
     // What the schema takes and the Rust type does not fails the field.
-    assert_eq!(ask(QUERY, "{ pure(after: -1) }"), r#"{"errors":[{"message":"argument `after`: it is not an integer of 32 bits that is not negative","path":["pure"]}],"data":null}"#);
+    assert_eq!(
+        ask(QUERY, "{ pure(after: -1) }"),
+        r#"{"errors":[{"message":"argument `after`: it is not an integer of 32 bits that is not negative","locations":[{"line":1,"column":3}],"path":["pure"]}],"data":null}"#
+    );
 }
 
 #[test]

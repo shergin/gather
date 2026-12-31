@@ -452,7 +452,7 @@ fn a_value_kept_when_the_request_is_dropped_is_dropped_once() {
 #[test]
 fn errors_are_compared_with_what_they_kept() {
     let source: Source = Arc::new(1);
-    let error = Error { message: "x".into(), path: vec![PathStep::Index(0)], kind: ErrorKind::Failed, source: Some(source) };
+    let error = Error { message: "x".into(), path: vec![PathStep::Index(0)], kind: ErrorKind::Failed, source: Some(source), place: None };
     assert_eq!(error, error.clone());
     for other in [
         Error { message: "y".into(), ..error.clone() },
@@ -460,6 +460,7 @@ fn errors_are_compared_with_what_they_kept() {
         Error { kind: ErrorKind::Mistake, ..error.clone() },
         Error { source: Some(Arc::new(1)), ..error.clone() },
         Error { source: None, ..error.clone() },
+        Error { place: Some(Place { line: 1, column: 1 }), ..error.clone() },
     ] {
         assert_ne!(error, other);
         assert_ne!(other, error);
@@ -483,10 +484,13 @@ fn failures_are_compared_with_what_they_kept() {
 /// What was kept need not be printable: it is only said to be there.
 #[test]
 fn errors_and_failures_are_printed() {
-    let mut error = Error { message: "x".into(), path: vec![PathStep::Index(0)], kind: ErrorKind::Null, source: None };
+    let mut error = Error { message: "x".into(), path: vec![PathStep::Index(0)], kind: ErrorKind::Null, source: None, place: None };
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: false }"#);
     error.source = Some(Arc::new(1));
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: true }"#);
+    // A place is said if there is one.
+    error.place = Some(Place { line: 3, column: 14 });
+    assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: true, place: Place { line: 3, column: 14 } }"#);
     assert_eq!(format!("{:?}", Failure::from("x")), r#"Failure { message: "x", kind: Failed, source: false }"#);
     assert_eq!(format!("{:?}", Failure::of("x").kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
 }

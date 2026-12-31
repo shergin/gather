@@ -80,7 +80,7 @@ pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
     let mut cursor = Cursor::new(peel(input), Span::call_site());
     let mut attributes = cursor.attributes();
     attributes.check()?;
-    attributes.only(&["name"])?;
+    attributes.only(&["name", "description"])?;
     let (name, body) = item(&mut cursor, "Enum", &["enum"])?;
     let Some(body) = body else {
         return Err(Error::new(cursor.span(), "`Enum` is derived for an `enum`"));
@@ -96,7 +96,7 @@ pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
     while !variants.is_empty() {
         let mut attributes = variants.attributes();
         attributes.check()?;
-        attributes.only(&["name", "deprecated"])?;
+        attributes.only(&["name", "description", "deprecated"])?;
         let variant = variants.ident("the name of a value")?;
         if variants.is_group(Delimiter::Parenthesis) || variants.is_group(Delimiter::Brace) {
             return Err(Error::new(variants.span(), "a value of an enum is a name and holds nothing"));
@@ -171,8 +171,8 @@ pub(crate) fn scalar(input: TokenStream) -> Result<TokenStream, Error> {
     let mut cursor = Cursor::new(peel(input), Span::call_site());
     let mut attributes = cursor.attributes();
     attributes.check()?;
-    if let Some(option) = attributes.options.first() {
-        return Err(Error::new(option.name.span(), format!("`{}` is not an option here: `Scalar` takes none, and the scalar's name is its `ScalarType`'s to say", option.name)));
+    if let Some(option) = attributes.options.iter().find(|option| option.name.to_string() != "description") {
+        return Err(Error::new(option.name.span(), format!("`{}` is not an option here: `Scalar` takes `description`, and the scalar's name is its `ScalarType`'s to say", option.name)));
     }
     let (name, _) = item(&mut cursor, "Scalar", &["struct", "enum"])?;
     let parts = [("__Leaf".to_owned(), TokenStream::from(TokenTree::Ident(name)))];

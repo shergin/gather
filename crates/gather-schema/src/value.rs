@@ -168,6 +168,14 @@ impl From<u32> for Value {
     }
 }
 
+impl From<f32> for Value {
+    /// The number as an `f32` is written: `0.1`, where the `f64` equal to it has more
+    /// digits.
+    fn from(value: f32) -> Self {
+        Value::from(value.to_string().parse::<f64>().unwrap_or(f64::from(value)))
+    }
+}
+
 impl From<f64> for Value {
     /// The number as the language writes it. One that is not finite has no such form, and
     /// is refused where a schema takes the value.

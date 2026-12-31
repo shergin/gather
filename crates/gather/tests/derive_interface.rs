@@ -32,6 +32,37 @@ enum Own {
 
 lent_forms!(owned: Own, Own = vec![Own::User(user(1, "Ada")), Own::Post(post(2, "Notes"))]);
 
+/// What holds its rows as a store that shares them has them: one in an `Arc`, one in a `Box`.
+mod shared {
+    use super::*;
+
+    #[derive(Interface)]
+    #[graphql(fields = ["id"])]
+    enum Shared {
+        User(Arc<User>),
+        Post(Box<Post>),
+    }
+
+    fn ada(rows: &Rows) -> Shared {
+        Shared::User(Arc::new(rows.users[0].clone()))
+    }
+
+    fn notes(rows: &Rows) -> Shared {
+        Shared::Post(Box::new(rows.posts[0].clone()))
+    }
+
+    forms!(Shared: ada, notes);
+
+    lent_forms!(lent: Shared, Shared = vec![Shared::User(Arc::new(user(1, "Ada"))), Shared::Post(Box::new(post(2, "Notes")))]);
+
+    #[test]
+    fn rows_in_an_arc_and_in_a_box_in_every_form() {
+        let selection = "__typename id ... on User { name NAP } ... on Post { title NAP }";
+        check_forms(|document| ask(root(), document), selection);
+        lent::check(selection);
+    }
+}
+
 /// A type that has one field of the type `$of`, to ask what is wrong with its schema.
 macro_rules! mistake_of {
     ($of:ty) => {{
@@ -72,6 +103,137 @@ fn an_interface_that_is_lent_in_every_form() {
     let selection = "__typename id ... on User { name NAP } ... on Post { title NAP }";
     borrowed::check(selection);
     owned::check(selection);
+}
+
+/// Every way to hold a row in one enum. Nothing is copied: `Tag` and `Page` have no `Clone`,
+/// and the `Arc` is the one that the object keeps.
+#[test]
+fn rows_held_in_every_way_at_once() {
+    #[derive(Object)]
+    struct Tag {
+        id: i32,
+        text: String,
+    }
+
+    #[derive(Object)]
+    struct Page {
+        id: i32,
+        number: i32,
+    }
+
+    #[resolvers]
+    impl Tag {
+        async fn nap(&self) -> String {
+            Pause(1).await;
+            format!("{} naps", self.text)
+        }
+    }
+
+    #[resolvers]
+    impl Page {
+        async fn nap(&self) -> String {
+            format!("page {} naps", self.number)
+        }
+    }
+
+    #[derive(Interface)]
+    #[graphql(fields = ["id"])]
+    enum Thing<'a> {
+        User(&'a User),
+        Post(Post),
+        Tag(Arc<Tag>),
+        Page(Box<Page>),
+    }
+
+    #[derive(Object)]
+    struct Query {
+        #[graphql(skip)]
+        rows: Rows,
+        #[graphql(skip)]
+        tag: Arc<Tag>,
+        #[graphql(skip)]
+        kept: Vec<Thing<'static>>,
+    }
+
+    #[resolvers]
+    impl Query {
+        fn made(&self) -> Vec<Thing<'_>> {
+            let page = Thing::Page(Box::new(Page { id: 4, number: 7 }));
+            vec![Thing::Tag(self.tag.clone()), Thing::User(&self.rows.users[0]), page, Thing::Post(self.rows.posts[0].clone())]
+        }
+
+        async fn later(&self) -> Vec<Option<Thing<'_>>> {
+            Pause(1).await;
+            vec![Some(Thing::Tag(self.tag.clone())), None, Some(Thing::User(&self.rows.users[0]))]
+        }
+
+        fn lent(&self) -> &[Thing<'_>] {
+            &self.kept
+        }
+    }
+
+    let tag = Arc::new(Tag { id: 3, text: "New".to_owned() });
+    let query = || Query { rows: rows(), tag: tag.clone(), kept: vec![Thing::Page(Box::new(Page { id: 5, number: 8 })), Thing::Tag(tag.clone())] };
+    for nap in [false, true] {
+        let object = |ty: &str, id: i32, member: &str, naps: &str| {
+            let nap = if nap { format!(r#","nap":"{naps}""#) } else { String::new() };
+            format!(r#"{{"__typename":"{ty}","id":{id},{member}{nap}}}"#)
+        };
+        let [user, post] = [object("User", 1, r#""name":"Ada""#, "Ada naps"), object("Post", 2, r#""title":"Notes""#, "Notes does not nap")];
+        let new = object("Tag", 3, r#""text":"New""#, "New naps");
+        let [seven, eight] = [(4, 7), (5, 8)].map(|(id, number)| object("Page", id, &format!(r#""number":{number}"#), &format!("page {number} naps")));
+        let nap = if nap { "nap" } else { "" };
+        let selected = format!("__typename id ... on User {{ name {nap} }} ... on Post {{ title {nap} }} ... on Tag {{ text {nap} }} ... on Page {{ number {nap} }}");
+        check(
+            query(),
+            &format!("{{ made {{ {selected} }} later {{ {selected} }} lent {{ {selected} }} }}"),
+            &format!(r#"{{"made":[{new},{user},{seven},{post}],"later":[{new},null,{user}],"lent":[{eight},{new}]}}"#),
+        );
+    }
+    // What the requests held of the tag they let go.
+    assert_eq!(Arc::strong_count(&tag), 1);
+
+    let ty = schema::<Query>().definition().to_string();
+    assert!(ty.contains("interface Thing {\n  id: Int!\n}"), "{ty}");
+}
+
+/// A `description` stands in place of the documentation, of the interface and of the fields
+/// that it has from its first object type.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    #[derive(Object)]
+    struct Coin {
+        /// For who reads the code.
+        #[graphql(description = "The number of the coin.")]
+        id: i32,
+    }
+    /// For who reads the code.
+    #[derive(Interface)]
+    #[graphql(fields = ["id"], description = "For who reads the schema.")]
+    enum Said {
+        _Coin(Coin),
+    }
+    /// For who reads the code.
+    #[derive(Interface)]
+    #[graphql(description = "", fields = ["id"])]
+    enum Silent {
+        _Coin(Coin),
+    }
+    #[derive(Object)]
+    struct Query;
+    #[resolvers]
+    impl Query {
+        fn said(&self) -> Option<Said> {
+            None
+        }
+        fn silent(&self) -> Option<Silent> {
+            None
+        }
+    }
+    let _ = Coin { id: 1 }.id;
+    let field = "  \"\"\"The number of the coin.\"\"\"\n  id: Int!\n}";
+    assert_eq!(definition::<Query>("Said"), format!("\"\"\"For who reads the schema.\"\"\"\ninterface Said {{\n{field}"));
+    assert_eq!(definition::<Query>("Silent"), format!("interface Silent {{\n{field}"));
 }
 
 /// An interface whose fields are of every kind: a leaf that is lent, one that a method
@@ -704,7 +866,11 @@ fn what_is_refused_says_why_and_where() {
     let mut cases = no_such_enum("Interface", "an interface", "#[graphql(fields = [\"id\"])]");
     cases.extend(no_such_use("#[derive(Interface)] #[graphql(fields = [\"id\"])] enum Found<'a> { User(&'a User) }"));
     cases.extend([
-        by_the_macro("an_unknown_option", "#[derive(Interface)] #[graphql(/*^*/field = \"id\")] enum Node { User(User) }", "`field` is not an option here: there is `name`, `fields`"),
+        by_the_macro(
+            "an_unknown_option",
+            "#[derive(Interface)] #[graphql(/*^*/field = \"id\")] enum Node { User(User) }",
+            "`field` is not an option here: there is `name`, `description`, `fields`",
+        ),
         by_the_macro("no_fields", "#[derive(Interface)] enum /*^*/Node { User(User) }", NO_FIELDS),
         by_the_macro("a_name_and_no_fields", "#[derive(Interface)] #[graphql(name = \"N\")] enum /*^*/Node { User(User) }", NO_FIELDS),
         by_the_macro("an_empty_list_of_fields", "#[derive(Interface)] #[graphql(fields = [])] enum /*^*/Node { User(User) }", NO_FIELDS),

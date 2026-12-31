@@ -8,9 +8,9 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(&["name"])?;
+    attributes.only(&["name", "description"])?;
     item.visibility();
-    let no_struct = "`Object` is derived for a struct with named fields";
+    let no_struct = "`Object` is derived for a struct with named fields, or with nothing in it";
     if !item.eat_ident("struct") {
         return Err(Error::new(item.span(), no_struct));
     }
@@ -20,12 +20,16 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     }
     // What a struct without parameters is bound by says nothing of its fields.
     if item.is_ident("where") {
-        while !item.is_empty() && !item.is_group(Delimiter::Brace) {
+        while !item.is_empty() && !item.is_group(Delimiter::Brace) && !item.is_punct(';') {
             item.bump();
         }
     }
-    let Some(body) = item.group(Delimiter::Brace) else {
-        return Err(Error::new(item.span(), no_struct));
+    // A struct with nothing in it has no fields of its own: those of its `#[resolvers]`
+    // block are its fields.
+    let body = match item.group(Delimiter::Brace) {
+        Some(body) => body,
+        None if item.is_punct(';') => proc_macro::Group::new(Delimiter::Brace, TokenStream::new()),
+        None => return Err(Error::new(item.span(), no_struct)),
     };
 
     let row = TokenStream::from(TokenTree::Ident(name.clone()));
@@ -39,7 +43,7 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     while !members.is_empty() {
         let mut attributes = members.attributes();
         attributes.check()?;
-        attributes.only(&["name", "skip", "deprecated"])?;
+        attributes.only(&["name", "description", "skip", "deprecated"])?;
         members.visibility();
         let member = members.ident("the name of a field")?;
         if !members.eat_punct(':') {

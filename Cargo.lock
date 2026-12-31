@@ -173,6 +173,7 @@ version = "0.0.1"
 name = "gather-http"
 version = "0.0.1"
 dependencies = [
+ "gather",
  "gather-engine",
  "gather-plan",
  "gather-schema",

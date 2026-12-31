@@ -317,8 +317,20 @@ impl Kit {
 /// it ("Response Format" and "Errors"), and to say what the reply says.
 #[track_caller]
 pub fn written(reply: &Reply) -> String {
-    let text = String::from_utf8(reply.to_json()).expect("a response is UTF-8");
-    let Json::Object(members) = Json::read(&text) else { panic!("a response is an object: {text}") };
+    let text = written_with(reply, &|_| None);
+    assert_eq!(reply.to_json(), text.as_bytes(), "`to_json` gives no extensions and is otherwise the same");
+    text
+}
+
+/// The same for a reply that is written with the extensions `extensions` gives, which are
+/// checked to stand where they belong and are the caller's to hold against what it gave.
+#[track_caller]
+pub fn written_with(reply: &Reply, extensions: &dyn Fn(&gather_engine::Error) -> Option<Value>) -> String {
+    let text = String::from_utf8(reply.to_json_with(extensions)).expect("a response is UTF-8");
+    let whole = Json::read(&text);
+    // The engine's check is the strict one of the two, and goes only so deep.
+    assert!(gather_engine::json::is_json(&text) || depth(&whole) > gather_engine::json::MAX_DEPTH, "the engine does not take this for JSON: {text}");
+    let Json::Object(members) = whole else { panic!("a response is an object: {text}") };
     let keys: Vec<&str> = members.iter().map(|(key, _)| &**key).collect();
     let errors = match members.first() {
         Some((key, Json::List(errors))) if key == "errors" => {
@@ -328,13 +340,15 @@ pub fn written(reply: &Reply) -> String {
         _ => &[],
     };
     let said: Vec<Said> = errors.iter().map(|error| said(error, &text)).collect();
+    let place = |line: u32, column: u32| (f64::from(line), f64::from(column));
     match reply {
         Reply::Refused(refusal) => {
             assert_eq!(keys, ["errors"], "{text}");
             let expected = refusal.errors.iter().map(|error| Said {
                 message: error.message().to_owned(),
-                location: error.location().map(|location| (f64::from(location.line), f64::from(location.column))),
+                location: error.location().map(|location| place(location.line, location.column)),
                 path: None,
+                extended: false,
             });
             assert_eq!(said, Vec::from_iter(expected), "{text}");
         }
@@ -343,17 +357,33 @@ pub fn written(reply: &Reply) -> String {
             assert_eq!(keys, if response.errors.is_empty() && !more { &["data"][..] } else { &["errors", "data"] }, "{text}");
             assert_eq!(members.last().unwrap().1, Json::read(std::str::from_utf8(&response.data).unwrap()), "{text}");
             let listed = said.len() - usize::from(more);
-            // An error of the response as a whole has no path.
-            let expected =
-                response.errors.iter().map(|error| Said { message: error.message.clone(), location: None, path: (!error.path.is_empty()).then(|| Json::read(&error.path_json())) });
+            // An error of the response as a whole has no path, and no place in the document.
+            // Any other is at a field, and every field of a document is written somewhere.
+            assert!(response.errors.iter().all(|error| error.path.is_empty() == error.place.is_none()), "{text}");
+            let expected = response.errors.iter().map(|error| Said {
+                message: error.message.clone(),
+                location: error.place.map(|at| place(at.line, at.column)),
+                path: (!error.path.is_empty()).then(|| Json::read(&error.path_json())),
+                extended: matches!(extensions(error), Some(Value::Object(_))),
+            });
             assert_eq!(said[..listed], Vec::from_iter(expected), "{text}");
             if more {
                 let last = &said[listed];
-                assert!(last.message.starts_with(&format!("{} more ", response.unlisted)) && last.path.is_none(), "{text}");
+                assert!(last.message.starts_with(&format!("{} more ", response.unlisted)), "{text}");
+                assert!(last.location.is_none() && last.path.is_none() && !last.extended, "{text}");
             }
         }
     }
     text
+}
+
+/// How many lists and objects of `json` lie in each other at most.
+pub fn depth(json: &Json) -> usize {
+    match json {
+        Json::List(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Json::Object(members) => 1 + members.iter().map(|(_, value)| depth(value)).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// What the JSON of an error says.
@@ -363,27 +393,41 @@ struct Said {
     /// The line and the column.
     location: Option<(f64, f64)>,
     path: Option<Json>,
+    /// Whether it has extensions.
+    extended: bool,
 }
 
+/// Reads an error: its message, and then its `locations`, its `path` and its `extensions`, each
+/// if it has them, in this order and with nothing else.
 #[track_caller]
 fn said(error: &Json, text: &str) -> Said {
     let Json::Object(members) = error else { panic!("an error is an object: {text}") };
     let [(key, Json::String(message)), rest @ ..] = &members[..] else { panic!("an error starts with its message: {text}") };
     assert!(key == "message", "{text}");
-    let mut said = Said { message: message.clone(), location: None, path: None };
-    match rest {
-        [] => {}
-        [(key, Json::List(locations))] if key == "locations" => {
-            let [Json::Object(location)] = &locations[..] else { panic!("an error has one location: {text}") };
-            let [(line, Json::Number(at_line)), (column, Json::Number(at_column))] = &location[..] else { panic!("a location is a line and a column: {text}") };
-            assert!(line == "line" && column == "column" && *at_line >= 1.0 && *at_column >= 1.0, "{text}");
-            said.location = Some((*at_line, *at_column));
-        }
-        [(key, path @ Json::List(steps))] if key == "path" => {
-            assert!(!steps.is_empty() && steps.iter().all(|step| matches!(step, Json::String(_) | Json::Number(0.0..))), "{text}");
-            said.path = Some(path.clone());
-        }
-        _ => panic!("an error has something else than a message, a location or a path: {text}"),
+    let mut said = Said { message: message.clone(), location: None, path: None, extended: false };
+    let mut rest = rest;
+    if let [(key, Json::List(locations)), more @ ..] = rest
+        && key == "locations"
+    {
+        let [Json::Object(location)] = &locations[..] else { panic!("an error has one location: {text}") };
+        let [(line, Json::Number(at_line)), (column, Json::Number(at_column))] = &location[..] else { panic!("a location is a line and a column: {text}") };
+        assert!(line == "line" && column == "column" && *at_line >= 1.0 && *at_column >= 1.0, "{text}");
+        said.location = Some((*at_line, *at_column));
+        rest = more;
     }
+    if let [(key, path @ Json::List(steps)), more @ ..] = rest
+        && key == "path"
+    {
+        assert!(!steps.is_empty() && steps.iter().all(|step| matches!(step, Json::String(_) | Json::Number(0.0..))), "{text}");
+        said.path = Some(path.clone());
+        rest = more;
+    }
+    if let [(key, Json::Object(_)), more @ ..] = rest
+        && key == "extensions"
+    {
+        said.extended = true;
+        rest = more;
+    }
+    assert!(rest.is_empty(), "an error has something else than a message, a location, a path and extensions, or has them in another order: {text}");
     said
 }

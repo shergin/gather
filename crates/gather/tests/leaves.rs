@@ -59,15 +59,15 @@ fn a_name_that_the_enum_has_not_is_an_error_of_the_field() {
     let wrong = "the resolver returned `BLUE`, and `Color` has no such value";
     let service = returning("BLUE");
     for field in ["lent", "owned", "maybe", "later", "batch"] {
-        fails(&service, &format!("{{ {field} a }}"), &[(wrong, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null,"a":1}}"#));
+        fails(&service, &format!("{{ {field} a }}"), &[(wrong, 3, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null,"a":1}}"#));
     }
-    fails(&service, "{ list a }", &[(wrong, r#"["list",1]"#)], r#"{"list":null,"a":1}"#);
-    fails(&service, "{ holes a }", &[(wrong, r#"["holes",0]"#)], r#"{"holes":[null,null,"GREEN"],"a":1}"#);
-    fails(&service, "{ a must }", &[(wrong, r#"["must"]"#)], "null");
+    fails(&service, "{ list a }", &[(wrong, 3, r#"["list",1]"#)], r#"{"list":null,"a":1}"#);
+    fails(&service, "{ holes a }", &[(wrong, 3, r#"["holes",0]"#)], r#"{"holes":[null,null,"GREEN"],"a":1}"#);
+    fails(&service, "{ a must }", &[(wrong, 5, r#"["must"]"#)], "null");
 
     // A name is one letter for letter.
     let wrong = "the resolver returned `red`, and `Color` has no such value";
-    fails(&returning("red"), "{ owned }", &[(wrong, r#"["owned"]"#)], r#"{"owned":null}"#);
+    fails(&returning("red"), "{ owned }", &[(wrong, 3, r#"["owned"]"#)], r#"{"owned":null}"#);
 }
 
 /// The error is told from a failure of the resolver by its kind.

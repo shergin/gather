@@ -48,16 +48,16 @@ pub fn data(service: &Service, document: &str, expected: &str) {
     assert_eq!(ask(service, document), format!(r#"{{"data":{expected}}}"#), "{document}");
 }
 
-/// Checks a whole response: its errors, each as its message and its path in JSON, and its
-/// `data`.
+/// Checks a whole response: its errors, each as its message, the column of its field and its
+/// path in JSON, and its `data`. The documents are of one line.
 #[track_caller]
-pub fn fails(service: &Service, document: &str, errors: &[(&str, &str)], expected: &str) {
+pub fn fails(service: &Service, document: &str, errors: &[(&str, u32, &str)], expected: &str) {
     assert_eq!(ask(service, document), failed(errors, expected), "{document}");
 }
 
-/// The text of a response with errors.
-pub fn failed(errors: &[(&str, &str)], data: &str) -> String {
-    let errors: Vec<String> = errors.iter().map(|(message, path)| format!(r#"{{"message":"{message}","path":{path}}}"#)).collect();
+/// The text of a response with errors: the message, the column in line 1 and the path of each.
+pub fn failed(errors: &[(&str, u32, &str)], data: &str) -> String {
+    let errors: Vec<String> = errors.iter().map(|(message, column, path)| format!(r#"{{"message":"{message}","locations":[{{"line":1,"column":{column}}}],"path":{path}}}"#)).collect();
     format!(r#"{{"errors":[{}],"data":{data}}}"#, errors.join(","))
 }
 

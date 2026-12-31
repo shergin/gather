@@ -177,8 +177,11 @@ field of the types they lead to. `KernelMapBuilder::introspection(false)` turns 
 that is not to be read by whoever can send a query: an operation that selects `__schema` or `__type`
 is then refused when it is planned. `__typename` is answered either way.
 
-**Executing** a plan answers with the engine's `Response`: the JSON text of `data`, and the errors
-with their paths. The fields of a mutation's root run one after another. `Request` has the context,
+**Executing** a plan answers with the engine's `Response`: the JSON text of `data`, and the errors,
+each with its path in the response and the line and the column of its field in the document. A field
+that is selected several times is where its first selection is, in the order in which fields are
+collected. The place is found when the plan is made, so it is the same for every request, also for
+one that leaves that selection out with `@skip` or `@include`. The fields of a mutation's root run one after another. `Request` has the context,
 the budget and the deadline of a request, as `gather-engine` documents them.
 
 ## Serving requests
@@ -236,9 +239,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reply = answer(document, Some(r#"{ "name": "Ada" }"#));
     assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"hello":"Hello, Ada"}}"#);
 
-    // A field that fails is null, and the error says where.
+    // A field that fails is null, and the error says where, in the document and in the response.
     let reply = answer(document, Some(r#"{ "name": "" }"#));
-    assert_eq!(String::from_utf8(reply.to_json())?, r#"{"errors":[{"message":"a name has a letter","path":["hello"]}],"data":{"hello":null}}"#);
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        r#"{"errors":[{"message":"a name has a letter","locations":[{"line":1,"column":26}],"path":["hello"]}],"data":{"hello":null}}"#
+    );
 
     // A request that is wrong is refused before anything runs.
     let reply = answer("{ goodbye }", None);
@@ -255,6 +261,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 A reply is `Refused`, with the step that refused the request and every error found there, or
 `Answered`, with the engine's `Response`. `Service::prepare` and `Service::run` are the two halves of
 `execute`, for a caller that has to know whether an operation is a query or a mutation before it runs.
+
+`Reply::to_json` writes the reply as a GraphQL response. `Reply::to_json_with` also gives the errors
+of fields their `extensions`: it takes a function from the engine's `Error` to a `Value`, which is
+written if it is an object. The function can read the value that a kernel failed with, if the kernel
+had it kept (`gather_engine::Failure::of`, `Error::source`). The errors of a request that was refused
+have no `extensions`.
+
+```rust
+use gather_plan::{Reply, Value};
+
+/// What a kernel fails with, by `Failure::of`.
+struct Denied {
+    code: &'static str,
+}
+
+fn respond(reply: &Reply) -> Vec<u8> {
+    reply.to_json_with(&|error| {
+        let denied = error.source::<Denied>()?;
+        Some(Value::Object(vec![("code".into(), denied.code.into())]))
+    })
+}
+```
 
 A service bounds what a document may cost before it runs: the length and the tokens of its text, and
 the work of checking and of planning it. The defaults are for documents that come from outside, and

@@ -122,7 +122,7 @@ fn check_forms(add: impl Fn(&mut SchemaBuilder, Type<Object<Zoo>>, Type<Member>)
                 }
                 let data = format!(r#"{{"{field}":{value}}}"#);
                 let errors: Vec<(&str, String)> = errors.iter().map(|(message, below)| (*message, format!(r#"["{field}"{below}]"#))).collect();
-                let errors: Vec<(&str, &str)> = errors.iter().map(|(message, path)| (*message, path.as_str())).collect();
+                let errors: Vec<(&str, u32, &str)> = errors.iter().map(|(message, path)| (*message, 3, path.as_str())).collect();
                 let response = if errors.is_empty() { format!(r#"{{"data":{data}}}"#) } else { failed(&errors, &data) };
                 assert_eq!(ask(&service, &document), response, "{kind:?}: {document}");
             }
@@ -459,9 +459,9 @@ fn a_batch_returns_objects_of_several_types() {
         data(&service, &format!("{{ keepers {{ favourite {select} }} }}"), &format!(r#"{{"keepers":[{{"favourite":{rex}}},{{"favourite":{tom}}},{{"favourite":null}}]}}"#));
         data(&service, &format!("{{ keepers {{ owned {select} }} }}"), &format!(r#"{{"keepers":[{{"owned":null}},{{"owned":{tom}}},{{"owned":null}}]}}"#));
         let lists = format!(r#"{{"keepers":[{{"all":[{rex}]}},{{"all":[{tom},{rex}]}},{{"all":null}}]}}"#);
-        fails(&service, &format!("{{ keepers {{ all {select} }} }}"), &[("nobody", r#"["keepers",2,"all"]"#)], &lists);
+        fails(&service, &format!("{{ keepers {{ all {select} }} }}"), &[("nobody", 13, r#"["keepers",2,"all"]"#)], &lists);
         let closed = [0, 1, 2].map(|row| format!(r#"["keepers",{row},"failed"]"#));
-        let closed: Vec<(&str, &str)> = closed.iter().map(|path| ("closed", path.as_str())).collect();
+        let closed: Vec<(&str, u32, &str)> = closed.iter().map(|path| ("closed", 13, path.as_str())).collect();
         fails(&service, &format!("{{ keepers {{ failed {select} }} }}"), &closed, r#"{"keepers":[{"failed":null},{"failed":null},{"failed":null}]}"#);
     }
 }
@@ -479,9 +479,9 @@ fn a_member_that_has_to_be_there_takes_its_parent_with_it() {
         b.field(query, "tried", pet.non_null().list(), many::tried);
         let service = service(b, zoo());
         let non_null = "a non-null field resolved to null";
-        fails(&service, "{ alone { __typename } }", &[(non_null, r#"["alone"]"#)], "null");
-        fails(&service, "{ holes { __typename } }", &[("a non-null list item resolved to null", r#"["holes",0]"#)], r#"{"holes":null}"#);
-        fails(&service, "{ tried { __typename } }", &[("gone", r#"["tried",1]"#)], r#"{"tried":null}"#);
+        fails(&service, "{ alone { __typename } }", &[(non_null, 3, r#"["alone"]"#)], "null");
+        fails(&service, "{ holes { __typename } }", &[("a non-null list item resolved to null", 3, r#"["holes",0]"#)], r#"{"holes":null}"#);
+        fails(&service, "{ tried { __typename } }", &[("gone", 3, r#"["tried",1]"#)], r#"{"tried":null}"#);
     }
 }
 
@@ -578,13 +578,13 @@ fn rows_of_a_shared_type_name_their_object_type() {
         data(&service, &format!("{{ cat {select} wolf {select} }}"), &format!(r#"{{"cat":{tom},"wolf":{grey_ulf}}}"#));
         let unsaid = |field: &str| format!("the resolver did not say which type of object it returned for field `{field}`");
         let partly = format!(r#"{{"partlyNamed":[{ulf},null,{tom}]}}"#);
-        fails(&service, &format!("{{ partlyNamed {select} }}"), &[(&unsaid("partlyNamed"), r#"["partlyNamed",1]"#)], &partly);
+        fails(&service, &format!("{{ partlyNamed {select} }}"), &[(&unsaid("partlyNamed"), 3, r#"["partlyNamed",1]"#)], &partly);
         for field in ["unnamed", "unnamedLater"] {
-            fails(&service, &format!("{{ {field} {select} }}"), &[(&unsaid(field), &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
+            fails(&service, &format!("{{ {field} {select} }}"), &[(&unsaid(field), 3, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
         }
         for field in ["unnamedList", "unnamedListLater"] {
             let (unsaid, first, second) = (unsaid(field), format!(r#"["{field}",0]"#), format!(r#"["{field}",1]"#));
-            fails(&service, &format!("{{ {field} {select} }}"), &[(&unsaid, &first), (&unsaid, &second)], &format!(r#"{{"{field}":[null,null]}}"#));
+            fails(&service, &format!("{{ {field} {select} }}"), &[(&unsaid, 3, &first), (&unsaid, 3, &second)], &format!(r#"{{"{field}":[null,null]}}"#));
         }
     }
 }
@@ -634,15 +634,15 @@ fn a_row_of_another_type_is_an_error() {
         for select in ["{ __typename }", "{ ... on Cat { name nap } }"] {
             for field in ["lent", "owned"] {
                 let message = format!("the resolver did not say which type of object it returned for field `{field}`");
-                fails(&service, &format!("{{ {field} {select} }}"), &[(&message, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
+                fails(&service, &format!("{{ {field} {select} }}"), &[(&message, 3, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
             }
             let message = format!("an object of type {} is not a possible type of field `named`", object_id(fish.id()).0);
-            fails(&service, &format!("{{ named {select} }}"), &[(&message, r#"["named"]"#)], r#"{"named":null}"#);
+            fails(&service, &format!("{{ named {select} }}"), &[(&message, 3, r#"["named"]"#)], r#"{"named":null}"#);
         }
         let mixed = "the resolver did not say which type of object it returned for field `mixed`";
-        fails(&service, "{ mixed { __typename } }", &[(mixed, r#"["mixed",1]"#)], r#"{"mixed":[{"__typename":"Cat"},null]}"#);
+        fails(&service, "{ mixed { __typename } }", &[(mixed, 3, r#"["mixed",1]"#)], r#"{"mixed":[{"__typename":"Cat"},null]}"#);
         let together = "the resolver did not say which type of object it returned for field `together`";
-        fails(&service, "{ together { __typename } }", &[(together, r#"["together",0]"#)], r#"{"together":[null]}"#);
+        fails(&service, "{ together { __typename } }", &[(together, 3, r#"["together",0]"#)], r#"{"together":[null]}"#);
     }
 }
 
@@ -783,7 +783,7 @@ fn a_container_is_a_row_like_any_other() {
                 data(&service, &document, &format!(r#"{{"{field}":{{"__typename":"{ty}"}}}}"#));
             } else {
                 let unsaid = format!("the resolver did not say which type of object it returned for field `{field}`");
-                fails(&service, &document, &[(&unsaid, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
+                fails(&service, &document, &[(&unsaid, 3, &format!(r#"["{field}"]"#))], &format!(r#"{{"{field}":null}}"#));
             }
         }
     }
@@ -871,7 +871,7 @@ fn a_typed_row_says_which_type_it_is_of() {
         let loaded = r#"{"data":{"a":{"__typename":"Note","worth":700},"b":null}}"#;
         assert_eq!(ask(&format!("{{ a: loaded(worth: 7) {select} b: loaded {select} }}")), loaded);
         let stranger = "an object of type 0 is not a possible type of field `stranger`";
-        assert_eq!(ask("{ stranger { __typename } }"), failed(&[(stranger, r#"["stranger"]"#)], r#"{"stranger":null}"#));
+        assert_eq!(ask("{ stranger { __typename } }"), failed(&[(stranger, 3, r#"["stranger"]"#)], r#"{"stranger":null}"#));
     }
 }
 
@@ -887,5 +887,5 @@ fn a_member_of_a_type_without_object_types_does_not_panic() {
     b.field(query, "ghost", ghost, one::lent);
     let service = service(b, zoo());
     let error = "an object was returned for field `ghost`, which was planned for none: it has no position for one";
-    assert_eq!(ask(&service, "{ ghost { name } }"), failed(&[(error, r#"["ghost"]"#)], r#"{"ghost":null}"#));
+    assert_eq!(ask(&service, "{ ghost { name } }"), failed(&[(error, 3, r#"["ghost"]"#)], r#"{"ghost":null}"#));
 }

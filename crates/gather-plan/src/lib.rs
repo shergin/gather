@@ -58,6 +58,9 @@ mod variables;
 
 pub use arguments::ArgumentSet;
 pub use error::{Budget, Error, ErrorList};
+// What of the schema's language shows in this crate's own interface: the value of an
+// argument, and what an error is given as its extensions.
+pub use gather_schema::Value;
 // What of the syntax shows in this crate's own interface.
 pub use gather_syntax::{Location, OperationType, Span};
 pub use kernels::{KernelMap, KernelMapBuilder, object_id};

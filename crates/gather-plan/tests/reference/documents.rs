@@ -81,7 +81,24 @@ pub fn document(schema: &Schema, seed: u64) -> String {
         }
         text.push(')');
     }
-    format!("{text}{set}{}", writer.definitions)
+    scattered(&format!("{text}{set}{}", writer.definitions), &mut Random::new(!seed))
+}
+
+/// The same document with other white space between its tokens, so that its fields are on many
+/// lines, after lines that end in every way and after characters of several bytes.
+fn scattered(text: &str, random: &mut Random) -> String {
+    let mut out = String::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if c == ' ' && !in_string {
+            out.push_str(random.pick(&[" ", " ", " ", " ", " ", " ", "\n", "\r\n", "\r", "\t", ", ", " \u{feff}", " # \u{e9} \u{1f600}\n  "]));
+            continue;
+        }
+        in_string ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+    out
 }
 
 impl Stands {

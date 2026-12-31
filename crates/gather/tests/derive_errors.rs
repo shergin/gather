@@ -55,7 +55,9 @@ fn by_the_compiler(case: Refused) -> Refused {
     Refused { and_more: true, ..case }
 }
 
-const NO_STRUCT: &str = "`Object` is derived for a struct with named fields";
+const NO_STRUCT: &str = "`Object` is derived for a struct with named fields, or with nothing in it";
+const NO_TYPES: &str = "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`";
+const DESCRIPTION: &str = "`description` is given a string: `description = \"...\"`";
 const NO_BLOCK: &str = "`resolvers` is for an `impl` block of a type: `impl User { .. }`";
 
 fn refused() -> Vec<Refused> {
@@ -64,13 +66,17 @@ fn refused() -> Vec<Refused> {
         item("an_enum", "#[derive(Object)] /*^*/enum Query { A }", NO_STRUCT),
         item("a_union", "#[derive(Object)] /*^*/union Query { a: i32 }", NO_STRUCT),
         item("a_tuple_struct", "#[derive(Object)] struct Query/*^*/(i32);", NO_STRUCT),
-        item("a_unit_struct", "#[derive(Object)] struct Query/*^*/;", NO_STRUCT),
+        item("a_tuple_struct_with_nothing_in_it", "#[derive(Object)] struct Query/*^*/();", NO_STRUCT),
         item("a_generic_struct", "#[derive(Object)] struct Query/*^*/<T> { x: T }", "`Object` is not derived for a struct with parameters: an object type is one Rust type"),
         item("a_struct_with_a_lifetime", "#[derive(Object)] struct Query/*^*/<'a> { x: &'a str }", "`Object` is not derived for a struct with parameters"),
         // Options.
-        item("an_unknown_option", "#[derive(Object)] struct Query { #[graphql(/*^*/skipped)] x: i32 }", "`skipped` is not an option here: there is `name`, `skip`, `deprecated`"),
-        item("an_unknown_option_of_a_type", "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }", "`skip` is not an option here: there is `name`"),
-        item("the_option_that_a_block_needed", "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }", "`resolvers` is not an option here: there is `name`"),
+        item(
+            "an_unknown_option",
+            "#[derive(Object)] struct Query { #[graphql(/*^*/skipped)] x: i32 }",
+            "`skipped` is not an option here: there is `name`, `description`, `skip`, `deprecated`",
+        ),
+        item("an_unknown_option_of_a_type", "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }", "`skip` is not an option here: there is `name`, `description`"),
+        item("the_option_that_a_block_needed", "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }", "`resolvers` is not an option here: there is `name`, `description`"),
         item("a_name_said_twice", "#[derive(Object)] struct Query { #[graphql(name = \"a\")] #[graphql(/*^*/name = \"b\")] x: i32 }", "`name` is said twice"),
         item("a_skip_with_a_value", "#[derive(Object)] struct Query { #[graphql(/*^*/skip = \"no\")] x: i32 }", "`skip` is given nothing: `#[graphql(skip)]`"),
         item(
@@ -92,6 +98,16 @@ fn refused() -> Vec<Refused> {
         item("options_without_a_comma", "#[derive(Object)] struct Query { #[graphql(skip /*^*/name = \"y\")] x: i32 }", "a comma is expected between options"),
         item("options_without_parentheses", "#[derive(Object)] struct Query { #/*^*/[graphql] x: i32 }", "`graphql` is written with what it says in parentheses: `#[graphql(skip)]`"),
         item("options_after_an_equals_sign", "#[derive(Object)] struct Query { #/*^*/[graphql = \"skip\"] x: i32 }", "`graphql` is written with what it says in parentheses"),
+        item("a_description_that_is_a_number", "#[derive(Object)] #[graphql(/*^*/description = 1)] struct Query { x: i32 }", DESCRIPTION),
+        item("a_description_without_a_value", "#[derive(Object)] #[graphql(/*^*/description)] struct Query { x: i32 }", DESCRIPTION),
+        item("a_description_of_a_field_that_is_a_constant", "const TEXT: &str = \"\";\n#[derive(Object)] struct Query { #[graphql(/*^*/description = TEXT)] x: i32 }", DESCRIPTION),
+        item("a_description_of_a_field_that_is_an_expression", "#[derive(Object)] struct Query { #[graphql(/*^*/description = concat!(\"a\", \"b\"))] x: i32 }", DESCRIPTION),
+        item("a_description_said_twice", "#[derive(Object)] struct Query { #[graphql(description = \"a\")] #[graphql(/*^*/description = \"b\")] x: i32 }", "`description` is said twice"),
+        item(
+            "a_description_of_a_skipped_field",
+            "#[derive(Object)] struct Query { x: i32, #[graphql(skip, /*^*/description = \"a\")] y: i32 }",
+            "`description` is said of a field of the schema, and a field that is skipped is none",
+        ),
         // What a type refers to.
         by_the_compiler(item("a_field_of_no_type", "struct Opaque;\n#[derive(Object)] struct Query { x: /*^*/Opaque }", "`Opaque` has no GraphQL type as the result of a field")),
         // The compiler names the type, and points at the derive.
@@ -124,15 +140,18 @@ fn refused() -> Vec<Refused> {
         // Methods.
         block("a_method_that_returns_nothing", "fn /*^*/a(&self) {}", "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`"),
         by_the_compiler(block("a_method_that_returns_no_type", "fn a(&self) -> /*^*/std::time::Duration { todo!() }", "`Duration` has no GraphQL type as the result of a field")),
-        block("an_unknown_option_of_a_method", "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }", "`costs` is not an option here: there is `name`, `skip`, `deprecated`, `cost`"),
+        block(
+            "an_unknown_option_of_a_method",
+            "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }",
+            "`costs` is not an option here: there is `name`, `description`, `skip`, `deprecated`, `cost`",
+        ),
         block("a_cost_without_a_value", "#[graphql(/*^*/cost)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_that_is_a_string", "#[graphql(/*^*/cost = \"1\")] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_below_zero", "#[graphql(/*^*/cost = -1)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
-        block(
-            "a_lifetime_and_named_arguments",
-            "fn /*^*/a<'a>(&'a self, n: i32) -> &'a str { \"\" }",
-            "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`",
-        ),
+        block("a_type_parameter_and_named_arguments", "fn /*^*/a<T>(&self, n: i32) -> i32 { 1 }", NO_TYPES),
+        block("a_constant_parameter_and_named_arguments", "fn /*^*/a<const N: usize>(&self, n: i32) -> i32 { 1 }", NO_TYPES),
+        block("a_type_parameter_after_a_lifetime", "fn /*^*/a<'a, T: 'a>(&'a self, n: i32) -> &'a str { \"\" }", NO_TYPES),
+        block("a_type_parameter_after_two_lifetimes", "async fn /*^*/a<'a, 'b: 'a, T>(&'a self, n: &'b str) -> i32 { 1 }", NO_TYPES),
         // An attribute of a block sees `cfg_attr` before the compiler has read it, and a derive after.
         by_the_compiler(block("an_option_under_a_condition", "#[cfg_attr(all(), /*^*/graphql(name = \"b\"))] fn a(&self) -> i32 { 1 }", "cannot find attribute `graphql` in this scope")),
         // Parameters.
@@ -144,7 +163,7 @@ fn refused() -> Vec<Refused> {
             "`Duration` is not a context value",
         )),
         block("a_parameter_that_is_a_pattern", "fn a(&self, /*^*/(n, m): (i32, i32)) -> i32 { 1 }", "an argument is a parameter with a name"),
-        block("an_unknown_option_of_a_parameter", "fn a(&self, #[graphql(/*^*/skip)] n: i32) -> i32 { 1 }", "`skip` is not an option here: there is `name`, `default`"),
+        block("an_unknown_option_of_a_parameter", "fn a(&self, #[graphql(/*^*/skip)] n: i32) -> i32 { 1 }", "`skip` is not an option here: there is `name`, `description`, `default`"),
         block("a_default_of_no_value", "fn a(&self, #[graphql(/*^*/default = )] n: i32) -> i32 { 1 }", "`default` is given nothing after its `=`"),
         block(
             "a_default_that_says_nothing",
@@ -163,7 +182,29 @@ fn refused() -> Vec<Refused> {
             "fn a(&self, n: i32, /*^*/args: Args<ArgumentSet>) -> i32 { 1 }",
             "a method takes its arguments by name, each as a parameter, or all of them as one value, `Args<A>`: not both",
         ),
+        block("a_description_of_a_method_that_is_a_number", "#[graphql(/*^*/description = 1)] fn a(&self) -> i32 { 1 }", DESCRIPTION),
+        block("a_description_of_an_argument_that_is_a_number", "fn a(&self, #[graphql(/*^*/description = 1)] n: i32) -> i32 { 1 }", DESCRIPTION),
+        block(
+            "a_description_of_a_context_value",
+            "fn a(&self, #[graphql(/*^*/description = \"a\")] mark: &Mark) -> i32 { 1 }",
+            "`description` is said of an argument, and this parameter is none: the engine hands it over by its type",
+        ),
+        block(
+            "a_description_of_all_arguments",
+            "fn a(&self, #[graphql(/*^*/description = \"a\")] args: Args<ArgumentSet>) -> i32 { 1 }",
+            "`description` is said of an argument, and this parameter is none: the engine hands it over by its type",
+        ),
         // Options where there is no field.
+        block(
+            "a_description_of_a_function",
+            "#[graphql(/*^*/description = \"a\")] fn a() -> i32 { 1 }",
+            "`description` is said of a field, and a function that does not take `&self` is none",
+        ),
+        block(
+            "a_description_of_a_skipped_method",
+            "#[graphql(skip, /*^*/description = \"a\")] fn a(&self) -> i32 { 1 }",
+            "`description` is said of a field, and a method that is skipped is none",
+        ),
         block("an_option_of_a_function", "#[graphql(/*^*/name = \"b\")] fn a() -> i32 { 1 }", "`name` is said of a field, and a function that does not take `&self` is none"),
         block("an_option_of_a_method_that_changes", "#[graphql(skip, /*^*/cost = 1)] fn a(&mut self) {}", "`cost` is said of a field, and a function that does not take `&self` is none"),
         block("a_name_of_a_skipped_method", "#[graphql(skip, /*^*/name = \"b\")] fn a(&self) -> i32 { 1 }", "`name` is said of a field, and a method that is skipped is none"),
@@ -271,7 +312,7 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
     const NO_ARGUMENTS: &str = "`Arguments` is derived for a struct with named fields";
     const HOLDS: &str = "a value of an enum is a name and holds nothing";
     const NAME: &str = "`name` is given a string: `name = \"...\"`";
-    const OF_A_FIELD: &str = "is not an option here: there is `name`, `default`, `skip`, `deprecated`";
+    const OF_A_FIELD: &str = "is not an option here: there is `name`, `description`, `default`, `skip`, `deprecated`";
     let method = |name, items: &str, method: &str, says| item(name, &format!("{items}\n{QUERY}/*^*/#[resolvers] impl Query {{ {method} }}"), says);
     vec![
         // The item that each is derived for.
@@ -297,8 +338,8 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item("arguments_that_are_a_unit", "#[derive(Arguments)] struct Page/*^*/;", NO_ARGUMENTS),
         item("arguments_with_a_lifetime", "#[derive(Arguments)] struct Page/*^*/<'a> { x: &'a str }", "`Arguments` is not derived for a struct with parameters"),
         // Options.
-        item("an_unknown_option_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/skip)] enum Color { Red }", "`skip` is not an option here: there is `name`"),
-        item("an_unknown_option_of_a_value", "#[derive(Enum)] enum Color { Red, #[graphql(/*^*/skip)] Blue }", "`skip` is not an option here: there is `name`, `deprecated`"),
+        item("an_unknown_option_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/skip)] enum Color { Red }", "`skip` is not an option here: there is `name`, `description`"),
+        item("an_unknown_option_of_a_value", "#[derive(Enum)] enum Color { Red, #[graphql(/*^*/skip)] Blue }", "`skip` is not an option here: there is `name`, `description`, `deprecated`"),
         item("a_name_of_an_enum_that_is_a_number", "#[derive(Enum)] #[graphql(/*^*/name = 1)] enum Color { Red }", NAME),
         item("a_name_of_a_value_that_is_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/name = 1)] Red }", NAME),
         item("a_name_of_a_value_without_a_value", "#[derive(Enum)] enum Color { #[graphql(/*^*/name)] Red }", NAME),
@@ -307,9 +348,13 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item(
             "an_option_of_a_scalar",
             "#[derive(Scalar)] #[graphql(/*^*/name = \"X\")] struct Own(i32);",
-            "`name` is not an option here: `Scalar` takes none, and the scalar's name is its `ScalarType`'s to say",
+            "`name` is not an option here: `Scalar` takes `description`, and the scalar's name is its `ScalarType`'s to say",
         ),
-        item("an_unknown_option_of_an_input", "#[derive(InputObject)] #[graphql(/*^*/default = 1)] struct Filter { x: i32 }", "`default` is not an option here: there is `name`"),
+        item(
+            "an_unknown_option_of_an_input",
+            "#[derive(InputObject)] #[graphql(/*^*/default = 1)] struct Filter { x: i32 }",
+            "`default` is not an option here: there is `name`, `description`",
+        ),
         item("an_unknown_option_of_an_input_field", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/cost = 1)] x: i32 }", OF_A_FIELD),
         item("a_name_of_an_input_field_that_is_a_number", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/name = 1)] x: i32 }", NAME),
         item("a_default_of_an_input_field_said_twice", "#[derive(InputObject)] struct Filter { #[graphql(default = 1)] #[graphql(/*^*/default = 2)] x: i32 }", "`default` is said twice"),
@@ -326,8 +371,16 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item(
             "a_deprecated_argument",
             "#[derive(Arguments)] struct Page { #[graphql(/*^*/deprecated)] x: Option<i32> }",
-            "`deprecated` is not an option here: there is `name`, `default`, `skip`",
+            "`deprecated` is not an option here: there is `name`, `description`, `default`, `skip`",
         ),
+        item("a_description_of_an_enum_that_is_a_number", "#[derive(Enum)] #[graphql(/*^*/description = 1)] enum Color { Red }", DESCRIPTION),
+        item("a_description_of_a_value_that_is_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/description = 1)] Red }", DESCRIPTION),
+        item("a_description_of_a_scalar_that_is_a_number", &format!("{SCALAR}#[derive(Scalar)] #[graphql(/*^*/description = 1)] struct Own(i32);"), DESCRIPTION),
+        item("a_description_of_an_input_that_is_a_number", "#[derive(InputObject)] #[graphql(/*^*/description = 1)] struct Filter { x: i32 }", DESCRIPTION),
+        item("a_description_of_an_input_field_that_is_a_number", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/description = 1)] x: i32 }", DESCRIPTION),
+        item("a_description_of_an_argument_that_is_a_number", "#[derive(Arguments)] struct Page { #[graphql(/*^*/description = 1)] x: i32 }", DESCRIPTION),
+        // A struct of arguments is nothing in the schema that could have one.
+        item("a_description_of_arguments", "#[derive(Arguments)] #[graphql(/*^*/description = \"a\")] struct Page { x: i32 }", "`description` is not an option here: there is none"),
         // A field that is skipped has nothing else to say.
         item(
             "a_name_of_a_skipped_input_field",
@@ -344,7 +397,11 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
             "#[derive(Arguments)] struct Page { x: i32, #[graphql(skip)] #[graphql(/*^*/default = 1)] y: i32 }",
             "`default` is said of a field of the schema, and a field that is skipped is none",
         ),
-        item("an_unknown_option_of_an_argument", "#[derive(Arguments)] struct Page { #[graphql(/*^*/cost = 1)] x: i32 }", "`cost` is not an option here: there is `name`, `default`, `skip`"),
+        item(
+            "an_unknown_option_of_an_argument",
+            "#[derive(Arguments)] struct Page { #[graphql(/*^*/cost = 1)] x: i32 }",
+            "`cost` is not an option here: there is `name`, `description`, `default`, `skip`",
+        ),
         item(
             "a_default_of_an_argument_that_says_nothing",
             "#[derive(Arguments)] struct Page { #[graphql(/*^*/default)] x: i32 }",
@@ -468,6 +525,10 @@ fn accepted() -> Vec<(&'static str, String)> {
         item("an_alias_of_an_option", "type Maybe = Option<Post>;\n#[derive(Object)] struct Query { x: Maybe }"),
         // The struct.
         item("a_where_clause", "#[derive(Object)] struct Query where i32: Copy { x: i32 }"),
+        item("a_unit_struct", "#[derive(Object)] struct Query;"),
+        item("a_unit_struct_with_a_where_clause", "#[derive(Object)] struct Query where i32: Copy;"),
+        item("a_unit_struct_with_a_block", "#[derive(Object)] pub(crate) struct Query;\n#[resolvers] impl Query { fn a(&self) -> i32 { 1 } }"),
+        item("a_unit_struct_of_a_macro", "macro_rules! object { ($v:vis $n:ident) => { #[derive(Object)] $v struct $n; } }\nobject!(pub Query);"),
         item("a_deprecation_without_a_reason", "#[derive(Object)] struct Query { #[graphql(deprecated)] x: i32 }"),
         item("an_underscore_in_an_escape", r#"#[derive(Object)] struct Query { #[graphql(deprecated = "\u{1_F980}")] x: i32 }"#),
         // Items that a `macro_rules!` writes, with what it was given as a visibility, a type

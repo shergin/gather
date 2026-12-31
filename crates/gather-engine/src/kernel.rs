@@ -25,7 +25,7 @@ use crate::frame::{Frame, Scope, Yield};
 use crate::owners::KeptId;
 use crate::plan::{Field, When};
 use crate::row::{Row, RowType};
-use crate::scope::Env;
+use crate::scope::{Context, Env};
 use crate::sink::{Failure, Flow};
 use crate::ty::Ty;
 
@@ -149,6 +149,31 @@ impl KernelSet {
 
     pub fn effect(&mut self, kernel: impl EffectKernel + 'static) -> KernelId {
         self.add(Kernel::Effect(Box::new(kernel)))
+    }
+
+    /// What `context` lacks of the values that the kernels of this set need, whichever of
+    /// them a plan has: each as a sentence, each once, and none if a request with this
+    /// context would lack nothing whatever it selects. A request that selects a field whose
+    /// kernel needs what its context has not panics before anything runs; this says so
+    /// when a host starts, for the context it means to give its requests.
+    ///
+    /// What a plan's recipes for arguments need is not here: that is the plan's
+    /// ([`Plan::lacking`](crate::Plan::lacking)).
+    pub fn lacking(&self, context: &Context) -> Vec<String> {
+        let (mut needed, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        // A manifest for each: two kernels may read their arguments as two types.
+        for kernel in &self.pure {
+            let mut manifest = Manifest::default();
+            kernel.describe(&mut manifest);
+            needed.extend(manifest.context);
+        }
+        for kernel in &self.effects {
+            let mut manifest = Manifest::default();
+            kernel.describe(&mut manifest);
+            needed.extend(manifest.context);
+        }
+        needed.retain(|requirement| !context.has(requirement.id) && seen.insert(requirement.id));
+        needed.iter().map(|requirement| format!("the context has no {} `{}`", requirement.what, (requirement.name)())).collect()
     }
 
     pub(crate) fn id(&self) -> u32 {

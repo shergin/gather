@@ -137,6 +137,26 @@ impl OutputRef for f64 {
     }
 }
 
+/// An `f32` as the `f64` that is written the same: `0.1_f32` is `0.1`, where the `f64`
+/// equal to it is `0.10000000149011612`.
+fn widened(number: f32) -> f64 {
+    number.to_string().parse().unwrap_or(f64::from(number))
+}
+
+impl Output for f32 {
+    #[inline]
+    fn emit(self, sink: &mut Sink) -> Flow {
+        sink.float(widened(self))
+    }
+}
+
+impl OutputRef for f32 {
+    #[inline]
+    fn emit_ref(&self, sink: &mut Sink) -> Flow {
+        sink.float(widened(*self))
+    }
+}
+
 impl Output for bool {
     #[inline]
     fn emit(self, sink: &mut Sink) -> Flow {

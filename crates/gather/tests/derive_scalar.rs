@@ -145,7 +145,7 @@ scalar Word
         "{ price words place shared lent made maybe list right }",
         r#"{"price":250,"words":["a",null,""],"place":{"x":1,"y":-2},"shared":7,"lent":250,"made":251,"maybe":null,"list":[1,2],"right":{"x":3,"y":4}}"#,
     );
-    assert_eq!(ask(query(), "{ wrong }"), r#"{"errors":[{"message":"no price","path":["wrong"]}],"data":{"wrong":null}}"#);
+    assert_eq!(ask(query(), "{ wrong }"), r#"{"errors":[{"message":"no price","locations":[{"line":1,"column":3}],"path":["wrong"]}],"data":{"wrong":null}}"#);
 }
 
 /// A scalar is written as any leaf there is.
@@ -190,7 +190,7 @@ fn written_as_each_leaf() {
     let all = [Any::Str, Any::Int, Any::Float, Any::Bool, Any::Json, Any::Null].map(Some).to_vec();
     assert_eq!(
         ask(Query { all, one: Some(Any::Error) }, "{ all one }"),
-        r#"{"errors":[{"message":"not today","path":["one"]}],"data":{"all":["s\"",1099511627776,0.5,true,{"a":[1,null]},null],"one":null}}"#
+        r#"{"errors":[{"message":"not today","locations":[{"line":1,"column":7}],"path":["one"]}],"data":{"all":["s\"",1099511627776,0.5,true,{"a":[1,null]},null],"one":null}}"#
     );
 }
 
@@ -363,7 +363,10 @@ fn a_variable_that_is_not_read() {
 fn a_value_with_a_variable_inside() {
     let ask = |variables| ask_with(QUERY, "query ($y: Int) { x place(at: {x: 1, y: $y}) }", Some(variables));
     assert_eq!(ask(r#"{"y":2}"#), r#"{"data":{"x":0,"place":{"x":1,"y":2}}}"#);
-    assert_eq!(ask(r#"{"y":null}"#), r#"{"errors":[{"message":"argument `at`: a point has a number `y`","path":["place"]}],"data":{"x":0,"place":null}}"#);
+    assert_eq!(
+        ask(r#"{"y":null}"#),
+        r#"{"errors":[{"message":"argument `at`: a point has a number `y`","locations":[{"line":1,"column":21}],"path":["place"]}],"data":{"x":0,"place":null}}"#
+    );
 }
 
 /// So is a default of the schema, when the schema is built.
@@ -442,6 +445,50 @@ fn a_scalar_is_registered_once() {
     let third = <Option<Cents> as InputType>::ty(&mut b);
     assert_eq!((first.id(), first.id()), (second.id(), third.id()));
     assert_eq!((second.written(), third.written()), (first.written().non_null().list().non_null(), first.written()));
+}
+
+/// A `description` stands in place of the documentation.
+#[test]
+fn descriptions_that_are_not_the_documentation() {
+    macro_rules! scalar {
+        ($name:ident $type:item) => {
+            #[derive(Scalar)]
+            $type
+
+            impl ScalarType for $name {
+                const NAME: &'static str = stringify!($name);
+
+                fn read(value: &Value) -> Result<$name, String> {
+                    Err(format!("{value}"))
+                }
+
+                fn write(&self, sink: &mut Sink) -> Flow {
+                    sink.str(Self::NAME)
+                }
+            }
+        };
+    }
+    scalar!(
+        Said
+        /// For who reads the code.
+        #[graphql(description = "For who reads the schema.")]
+        struct Said;
+    );
+    scalar!(
+        Silent
+        /// For who reads the code.
+        #[graphql(description = "")]
+        enum Silent {
+            One,
+        }
+    );
+    #[derive(Object)]
+    struct Query {
+        said: Said,
+        silent: Silent,
+    }
+    check_schema::<Query>("type Query {\n  said: Said!\n  silent: Silent!\n}\n\n\"\"\"For who reads the schema.\"\"\"\nscalar Said\n\nscalar Silent");
+    check(Query { said: Said, silent: Silent::One }, "{ said silent }", r#"{"said":"Said","silent":"Silent"}"#);
 }
 
 /// The type may be of any shape, and named as what the macro writes is.

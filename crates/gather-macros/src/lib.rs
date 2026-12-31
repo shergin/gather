@@ -24,7 +24,8 @@ mod resolvers;
 
 /// Makes a struct with named fields an object type: its name is the type's, and each of its
 /// fields a field of the type, of the GraphQL type that the field's Rust type is
-/// (`gather::OutputType`), read from the struct by reference.
+/// (`gather::OutputType`), read from the struct by reference. A struct with nothing in it,
+/// `struct Query;`, is an object type whose fields are the methods of its block.
 ///
 /// A field may be of any type that has a GraphQL type, but a `Result` and a reference to an
 /// object: scalars, other object types, and `Option`, `Vec`, `Box` and `Arc` of those, as
@@ -35,7 +36,8 @@ mod resolvers;
 /// - `#[graphql(skip)]` on a field leaves it out of the schema.
 /// - `#[graphql(deprecated = "..")]` on a field marks it deprecated, for that reason;
 ///   `#[graphql(deprecated)]` for none that is said.
-/// - What is written as documentation of the struct and of a field is its description.
+/// - What is written as documentation of the struct and of a field is its description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`.
 ///
 /// If an `impl` block of the type is marked `#[resolvers]`, its methods are fields of the
 /// type too, after the struct's own. Nothing on the struct has to say so.
@@ -56,7 +58,8 @@ pub fn object(input: TokenStream) -> TokenStream {
 /// - `#[graphql(name = "..")]` on the enum or on a value gives another name.
 /// - `#[graphql(deprecated = "..")]` on a value marks it deprecated, for that reason;
 ///   `#[graphql(deprecated)]` for none that is said.
-/// - What is written as documentation of the enum and of a value is its description.
+/// - What is written as documentation of the enum and of a value is its description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`.
 ///
 /// What it writes is `gather::EnumType` for the type, with `OutputType`, `InputType`,
 /// `Output` and `OutputRef`, and `From` of the type for `gather::Value`.
@@ -69,22 +72,24 @@ pub fn enumeration(input: TokenStream) -> TokenStream {
 /// by hand) the type of a field that returns it and of an argument that is read as it:
 /// `OutputType`, `InputType`, `Output` and `OutputRef`, each answered by what the type's
 /// `ScalarType` says. What is written as documentation of the type is the description of
-/// the scalar.
+/// the scalar, unless `#[graphql(description = "..")]` says another, or says none with `""`.
 #[proc_macro_derive(Scalar, attributes(graphql))]
 pub fn scalar(input: TokenStream) -> TokenStream {
     leaf::scalar(input).unwrap_or_else(parse::Error::into_tokens)
 }
 
 /// Makes an `enum` a union: its name is the union's, and each of its values holds a row of
-/// one of the union's object types, by reference or by value: `User(&'a User)`,
-/// `Post(Post)`. The types that the values hold are the object types of the union.
+/// one of the union's object types, by reference, by value, or shared or boxed:
+/// `User(&'a User)`, `Post(Post)`, `Tag(Arc<Tag>)`. The types that the values hold are the
+/// object types of the union.
 ///
-/// The enum is then the type of a field that returns it, alone or in an `Option`, a
-/// `Result` or a `Vec`, and the object that a value holds is the object that the field
-/// yields.
+/// The enum is then the type of a field that returns it, by value or by reference, alone or
+/// in an `Option`, a `Result`, a `Vec`, a `Box` or an `Arc`, and of a struct's field that
+/// keeps one. The object that a value holds is the object that the field yields.
 ///
 /// - `#[graphql(name = "..")]` on the enum gives the union another name.
-/// - What is written as documentation of the enum is the union's description.
+/// - What is written as documentation of the enum is the union's description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`.
 ///
 /// An enum that borrows its rows has lifetimes, and no other parameters.
 #[proc_macro_derive(Union, attributes(graphql))]
@@ -93,15 +98,16 @@ pub fn union(input: TokenStream) -> TokenStream {
 }
 
 /// Makes an `enum` an interface: its name is the interface's, and each of its values holds a
-/// row of one of the object types that implement it, by reference or by value, as for
-/// `Union`. The types that the values hold are said to implement the interface.
+/// row of one of the object types that implement it, as the values of a `Union` do. The
+/// types that the values hold are said to implement the interface.
 ///
 /// - `#[graphql(fields = ["id", "title"])]` on the enum names the fields of the interface.
 ///   They are fields of its object types, and the interface has each as the first of them
 ///   has it: of that type, with those arguments, with that description. An object type
 ///   that has one of them otherwise, or not at all, is an error of the schema.
 /// - `#[graphql(name = "..")]` on the enum gives the interface another name.
-/// - What is written as documentation of the enum is the interface's description.
+/// - What is written as documentation of the enum is the interface's description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`.
 #[proc_macro_derive(Interface, attributes(graphql))]
 pub fn interface(input: TokenStream) -> TokenStream {
     member::interface(input).unwrap_or_else(parse::Error::into_tokens)
@@ -120,7 +126,8 @@ pub fn interface(input: TokenStream) -> TokenStream {
 ///   `Default` gives its type.
 /// - `#[graphql(deprecated = "..")]` on a field marks it deprecated, for that reason;
 ///   `#[graphql(deprecated)]` for none that is said.
-/// - What is written as documentation of the struct and of a field is its description.
+/// - What is written as documentation of the struct and of a field is its description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`.
 ///
 /// A field of the struct's own type goes in a `Box`, in an `Option` or a `Vec`.
 #[proc_macro_derive(InputObject, attributes(graphql))]
@@ -133,9 +140,10 @@ pub fn input_object(input: TokenStream) -> TokenStream {
 /// field's Rust type is read from (`gather::InputType`), and a resolver takes the struct as
 /// `Args<A>`.
 ///
-/// The options of a field are those of an input object's: `name`, `default`, `skip`, and
-/// its documentation as the argument's description. A struct of arguments is no type of the
-/// schema, and has no name there.
+/// The options of a field are those of an input object's but `deprecated`: `name`,
+/// `default`, `skip`, and `description`, which says the argument's description where its
+/// documentation is not to. A struct of arguments is no type of the schema, and has no name
+/// or description there.
 #[proc_macro_derive(Arguments, attributes(graphql))]
 pub fn arguments(input: TokenStream) -> TokenStream {
     input::arguments(input).unwrap_or_else(parse::Error::into_tokens)
@@ -147,9 +155,10 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 ///
 /// A method is a resolver as `gather` takes one. With `&self` it is called for one object:
 /// pure, `async`, or a load, which returns `Load<L>` and resolves a field of the object
-/// type that the loader's values are the rows of, nullable. With `Vec<&Self>` it is a batch, called once with
-/// every object that waits, and returns a `Vec` with one result for each: the field is of
-/// the type of one. What a method returns says the type of the field
+/// type that the loader's values are the rows of, nullable. With `Vec<&Self>` it is a
+/// batch, called once with every object that waits, and returns a `Vec` with one result
+/// for each: the field is of the type of one. What a method returns says the type of the
+/// field
 /// (`gather::OutputType`). After its first parameter it takes, in any order:
 ///
 /// - what the engine hands a resolver by its type, passed on as it is: a reference to a
@@ -159,16 +168,21 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 ///   may be null, and `&[T]` for a list. An argument is named as its parameter is, in
 ///   GraphQL's way, unless `#[graphql(name = "..")]` on the parameter says otherwise;
 ///   `#[graphql(default = ..)]` gives it the value that stands where none is given, and
-///   what is written as documentation of the parameter is its description;
+///   what is written as documentation of the parameter is its description, unless
+///   `#[graphql(description = "..")]` says another, or says none with `""`;
 /// - or all the arguments as one value, `Args<A>`, written by that name: the field then has
 ///   the arguments that `A` says it has (`gather::Arguments`), and none by name. A batch
 ///   takes its arguments this way only.
 ///
 /// On a method, `#[graphql(name = "..")]`, `#[graphql(deprecated = "..")]` and
-/// `#[graphql(cost = ..)]` say what they say, its documentation is the field's description,
-/// and `#[graphql(skip)]` keeps it out of the schema. A method under a `#[cfg(..)]` is a
-/// field under the same. A function of the block that takes neither `&self` nor, being
-/// `async`, `Vec<&Self>` is no field.
+/// `#[graphql(cost = ..)]` say what they say, its documentation is the field's description
+/// unless `#[graphql(description = "..")]` says another, or none with `""`, and
+/// `#[graphql(skip)]` keeps it out of the schema. A method that names lifetimes of its
+/// own, for a result that is borrowed from a context value or a loader and not from
+/// `self`, takes arguments by name like any other; one with a type or a constant as a
+/// parameter takes them as `Args<A>`. A method under a `#[cfg(..)]` is a field under the
+/// same. A function of the block that takes neither `&self` nor, being `async`,
+/// `Vec<&Self>` is no field.
 ///
 /// What the macro cannot read it says where it is written, every such thing of the block
 /// together, and the block is still there for the rest of the program.

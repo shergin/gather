@@ -10,8 +10,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use gather_engine::json::write_json_str;
-use gather_engine::{AnyRow, Request, Response, Row};
-use gather_schema::{OperationType, Schema};
+use gather_engine::{AnyRow, Error as ExecutionError, Request, Response, Row};
+use gather_schema::{OperationType, Schema, Value};
 use gather_syntax::Document;
 
 use crate::error::{Budget, Error, ErrorList};
@@ -74,6 +74,15 @@ impl Service {
     /// The code of the schema.
     pub fn kernels(&self) -> &KernelMap {
         &self.kernels
+    }
+
+    /// What `context` lacks of the context values and loaders that the schema's resolvers
+    /// take, whichever fields a request selects: each as a sentence, and none if it has
+    /// them all. A request that selects a field whose resolver takes what its context has
+    /// not panics before anything runs. This says so when a server starts, for the context
+    /// that it means to give its requests.
+    pub fn lacking(&self, context: &gather_engine::Context) -> Vec<String> {
+        self.kernels.kernels().lacking(context)
     }
 
     /// Answers one request: the operation named `operation` of `document`, or its only one
@@ -285,8 +294,13 @@ impl Reply {
     /// The response as the specification has it, in JSON: `errors` if there are any, each
     /// with its message and where it applies, and `data` if the operation ran.
     ///
-    /// An error of a request says its place in the document, as `locations`. An error of a
-    /// field says its `path` in the response.
+    /// An error says its place in the document, as `locations`: an error of a request where
+    /// what is wrong is written, an error of a field where the field is selected. A field
+    /// that is selected more than once is said to be at the first of its selections that is
+    /// met when the fields of its object are collected, as the specification collects
+    /// them: one in a fragment that is spread before another counts before it, wherever the
+    /// fragment is written. That is so also where a condition leaves that selection out for
+    /// the request. An error of a field also says its `path` in the response.
     pub fn to_json(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.write_json(&mut out);
@@ -295,17 +309,48 @@ impl Reply {
 
     /// Writes [`to_json`](Reply::to_json) to the end of `out`.
     pub fn write_json(&self, out: &mut Vec<u8>) {
+        self.write_json_with(out, &|_| None);
+    }
+
+    /// [`to_json`](Reply::to_json), with what `extensions` says of each error that is listed
+    /// for an operation that ran as the error's `extensions`: an object of the schema's
+    /// language ([`Value::Object`]), written as JSON. Anything else it gives is not written.
+    /// It is asked about the errors of fields, and about the one that says a response was
+    /// too large; not about the errors of a request that was refused. An error has the
+    /// value its failure kept ([`Error::source`](gather_engine::Error::source)), for this to
+    /// read:
+    ///
+    /// ```
+    /// # use gather_plan::Reply;
+    /// # use gather_schema::Value;
+    /// # #[derive(Debug)] struct Denied { code: &'static str }
+    /// # fn written(reply: &Reply) -> Vec<u8> {
+    /// reply.to_json_with(&|error| {
+    ///     let denied = error.source::<Denied>()?;
+    ///     Some(Value::Object(vec![("code".into(), denied.code.into())]))
+    /// })
+    /// # }
+    /// ```
+    pub fn to_json_with(&self, extensions: &dyn Fn(&ExecutionError) -> Option<Value>) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_json_with(&mut out, extensions);
+        out
+    }
+
+    /// Writes [`to_json_with`](Reply::to_json_with) to the end of `out`.
+    pub fn write_json_with(&self, out: &mut Vec<u8>, extensions: &dyn Fn(&ExecutionError) -> Option<Value>) {
         let message = |out: &mut Vec<u8>, number: usize, message: &str| {
             out.extend_from_slice(if number == 0 { b"{\"message\":" } else { b",{\"message\":" });
             write_json_str(out, message);
         };
+        let locations = |out: &mut Vec<u8>, line: u32, column: u32| out.extend_from_slice(format!(",\"locations\":[{{\"line\":{line},\"column\":{column}}}]").as_bytes());
         match self {
             Reply::Refused(refusal) => {
                 out.extend_from_slice(b"{\"errors\":[");
                 for (number, error) in refusal.errors.iter().enumerate() {
                     message(out, number, error.message());
                     if let Some(location) = error.location() {
-                        out.extend_from_slice(format!(",\"locations\":[{{\"line\":{},\"column\":{}}}]", location.line, location.column).as_bytes());
+                        locations(out, location.line, location.column);
                     }
                     out.push(b'}');
                 }
@@ -317,10 +362,17 @@ impl Reply {
                     out.extend_from_slice(b"\"errors\":[");
                     for (number, error) in response.errors.iter().enumerate() {
                         message(out, number, &error.message);
+                        if let Some(place) = error.place {
+                            locations(out, place.line, place.column);
+                        }
                         // An error of the response as a whole is at no place in it.
                         if !error.path.is_empty() {
                             out.extend_from_slice(b",\"path\":");
                             out.extend_from_slice(error.path_json().as_bytes());
+                        }
+                        if let Some(Value::Object(fields)) = extensions(error) {
+                            out.extend_from_slice(b",\"extensions\":");
+                            crate::json::write(out, &Value::Object(fields), Value::MAX_DEPTH);
                         }
                         out.push(b'}');
                     }

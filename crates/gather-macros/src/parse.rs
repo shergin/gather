@@ -324,13 +324,21 @@ impl Attributes {
         Ok(())
     }
 
-    /// The first thing that could not be read, if there is one.
+    /// The first thing that could not be read, if there is one. A `description` that is
+    /// given something else than a string is such a thing, wherever it is said.
     pub(crate) fn check(&mut self) -> Result<(), Error> {
+        if let Err(wrong) = self.text("description") {
+            self.wrong.push(wrong);
+        }
         if self.wrong.is_empty() { Ok(()) } else { Err(self.wrong.remove(0)) }
     }
 
-    /// The documentation as one text, or none if there is none.
+    /// What the schema says this is: the `description` it is given, which may be empty to
+    /// say nothing, or else its documentation as one text; none if there is neither.
     pub(crate) fn description(&self) -> Option<String> {
+        if let Ok(Some(said)) = self.text("description") {
+            return (!said.trim().is_empty()).then(|| said.trim().to_owned());
+        }
         let lines: Vec<&str> = self.docs.iter().map(|line| line.strip_prefix(' ').unwrap_or(line)).collect();
         let text = lines.join("\n");
         (!text.trim().is_empty()).then(|| text.trim().to_owned())

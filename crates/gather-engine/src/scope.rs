@@ -30,6 +30,9 @@ impl Context {
 
     /// The context with `value` added. It is found in place of an earlier value of the same
     /// type.
+    ///
+    /// A clone of a context shares its values. So what every request has is made once, and
+    /// what one request brings is added to a clone: `shared.clone().with(viewer)`.
     pub fn with<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.values.push((TypeId::of::<T>(), Arc::new(value)));
         self

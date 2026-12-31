@@ -14,6 +14,62 @@ about GraphQL: authentication, limits, timeouts, compression, CORS.
 
 ## Example
 
+A schema that is derived from Rust types, with the crate `gather`:
+
+```rust
+use std::pin::pin;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use gather::{Object, Reply, Request, Schema, resolvers};
+use gather_http::{Endpoint, HttpRequest};
+
+#[derive(Object)]
+struct Query {
+    greeting: String,
+}
+
+#[resolvers]
+impl Query {
+    #[graphql(cost = 1)]
+    async fn hello(&self, name: &str) -> String {
+        format!("{}, {name}", self.greeting)
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let schema = b.build()?;
+
+    // Made once, and shared by every request.
+    let service = schema.serve().query(Query { greeting: "Hello".to_owned() }).build()?;
+    let endpoint = Endpoint::new(service);
+
+    // What a server has received.
+    let request = HttpRequest {
+        method: "POST",
+        query: "",
+        content_type: Some("application/json"),
+        accept: Some("application/graphql-response+json"),
+        body: br#"{ "query": "{ hello(name: \"Ada\") }" }"#,
+    };
+
+    // In a server this is `endpoint.answer_with_reply(request, Request::default()).await`.
+    let answer = pin!(endpoint.answer_with_reply(request, Request::default()));
+    let Poll::Ready((response, reply)) = answer.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+
+    assert_eq!(response.status, 200);
+    assert_eq!(String::from_utf8(response.body)?, r#"{"data":{"hello":"Hello, Ada"}}"#);
+
+    // What the request was charged, for a log or a bill.
+    let Some(Reply::Answered(ran)) = reply else { unreachable!() };
+    assert_eq!((ran.spent, ran.cut), (1, None));
+    Ok(())
+}
+```
+
+The same with kernels that are written by hand, for a schema that is read from SDL:
+
 ```rust
 use std::pin::pin;
 use std::sync::Arc;
@@ -77,6 +133,14 @@ The second argument of `answer` is the engine's `Request`: the context that kern
 budget and the deadline of this request. The future is `Send` and borrows nothing of the
 `HttpRequest`, so the body can go once `answer` has returned.
 
+`answer_with_reply` is the same, and gives the `Reply` that the response was written from beside it:
+
+| Reply | When | What it has |
+|---|---|---|
+| `Some(Reply::Answered(response))` | the operation ran | `spent`, the points it was charged; `cut`, why it was cut short, if it was; `errors`, with the values they kept |
+| `Some(Reply::Refused(refusal))` | the service refused the request | `step`, and the errors found there |
+| `None` | the endpoint refused it, for its method, its headers or its parameters | |
+
 ## In a server
 
 An `HttpRequest` is made of parts that every server has:
@@ -124,7 +188,7 @@ A `POST` carries a JSON object with `query`, and optionally `operationName`, `va
 
 - `null` in a body, and an empty value in a URL, are the same as leaving an optional parameter out.
 - A parameter given twice is an error. Parameters of other names are passed over.
-- `extensions` have to be an object, and are not handed on.
+- The `extensions` of a request have to be an object, and are not handed on.
 - A body is UTF-8, and one value in it nests at most 256 levels deep. Variables have a bound of
   their own in `gather-plan`, 128 levels.
 
@@ -158,6 +222,26 @@ can tell the refusal from an error that something between the two made.
   is what the specification recommends, and it is not a registered status. Use 200 if something
   between the client and the server does not pass 294 on as it would a 200. A status outside 200 to
   299 panics. A client that is answered in `application/json` gets 200 whatever this says.
+- `Endpoint::extensions(f)` gives the errors of fields their `extensions`, in every answer. `f` takes
+  the engine's `Error` and returns the object to write, as a `gather_plan::Value`, or `None`. Without
+  it no error has any. The errors of a request that was refused have none either way.
+
+```rust
+use gather_http::Endpoint;
+use gather_plan::{Service, Value};
+
+/// What a kernel fails with, by `gather_engine::Failure::of`.
+struct Denied {
+    code: &'static str,
+}
+
+fn endpoint(service: Service) -> Endpoint {
+    Endpoint::new(service).extensions(|error| {
+        let denied = error.source::<Denied>()?;
+        Some(Value::Object(vec![("code".into(), denied.code.into())]))
+    })
+}
+```
 
 What a document may cost is set on the `Service`, and what a request may use while it runs on the
 engine's `Request`.
@@ -168,6 +252,7 @@ engine's `Request`.
 - Multipart requests, and with them file uploads.
 - Several requests in one body. A JSON array is refused with 422.
 - Persisted documents: a request has to bring its document.
+- `extensions` of a response as a whole, beside `data` and `errors`.
 - `HEAD` and `OPTIONS`, which are answered with 405. A server that needs them, for CORS as an
   example, answers them itself.
 - Any bound on the length of a body or a URL. The server has to set one before it collects the body.

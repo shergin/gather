@@ -63,11 +63,14 @@ fn data_without_errors_is_200() {
 /// Requests for which some field fails, and their responses: with data beside the errors,
 /// and with none left, which is the same thing to the status.
 const PARTIAL: [(&str, &str); 5] = [
-    (r#"{ hello fail(with: "no") }"#, r#"{"errors":[{"message":"no","path":["fail"]}],"data":{"hello":"hello, world","fail":null}}"#),
-    (r#"{ fails(times: 2) }"#, r#"{"errors":[{"message":"failure 0","path":["fails",0]},{"message":"failure 1","path":["fails",1]}],"data":{"fails":[null,null]}}"#),
-    (r#"mutation { fail(with: "no") }"#, r#"{"errors":[{"message":"no","path":["fail"]}],"data":{"fail":null}}"#),
-    (r#"{ hello must(with: "no") }"#, r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),
-    (r#"mutation { must(with: "no") }"#, r#"{"errors":[{"message":"no","path":["must"]}],"data":null}"#),
+    (r#"{ hello fail(with: "no") }"#, r#"{"errors":[{"message":"no","locations":[{"line":1,"column":9}],"path":["fail"]}],"data":{"hello":"hello, world","fail":null}}"#),
+    (
+        r#"{ fails(times: 2) }"#,
+        r#"{"errors":[{"message":"failure 0","locations":[{"line":1,"column":3}],"path":["fails",0]},{"message":"failure 1","locations":[{"line":1,"column":3}],"path":["fails",1]}],"data":{"fails":[null,null]}}"#,
+    ),
+    (r#"mutation { fail(with: "no") }"#, r#"{"errors":[{"message":"no","locations":[{"line":1,"column":12}],"path":["fail"]}],"data":{"fail":null}}"#),
+    (r#"{ hello must(with: "no") }"#, r#"{"errors":[{"message":"no","locations":[{"line":1,"column":9}],"path":["must"]}],"data":null}"#),
+    (r#"mutation { must(with: "no") }"#, r#"{"errors":[{"message":"no","locations":[{"line":1,"column":12}],"path":["must"]}],"data":null}"#),
 ];
 
 /// The status 294 is for the media type that gives it a meaning. A client that is answered

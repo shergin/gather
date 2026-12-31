@@ -15,12 +15,12 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gather_engine::{FieldId as PlanField, Plan, PlanBuilder, Pos, Request, Response, Row, Ty, When, execute, execute_serial};
+use gather_engine::{FieldId as PlanField, Place, Plan, PlanBuilder, Pos, Request, Response, Row, Ty, When, execute, execute_serial};
 use gather_schema::{FieldDefinition, InputValueDefinition, InputValueId, MetaField, OperationType, Schema, TypeId, TypeKind, TypeRef, Value};
-use gather_syntax::Span;
+use gather_syntax::{Location, Span};
 
 use crate::arguments::{ArgumentRecipe, ArgumentSet, Source};
-use crate::error::{Budget, Error, locate};
+use crate::error::{Budget, Error, locate, locate_places};
 use crate::kernels::{KernelMap, object_id, objects_of};
 use crate::operation::{Condition, FieldRecord, Input, Operation, OperationSet, SelectionRecord, VariableDefinition};
 use crate::variables::VariableSet;
@@ -214,6 +214,7 @@ impl KernelMap {
             defaults: HashMap::new(),
             names: HashMap::new(),
             enumerations: HashMap::new(),
+            written: Vec::new(),
         };
         // A plan keeps the defaults of its operation's variables.
         let defaults: usize = operation.variables().iter().filter_map(|variable| variable.default_value()).map(bytes_made).sum();
@@ -225,7 +226,13 @@ impl KernelMap {
             locate(std::slice::from_mut(&mut error), operation.set.source());
             error
         })?;
-        let Planner { builder, conjunctions, conditions, work, .. } = planner;
+        let Planner { mut builder, conjunctions, conditions, work, mut written, .. } = planner;
+        // An error at a field says where the field is written, which is found now, while the
+        // text is there: one walk through it for every field.
+        locate_places(written.iter_mut().map(|(_, place)| place).collect(), operation.set.source());
+        for (field, (_, location)) in written {
+            builder.place(field, Place { line: location.line, column: location.column });
+        }
         Ok(OperationPlan {
             work: budget.work - work,
             plan: builder.build(),
@@ -284,6 +291,11 @@ struct Planner<'a> {
     names: HashMap<gather_schema::FieldId, Arc<[Box<str>]>>,
     /// The type the plan has for each enum that a field of it is of.
     enumerations: HashMap<TypeId, Ty>,
+    /// Where each field of the plan is written: the first of its selections that was met
+    /// when the fields of its position were collected, whether or not a condition leaves
+    /// that one out for a request. Its line and column are found for all of them together,
+    /// when the plan is made.
+    written: Vec<(PlanField, (Span, Location))>,
 }
 
 /// About how many bytes a unit of work leaves in a plan: what a field of a position takes,
@@ -616,7 +628,9 @@ impl<'a> Planner<'a> {
         if under != 0 {
             field = field.when(when);
         }
-        Ok((field.id(), below))
+        let field = field.id();
+        self.written.push((field, (at, Location { line: 1, column: 1 })));
+        Ok((field, below))
     }
 
     /// The type of a field as the engine declares it.

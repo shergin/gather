@@ -2,9 +2,9 @@
 
 use std::future::Future;
 
-use gather_engine::Request;
 use gather_engine::json::write_json_str;
-use gather_plan::{OperationType, Reply, Service, Step};
+use gather_engine::{Error, Request};
+use gather_plan::{OperationType, Reply, Service, Step, Value};
 
 use crate::media::{self, Media};
 use crate::params::{self, Params, Unread};
@@ -60,11 +60,19 @@ pub struct Endpoint {
     service: Service,
     get: bool,
     partial: u16,
+    extensions: Option<Extensions>,
 }
+
+/// What an error of a field is given as its `extensions`.
+type Extensions = Box<dyn Fn(&Error) -> Option<Value> + Send + Sync>;
+
+/// A request that was answered without running anything: the response, and the service's
+/// refusal if it got as far as the service.
+type Unanswered = Box<(HttpResponse, Option<Reply>)>;
 
 impl Endpoint {
     pub fn new(service: Service) -> Endpoint {
-        Endpoint { service, get: true, partial: 294 }
+        Endpoint { service, get: true, partial: 294, extensions: None }
     }
 
     pub fn service(&self) -> &Service {
@@ -98,27 +106,51 @@ impl Endpoint {
         self
     }
 
+    /// Says what an error of an operation that ran has as its `extensions` in the response:
+    /// an object of the schema's language, or nothing ([`Reply::to_json_with`]). It is asked
+    /// about each error that is listed. An error has the value
+    /// that its failure kept (`gather_engine::Failure::of`), for this to read a code or
+    /// whatever else a client is to be told from. Without this, no error has extensions.
+    pub fn extensions(mut self, extensions: impl Fn(&Error) -> Option<Value> + Send + Sync + 'static) -> Self {
+        self.extensions = Some(Box::new(extensions));
+        self
+    }
+
     /// Answers one HTTP request. `request` says what the engine is told of it: its context,
     /// and what it may use.
     ///
     /// Everything that can be wrong with the request is found before this returns; the
     /// future runs the operation, if there is one to run, and holds on to nothing of `http`.
     pub fn answer<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = HttpResponse> + Send + use<'a> {
+        let answering = self.answer_with_reply(http, request);
+        async move { answering.await.0 }
+    }
+
+    /// [`answer`](Endpoint::answer), with the reply that the response was written from: what
+    /// a server logs and bills by. A request that ran has its response there
+    /// ([`Reply::Answered`]): what it was charged, whether it was cut short, and its errors
+    /// with what they kept. One that the service refused has the refusal. One that never
+    /// got that far, for its method, its headers or its body, has none.
+    pub fn answer_with_reply<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
         let started = self.start(http, request);
         async move {
             match started {
-                Ok((media, running)) => self.respond(media, &running.await),
-                Err(response) => response,
+                Ok((media, running)) => {
+                    let reply = running.await;
+                    (self.respond(media, &reply), Some(reply))
+                }
+                Err(refused) => *refused,
             }
         }
     }
 
     /// Reads the request and starts what it asks for, or says why not.
-    fn start<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Result<(Media, impl Future<Output = Reply> + Send + use<'a>), HttpResponse> {
+    fn start<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Result<(Media, impl Future<Output = Reply> + Send + use<'a>), Unanswered> {
+        let unanswered = |response: HttpResponse| Box::new((response, None));
         let allow = if self.get { "GET, POST" } else { "POST" };
         let Some(media) = media::accepted(http.accept) else {
             let body = "this endpoint answers in application/graphql-response+json and in application/json, and the request accepts neither";
-            return Err(HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() });
+            return Err(unanswered(HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() }));
         };
         let said = |status: u16, message: &str| {
             let mut body = b"{\"errors\":[{\"message\":".to_vec();
@@ -133,20 +165,23 @@ impl Endpoint {
                     Ok(text) => params::from_json(text),
                     Err(_) => Err(Unread::Syntax("the body of the request is not UTF-8".to_owned())),
                 },
-                Some(_) => return Err(said(415, "the body of a request is to be JSON, with the content type application/json")),
-                None => return Err(said(415, "the request does not say what its body is: it is to have the content type application/json")),
+                Some(_) => return Err(unanswered(said(415, "the body of a request is to be JSON, with the content type application/json"))),
+                None => return Err(unanswered(said(415, "the request does not say what its body is: it is to have the content type application/json"))),
             },
-            _ => return Err(said(405, &format!("a request is to be made with {}", allow.replace(", ", " or ")))),
+            _ => return Err(unanswered(said(405, &format!("a request is to be made with {}", allow.replace(", ", " or "))))),
         };
         let Params { document, operation, variables } = match params {
             Ok(params) => params,
-            Err(Unread::Syntax(wrong)) => return Err(said(400, &wrong)),
-            Err(Unread::Shape(wrong)) => return Err(said(422, &wrong)),
+            Err(Unread::Syntax(wrong)) => return Err(unanswered(said(400, &wrong))),
+            Err(Unread::Shape(wrong)) => return Err(unanswered(said(422, &wrong))),
         };
-        let Some(document) = document else { return Err(said(422, "the request has no `query`, which is the document it asks for")) };
-        let plan = self.service.prepare(&document, operation.as_deref()).map_err(|refusal| self.respond(media, &Reply::Refused(refusal)))?;
+        let Some(document) = document else { return Err(unanswered(said(422, "the request has no `query`, which is the document it asks for"))) };
+        let plan = self.service.prepare(&document, operation.as_deref()).map_err(|refusal| {
+            let reply = Reply::Refused(refusal);
+            Box::new((self.respond(media, &reply), Some(reply)))
+        })?;
         if http.method == "GET" && plan.operation_type() == OperationType::Mutation {
-            return Err(HttpResponse { allow: Some("POST"), ..said(405, "a mutation is to be asked for with POST") });
+            return Err(unanswered(HttpResponse { allow: Some("POST"), ..said(405, "a mutation is to be asked for with POST") }));
         }
         Ok((media, self.service.run(plan, variables.as_deref(), request)))
     }
@@ -164,7 +199,11 @@ impl Endpoint {
             Reply::Answered(_) if media == Media::Response => self.partial,
             Reply::Answered(_) => 200,
         };
-        HttpResponse { status, content_type: media.content_type(status), allow: None, body: reply.to_json() }
+        let body = match &self.extensions {
+            Some(extensions) => reply.to_json_with(&**extensions),
+            None => reply.to_json(),
+        };
+        HttpResponse { status, content_type: media.content_type(status), allow: None, body }
     }
 }
 

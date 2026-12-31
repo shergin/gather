@@ -53,7 +53,7 @@ macro_rules! leaf_output {
         }
     )*};
 }
-leaf_output!(i32 => INT, u32 => INT, i64 => INT, f64 => FLOAT, bool => BOOLEAN, String => STRING, str => STRING, Id => ID);
+leaf_output!(i32 => INT, u32 => INT, i64 => INT, f64 => FLOAT, f32 => FLOAT, bool => BOOLEAN, String => STRING, str => STRING, Id => ID);
 
 impl<T: OutputType> OutputType for Option<T> {
     type Kind = T::Kind;
@@ -181,6 +181,12 @@ pub fn read_input_object<T: InputObjectType>(value: Option<&Value>) -> Result<&V
 ///
 /// A type that is not an `Option` is non-null. An `Option` is `None` for an argument that is
 /// null or not given.
+///
+/// A request is checked against the GraphQL type before anything runs, and read as the Rust
+/// type when a field's arguments are. So a value that the GraphQL type takes and the Rust
+/// type does not, a negative `Int` for a `u32` or a `Float` that an `f32` has not, is an
+/// error of the field and no refusal of the request. An enum and a scalar of one's own
+/// refuse what they do not take with the request; an input object does as its fields do.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no GraphQL type as an argument",
     note = "what a request gives is read as a value that is owned: `String` and not `&str`, an enum that derives `Enum`, a scalar that derives `Scalar`, a struct that derives `InputObject`",
@@ -218,6 +224,7 @@ leaf_input!(
     i64 => INT, |value| value.as_i32().map(i64::from), "an integer of 32 bits";
     u32 => INT, |value| value.as_i32().and_then(|number| u32::try_from(number).ok()), "an integer of 32 bits that is not negative";
     f64 => FLOAT, Value::as_f64, "a number";
+    f32 => FLOAT, |value| value.as_f64().map(|number| number as f32).filter(|number| number.is_finite()), "a number that an `f32` has";
     bool => BOOLEAN, Value::as_bool, "true or false";
     String => STRING, |value| value.as_str().map(str::to_owned), "a string";
     Id => ID, |value| value.as_str().map(|text| Id(text.to_owned())), "an `ID`"
@@ -271,6 +278,9 @@ impl<T: InputType> InputType for Box<T> {
 
 /// The built-in scalar `ID` as a Rust type: a string that names something, and is not for
 /// reading. An integer that a request gives for an `ID` arrives as its digits.
+///
+/// One is made from its text, `Id::from("1")`, and prints as it. A number is no `Id`:
+/// `Id(number.to_string())`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Id(pub String);
 
@@ -388,11 +398,12 @@ pub mod __private {
     use crate::resolve::how;
 
     /// What a value of a union or an interface may hold: a row of an object type, by
-    /// reference or by value, and nothing around it. A pointer, an `Option` or a list has a
-    /// GraphQL type too, and is no row that the engine finds an object type for.
+    /// reference, by value, or in an `Arc` or a `Box`, and nothing else around it. An
+    /// `Option` or a list has a GraphQL type too, and is no one row.
     #[diagnostic::on_unimplemented(
         message = "`{Self}` is not a row of an object type",
-        note = "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`"
+        note = "a value of a union or an interface holds a row by reference or by value: `User(&'a User)`, `Post(Post)`",
+        note = "a row that is shared or boxed is held as it is: `User(Arc<User>)`, `Post(Box<Post>)`"
     )]
     pub trait Held<How> {
         type Row: ObjectType;
@@ -409,6 +420,23 @@ pub mod __private {
     }
 
     impl<T: ObjectType> Held<how::Lent> for &T {
+        type Row = T;
+
+        fn row(&self) -> &T {
+            self
+        }
+    }
+
+    // A row that is shared, or boxed: what a store keeps, and hands out without copying.
+    impl<T: ObjectType> Held<how::Through> for std::sync::Arc<T> {
+        type Row = T;
+
+        fn row(&self) -> &T {
+            self
+        }
+    }
+
+    impl<T: ObjectType> Held<how::Through> for Box<T> {
         type Row = T;
 
         fn row(&self) -> &T {

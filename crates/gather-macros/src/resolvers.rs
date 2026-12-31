@@ -86,12 +86,27 @@ fn role(ty: &[TokenTree]) -> Role {
     }
 }
 
+/// `tokens` with every lifetime that a `macro_rules!` passed on out of the group it comes
+/// in, at any depth: left in its group, a lifetime is read as a type, or not read at all.
+fn lifetimes_opened(tokens: TokenStream) -> TokenStream {
+    let one = |token: TokenTree| -> TokenStream {
+        let TokenTree::Group(group) = token else { return token.into() };
+        if group.delimiter() == Delimiter::None && is_punct(group.stream().into_iter().next().as_ref(), '\'') {
+            return group.stream();
+        }
+        let mut inner = Group::new(group.delimiter(), lifetimes_opened(group.stream()));
+        inner.set_span(group.span());
+        TokenTree::from(inner).into()
+    };
+    tokens.into_iter().flat_map(one).collect()
+}
+
 /// The same type with every lifetime that is left out, or written `'_`, said to be `name`,
-/// and every other lifetime too if `all`.
+/// and every other lifetime too if `all`, but `'static`, which is no one's to rename.
 fn with_lifetime(ty: TokenStream, name: &str, all: bool) -> TokenStream {
     let lifetime = |span: Span| [TokenTree::Punct(Punct::new('\'', Spacing::Joint)), TokenTree::Ident(Ident::new(name, span))];
     let mut out = Vec::new();
-    let mut tokens = ty.into_iter().peekable();
+    let mut tokens = lifetimes_opened(ty).into_iter().peekable();
     while let Some(token) = tokens.next() {
         match token {
             TokenTree::Punct(punct) if punct.as_char() == '&' => {
@@ -102,7 +117,7 @@ fn with_lifetime(ty: TokenStream, name: &str, all: bool) -> TokenStream {
                 }
             }
             TokenTree::Punct(punct) if punct.as_char() == '\'' => match tokens.next() {
-                Some(TokenTree::Ident(written)) if all || written.to_string() == "_" => out.extend(lifetime(written.span())),
+                Some(TokenTree::Ident(written)) if written.to_string() == "_" || all && written.to_string() != "static" => out.extend(lifetime(written.span())),
                 Some(other) => out.extend([TokenTree::Punct(punct), other]),
                 None => out.push(TokenTree::Punct(punct)),
             },
@@ -186,7 +201,9 @@ enum Parent {
 /// Reads the parameters of a method. Returns how it takes the object it is called for, and
 /// what it takes after that. A method that takes itself in another way is not a field.
 fn parameters(group: &Group, row: &[TokenTree]) -> Result<(Parent, Vec<Parameter>), Error> {
-    let mut list = Cursor::new(group.stream(), group.span());
+    // A lifetime from a `macro_rules!` is read as one wherever it stands: in `&'a self`,
+    // in the objects of a batch, in the type of an argument.
+    let mut list = Cursor::new(lifetimes_opened(group.stream()), group.span());
     // The receiver, if there is one: `&self`, with or without a lifetime.
     let first = list.until_comma();
     let by_reference = match &first[..] {
@@ -223,13 +240,24 @@ fn parameters(group: &Group, row: &[TokenTree]) -> Result<(Parent, Vec<Parameter
     Ok((parent, found))
 }
 
+/// What a method has in angle brackets after its name.
+#[derive(Clone, Copy, PartialEq)]
+enum Generic {
+    Nothing,
+    /// Lifetimes only, with or without bounds: what a method names to say that its result
+    /// is borrowed from something else than the object.
+    Lifetimes,
+    /// A type or a constant among them.
+    Types,
+}
+
 /// A method of the block, as far as a field is made of it.
 struct Method {
     attributes: Attributes,
     name: Ident,
     is_async: bool,
-    /// Whether it has parameters of its own in angle brackets.
-    generic: bool,
+    /// What it has as parameters of its own, in angle brackets.
+    generic: Generic,
     /// How it takes the object that it resolves a field for, if it does.
     parent: Parent,
     taken: Vec<Parameter>,
@@ -242,7 +270,8 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     let before = errors.len();
     errors.append(&mut method.attributes.wrong);
     let not_known = |attributes: &Attributes, known| attributes.only(known).err();
-    errors.extend(not_known(&method.attributes, &["name", "skip", "deprecated", "cost"]));
+    errors.extend(not_known(&method.attributes, &["name", "description", "skip", "deprecated", "cost"]));
+    errors.extend(method.attributes.text("description").err());
     // A method that takes arguments by name is called from a function written for it, with
     // every parameter it has: one that is there under a condition would not fit. Nor can
     // the parameter that takes all the arguments be: the field is told of it either way.
@@ -263,7 +292,8 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
             }
         }
         if named(parameter) {
-            errors.extend(not_known(&parameter.attributes, &["name", "default"]));
+            errors.extend(not_known(&parameter.attributes, &["name", "description", "default"]));
+            errors.extend(parameter.attributes.text("description").err());
         }
     }
     if errors.len() > before {
@@ -342,17 +372,23 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         return Err(Error::new(name.span(), "a batch cannot take arguments by name yet: take them as one value, `Args<A>`"));
     }
     if by_name {
-        if *generic {
-            return Err(Error::new(name.span(), "a method with parameters of its own in angle brackets cannot also take arguments by name yet: take them as one value, `Args<A>`"));
+        if *generic == Generic::Types {
+            return Err(Error::new(name.span(), "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`"));
         }
-        parts.push((format!("__Lent{number}"), with_lifetime(returned, "__row", false)));
+        // The function that calls the method has one lifetime, the request's: that of the
+        // object, of what the context lends and of the arguments. A method that names
+        // lifetimes of its own, to say that its result is borrowed from a context value or
+        // from a loader, has them all said to be that one, where it only left them out
+        // otherwise.
+        let named = *generic == Generic::Lifetimes;
+        parts.push((format!("__Lent{number}"), with_lifetime(returned, "__row", named)));
         let (mut members_of, mut declared, mut read, mut taken_as, mut passed) = (String::new(), String::new(), String::new(), String::new(), String::new());
         for (at, (parameter, role)) in taken.iter().zip(&roles).enumerate() {
             let part = format!("__P{number}_{at}");
             let ty: TokenStream = without_self(parameter.ty.iter().cloned().collect(), row);
             let argument = match role {
                 Role::Given | Role::Whole(_) => {
-                    parts.push((part.clone(), ty));
+                    parts.push((part.clone(), if named { with_lifetime(ty, "__row", true) } else { ty }));
                     taken_as.push_str(&format!("__p{at}: {part}, "));
                     passed.push_str(&format!("__p{at}, "));
                     continue;
@@ -530,11 +566,14 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
         let name = members.ident("the name of the method")?;
         kept.push(name.clone().into());
         // Parameters of the method's own, in angle brackets.
-        let mut generic = false;
+        let mut generic = Generic::Nothing;
         if members.is_punct('<') {
-            generic = true;
-            let (mut depth, mut arrow) = (0usize, false);
-            while let Some(token) = members.bump() {
+            generic = Generic::Lifetimes;
+            let (mut depth, mut arrow, mut tick) = (0usize, false, false);
+            loop {
+                // A lifetime that a `macro_rules!` passes on comes in a group of its own.
+                members.open();
+                let Some(token) = members.bump() else { break };
                 match &token {
                     TokenTree::Punct(punct) => {
                         match punct.as_char() {
@@ -544,8 +583,16 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
                             _ => {}
                         }
                         arrow = punct.as_char() == '-' && punct.spacing() == Spacing::Joint;
+                        // A lifetime, the commas between them, and what bounds one by another.
+                        if !matches!(punct.as_char(), '<' | '>' | ',' | ':' | '+' | '\'') {
+                            generic = Generic::Types;
+                        }
+                        tick = punct.as_char() == '\'';
                     }
-                    _ => arrow = false,
+                    // A name is a lifetime's after its tick, and a type's or a constant's
+                    // anywhere else.
+                    TokenTree::Ident(_) if tick => (arrow, tick) = (false, false),
+                    _ => (arrow, tick, generic) = (false, false, Generic::Types),
                 }
                 kept.push(token);
                 if depth == 0 {
