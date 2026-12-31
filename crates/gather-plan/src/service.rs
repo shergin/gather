@@ -418,6 +418,24 @@ pub struct Refusal {
     pub errors: ErrorList,
 }
 
+impl Refusal {
+    /// The errors as the JSON array that a response has as its `errors`: each with its
+    /// message and, where it has a place in the document, its `locations`.
+    pub fn errors_json(&self) -> Vec<u8> {
+        let mut out = vec![b'['];
+        for (number, error) in self.errors.iter().enumerate() {
+            out.extend_from_slice(if number == 0 { b"{\"message\":" } else { b",{\"message\":" });
+            write_json_str(&mut out, error.message());
+            if let Some(location) = error.location() {
+                out.extend_from_slice(format!(",\"locations\":[{{\"line\":{},\"column\":{}}}]", location.line, location.column).as_bytes());
+            }
+            out.push(b'}');
+        }
+        out.push(b']');
+        out
+    }
+}
+
 /// What a request is answered with.
 pub enum Reply {
     /// The request was wrong, and nothing ran.
@@ -487,15 +505,9 @@ impl Reply {
         let locations = |out: &mut Vec<u8>, line: u32, column: u32| out.extend_from_slice(format!(",\"locations\":[{{\"line\":{line},\"column\":{column}}}]").as_bytes());
         match self {
             Reply::Refused(refusal) => {
-                out.extend_from_slice(b"{\"errors\":[");
-                for (number, error) in refusal.errors.iter().enumerate() {
-                    message(out, number, error.message());
-                    if let Some(location) = error.location() {
-                        locations(out, location.line, location.column);
-                    }
-                    out.push(b'}');
-                }
-                out.extend_from_slice(b"]}");
+                out.extend_from_slice(b"{\"errors\":");
+                out.extend_from_slice(&refusal.errors_json());
+                out.push(b'}');
             }
             Reply::Answered(response) => {
                 out.push(b'{');

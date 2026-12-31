@@ -7,6 +7,32 @@ pub(crate) const JSON: &str = "application/json; charset=utf-8";
 /// For what is said to a client that takes neither.
 pub(crate) const TEXT: &str = "text/plain; charset=utf-8";
 
+/// The media type of a response that is a stream of server-sent events.
+pub(crate) const EVENTS: &str = "text/event-stream";
+
+/// Whether a request with this `Accept` header asks for a stream of events: it lists
+/// `text/event-stream`, with a weight above none, and ranks neither media type of a whole
+/// response higher.
+pub(crate) fn wants_events(accept: Option<&str>) -> bool {
+    let Some(accept) = accept else { return false };
+    let (mut events, mut whole) = (0.0_f32, 0.0_f32);
+    for element in accept.split(',') {
+        let Some((ty, subtype, parameters)) = parts(element) else { continue };
+        let mut weight = 1.0;
+        for (name, value) in parameters {
+            if name.eq_ignore_ascii_case("q") {
+                weight = value.parse::<f32>().ok().filter(|weight| (0.0..=1.0).contains(weight)).unwrap_or(0.0);
+            }
+        }
+        if ty.eq_ignore_ascii_case("text") && subtype.eq_ignore_ascii_case("event-stream") {
+            events = events.max(weight);
+        } else if ty.eq_ignore_ascii_case("application") && (subtype.eq_ignore_ascii_case("json") || subtype.eq_ignore_ascii_case("graphql-response+json")) {
+            whole = whole.max(weight);
+        }
+    }
+    events > 0.0 && events >= whole
+}
+
 /// What a client takes a response in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Media {

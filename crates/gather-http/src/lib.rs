@@ -26,4 +26,4 @@ mod endpoint;
 mod media;
 mod params;
 
-pub use endpoint::{Endpoint, HttpRequest, HttpResponse};
+pub use endpoint::{Answer, Endpoint, EventBody, HttpRequest, HttpResponse};

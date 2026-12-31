@@ -4,7 +4,7 @@ use std::future::Future;
 
 use gather_engine::json::write_json_str;
 use gather_engine::{Error, Request};
-use gather_plan::{OperationType, Reply, Service, Step, Value};
+use gather_plan::{OperationType, Reply, Service, Step, Subscription, Value};
 
 use crate::media::{self, Media};
 use crate::params::{self, Params, Unread};
@@ -64,11 +64,169 @@ pub struct Endpoint {
 }
 
 /// What an error of a field is given as its `extensions`.
-type Extensions = Box<dyn Fn(&Error) -> Option<Value> + Send + Sync>;
+type Extensions = Box<Extends>;
+
+/// The function that says what an error has as its `extensions`.
+type Extends = dyn Fn(&Error) -> Option<Value> + Send + Sync;
 
 /// A request that was answered without running anything: the response, and the service's
 /// refusal if it got as far as the service.
 type Unanswered = Box<(HttpResponse, Option<Reply>)>;
+
+/// What is wrong with a request before the service is asked: the status that says so in
+/// one response, and the words.
+struct Wrong {
+    status: u16,
+    message: String,
+}
+
+/// What an endpoint answers a request with ([`Endpoint::serve`]).
+pub enum Answer<'a> {
+    /// One response, whole.
+    Whole(HttpResponse),
+    /// A response whose body is a stream of server-sent events: its status is 200, its
+    /// `Content-Type` is [`EventBody::CONTENT_TYPE`], and its body is what
+    /// [`EventBody::next`] gives, piece by piece, for as long as there are pieces.
+    Events(EventBody<'a>),
+}
+
+/// The body of a response that is a stream of server-sent events: the answers to one
+/// request, each as an event `next`, and after the last an event `complete`.
+///
+/// A server writes each piece as it comes, and ends the response when there are no more.
+/// Dropping the body ends what it is the answers of: a subscription stops, and its source
+/// is dropped. That is how a client ends a subscription, by closing the connection, which
+/// the server sees and drops the body for.
+pub struct EventBody<'a> {
+    state: Events<'a>,
+    extensions: Option<&'a Extends>,
+}
+
+/// A subscription that is asked for its next answer, and handed back with it.
+type Waiting<'a> = std::pin::Pin<Box<dyn Future<Output = (Subscription<'a>, Option<Reply>)> + Send + 'a>>;
+
+enum Events<'a> {
+    /// What is to be sent, all there already: the answer to a request that was refused.
+    Said(Vec<u8>, Option<Reply>),
+    /// A subscription that is waiting for its next answer. The future owns it, so that a
+    /// caller who stops waiting loses nothing: the next call waits for the same answer.
+    Live(Waiting<'a>),
+    Done,
+}
+
+impl<'a> EventBody<'a> {
+    /// What the `Content-Type` of the response is.
+    pub const CONTENT_TYPE: &'static str = media::EVENTS;
+
+    /// A line that says nothing, which a server may send between events to keep a
+    /// connection from being taken for dead: a comment of the event stream's format.
+    pub const KEEP_ALIVE: &'static [u8] = b":\n\n";
+
+    /// The event `complete`. Its data is empty, and there: a client that is a browser's
+    /// `EventSource` is not told of an event without any.
+    const COMPLETE: &'static [u8] = b"event: complete\ndata: \n\n";
+
+    fn said(message: &str) -> Self {
+        let mut json = b"{\"errors\":[{\"message\":".to_vec();
+        write_json_str(&mut json, message);
+        json.extend_from_slice(b"}]}");
+        let mut bytes = Self::event(&json);
+        bytes.extend_from_slice(Self::COMPLETE);
+        EventBody { state: Events::Said(bytes, None), extensions: None }
+    }
+
+    fn refused(refusal: gather_plan::Refusal) -> Self {
+        let reply = Reply::Refused(refusal);
+        let mut bytes = Self::event(&reply.to_json());
+        bytes.extend_from_slice(Self::COMPLETE);
+        EventBody { state: Events::Said(bytes, Some(reply)), extensions: None }
+    }
+
+    fn live(subscription: Subscription<'a>, extensions: Option<&'a Extends>) -> Self {
+        EventBody { state: Events::Live(Self::waiting(subscription)), extensions }
+    }
+
+    fn waiting(mut subscription: Subscription<'a>) -> Waiting<'a> {
+        Box::pin(async move {
+            let reply = subscription.next().await;
+            (subscription, reply)
+        })
+    }
+
+    /// The event `next` with `json` as its data. A line break in the data starts another
+    /// line of data, as the format has it: there is none in what is written here, but a
+    /// kernel may hand over JSON that has them between its values.
+    fn event(json: &[u8]) -> Vec<u8> {
+        let mut bytes = b"event: next\n".to_vec();
+        let mut rest = json;
+        loop {
+            let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r')).unwrap_or(rest.len());
+            bytes.extend_from_slice(b"data: ");
+            bytes.extend_from_slice(&rest[..end]);
+            bytes.push(b'\n');
+            // A carriage return and the line feed after it are one line break.
+            rest = match &rest[end..] {
+                [b'\r', b'\n', rest @ ..] | [_, rest @ ..] => rest,
+                [] => break,
+            };
+        }
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// The next piece of the body: the bytes of one event, `next` with an answer or
+    /// `complete`, and `None` when the body has ended. It waits for as long as a
+    /// subscription's source has no event. A caller that stops waiting, to send a
+    /// [`KEEP_ALIVE`](Self::KEEP_ALIVE) say, loses nothing: the next call waits for the
+    /// same answer.
+    pub async fn next(&mut self) -> Option<Vec<u8>> {
+        self.next_with_reply().await.map(|(bytes, _)| bytes)
+    }
+
+    /// [`next`](Self::next), with the reply that the event was written from, if it was
+    /// written from one: what a server logs and bills by, for each answer.
+    pub async fn next_with_reply(&mut self) -> Option<(Vec<u8>, Option<Reply>)> {
+        let ready = match &mut self.state {
+            Events::Said(..) => {
+                let Events::Said(bytes, reply) = std::mem::replace(&mut self.state, Events::Done) else { unreachable!("it was just seen") };
+                return Some((bytes, reply));
+            }
+            Events::Done => return None,
+            // The future stays where it is kept while it is waited for.
+            Events::Live(waiting) => waiting.as_mut().await,
+        };
+        self.answered(ready)
+    }
+
+    /// What is sent for what a subscription came to: its answer, or that it has ended.
+    fn answered(&mut self, (subscription, reply): (Subscription<'a>, Option<Reply>)) -> Option<(Vec<u8>, Option<Reply>)> {
+        match reply {
+            Some(reply) => {
+                let json = match self.extensions {
+                    Some(extensions) => reply.to_json_with(extensions),
+                    None => reply.to_json(),
+                };
+                self.state = Events::Live(Self::waiting(subscription));
+                Some((Self::event(&json), Some(reply)))
+            }
+            None => {
+                self.state = Events::Done;
+                Some((Self::COMPLETE.to_vec(), None))
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for EventBody<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            Events::Said(..) => "said",
+            Events::Live(_) => "live",
+            Events::Done => "done",
+        };
+        f.debug_struct("EventBody").field("state", &state).finish_non_exhaustive()
+    }
+}
 
 impl Endpoint {
     pub fn new(service: Service) -> Endpoint {
@@ -144,20 +302,15 @@ impl Endpoint {
         }
     }
 
-    /// Reads the request and starts what it asks for, or says why not.
-    fn start<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Result<(Media, impl Future<Output = Reply> + Send + use<'a>), Unanswered> {
-        let unanswered = |response: HttpResponse| Box::new((response, None));
-        let allow = if self.get { "GET, POST" } else { "POST" };
-        let Some(media) = media::accepted(http.accept) else {
-            let body = "this endpoint answers in application/graphql-response+json and in application/json, and the request accepts neither";
-            return Err(unanswered(HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() }));
-        };
-        let said = |status: u16, message: &str| {
-            let mut body = b"{\"errors\":[{\"message\":".to_vec();
-            write_json_str(&mut body, message);
-            body.extend_from_slice(b"}]}");
-            HttpResponse { status, content_type: media.content_type(status), allow: (status == 405).then_some(allow), body }
-        };
+    /// The methods that are answered, for an `Allow` header.
+    fn allow(&self) -> &'static str {
+        if self.get { "GET, POST" } else { "POST" }
+    }
+
+    /// Reads what a request asks for from where HTTP carries it, or says why that cannot be
+    /// read.
+    fn asked<'h>(&self, http: &HttpRequest<'h>) -> Result<Params<'h>, Wrong> {
+        let wrong = |status: u16, message: &str| Wrong { status, message: message.to_owned() };
         let params = match http.method {
             "GET" if self.get => params::from_query(http.query),
             "POST" => match http.content_type {
@@ -165,25 +318,161 @@ impl Endpoint {
                     Ok(text) => params::from_json(text),
                     Err(_) => Err(Unread::Syntax("the body of the request is not UTF-8".to_owned())),
                 },
-                Some(_) => return Err(unanswered(said(415, "the body of a request is to be JSON, with the content type application/json"))),
-                None => return Err(unanswered(said(415, "the request does not say what its body is: it is to have the content type application/json"))),
+                Some(_) => return Err(wrong(415, "the body of a request is to be JSON, with the content type application/json")),
+                None => return Err(wrong(415, "the request does not say what its body is: it is to have the content type application/json")),
             },
-            _ => return Err(unanswered(said(405, &format!("a request is to be made with {}", allow.replace(", ", " or "))))),
+            _ => return Err(wrong(405, &format!("a request is to be made with {}", self.allow().replace(", ", " or ")))),
         };
-        let Params { document, operation, variables } = match params {
-            Ok(params) => params,
-            Err(Unread::Syntax(wrong)) => return Err(unanswered(said(400, &wrong))),
-            Err(Unread::Shape(wrong)) => return Err(unanswered(said(422, &wrong))),
+        match params {
+            Ok(params) if params.document.is_some() => Ok(params),
+            Ok(_) => Err(wrong(422, "the request has no `query`, which is the document it asks for")),
+            Err(Unread::Syntax(message)) => Err(Wrong { status: 400, message }),
+            Err(Unread::Shape(message)) => Err(Wrong { status: 422, message }),
+        }
+    }
+
+    /// The response that says what is wrong with a request, in `media`.
+    fn said(&self, media: Media, status: u16, message: &str) -> HttpResponse {
+        let mut body = b"{\"errors\":[{\"message\":".to_vec();
+        write_json_str(&mut body, message);
+        body.extend_from_slice(b"}]}");
+        HttpResponse { status, content_type: media.content_type(status), allow: (status == 405).then_some(self.allow()), body }
+    }
+
+    /// Reads the request and starts what it asks for, or says why not.
+    fn start<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Result<(Media, impl Future<Output = Reply> + Send + use<'a>), Unanswered> {
+        let unanswered = |response: HttpResponse| Box::new((response, None));
+        let Some(media) = media::accepted(http.accept) else {
+            let body = "this endpoint answers in application/graphql-response+json and in application/json, and the request accepts neither";
+            return Err(unanswered(HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() }));
         };
-        let Some(document) = document else { return Err(unanswered(said(422, "the request has no `query`, which is the document it asks for"))) };
+        let Params { document, operation, variables } = self.asked(&http).map_err(|wrong| unanswered(self.said(media, wrong.status, &wrong.message)))?;
+        let document = document.unwrap_or_default();
         let plan = self.service.prepare(&document, operation.as_deref()).map_err(|refusal| {
             let reply = Reply::Refused(refusal);
             Box::new((self.respond(media, &reply), Some(reply)))
         })?;
         if http.method == "GET" && plan.operation_type() == OperationType::Mutation {
-            return Err(unanswered(HttpResponse { allow: Some("POST"), ..said(405, "a mutation is to be asked for with POST") }));
+            return Err(unanswered(HttpResponse { allow: Some("POST"), ..self.said(media, 405, "a mutation is to be asked for with POST") }));
         }
         Ok((media, self.service.run(plan, variables.as_deref(), request)))
+    }
+
+    /// Answers one HTTP request with one response, or with a stream of server-sent events
+    /// for a client that asks for one: a request whose `Accept` header lists
+    /// `text/event-stream`, and ranks no media type of a whole response above it. This is
+    /// how a subscription is asked for over HTTP, in the way that the GraphQL over SSE
+    /// protocol calls distinct connections: one request, one stream.
+    ///
+    /// The stream has an event `next` for each answer, with the answer as its data, and
+    /// then an event `complete`: one answer for a query or a mutation, and one for each
+    /// event of its source for a subscription, for as long as the source has events and the
+    /// client listens. A request that is refused, for its document, its variables or what
+    /// its subscription could not be opened for, is answered in the stream too, with its
+    /// errors as the one answer: a client that reads events is told so there, and not by a
+    /// status that it takes for a broken connection.
+    ///
+    /// What is wrong with the request as a request of HTTP is one response as ever: its
+    /// method, the content type of its body, a mutation asked for with `GET`.
+    ///
+    /// A request that does not ask for events is answered as [`answer`](Endpoint::answer)
+    /// answers it.
+    ///
+    /// ```
+    /// use gather::{EventStream, Object, Request, Schema, resolvers};
+    /// use gather_http::{Answer, Endpoint, EventBody, HttpRequest};
+    ///
+    /// #[derive(Object)]
+    /// struct Query { version: i32 }
+    ///
+    /// #[derive(Object)]
+    /// struct Subscription;
+    ///
+    /// #[resolvers]
+    /// impl Subscription {
+    ///     fn ticks(&self, to: i32) -> EventStream<i32> {
+    ///         EventStream::of(1..=to)
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut b = Schema::builder();
+    /// b.register::<Query>();
+    /// b.register::<Subscription>();
+    /// let endpoint = Endpoint::new(b.build()?.serve().query(Query { version: 1 }).subscription(Subscription).build()?);
+    ///
+    /// let http = HttpRequest {
+    ///     method: "POST",
+    ///     query: "",
+    ///     content_type: Some("application/json"),
+    ///     accept: Some("text/event-stream"),
+    ///     body: br#"{ "query": "subscription { ticks(to: 2) }" }"#,
+    /// };
+    /// // In a server: status 200, the content type, and each piece written as it comes.
+    /// let Answer::Events(mut body) = pollster(endpoint.serve(http, Request::default())) else { unreachable!() };
+    /// assert_eq!(EventBody::CONTENT_TYPE, "text/event-stream");
+    /// let mut sent = Vec::new();
+    /// while let Some(piece) = pollster(body.next()) {
+    ///     sent.extend(piece);
+    /// }
+    /// assert_eq!(
+    ///     String::from_utf8(sent)?,
+    ///     concat!(
+    ///         "event: next\ndata: {\"data\":{\"ticks\":1}}\n\n",
+    ///         "event: next\ndata: {\"data\":{\"ticks\":2}}\n\n",
+    ///         "event: complete\ndata: \n\n",
+    ///     )
+    /// );
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+    /// #     let mut future = std::pin::pin!(future);
+    /// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    /// #     loop {
+    /// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+    /// #             return value;
+    /// #         }
+    /// #     }
+    /// # }
+    /// ```
+    pub fn serve<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = Answer<'a>> + Send + use<'a> {
+        enum Started<'a, W, S> {
+            Whole(W),
+            Events(S),
+            Said(Answer<'a>),
+        }
+        let started = if !media::wants_events(http.accept) {
+            Started::Whole(self.answer(http, request))
+        } else {
+            // What is said of a request in one response is said in the media type of the
+            // specification: the client named none that a whole response is in.
+            let whole = |status: u16, message: &str| Answer::Whole(self.said(Media::Response, status, message));
+            match self.asked(&http) {
+                Err(wrong) if matches!(wrong.status, 405 | 415) => Started::Said(whole(wrong.status, &wrong.message)),
+                Err(wrong) => Started::Said(Answer::Events(EventBody::said(&wrong.message))),
+                Ok(Params { document, operation, variables }) => {
+                    let document = document.unwrap_or_default();
+                    match self.service.prepare(&document, operation.as_deref()) {
+                        Err(refusal) => Started::Said(Answer::Events(EventBody::refused(refusal))),
+                        Ok(plan) if http.method == "GET" && plan.operation_type() == OperationType::Mutation => {
+                            Started::Said(Answer::Whole(HttpResponse { allow: Some("POST"), ..self.said(Media::Response, 405, "a mutation is to be asked for with POST") }))
+                        }
+                        Ok(_) => Started::Events(self.service.subscribe(&document, operation.as_deref(), variables.as_deref(), request)),
+                    }
+                }
+            }
+        };
+        async move {
+            match started {
+                Started::Whole(answering) => Answer::Whole(answering.await),
+                Started::Said(answer) => answer,
+                Started::Events(subscribing) => Answer::Events(match subscribing.await {
+                    Ok(subscription) => EventBody::live(subscription, self.extensions.as_deref()),
+                    Err(refusal) => EventBody::refused(refusal),
+                }),
+            }
+        }
     }
 
     /// The HTTP response that carries `reply`.
