@@ -55,10 +55,13 @@ const RIGHT: &str = r#"
     b.member(found, user).member(found, post).implement(user, node).implement(node, node);
     b.field(query, "boxed", user, |_: &Query| None::<Box<User>>);
     b.field(query, "shared", user.list(), |_: &Query| Vec::<std::sync::Arc<User>>::new());
+    b.subscribe(query, "events", user, |_: &Query| EventStream::of([User { id: 1 }]));
+    b.subscribe(query, "eventsOfLists", user.list(), async |_: &Query| Ok::<_, String>(EventStream::of([vec![User { id: 1 }]])));
+    b.subscribe(query, "eventsOfNodes", node, |_: &Query| EventStream::of([Some(User { id: 1 })]));
 "#;
 
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 25] = [
+const WRONG: [(&str, &str, &[&str]); 32] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -120,6 +123,29 @@ const WRONG: [(&str, &str, &[&str]); 25] = [
         &["this does not resolve a field of `Query` declared as `List<Member>`"],
     ),
     ("a_row_by_value_that_does_not_say_what_it_is", r#"b.field(query, "node", node, |_: &Query| Post { id: 1 });"#, &["this does not resolve a field of `Query` declared as `Member`"]),
+    (
+        "events_of_another_type",
+        r#"b.subscribe(query, "x", post, |_: &Query| EventStream::of([User { id: 1 }]));"#,
+        &["&'e User: Yielded<Object<Post>, _>` is not satisfied", "SchemaBuilder::subscribe"],
+    ),
+    ("a_leaf_as_an_event_of_an_object", r#"b.subscribe(query, "x", user, |_: &Query| EventStream::of([1]));"#, &["Yielded<Object<User>, _>` is not satisfied"]),
+    ("an_object_as_an_event_of_a_leaf", r#"b.subscribe(query, "x", INT, |_: &Query| EventStream::of([User { id: 1 }]));"#, &["the trait bound `User: OutputRef` is not satisfied"]),
+    (
+        "one_object_as_an_event_of_a_list",
+        r#"b.subscribe(query, "x", user.list(), |_: &Query| EventStream::of([User { id: 1 }]));"#,
+        &["&'e User: Yielded<List<Object<User>>, _>` is not satisfied"],
+    ),
+    (
+        "an_opener_of_another_type",
+        r#"b.subscribe(query, "x", INT, |_: &Post| EventStream::of([1]));"#,
+        &[
+            "this does not open a subscription to a field of `Query` declared as `Leaf`",
+            "not a resolver of a subscription's field",
+            "or a `Result` of the stream, where a `&T` is what resolves the field",
+        ],
+    ),
+    ("an_opener_that_returns_no_stream", r#"b.subscribe(query, "x", INT, |_: &Query| 1);"#, &["this does not open a subscription to a field of `Query` declared as `Leaf`"]),
+    ("a_stream_that_resolves_a_field", r#"b.field(query, "x", INT, |_: &Query| EventStream::of([1]));"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
     ("an_object_type_declared_on", r#"b.declare(user, "id", ID);"#, &["Object<User>", "Declares"]),
 ];
 

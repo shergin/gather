@@ -248,6 +248,58 @@ fn schema() {{ Schema::builder().register::<Query>(); }}"
     ]
 }
 
+/// A type whose block opens subscriptions.
+const SUBSCRIPTION: &str = "#[derive(Object)] struct Subscription;\nstruct PostById; impl Loader for PostById { type Key = i32; type Value = Post; async fn load(&self, _: &[i32]) -> Vec<Loaded<Post>> { vec![] } }\n";
+
+/// Methods that open no subscription, or one to events that a field cannot be.
+fn refused_subscriptions() -> Vec<Refused> {
+    let block = |name, body: &str, says| item(name, &format!("{SUBSCRIPTION}#[resolvers]\nimpl Subscription {{\n    {body}\n}}"), says);
+    const RESOLVES: &str = "this does not resolve a field of `Subscription` declared as `gather::Object<Post>`";
+    vec![
+        // The macro goes by the name `EventStream`. Under another the method is a resolver of
+        // the field's value, which a stream is not.
+        by_the_compiler(item(
+            "an_alias_of_a_stream",
+            &format!("{SUBSCRIPTION}type Posts = EventStream<Post>;\n#[resolvers] impl Subscription {{ fn /*^*/a(&self) -> Posts {{ EventStream::of([]) }} }}"),
+            RESOLVES,
+        )),
+        by_the_compiler(block("a_stream_that_may_not_be_there", "fn /*^*/a(&self) -> Option<EventStream<Post>> { None }", RESOLVES)),
+        // The compiler names the type of the event, and points at the attribute.
+        by_the_compiler(item(
+            "events_of_no_type",
+            &format!("{SUBSCRIPTION}/*^*/#[resolvers] impl Subscription {{ fn a(&self) -> EventStream<std::time::Duration> {{ EventStream::of([]) }} }}"),
+            "`Duration` has no GraphQL type as the result of a field",
+        )),
+        by_the_compiler(item(
+            "events_that_are_not_sync",
+            &format!(
+                "{SUBSCRIPTION}#[derive(Object)] struct Held {{ #[graphql(skip)] x: std::cell::Cell<i32>, y: i32 }}\n#[resolvers] impl Subscription {{ fn /*^*/a(&self) -> EventStream<Held> {{ EventStream::of([]) }} }}"
+            ),
+            "`Cell<i32>` cannot be shared between threads safely",
+        )),
+        by_the_compiler(block("events_that_borrow", "fn a<'a>(&'a self, posts: &'a Mark) -> EventStream<&'a Post> { /*^*/EventStream::of([]) }", "lifetime may not live long enough")),
+        by_the_compiler(block("events_that_are_loads", "fn /*^*/a(&self, posts: Lookup<PostById>) -> EventStream<Load<PostById>> { EventStream::of([]) }", "gather::Load<PostById>")),
+        by_the_compiler(block(
+            "a_batch_of_streams",
+            "async fn /*^*/a(all: Vec<&Self>) -> Vec<EventStream<Post>> { vec![] }",
+            "this does not open a subscription to a field of `Subscription` declared as",
+        )),
+        Refused {
+            and_more: false,
+            ..block(
+                "a_batch_that_returns_a_stream",
+                "async fn /*^*/a(all: Vec<&Self>) -> EventStream<Post> { EventStream::of([]) }",
+                "a batch returns one result for each object, in a `Vec`",
+            )
+        },
+        by_the_compiler(block(
+            "an_opener_that_is_not_send",
+            "async fn /*^*/a(&self) -> EventStream<i32> { let rc = std::rc::Rc::new(1); std::future::ready(()).await; drop(rc); EventStream::of([]) }",
+            "this does not open a subscription to a field of `Subscription` declared as `Leaf`",
+        )),
+    ]
+}
+
 /// Blocks with several mistakes, or with one that the rest of a program could fail for.
 fn refused_together() -> Vec<Refused> {
     const NOTHING: &str = "`name` is given nothing after its `=`";
@@ -732,6 +784,11 @@ fn what_does_not_compile_says_why_and_where() {
 #[test]
 fn every_mistake_of_a_block_is_said_and_nothing_else() {
     check_refused("refused_together", refused_together());
+}
+
+#[test]
+fn what_opens_no_subscription_says_so_and_where() {
+    check_refused("refused_subscriptions", refused_subscriptions());
 }
 
 #[test]
