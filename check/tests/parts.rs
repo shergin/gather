@@ -504,6 +504,7 @@ fn mistakes_are_errors_that_name_what_was_declared() {
         ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), instead("an object", "[Object!]"), None),
         ("?", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), None),
         ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), Some(0)),
+        ("??", Kind::Object, Outcome::Mistake(Mistake::Elsewhere(1)), "a row was returned for field `f0` that was filed for another field: it is at a position that this field has not".to_owned(), Some(0)),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Two), "the resolver wrote more than one value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Nothing), "the resolver wrote no value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Unreported), "field `f0` was not resolved".to_owned(), None),

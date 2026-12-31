@@ -319,6 +319,8 @@ pub(crate) enum NoChild {
     Unnamed,
     /// The field has no position at all: it was planned for no object.
     Nowhere,
+    /// The object is a row already, of a position that is none of the field's.
+    Elsewhere,
 }
 
 impl NoChild {
@@ -329,6 +331,7 @@ impl NoChild {
             NoChild::Unplanned(object) => format!("an object of type {} is not a possible type of field `{}`", object.0, field.name),
             NoChild::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", field.name),
             NoChild::Nowhere => format!("an object was returned for field `{}`, which was planned for none: it has no position for one", field.name),
+            NoChild::Elsewhere => format!("a row was returned for field `{}` that was filed for another field: it is at a position that this field has not", field.name),
         }
     }
 }
@@ -355,6 +358,24 @@ impl Plan {
             (Some(object), children) => children.iter().copied().find(|child| self.pos(*child).object == object).ok_or(NoChild::Unplanned(object)),
             (None, []) => Err(NoChild::Nowhere),
             (None, children) => self.child_by_rows(children, rows()).ok_or(NoChild::Unnamed),
+        }
+    }
+
+    /// Whether `field` holds a row that was filed at `pos`. A row stays at the position it
+    /// was filed at, with the fields that were selected there: it is an object of the fields
+    /// that have that position, and of no other. To hand it to another is a mistake of the
+    /// kernel, and the error says so.
+    #[inline]
+    pub(crate) fn holds(&self, field: &Field, pos: Pos) -> Result<(), NoChild> {
+        // Both are positions of this plan: the field's because a plan is built so, the
+        // row's because it arrived at a position that a field of this plan gave it. So
+        // their numbers say whether they are the same, and this is asked for every object
+        // that a load finds.
+        match &field.children[..] {
+            [child] if child.index == pos.index => Ok(()),
+            children if children.iter().any(|child| child.index == pos.index) => Ok(()),
+            [] => Err(NoChild::Nowhere),
+            _ => Err(NoChild::Elsewhere),
         }
     }
 

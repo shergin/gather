@@ -64,7 +64,8 @@
 //!
 //! Fields of abstract types: an object is written at the position for its object type. One of a
 //! type that the field was not planned for is an error at the object's place, which names the type
-//! and the field. So is an object where one is declared and the field has no position at all. So is one that does not say its type where the field has several positions.
+//! and the field. So is an object where one is declared and the field has no position at all, and a row that was
+//! filed for another field and is at a position that this field has not. So is one that does not say its type where the field has several positions.
 //!
 //! Leaves. What a kernel writes is held to the declared type:
 //!
@@ -700,6 +701,7 @@ impl<'m> Walk<'m> {
                 Mistake::List | Mistake::Objects => instead("a list"),
                 Mistake::Object if at.ty.kind == Kind::Whole && level == at.ty.depth() => format!("an object was returned for field `{}`, which was planned for none: it has no position for one", at.key),
                 Mistake::Object => instead("an object"),
+                Mistake::Elsewhere(_) => format!("a row was returned for field `{}` that was filed for another field: it is at a position that this field has not", at.key),
                 Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
                 Mistake::Nothing => "the resolver wrote no value".to_owned(),
                 Mistake::Two => "the resolver wrote more than one value".to_owned(),

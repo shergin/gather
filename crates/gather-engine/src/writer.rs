@@ -5,7 +5,7 @@
 use crate::exec::Cut;
 use crate::frame::{ItemList, Object, What, Yield};
 use crate::kernel::{FieldCx, KernelSet};
-use crate::plan::{Entry, Field, FieldKind, Plan, Pos, Position};
+use crate::plan::{Entry, Field, FieldKind, NoChild, Plan, Pos, Position};
 use crate::row::{AnyRow, Row, RowType};
 use crate::scope::Env;
 use crate::sink::{Bubble, Cur, ErrorKind, Flow, Raised, Seg, Sink};
@@ -172,7 +172,23 @@ impl Walk<'_> {
                     Err(Bubble::new())
                 }
             },
-            What::Filed(row) => self.row(sink, self.store.expect("a row was yielded in a scope that stores nothing"), row.0),
+            // A row is written from the position it was filed at, if that is one of this
+            // field's. Where nothing is stored there is no row to write: a list at a field
+            // without a position is written so.
+            What::Filed(row) => {
+                let held = match self.store.map(|store| store.row(row.0)) {
+                    Some((object, pos)) => self.plan.holds(field, pos).map(|()| (object, pos)),
+                    None if field.children.is_empty() => Err(NoChild::Nowhere),
+                    None => Err(NoChild::Elsewhere),
+                };
+                match held {
+                    Ok((object, pos)) => self.fields(sink, pos, object, Some(row.0)),
+                    Err(error) => {
+                        sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
+                        Err(Bubble::new())
+                    }
+                }
+            }
         }
     }
 

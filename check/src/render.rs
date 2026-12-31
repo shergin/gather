@@ -168,6 +168,8 @@ struct Source<'r, 'a> {
     given: Option<&'r [Handed<'a>]>,
     /// An object for where any will do: where none is declared, or where it does not say its type.
     any: Option<&'a Obj>,
+    /// A row for where one is handed over that the field has no position for.
+    row: Option<RowId>,
     form: u8,
     stored: bool,
 }
@@ -870,6 +872,16 @@ impl Spec {
                 }
                 self.give_list(source, items, level, start, out)
             }
+            Outcome::Mistake(Mistake::Elsewhere(_)) => {
+                hit(if level == 0 { Point::RowElsewhere } else { Point::RowElsewhereItem });
+                out.one(source.row.expect("the row was filed, or nothing is yielded"))
+            }
+            Outcome::Mistake(Mistake::Object) if source.row.is_some() => {
+                if self.is_homeless() && level == self.ty.depth() {
+                    hit(if level == 0 { Point::RowNowhere } else { Point::RowNowhereItem });
+                }
+                out.one(source.row.expect("matched above"))
+            }
             Outcome::Mistake(Mistake::Object | Mistake::Unnamed) => {
                 if self.is_homeless() && level == self.ty.depth() {
                     hit(match (level, source.stored) {
@@ -914,7 +926,7 @@ impl Spec {
     /// under `level` others.
     fn give_list<'a>(&self, source: &Source<'_, 'a>, items: &[Outcome], level: u8, start: usize, out: Yield<'_, 'a>) -> Flow {
         hit(Point::YieldList);
-        let Source { run, objects, given, any, form, stored } = *source;
+        let Source { run, objects, given, any, row, form, stored } = *source;
         // Now and then the kernel does not look at what becomes of each item, and says that all
         // is well.
         let deaf = any.is_some() && form == 2;
@@ -998,7 +1010,7 @@ impl Spec {
                         hit(Point::ExtendUnnamed);
                         list.extend(if count == 1 { std::slice::from_ref(object) } else { &objects[..count] })
                     }
-                    Outcome::Mistake(Mistake::Object) if extends => {
+                    Outcome::Mistake(Mistake::Object) if extends && row.is_none() => {
                         let object = any.expect("a list with an object that has no place is given with one");
                         // Here too any objects will do: those of whichever field has the most.
                         let others = object.node.children.iter().max_by_key(|children| children.len()).map_or(&[][..], Vec::as_slice);
@@ -1313,8 +1325,14 @@ impl Given {
         if given.is_none() {
             self.landing(outcome).into_iter().for_each(|index| self.arrives(run, &children[index]));
         }
+        let row = match elsewhere(outcome) {
+            Some(field) => self.filed_elsewhere(run, obj, field),
+            // Only an effect has rows, and it may hand one over in place of any object.
+            None if self.way.mode != Mode::Pure && self.way.form & 8 != 0 => run.any_filed(),
+            None => None,
+        };
         if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) {
-            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), form, stored: self.stored };
+            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), row, form, stored: self.stored };
             return self.give_value(&source, outcome, 0, self.start(obj.node.id), out);
         }
         // The kernel made every object itself.
@@ -1322,14 +1340,14 @@ impl Given {
             hit(Point::YieldKeep);
             let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
             out.keep(copies, |kept, out| {
-                let source = Source { run, objects: kept, given: None, any: None, form, stored: self.stored };
+                let source = Source { run, objects: kept, given: None, any: None, row, form, stored: self.stored };
                 self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
             })
         };
         match outcome {
             Outcome::Object(_) | Outcome::List(_) => keep(out),
             _ => {
-                let source = Source { run, objects: children, given: None, any: Some(obj), form, stored: self.stored };
+                let source = Source { run, objects: children, given: None, any: Some(obj), row, form, stored: self.stored };
                 self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
             }
         }
@@ -1341,6 +1359,10 @@ impl Given {
         let children = self.objects(obj);
         let whole = self.style(run, obj).is_some();
         if !whole && *self.outcome(obj) == Outcome::Mistake(Mistake::Unreported) {
+            return false;
+        }
+        if !whole && elsewhere(&self.outcome(obj)).is_some_and(|field| self.filed_elsewhere(run, obj, field).is_none()) {
+            // There was no room for the row, so the request is cut short, and there is nothing to yield.
             return false;
         }
         let given = if whole || children.is_empty() {
@@ -1376,6 +1398,21 @@ impl Given {
             run.fault(Class::Told, format!("a violation came back from the frame of {}", self.name()));
         }
         true
+    }
+
+    /// The row that the first object of `field`, another one of the same effect, was filed as.
+    fn filed_elsewhere(&self, run: &Run, obj: &Obj, field: usize) -> Option<RowId> {
+        run.filed(&obj.node.children[field][0])
+    }
+
+    /// Files the first object of `obj` for the field that `frame` reports, if another field of the
+    /// effect yields that row by mistake.
+    fn file_for_others<'s>(&self, run: &Run, frame: &mut Frame<'_, 's>, obj: &'s Obj) {
+        let position = &run.model().positions[self.position];
+        let yields = |other: usize| run.work[self.position].runs[other] && position.leader(other) == position.leader(self.field) && elsewhere(&obj.node.outcomes[other]) == Some(self.field);
+        if (0..position.fields.len()).any(yields) {
+            self.file(run, frame, &self.objects(obj)[0]);
+        }
     }
 
     /// Files the objects of `obj` that the rendering has filed before they are handed over, though
@@ -1415,6 +1452,15 @@ fn is_unnamed(outcome: &Outcome) -> bool {
     match outcome {
         Outcome::List(items) => items.iter().any(is_unnamed),
         outcome => *outcome == Outcome::Mistake(Mistake::Unnamed),
+    }
+}
+
+/// The other field that a row in `outcome` was filed for by mistake, if there is such a row.
+fn elsewhere(outcome: &Outcome) -> Option<usize> {
+    match outcome {
+        Outcome::List(items) => items.iter().find_map(elsewhere),
+        Outcome::Mistake(Mistake::Elsewhere(field)) => Some(*field),
+        _ => None,
     }
 }
 
@@ -1529,6 +1575,15 @@ fn answer<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     if !check_needs(spec, run, frame, row) {
         return;
     }
+    // Rows that are yielded where they do not belong are filed before anything is.
+    let obj = spec.sees(run, frame.row(row).get());
+    spec.file_for_others(run, frame, obj);
+    for index in 0..spec.provides {
+        let mut other = frame.provided(index);
+        if !lacks_arguments(run, &other) {
+            given(run, other.cx()).file_for_others(run, &mut other, obj);
+        }
+    }
     let own_first = spec.way.form & 1 == 0;
     if own_first {
         answer_field(run, frame, row);
@@ -1621,7 +1676,7 @@ pub(crate) fn write(run: &Run, sink: &mut Sink, outcome: &Outcome, form: u8) -> 
                     _ => sink.list([()], |sink, ()| write_something(sink)),
                 }
             }
-            Mistake::Object | Mistake::Objects | Mistake::Unnamed | Mistake::Unreported => unreachable!("not a mistake in writing"),
+            Mistake::Object | Mistake::Objects | Mistake::Unnamed | Mistake::Unreported | Mistake::Elsewhere(_) => unreachable!("not a mistake in writing"),
         },
         Outcome::Object(_) => unreachable!("an object is not written by its kernel"),
     }

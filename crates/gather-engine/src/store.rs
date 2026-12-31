@@ -199,6 +199,12 @@ impl<'s> Store<'s> {
         (stored.row, stored.pos)
     }
 
+    /// The position that row number `row` arrived at.
+    #[inline]
+    pub(crate) fn at(&self, row: u32) -> Pos {
+        self.rows[row as usize].pos
+    }
+
     #[inline]
     pub(crate) fn slot(&self, row: u32, col: usize) -> Slot {
         self.slots[self.rows[row as usize].slots as usize + col]

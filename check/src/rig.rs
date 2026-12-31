@@ -1327,6 +1327,11 @@ impl Run {
         lock(&self.calls).filed.get(&obj.node.id).copied()
     }
 
+    /// Some row that was filed in this scope, if there is one.
+    pub fn any_filed(&self) -> Option<RowId> {
+        lock(&self.calls).filed.iter().min_by_key(|(id, _)| **id).map(|(_, row)| *row)
+    }
+
     /// `obj` was filed as `row`, for whoever refers to it.
     pub fn file(&self, obj: &Obj, row: RowId) {
         lock(&self.calls).filed.insert(obj.node.id, row);

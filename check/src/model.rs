@@ -358,6 +358,9 @@ pub enum Mistake {
     Object,
     /// A list of objects where a leaf is declared.
     Objects,
+    /// A row that the same effect filed for the first object of this other field, which goes to a
+    /// position that the field has not. That object is filed whatever becomes of it.
+    Elsewhere(usize),
 }
 
 impl Outcome {
@@ -455,6 +458,7 @@ impl Model {
                 mistake: choices.pick(&[0, 0, 0, 25]),
             },
             choices,
+            conditions,
             positions: Vec::new(),
             pool: Vec::new(),
             nodes: 0,
@@ -751,6 +755,7 @@ struct Rates {
 struct Reader<'c, 'b> {
     choices: &'c mut Choices<'b>,
     rates: Rates,
+    conditions: u64,
     positions: Vec<Position>,
     /// By position: the objects that fields share.
     pool: Vec<Vec<Arc<Node>>>,
@@ -971,6 +976,7 @@ impl Reader<'_, '_> {
                 needed: field.links.needed,
                 shared: field.shared,
                 is_abstract: field.is_abstract(),
+                elsewhere: self.elsewhere(position, index, &children),
             };
             let mut objects = Vec::new();
             let outcome = match field.doomed.clone() {
@@ -989,6 +995,25 @@ impl Reader<'_, '_> {
             children.push(objects);
         }
         Arc::new(Node { id, position, outcomes, children, weight })
+    }
+
+    /// A field before `field` at `position` whose first object, of those in `children`, is filed by the
+    /// effect that reports both, and goes to a position that `field` has not. The request wants it, or
+    /// nothing would be filed.
+    fn elsewhere(&self, position: usize, field: usize, children: &[Vec<Obj>]) -> Option<usize> {
+        let position = &self.positions[position];
+        let own = &position.fields[field];
+        if own.ty.kind != Kind::Object {
+            return None;
+        }
+        let fits = |other: &usize| {
+            let first = children[*other].first().map(|first| first.node.position);
+            position.fields[*other].shared && position.leader(*other) == position.leader(field) && first.is_some_and(|first| position.fields[*other].children.contains(&first) && !own.children.contains(&first))
+        };
+        let mut found = (0..field).filter(fits).peekable();
+        found.peek()?;
+        let work = position.work(|when| when.holds(self.conditions));
+        found.find(|other| work.runs[*other])
     }
 
     /// Adds an object to `objects`, and returns its index there.
@@ -1029,6 +1054,10 @@ impl Reader<'_, '_> {
         if self.choices.odds(self.rates.error) {
             hit(if is_item { Point::ErrorItem } else { Point::ErrorOutcome });
             return Outcome::Error(self.failing());
+        }
+        if lists == 0 && let Some(field) = shape.elsewhere && self.choices.odds(40) {
+            hit(Point::Elsewhere);
+            return Outcome::Mistake(Mistake::Elsewhere(field));
         }
         // A needed field with mistakes makes them often: a frame is complete if none does.
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
@@ -1145,7 +1174,7 @@ impl Reader<'_, '_> {
         let fits = match mistake {
             Mistake::Nothing | Mistake::Two => true,
             Mistake::List | Mistake::Objects => lists == 0,
-            Mistake::Unnamed => false,
+            Mistake::Unnamed | Mistake::Elsewhere(_) => false,
             Mistake::Unreported => !is_item && shape.special,
             // Such a one was made above, or not.
             Mistake::Object => lists > 0 || shape.kind != Kind::Whole,
@@ -1323,6 +1352,8 @@ struct Shape {
     needed: bool,
     shared: bool,
     is_abstract: bool,
+    /// The field for which the same effect files a row that this one has no position for.
+    elsewhere: Option<usize>,
 }
 
 impl fmt::Display for Condition {

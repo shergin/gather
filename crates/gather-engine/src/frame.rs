@@ -37,6 +37,10 @@ pub struct Target {
 }
 
 /// A row of the scope, by number.
+///
+/// It is good in the scope it was filed in and nowhere else: a number says nothing of where
+/// it is from, so the engine cannot tell one that was kept from another request, or from
+/// another root field of an operation that runs them one after another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowId(pub(crate) u32);
 
@@ -100,6 +104,8 @@ impl<'s> Scope<'_, 's> {
 /// It is lent: a reference that lives as long as the rows do. To hand over an object by
 /// value, have it kept first ([`Yield::keep`], [`Scope::keep`]). A row that was
 /// [filed](Frame::file) before is an object too: that is how several rows share one child.
+/// It is an object of the field it was filed through, and of any other that has the same
+/// position; handed to a field that has not, it is an error of that field.
 ///
 /// At a field of an abstract type an object says which object type it is, with
 /// [`of`](Object::of). It need not where the object types of the field have rows of Rust
@@ -117,7 +123,8 @@ pub(crate) enum What<'a> {
 }
 
 impl<'a> Object<'a> {
-    /// The same object, said to be of object type `object`.
+    /// The same object, said to be of object type `object`. This says nothing of a row that
+    /// was filed: it is of the type it was filed as.
     pub fn of(self, object: ObjectId) -> Self {
         Object { object: Some(object), ..self }
     }
@@ -306,11 +313,18 @@ impl<'s> Frame<'_, 's> {
     /// the field, or if it has no room for another object ([`Budget`](crate::Budget)) or is
     /// cut short already, whatever room is left. Handing the same object to a `Yield` does
     /// what is due in each case.
+    ///
+    /// A row that was filed already stays the row it is. It is given back if this field
+    /// holds it, which is if the position it was filed at is one of this field's, and
+    /// nothing else is asked of it: the room it takes it took when it was filed.
     #[track_caller]
     pub fn file(&mut self, object: impl Into<Object<'s>>) -> Option<RowId> {
         let object = object.into();
         match object.what {
-            What::Filed(row) => Some(row),
+            What::Filed(row) => {
+                let at = self.core.store.at(row.0);
+                self.core.plan.holds(self.field(), at).ok().map(|()| row)
+            }
             What::Lent(row) => {
                 // Nothing starts below a field that is not wanted.
                 if !self.wanted() {
@@ -490,7 +504,15 @@ impl<'s> Frame<'_, 's> {
             return (self.misplaced(level, "an object"), None);
         }
         let row = match object.what {
-            What::Filed(row) => return (Slot { value: Value::One(row.0), errors: 0 }, None),
+            // A row that was filed is at a position already, and is held only by a field
+            // that has that position.
+            What::Filed(row) => {
+                let at = self.core.store.at(row.0);
+                return match self.core.plan.holds(self.field(), at) {
+                    Ok(()) => (Slot { value: Value::One(row.0), errors: 0 }, None),
+                    Err(error) => (self.mistaken(error.at(self.field())), None),
+                };
+            }
             What::Lent(row) => row,
         };
         match self.core.plan.child_for(self.field(), object.object, || Some(row.row_type())) {

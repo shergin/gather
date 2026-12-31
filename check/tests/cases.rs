@@ -318,19 +318,20 @@ fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
     assert_eq!(missed, []);
 }
 
-/// And an object at a field that has no position for one, in every way to hand it over. A case in two
-/// hundred or so has one, so fewer are run.
+/// And an object at a field that has no position for one, in every way to hand it over, or a row of
+/// another position. A case in two hundred or so has one, so fewer are run.
 #[test]
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
 fn the_cases_of_a_seed_cover_every_object_without_a_position() {
     use Point::*;
     let homeless = |outcome: &Outcome| *outcome == Outcome::Mistake(gather_check::model::Mistake::Object);
+    let elsewhere = |outcome: &Outcome| matches!(outcome, Outcome::Mistake(gather_check::model::Mistake::Elsewhere(_)));
     let cover = run_so_many_that(8, 1000, |bytes| {
         let model = Case::read(bytes).model;
-        let fields = model.catalog.iter().flat_map(|node| node.outcomes.iter().enumerate().map(|(field, outcome)| (model.positions[node.position].fields[field].ty.kind, outcome)));
-        fields.filter(|(kind, _)| *kind == Kind::Whole).any(|(_, outcome)| has(outcome, &homeless))
+        let mut fields = model.catalog.iter().flat_map(|node| node.outcomes.iter().enumerate().map(|(field, outcome)| (model.positions[node.position].fields[field].ty.kind, outcome)));
+        fields.any(|(kind, outcome)| has(outcome, &elsewhere) || kind == Kind::Whole && has(outcome, &homeless))
     });
-    let points = [Homeless, HomelessWritten, HomelessStored, HomelessItemWritten, HomelessItemStored, HomelessExtendWritten, HomelessExtendStored, HomelessExtendMany, HomelessFile];
+    let points = [Homeless, HomelessWritten, HomelessStored, HomelessItemWritten, HomelessItemStored, HomelessExtendWritten, HomelessExtendStored, HomelessExtendMany, HomelessFile, Elsewhere, RowElsewhere, RowElsewhereItem, RowNowhere, RowNowhereItem];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);
 }
