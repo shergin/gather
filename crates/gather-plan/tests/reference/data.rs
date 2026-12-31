@@ -162,6 +162,11 @@ impl Maker<'_> {
         }
         let named = self.schema.type_definition(ty.named());
         match named.kind() {
+            // What is no value of any enum here: a name, or something else than a name.
+            TypeKind::Enum if self.trouble() => {
+                let wrong = [Held::text("PURPLE"), Held::text("red"), Held::text(""), Held::Int(0), Held::Boolean(true)];
+                wrong[self.random.below(wrong.len())].clone()
+            }
             TypeKind::Enum => {
                 let values: Vec<&str> = named.values().iter().map(|value| value.name()).collect();
                 Held::text(self.random.pick(&values))

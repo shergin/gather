@@ -6,7 +6,8 @@
 //! The reference walks a bound operation. It shares nothing with the planner: it collects
 //! fields, reads `@skip` and `@include` and makes arguments and variables itself, for every
 //! object anew. Of the library it uses the bound operation, the schema, and `Schema::coerce`
-//! for the value of a literal.
+//! for the value of a literal. The schema it is given has no checks of its scalars: it holds
+//! values to the rules of [`rule`] itself, once they are made.
 //!
 //! A test file that includes this includes `common` as well.
 
@@ -260,6 +261,34 @@ pub fn compare(response: &Response, expected: &Expected) -> Result<(), String> {
     Err(said)
 }
 
+// ---- Scalars of a schema's own ----------------------------------------------------------
+
+/// Whether `value` is one of the scalar named `scalar`: an `Even` is an even integer, and a
+/// `Range` an object with a `from` that is not past its `to`. Any other scalar takes anything.
+pub fn rule(scalar: &str, value: &Value) -> bool {
+    let number = |name: &str| value.get(name).and_then(Value::as_i32);
+    match scalar {
+        "Even" => value.as_i32().is_some_and(|number| number % 2 == 0),
+        "Range" => matches!((number("from"), number("to")), (Some(from), Some(to)) if from <= to),
+        _ => true,
+    }
+}
+
+/// Whether every value for a scalar in `value`, which was made for type `ty`, is one by its
+/// rule.
+fn ruled(schema: &Schema, ty: TypeRef, value: &Value) -> bool {
+    let named = schema.type_definition(ty.named());
+    match (value, ty.item()) {
+        (Value::Null, _) => true,
+        (Value::List(items), Some(item)) => items.iter().all(|value| ruled(schema, item, value)),
+        (_, Some(_)) => panic!("{value} was made for a list"),
+        (Value::Object(fields), None) if named.kind() == TypeKind::InputObject => {
+            fields.iter().all(|(name, value)| ruled(schema, named.input_field(name).expect("a field of the type").ty(), value))
+        }
+        _ => rule(named.name(), value),
+    }
+}
+
 // ---- Variables --------------------------------------------------------------------------
 
 /// The values of an operation's variables, by name.
@@ -279,7 +308,11 @@ pub fn coerce_variables(schema: &Schema, operation: Operation<'_>, given: &[(Str
             (Some(Value::Null), _) => Some(Value::Null),
             (Some(value), _) => schema.coerce(FromJson(value), variable.ty(), &|_| None).ok()?,
         };
-        coerced.insert(variable.name().to_owned(), made.expect("a value without variables is made"));
+        let made = made.expect("a value without variables is made");
+        if !ruled(schema, variable.ty(), &made) {
+            return None;
+        }
+        coerced.insert(variable.name().to_owned(), made);
     }
     Some(coerced)
 }
@@ -444,6 +477,9 @@ impl<'a> Executor<'a> {
                 (Some(Ok(value)), _) => Some(value),
                 (Some(Err(literal)), _) => schema.coerce(literal, argument.ty(), &|name| self.variables.get(name)).map_err(|_| argument.name())?,
             };
+            if made.as_ref().is_some_and(|made| !ruled(schema, argument.ty(), made)) {
+                return Err(argument.name());
+            }
             coerced.extend(made.map(|made| (argument.name(), made)));
         }
         Ok(coerced)
@@ -510,6 +546,17 @@ impl<'a> Executor<'a> {
 
     /// `CoerceResult`.
     fn coerce_result(&mut self, ty: TypeId, held: &Held, arguments: &str) -> Result<Json, Propagated> {
+        let named = self.schema.type_definition(ty);
+        if named.kind() == TypeKind::Enum {
+            // "Return a value which is a legal value of the enum": the name of one.
+            let message = match held {
+                Held::Text(name) if named.values().iter().any(|value| value.name() == name) => return Ok(Json::String(name.clone())),
+                Held::Text(name) => Message::Is(format!("the resolver returned `{name}`, and `{}` has no such value", named.name())),
+                _ => Message::Any,
+            };
+            self.raise(ErrorKind::Mistake, message);
+            return Err(Propagated);
+        }
         Ok(match held {
             Held::Int(number) if ty == TypeId::ID => Json::String(number.to_string()),
             Held::Int(number) if ty == TypeId::INT && i32::try_from(*number).is_err() => {

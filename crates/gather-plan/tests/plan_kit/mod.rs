@@ -45,6 +45,11 @@ pub fn root() -> &'static Thing {
     &THINGS[0]
 }
 
+/// The same object, for a service to keep.
+pub fn own_root() -> Thing {
+    Thing { number: 0 }
+}
+
 /// What a field gives.
 #[derive(Clone, Debug)]
 pub enum Give {
@@ -144,7 +149,13 @@ impl Kit {
     /// what is natural.
     #[track_caller]
     pub fn with<const N: usize>(schema: &str, special: [(&str, Answer); N]) -> Kit {
-        let schema: Arc<Schema> = Arc::new(schema.parse().unwrap_or_else(|errors| panic!("{errors}\nin the schema:\n{schema}")));
+        Kit::of(schema.parse().unwrap_or_else(|errors| panic!("{errors}\nin the schema:\n{schema}")), special)
+    }
+
+    /// The same for a schema that is built already, for what no text says of one.
+    #[track_caller]
+    pub fn of<const N: usize>(schema: Schema, special: [(&str, Answer); N]) -> Kit {
+        let schema = Arc::new(schema);
         let mut special = HashMap::from(special);
         let (mut answers, mut names) = (HashMap::new(), Vec::new());
         let (mut pure, mut effect) = (KernelMap::builder(schema.clone()), KernelMap::builder(schema.clone()));
@@ -274,8 +285,8 @@ impl Kit {
     }
 }
 
-/// What a field named `name`, of type `ty`, gives by default. A number is 1, and a text is the
-/// name of the field. An object of an interface or a union is of its first possible type, and
+/// What a field named `name`, of type `ty`, gives by default. A number is 1, a text is the name
+/// of the field, and an enum value is the first of its enum. An object of an interface or a union is of its first possible type, and
 /// a list of them has one object of each. Any other list has one item.
 fn natural(schema: &Schema, name: &str, ty: TypeRef) -> Give {
     let named = schema.type_definition(ty.named());
@@ -288,6 +299,7 @@ fn natural(schema: &Schema, name: &str, ty: TypeRef) -> Give {
     match (named.kind(), ty.named()) {
         (TypeKind::Object, id) => Give::Object(id, 1),
         (TypeKind::Interface | TypeKind::Union, _) => named.possible_types().get(0).map_or(Give::Null, |object| Give::Object(object.id(), 1)),
+        (TypeKind::Enum, _) => Give::Text(named.values().get(0).expect("an enum has a value").name().to_owned()),
         (_, TypeId::INT) => Give::Int(1),
         (_, TypeId::FLOAT) => Give::Float(1.5),
         (_, TypeId::BOOLEAN) => Give::Boolean(true),

@@ -207,6 +207,21 @@ fn a_query_that_is_refused() {
     }
 }
 
+/// A variable that the check of its scalar refuses is one that cannot be coerced: 422, with
+/// what the check says.
+#[test]
+fn a_variable_that_a_check_refuses_is_422() {
+    let kit = Kit::new();
+    let document = "query ($of: Even!) { half(of: $of) }";
+    let body = |of: &str| format!(r#"{{"query": "{document}", "variables": {{"of": {of}}}}}"#);
+    refused(&kit, post(&body("3")), 422, "variable `$of`: `3` is not a value of `Even!`: it is not an even integer");
+    let query = format!("query={}&variables={}", encoded(document), encoded(r#"{"of": 3}"#));
+    refused(&kit, get(&query), 422, "it is not an even integer");
+    // One that a document writes is an error of validation, with the same status.
+    refused(&kit, post(&asking("{ half(of: 3) }")), 422, "`3` is not a value of `Even!`: it is not an even integer");
+    assert_eq!(kit.data(post(&body("4"))), r#"{"half":2}"#);
+}
+
 /// Every error that is found comes back, and says where in the document it is.
 #[test]
 fn errors_say_where_they_are() {

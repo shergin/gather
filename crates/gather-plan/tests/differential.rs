@@ -98,12 +98,53 @@ const DEFAULTS: &str = r#"
     type Mutation { open(at: Int!): Page }
 "#;
 
-const SCHEMAS: [&str; 5] = [ABSTRACT, LISTS, INPUTS, STRICT, DEFAULTS];
+/// Enums at every kind of place, and scalars with a rule (`reference::rule`) given as they are,
+/// in lists, in input objects and as defaults.
+const LEAVES: &str = r#"
+    schema { query: Query mutation: Mutation }
+    scalar Even
+    scalar Range
+    scalar Json
+    enum Color { RED GREEN BLUE }
+    enum Size { S M L }
+    enum One { ONLY }
+    input Paint { color: Color = RED even: Even! = 4 range: Range many: [Even] = 2 more: Paint }
+    interface Painted { color: Color! sizes(of: [Size!] = [S, M]): [Size] }
+    type Wall implements Painted { color: Color! sizes(of: [Size!] = [S, M]): [Size] half(of: Even = 2): String grid: [[Color!]!] next(by: Range): Wall only: One! }
+    type Door implements Painted { color: Color! sizes(of: [Size!] = L, by: Even): [Size!]! opens(at: Range! = { from: 0, to: 4 }, steps: [Even!]): Color }
+    union Thing = Wall | Door
+    type Query {
+        wall: Wall painted: [Painted!] color(like: Paint): Color even(of: Even!, or: [[Even]]): String size: Size
+        thing(in: Range, paint: Paint = { range: { from: 1, to: 2 } }): Thing json(value: Json): Json
+    }
+    type Mutation { paint(with: Paint!): Wall! pick(of: [Range!]!): Color size: Size }
+"#;
 
-/// Each schema, read once.
-fn schemas() -> &'static [Arc<Schema>; 5] {
-    static READ: OnceLock<[Arc<Schema>; 5]> = OnceLock::new();
-    READ.get_or_init(|| SCHEMAS.map(|text| Arc::new(read(text))))
+const SCHEMAS: [&str; 6] = [ABSTRACT, LISTS, INPUTS, STRICT, DEFAULTS, LEAVES];
+
+/// Each schema, read once, with the checks of its scalars.
+fn schemas() -> &'static [Arc<Schema>; 6] {
+    static READ: OnceLock<[Arc<Schema>; 6]> = OnceLock::new();
+    READ.get_or_init(|| SCHEMAS.map(|text| Arc::new(with_rules(text))))
+}
+
+/// The same without the checks, for the reference, which has the rules by itself.
+fn unchecked() -> &'static [Schema; 6] {
+    static READ: OnceLock<[Schema; 6]> = OnceLock::new();
+    READ.get_or_init(|| SCHEMAS.map(read))
+}
+
+/// What the check of a scalar says of a value that breaks its rule.
+const BROKEN: &str = "it breaks the rule";
+
+fn with_rules(text: &str) -> Schema {
+    let mut b = Schema::builder();
+    b.document(&parse(text));
+    for scalar in ["Even", "Range"].into_iter().filter(|scalar| text.contains(&format!("scalar {scalar}\n"))) {
+        let id = b.named(scalar);
+        let _ = b.ty(id).check(move |value| if rule(scalar, value) { Ok(()) } else { Err(BROKEN.to_owned()) });
+    }
+    b.build().unwrap_or_else(|errors| panic!("{errors}"))
 }
 
 // ---- One case ---------------------------------------------------------------------------
@@ -141,12 +182,18 @@ impl Drop for Case {
 /// Runs the case of `seed`: one document, planned once, for a few requests over two worlds.
 fn case(seed: u64, tally: &mut Tally) {
     let mut random = Random::new(seed);
-    let schema = &schemas()[(seed % SCHEMAS.len() as u64) as usize];
+    let number = (seed % SCHEMAS.len() as u64) as usize;
+    let (schema, unchecked) = (&schemas()[number], &unchecked()[number]);
     let text = document(schema, random.next());
     let mut case = Case { seed, said: text.clone() };
     let set = match OperationSet::bind(schema, &parse(&text), Budget::UNLIMITED) {
         Ok(set) => set,
-        Err(_) => return tally.count("document that does not bind"),
+        Err(errors) => {
+            if errors.iter().any(|error| error.message().contains(BROKEN)) {
+                tally.count("literal that breaks a rule");
+            }
+            return tally.count("document that does not bind");
+        }
     };
     tally.count("document");
     let operation = set.operation(None).expect("there is one operation");
@@ -168,11 +215,14 @@ fn case(seed: u64, tally: &mut Tally) {
         case.said = format!("{text}\nvariables: {}\nkernels: {kinds:?}, request {number}\n{plan}", given.text);
 
         let variables = VariableSet::read(schema, plan.variables(), &given.text);
-        let expected = coerce_variables(schema, operation, &given.values);
+        let expected = coerce_variables(unchecked, operation, &given.values);
         let (variables, expected) = match (variables, expected) {
             (Ok(variables), Some(expected)) => (variables, expected),
-            (Err(_), None) => {
+            (Err(errors), None) => {
                 tally.count("request error");
+                if errors.iter().any(|error| error.message().contains(BROKEN)) {
+                    tally.count("variable that breaks a rule");
+                }
                 continue;
             }
             (Ok(_), None) => panic!("the reference refuses the variables, and the library does not"),
@@ -184,7 +234,7 @@ fn case(seed: u64, tally: &mut Tally) {
         let clock = Arc::new(Clock::default());
         let context = Context::new().with(world.clone()).with(clock.clone());
         let response = run(&clock, plan.execute(&map, &world.nodes[root], variables, Request::new(&context)));
-        let expected = execute(schema, operation, &expected, world, root);
+        let expected = execute(unchecked, operation, &expected, world, root);
         if let Err(difference) = compare(&response, &expected) {
             panic!("{difference}");
         }
@@ -209,6 +259,14 @@ fn case(seed: u64, tally: &mut Tally) {
         if expected.errors.len() > 1 {
             tally.count("several errors");
         }
+        for error in &response.errors {
+            if error.message.contains(BROKEN) {
+                tally.count("argument that breaks a rule");
+            }
+            if error.message.contains("has no such value") {
+                tally.count("name that an enum has not");
+            }
+        }
         for error in &expected.errors {
             tally.count(match (error.kind, &error.message) {
                 (gather_engine::ErrorKind::Null, _) => "null error",
@@ -225,7 +283,7 @@ fn case(seed: u64, tally: &mut Tally) {
 
 /// Runs the cases of one schema, and checks that they had something to say.
 #[track_caller]
-fn differential(schema: usize) {
+fn differential(schema: usize) -> Tally {
     let (mut tally, most) = (Tally::default(), cases(3_000, 60_000) as usize);
     for number in 0..most {
         case((number * SCHEMAS.len() + schema) as u64, &mut tally);
@@ -246,31 +304,43 @@ fn differential(schema: usize) {
     }
     tally.has("wrong value", most / 200);
     tally.has("data is null", most / 200);
+    tally
 }
 
 #[test]
 fn abstract_types() {
-    differential(0);
+    let _ = differential(0);
 }
 
 #[test]
 fn lists_of_lists() {
-    differential(1);
+    let _ = differential(1);
 }
 
 #[test]
 fn input_values() {
-    differential(2);
+    let _ = differential(2);
 }
 
 #[test]
 fn nothing_nullable() {
-    differential(3);
+    let _ = differential(3);
 }
 
 #[test]
 fn defaults_of_interfaces() {
-    differential(4);
+    let _ = differential(4);
+}
+
+/// The names that resolvers give for enums, right and wrong, and values that a scalar's rule
+/// refuses: in a variable before anything runs, and with a variable in them at the field.
+#[test]
+fn enums_and_checked_scalars() {
+    let tally = differential(5);
+    for what in ["name that an enum has not", "variable that breaks a rule", "argument that breaks a rule"] {
+        tally.has(what, 100);
+    }
+    tally.has("literal that breaks a rule", 10);
 }
 
 /// The one case that `DIFFERENTIAL_SEED` says, if it says one.

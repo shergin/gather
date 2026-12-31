@@ -483,7 +483,9 @@ impl<'s> Frame<'_, 's> {
     #[cold]
     #[inline(never)]
     fn misplaced(&mut self, level: u8, what: &str) -> Slot {
-        let ty = self.field().ty.at(level);
+        // An enum by its name, as the sink says it of a value that is written in place.
+        let plan = self.core.plan;
+        let ty = self.field().ty.at(level).written(plan.enumerations.as_deref().unwrap_or_default());
         self.mistaken(format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
     }
 

@@ -294,10 +294,11 @@ pub struct Response {
 }
 
 /// The sink a request's response is written to.
-fn sink_for(request: &Request<'_>) -> Sink {
+fn sink_for(plan: &Plan, request: &Request<'_>) -> Sink {
     let mut sink = Sink::new(256);
     sink.listed = request.budget.errors;
     sink.room = request.budget.bytes;
+    sink.enumerations.clone_from(&plan.enumerations);
     sink
 }
 
@@ -388,7 +389,7 @@ pub fn execute<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl I
 
 async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
-    let mut sink = sink_for(&request);
+    let mut sink = sink_for(plan, &request);
     if !plan.pos(at).stored {
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, None);
@@ -449,7 +450,7 @@ pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root:
 async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
     let position = plan.pos(at);
-    let mut sink = sink_for(&request);
+    let mut sink = sink_for(plan, &request);
     let object = Open::root(&mut sink);
     let mut flow = Ok(());
     // Why the request was cut short, once it was, and what is left of its budget: the points

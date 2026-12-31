@@ -342,6 +342,23 @@ fn a_number_of_another_builder() {
     Schema::builder().ty(id);
 }
 
+/// The name of a type is known from its number, defined or not, built in or not.
+#[test]
+fn a_name_by_its_number() {
+    let mut b = Schema::builder();
+    let (later, query) = (b.named("Later"), b.define(TypeKind::Object, "Query").id());
+    assert_eq!((b.name(later), b.name(query), b.name(TypeId::INT), b.name(TypeId::ID)), ("Later", "Query", "Int", "ID"));
+    b.define(TypeKind::Scalar, "Later");
+    assert_eq!(b.name(later), "Later");
+}
+
+#[test]
+#[should_panic(expected = "the builder has no type with this number")]
+fn a_name_by_a_number_of_another_builder() {
+    let id = Schema::builder().define(TypeKind::Scalar, "S").id();
+    Schema::builder().name(id);
+}
+
 /// A type is added to long after it is defined, and what is added comes last.
 #[test]
 fn a_type_is_added_to_later() {
@@ -466,6 +483,25 @@ fn errors_of_code_and_text() {
 // ---------------------------------------------------------------------------------------
 // What is refused
 // ---------------------------------------------------------------------------------------
+
+/// A caller refuses a schema for reasons of its own: one in which nothing else is wrong, and
+/// one in which something is.
+#[test]
+fn what_the_caller_refuses() {
+    refused("not on a Sunday", |b| _ = b.refuse("not on a Sunday"));
+
+    let mut b = Schema::builder();
+    b.define(TypeKind::Object, "Query").field("a", INT);
+    b.refuse("the first reason").refuse(String::from("the second"));
+    b.define(TypeKind::Object, "Empty");
+    b.define(TypeKind::Scalar, "Query");
+    b.refuse("the first reason");
+    let errors = b.build().unwrap_err();
+    let mut messages: Vec<&str> = errors.iter().map(|error| error.message()).collect();
+    messages.sort();
+    assert_eq!(messages, ["the first reason", "the first reason", "the second", "type `Empty` has no fields", "type `Query` is defined twice"]);
+    assert!(errors.iter().all(|error| error.location().is_none()), "{errors}");
+}
 
 /// A name is defined once, and the names of what is built in are taken: in code that holds
 /// for the built-in directives too.

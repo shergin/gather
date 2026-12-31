@@ -276,8 +276,10 @@ impl Schema {
     /// a default. What the value of a variable will be is not known here: `variable` is
     /// asked about each one that stands where a type is expected, with that type, and says
     /// what is wrong with it there, if anything. Inside a value for a custom scalar no type
-    /// is expected, and a variable there is not asked about. All that holds of such a value
-    /// is that an object in it gives no field twice.
+    /// is expected, and a variable there is not asked about. What holds of such a value is
+    /// that an object in it gives no field twice, and what the scalar's own check says of it
+    /// ([`TypeDraft::check`](crate::TypeDraft::check)), if the scalar has one and no variable
+    /// stands in the value.
     ///
     /// The first thing wrong is returned.
     ///
@@ -303,7 +305,8 @@ impl Schema {
     /// - one value where a list is expected is a list of that one;
     /// - an input object has its fields in the order of its type, with the default of each
     ///   field that is not given and has one;
-    /// - what is given for a custom scalar is as it was given.
+    /// - what is given for a custom scalar is as it was given, and is held to the scalar's
+    ///   check if it has one.
     ///
     /// `variable` says the value of a variable, by its name without the `$`: a value that
     /// was made for the variable's own type, or `None` if the variable has none. Such a
@@ -316,7 +319,8 @@ impl Schema {
     /// default then stands in is for the caller, who knows what the value is given for.
     ///
     /// A value that passes `fits` is made, whatever its variables are, unless one of them
-    /// is null or missing where it may not be. What is made nests no deeper than
+    /// is null or missing where it may not be, or the check of a custom scalar refuses what
+    /// a value with a variable inside it came to. What is made nests no deeper than
     /// [`Value::MAX_DEPTH`], the values of variables apart, which are as they were given.
     ///
     /// `ty` is to be a type that a value can be given for: a scalar, an enum or an input
@@ -428,14 +432,20 @@ impl<'a, V: Input<'a>> Walk<'_, '_, 'a, '_, V> {
             (TypeKind::Scalar, _) => match scalar(value, shape, named, making).map_err(wrong)? {
                 Scalar::Made(made) => Ok(made),
                 // A custom scalar reads what it likes, and only its own code knows what that
-                // is.
+                // is: the scalar's check, if it has one.
                 Scalar::Custom => {
                     let levels = plain(value, depth)?;
                     self.reach(depth - levels);
-                    match &self.variables {
-                        Variables::Ask(_) => Ok(None),
-                        Variables::Read(read) => Ok(Some(copy(value, *read))),
+                    let made = match &self.variables {
+                        Variables::Read(read) => Some(copy(value, *read)),
+                        // What is not made is made for the check alone, unless a variable
+                        // stands in it: what that will be, a request says.
+                        Variables::Ask(_) => record.check.as_ref().filter(|_| constant(value)).map(|_| copy(value, &|_| None)),
+                    };
+                    if let (Some(check), Some(made)) = (&record.check, &made) {
+                        check(made).map_err(wrong)?;
                     }
+                    Ok(made.filter(|_| making))
                 }
             },
             (TypeKind::Enum, Shape::Enum(name) | Shape::Text(name)) => match named.value(name) {
@@ -639,6 +649,17 @@ fn copy<'a, 'v, V: Input<'a>>(value: V, variable: &dyn Fn(&str) -> Option<&'v Va
             }
             Value::Object(fields)
         }
+    }
+}
+
+/// Whether no variable stands in `value`, so that what it is does not wait for a request.
+/// How deep the value goes was bounded before ([`plain`]).
+fn constant<'a, V: Input<'a>>(value: V) -> bool {
+    match value.shape() {
+        Shape::Variable(_) => false,
+        Shape::List(len) => (0..len).filter_map(|index| value.item(index)).all(constant),
+        Shape::Object(len) => (0..len).filter_map(|index| value.field(index)).all(|(_, inner)| constant(inner)),
+        _ => true,
     }
 }
 

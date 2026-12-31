@@ -162,6 +162,12 @@ impl From<i32> for Value {
     }
 }
 
+impl From<u32> for Value {
+    fn from(value: u32) -> Self {
+        Value::from(i64::from(value))
+    }
+}
+
 impl From<f64> for Value {
     /// The number as the language writes it. One that is not finite has no such form, and
     /// is refused where a schema takes the value.

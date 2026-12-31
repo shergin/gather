@@ -175,6 +175,7 @@ version = "0.0.1"
 dependencies = [
  "gather-engine",
  "gather-plan",
+ "gather-schema",
  "gather-syntax",
  "hifijson",
 ]

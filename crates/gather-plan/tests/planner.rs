@@ -791,7 +791,7 @@ fn leaf_types() {
           s: String  Query.s
           b: Boolean  Query.b
           id: ID!  Query.id
-          day: Scalar  Query.day
+          day: Day  Query.day
           date: [Scalar!]  Query.date
           json: Scalar  Query.json
         ",

@@ -11,6 +11,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::json::write_json_str;
@@ -18,7 +19,7 @@ use crate::kernel::{KernelId, KernelSet, Manifest, Requirement};
 use crate::row::{Row, RowType};
 use crate::scope::Context;
 use crate::sink::{Cur, Failure, Seg};
-use crate::ty::Ty;
+use crate::ty::{Enumeration, Ty};
 
 /// A position of a plan. It belongs to the plan it was made for; using it with another
 /// panics.
@@ -247,6 +248,9 @@ impl Plan {
     ///
     /// [`json::MAX_DEPTH`]: crate::json::MAX_DEPTH
     pub const MAX_DEPTH: usize = 128;
+
+    /// How many enums one plan can declare ([`PlanBuilder::enumeration`]).
+    pub const MAX_ENUMERATIONS: usize = Ty::ENUMERATIONS;
 }
 
 /// What to do for one operation. Immutable, and shared by every request that runs it.
@@ -262,6 +266,9 @@ pub struct Plan {
     requirements: Vec<(Requirement, Box<str>)>,
     /// How many fields have a recipe for their arguments.
     cells: u32,
+    /// The enums that fields are declared as, if there are any: a type says which of them
+    /// it is of by its place here.
+    pub(crate) enumerations: Option<Arc<[Arc<Enumeration>]>>,
 }
 
 /// What a plan holds for a field whose arguments depend on the request: plain data, such as
@@ -444,6 +451,7 @@ fn encode_key(key: &str) -> Box<[u8]> {
 /// and panics where it is made.
 pub struct PlanBuilder {
     plan: Plan,
+    enumerations: Vec<Arc<Enumeration>>,
 }
 
 impl Default for PlanBuilder {
@@ -455,7 +463,32 @@ impl Default for PlanBuilder {
 impl PlanBuilder {
     pub fn new() -> Self {
         static PLANS: AtomicU32 = AtomicU32::new(1);
-        PlanBuilder { plan: Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0 } }
+        let plan = Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0, enumerations: None };
+        PlanBuilder { plan, enumerations: Vec::new() }
+    }
+
+    /// Declares an enum, and gives the type of a field that is one of its values: a leaf
+    /// that a kernel writes as the name of a value, held to the names the enumeration has
+    /// ([`Enumeration`]). The type is nullable, and takes `non_null` and `list` like any
+    /// other.
+    ///
+    /// The type is this plan's. It says which of the plan's enumerations it is of and not
+    /// what that one is, so in another plan it is another enum, or none. Each call declares
+    /// one more: a planner keeps the type it was given for an enum. The enumeration itself
+    /// is shared and not copied, so one that is kept in an `Arc` serves every plan.
+    ///
+    /// ```
+    /// use gather_engine::{Enumeration, PlanBuilder};
+    ///
+    /// let mut b = PlanBuilder::new();
+    /// let color = b.enumeration(Enumeration::new("Color", ["RED", "GREEN"]));
+    /// assert_eq!(color.non_null().list().to_string(), "[Enum!]");
+    /// ```
+    #[track_caller]
+    pub fn enumeration(&mut self, enumeration: impl Into<Arc<Enumeration>>) -> Ty {
+        assert!(self.enumerations.len() < Plan::MAX_ENUMERATIONS, "a plan declares at most {} enumerations", Plan::MAX_ENUMERATIONS);
+        self.enumerations.push(enumeration.into());
+        Ty::enumeration(self.enumerations.len() - 1)
     }
 
     /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
@@ -515,7 +548,9 @@ impl PlanBuilder {
         FieldRef { builder: self, id }
     }
 
+    #[track_caller]
     fn add(&mut self, pos: Pos, key: &str, ty: Ty, kind: FieldKind) -> FieldId {
+        assert!(ty.which().is_none_or(|which| which < self.enumerations.len()), "field `{key}` is declared as an enum that this plan does not have");
         let seg = Seg::key(u32::try_from(self.plan.keys.len()).expect("too many response keys"));
         self.plan.keys.push(key.into());
         let position = &mut self.plan.positions[pos.index()];
@@ -690,6 +725,9 @@ impl PlanBuilder {
                     known.push((requirement, field.name.clone()));
                 }
             }
+        }
+        if !self.enumerations.is_empty() {
+            self.plan.enumerations = Some(self.enumerations.into());
         }
         self.plan
     }
@@ -897,7 +935,7 @@ impl fmt::Display for Plan {
                     FieldKind::Effect(kernel) => format!("effect E{kernel}"),
                     FieldKind::Provided => "provided".to_owned(),
                 };
-                write!(f, "  {}: {}  {how}", field.name, field.ty)?;
+                write!(f, "  {}: {}  {how}", field.name, field.ty.written(self.enumerations.as_deref().unwrap_or_default()))?;
                 for (at, child) in field.children.iter().enumerate() {
                     write!(f, "{}P{}", if at == 0 { " -> " } else { ", " }, child.index())?;
                 }

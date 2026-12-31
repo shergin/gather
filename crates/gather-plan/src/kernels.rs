@@ -4,7 +4,9 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use gather_engine::{Context, EffectKernel, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType, Yield};
+use gather_engine::{
+    Context, EffectKernel, Enumeration, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType, Yield,
+};
 use gather_schema::{FieldId, Schema, TypeDefinition, TypeId, TypeKind};
 
 use crate::arguments::{ArgumentRecipe, ArgumentSet};
@@ -55,6 +57,9 @@ pub struct KernelMap {
     rows: Box<[Option<RowType>]>,
     /// By the number of a type, for object types: the kernel that answers `__typename`.
     typenames: Box<[Option<KernelId>]>,
+    /// By the number of a type, for enums: the enum as every plan declares it, so that what
+    /// a kernel writes for a field of the enum is held to the enum's values.
+    enumerations: Box<[Option<Arc<Enumeration>>]>,
     /// The kernels that answer `__schema` and `__type` on the query type, and the rows that
     /// they and the kernels of the types of introspection lend their objects from. `None`
     /// if the schema is not to answer for itself.
@@ -117,6 +122,10 @@ impl KernelMap {
     /// by name.
     pub(crate) fn reader(&self, field: FieldId) -> Option<&dyn Reads> {
         self.readers.get(field.index())?.as_deref()
+    }
+
+    pub(crate) fn enumeration(&self, ty: TypeId) -> Option<&Arc<Enumeration>> {
+        self.enumerations.get(ty.index())?.as_ref()
     }
 
     pub(crate) fn typename(&self, object: TypeId) -> Option<KernelId> {
@@ -387,7 +396,20 @@ impl KernelMapBuilder {
         }
         // The query type has its rows, or the map would not be built.
         let introspection = self.entries.filter(|_| self.introspection).map(|entries| (entries, Arc::new(Introspection::new(schema.clone()))));
-        Ok(KernelMap { schema, kernels: self.kernels, fields: self.fields.into(), readers: self.readers.into(), rows: self.rows.into(), typenames: self.typenames.into(), introspection })
+        let mut enumerations = vec![None; schema.types().len()];
+        for ty in schema.types().into_iter().filter(|ty| ty.kind() == TypeKind::Enum) {
+            enumerations[ty.id().index()] = Some(Arc::new(Enumeration::new(ty.name(), ty.values().into_iter().map(|value| value.name()))));
+        }
+        Ok(KernelMap {
+            schema,
+            kernels: self.kernels,
+            fields: self.fields.into(),
+            readers: self.readers.into(),
+            rows: self.rows.into(),
+            typenames: self.typenames.into(),
+            enumerations: enumerations.into(),
+            introspection,
+        })
     }
 }
 

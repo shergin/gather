@@ -988,7 +988,7 @@ fn beside_ordinary_fields() {
         "{ name __type(name: \"Day\") { name } thing { __typename ... on User { id } } self { name __schema { queryType { name } } self { __type(name: \"ID\") { kind } } } day }",
         r#"{
             "name": "name", "__type": {"name": "Day"}, "thing": {"__typename": "User", "id": "id"},
-            "self": {"name": "name", "__schema": {"queryType": {"name": "Query"}}, "self": {"__type": {"kind": "SCALAR"}}}, "day": "day"
+            "self": {"name": "name", "__schema": {"queryType": {"name": "Query"}}, "self": {"__type": {"kind": "SCALAR"}}}, "day": "MON"
         }"#,
     );
 }

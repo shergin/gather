@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use gather_syntax::{DirectiveLocation, Document, OperationType, TypeKind};
 
@@ -42,6 +43,10 @@ impl Run {
     }
 }
 
+/// What says whether a value is one of a custom scalar's, and what is wrong with one that
+/// is not.
+pub(crate) type Check = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct TypeRecord {
     pub(crate) name: Box<str>,
@@ -67,6 +72,9 @@ pub(crate) struct TypeRecord {
     pub(crate) possible_sorted: Run,
     pub(crate) one_of: bool,
     pub(crate) specified_by: Option<Box<str>>,
+    /// For a scalar of the schema's own: what checks the values given for it, if anything
+    /// does.
+    pub(crate) check: Option<Check>,
 }
 
 #[derive(Clone)]

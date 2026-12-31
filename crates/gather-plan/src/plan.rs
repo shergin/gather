@@ -213,6 +213,7 @@ impl KernelMap {
             mixed: HashMap::new(),
             defaults: HashMap::new(),
             names: HashMap::new(),
+            enumerations: HashMap::new(),
         };
         // A plan keeps the defaults of its operation's variables.
         let defaults: usize = operation.variables().iter().filter_map(|variable| variable.default_value()).map(bytes_made).sum();
@@ -281,6 +282,8 @@ struct Planner<'a> {
     /// The names of the arguments of each field of the schema that was planned, which every
     /// selection of the field shares.
     names: HashMap<gather_schema::FieldId, Arc<[Box<str>]>>,
+    /// The type the plan has for each enum that a field of it is of.
+    enumerations: HashMap<TypeId, Ty>,
 }
 
 /// About how many bytes a unit of work leaves in a plan: what a field of a position takes,
@@ -617,7 +620,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The type of a field as the engine declares it.
-    fn declared(&self, ty: TypeRef, field: FieldDefinition<'_>, at: Span) -> Result<Ty, Error> {
+    fn declared(&mut self, ty: TypeRef, field: FieldDefinition<'_>, at: Span) -> Result<Ty, Error> {
         let named = self.schema.type_definition(ty.named());
         let mut declared = match (named.kind(), ty.named()) {
             (TypeKind::Object | TypeKind::Interface | TypeKind::Union, _) => Ty::OBJECT,
@@ -626,7 +629,18 @@ impl<'a> Planner<'a> {
             (TypeKind::Scalar, TypeId::STRING) => Ty::STRING,
             (TypeKind::Scalar, TypeId::BOOLEAN) => Ty::BOOLEAN,
             (TypeKind::Scalar, TypeId::ID) => Ty::ID,
-            // What a custom scalar or an enum is written as is its kernel's to say.
+            // The plan declares an enum once, however many of its fields are of it.
+            (TypeKind::Enum, id) => match (self.enumerations.get(&id), self.map.enumeration(id)) {
+                (Some(known), _) => *known,
+                (None, Some(_)) if self.enumerations.len() == Plan::MAX_ENUMERATIONS => {
+                    let message = format!("field `{}` is of enum `{}`, and a plan takes fields of at most {} enums", field.name(), named.name(), Plan::MAX_ENUMERATIONS);
+                    return Err(Error::new(message).at(at));
+                }
+                (None, Some(enumeration)) => *self.enumerations.entry(id).or_insert(self.builder.enumeration(enumeration.clone())),
+                // A map has every enum of its schema.
+                (None, None) => Ty::SCALAR,
+            },
+            // What a custom scalar is written as is its kernel's to say.
             _ => Ty::SCALAR,
         };
         if ty.depth() > 7 {

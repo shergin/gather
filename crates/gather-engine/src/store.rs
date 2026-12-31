@@ -109,6 +109,7 @@ impl<'s> Store<'s> {
             errors: Vec::new(),
         };
         store.encoder.out = std::mem::take(&mut spare.encoded);
+        store.encoder.enumerations.clone_from(&plan.enumerations);
         store.rows.reserve(positions);
         store.slots.reserve(width);
         store.frames.reserve(positions);

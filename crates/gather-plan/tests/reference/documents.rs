@@ -274,6 +274,15 @@ impl<'a> Writer<'a> {
             }
             _ => {
                 let among: &[&str] = match ty.named() {
+                    // The scalars that have a rule. A document with one that breaks it does not
+                    // bind, unless a variable stands in it.
+                    _ if named.name() == "Even" && self.random.once_in(80) => &["3", "\"2\""],
+                    _ if named.name() == "Even" => &["0", "2", "-4"],
+                    _ if named.name() == "Range" && variables && self.random.maybe() => {
+                        let variable = self.variable(TypeRef::new(TypeId::INT), false, false);
+                        return self.random.pick(&["{from: $ to: 3}", "{from: 0 to: $}", "{from: 1 to: 1 also: [$]}"]).replace('$', &variable);
+                    }
+                    _ if named.name() == "Range" => &["{from: 1 to: 2}", "{to: 7 from: 7}"],
                     TypeId::INT => &["0", "-1", "2147483647", "12"],
                     TypeId::FLOAT => &["0", "7", "1.5", "-2e3"],
                     TypeId::BOOLEAN => &["true", "false"],
@@ -368,6 +377,12 @@ impl Giver<'_> {
                 Value::Object(fields.iter().map(|field| (field.name().into(), self.value(ty(field), depth.saturating_sub(1)))).collect())
             }
             _ => match ty.named() {
+                // The scalars that have a rule, which a wrong one breaks.
+                _ if named.name() == "Even" => Value::from(if self.wrong() { 5 } else { self.random.pick(&[4, 0, -8]) }),
+                _ if named.name() == "Range" => {
+                    let (from, to) = if self.wrong() { (3, 1) } else { self.random.pick(&[(1, 3), (0, 0), (-2, 5)]) };
+                    Value::Object(vec![("to".into(), Value::from(to)), ("from".into(), Value::from(from))])
+                }
                 TypeId::INT => Value::from(self.random.pick(&[0, 5, -7])),
                 TypeId::FLOAT if self.random.maybe() => Value::from(self.random.pick(&[2.5, -0.125])),
                 TypeId::FLOAT => Value::from(3),

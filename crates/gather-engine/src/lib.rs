@@ -62,4 +62,4 @@ pub use row::{AnyRow, Row, RowType};
 pub use scope::Context;
 pub use sink::{Bubble, ErrorKind, Failure, Flow, Sink, Source};
 pub use tasks::Task;
-pub use ty::Ty;
+pub use ty::{Enumeration, Ty};

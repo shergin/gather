@@ -10,7 +10,7 @@ use std::fmt::{self, Display};
 use std::sync::Arc;
 
 use crate::json::{is_json, trim, write_float, write_int, write_json_str};
-use crate::ty::{Kinds, Ty};
+use crate::ty::{Enumeration, Kinds, Ty};
 
 /// A non-null violation travelling up to the nearest nullable level.
 ///
@@ -152,6 +152,15 @@ impl From<Failure> for Box<dyn std::error::Error + Send + Sync> {
     }
 }
 
+/// The start of `text`, if it is long: for a message that quotes what a kernel wrote.
+fn brief(text: &str) -> std::borrow::Cow<'_, str> {
+    const MOST: usize = 40;
+    match text.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", &text[..end]).into(),
+        None => text.into(),
+    }
+}
+
 /// An error as it is raised: before it has a place.
 #[derive(Clone)]
 pub(crate) struct Raised {
@@ -265,6 +274,9 @@ pub struct Sink {
     pub(crate) over: bool,
     /// Whether a value is missing because the request was cut short before it was there.
     pub(crate) short: bool,
+    /// The enumerations of the plan whose values are written, if it has any: what a type
+    /// that is an enum is one of.
+    pub(crate) enumerations: Option<Arc<[Arc<Enumeration>]>>,
 }
 
 impl Sink {
@@ -280,6 +292,7 @@ impl Sink {
             room: usize::MAX,
             over: false,
             short: false,
+            enumerations: None,
         }
     }
 
@@ -344,17 +357,39 @@ impl Sink {
         if self.out.len() != self.mark {
             return self.raise(ErrorKind::Mistake, "the resolver wrote more than one value");
         }
-        let ty = self.cur.ty;
-        self.raise(ErrorKind::Mistake, format_args!("the resolver returned {what} where the field is declared as `{ty}`"))
+        let message = format!("the resolver returned {what} where the field is declared as `{}`", self.cur.ty.written(self.enumerations.as_deref().unwrap_or_default()));
+        self.raise(ErrorKind::Mistake, message)
     }
 
-    /// Writes a string, for a `String`, an `ID` or a custom scalar.
+    /// Writes a string, for a `String`, an `ID` or a custom scalar. For an enum it is the
+    /// name of a value, and a name that the enum has not is a mistake of the resolver.
     #[inline]
     pub fn str(&mut self, s: &str) -> Flow {
         if !self.takes(Kinds::OF_STRINGS) {
-            return self.misplaced("a string");
+            return self.name(s);
         }
         write_json_str(&mut self.out, s);
+        Ok(())
+    }
+
+    /// A string where the declared type is not one that takes any string: the name of an
+    /// enum's value, or a mistake. Kept out of line, off the path of every other string.
+    #[inline(never)]
+    fn name(&mut self, name: &str) -> Flow {
+        if !self.takes(Kinds::OF_NAMES) {
+            return self.misplaced("a string");
+        }
+        let declared = self.cur.ty.which().and_then(|which| self.enumerations.as_deref()?.get(which));
+        let wrong = match declared {
+            Some(enumeration) if enumeration.has(name) => None,
+            Some(enumeration) => Some(format!("the resolver returned `{}`, and `{}` has no such value", brief(name), enumeration.name())),
+            // A type of another plan: the builder refuses one that it can tell.
+            None => Some("the field is declared as an enum that its plan does not have".to_owned()),
+        };
+        if let Some(wrong) = wrong {
+            return self.raise(ErrorKind::Mistake, wrong);
+        }
+        write_json_str(&mut self.out, name);
         Ok(())
     }
 

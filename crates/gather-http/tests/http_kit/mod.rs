@@ -14,6 +14,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use gather_engine::{EffectKernel, FieldCx, Flow, Frame, PureKernel, Request, Row, RowType, Yield};
 use gather_http::{Endpoint, HttpRequest, HttpResponse};
 use gather_plan::{ArgumentSet, KernelMap, KernelMapBuilder, Service};
+use gather_schema::Schema;
 
 /// The media type of the specification, as a response says it.
 pub const RESPONSE: &str = "application/graphql-response+json; charset=utf-8";
@@ -40,12 +41,15 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 
 pub const SCHEMA: &str = r#"
     scalar Any
+    "An even integer, which the schema checks."
+    scalar Even
     type Query {
         "What the mutations have made of the counter."
         count: Int!
         hello(name: String = "world"): String
         "The value it is given, as GraphQL writes it."
         echo(value: Any): String
+        half(of: Even!): Int
         user(id: ID!): User
         fail(with: String!): String
         must(with: String!): String!
@@ -156,7 +160,13 @@ where
 }
 
 fn kernels(root: &Root) -> KernelMap {
-    let mut map = KernelMap::builder(Arc::new(SCHEMA.parse().unwrap_or_else(|errors| panic!("{errors}"))));
+    let mut schema = Schema::builder();
+    let even = schema.document(&SCHEMA.parse().unwrap_or_else(|error| panic!("{error}"))).named("Even");
+    let _ = schema.ty(even).check(|value| match value.as_i32() {
+        Some(number) if number % 2 == 0 => Ok(()),
+        _ => Err("it is not an even integer".to_owned()),
+    });
+    let mut map = KernelMap::builder(Arc::new(schema.build().unwrap_or_else(|errors| panic!("{errors}"))));
     let [query, mutation, subscription, user] = ["Query", "Mutation", "Subscription", "User"].map(|name| map.schema().type_named(name).unwrap().id());
     map.rows::<Root>(query).rows::<Root>(mutation).rows::<Root>(subscription).rows::<User>(user);
     let add = map.schema().type_named("Mutation").unwrap().field("add").unwrap().id();
@@ -174,6 +184,7 @@ fn kernels(root: &Root) -> KernelMap {
         Some(value) => out.leaf(|sink| sink.str(&value.to_string())),
         None => out.leaf(|sink| sink.str("nothing")),
     });
+    pure(&mut map, calls, "Query.half", |_: &Root, arguments, out| out.leaf(|sink| sink.int(number(arguments, "of") / 2)));
     pure(&mut map, calls, "Query.user", |_: &Root, arguments, out| match USERS.iter().find(|user| user.id == text(arguments, "id")) {
         Some(user) => out.one(user),
         None => out.null(),

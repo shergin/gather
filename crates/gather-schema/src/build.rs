@@ -7,6 +7,7 @@
 //! in the schema's tables and checks all of it together.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gather_syntax::{DirectiveLocation, OperationType, Span, TypeKind};
 
@@ -71,6 +72,7 @@ pub(crate) struct TypeEntry {
     /// For a built-in type: how many interfaces, members, fields, values and input fields the
     /// specification gives it. It takes no more, and no description.
     pub(crate) sealed: Option<[usize; 5]>,
+    pub(crate) check: Option<Check>,
 }
 
 impl TypeEntry {
@@ -173,6 +175,24 @@ impl SchemaBuilder {
         self.errors.push(located(&self.sources, origin, message));
     }
 
+    /// Refuses the schema for a reason that only the caller sees: something built on this
+    /// builder that found what it was told to be wrong. [`build`](SchemaBuilder::build) then
+    /// returns `message` among its errors.
+    pub fn refuse(&mut self, message: impl Into<String>) -> &mut Self {
+        self.error(None, message);
+        self
+    }
+
+    /// The name of the type with number `id`.
+    ///
+    /// # Panics
+    ///
+    /// If this builder gave no such number.
+    pub fn name(&self, id: TypeId) -> &str {
+        assert!(id.index() < self.types.len(), "the builder has no type with this number");
+        &self.types[id.index()].name
+    }
+
     /// The type named `name`, which is defined before this, after it, or never: then the
     /// schema is not built.
     pub fn named(&mut self, name: &str) -> TypeId {
@@ -196,6 +216,7 @@ impl SchemaBuilder {
             values: Vec::new(),
             inputs: Vec::new(),
             sealed: None,
+            check: None,
         });
         self.type_names.insert(name.into(), id);
         id
@@ -463,6 +484,50 @@ impl<'b> TypeDraft<'b> {
     /// Says where the type, a scalar, is specified: applies `@specifiedBy`.
     pub fn specified_by(mut self, url: &str) -> Self {
         self.apply(DirectiveId::SPECIFIED_BY).argument("url", url);
+        self
+    }
+
+    /// Gives the type, a scalar of the schema's own, the code that says whether a value is
+    /// one of its values, and what is wrong with one that is not. Whatever is given for the
+    /// scalar is then held to it, wherever a value is checked or made
+    /// ([`Schema::fits`], [`Schema::coerce`]): a default of the schema when the schema is
+    /// built, what a document writes when the document is checked, the value of a variable
+    /// when a request is read.
+    ///
+    /// `check` is handed the value as it is made, which is as it was given, in the one form
+    /// that every value is made in: a number as its text, a string of JSON as a string. A
+    /// value with a variable inside it is checked once the variable has its value. What a
+    /// variable brings is as deep as it was given, so such a value may nest deeper than
+    /// [`Value::MAX_DEPTH`], by as much again at most: a check that goes down a value by
+    /// calling itself has that to reckon with.
+    ///
+    /// A value that stands for a whole variable is not checked where the variable is put
+    /// in: it was checked when the variable was read, for the variable's own type.
+    ///
+    /// A scalar has one check: a second one takes the place of the first. A scalar without
+    /// a check takes whatever it is given. A check that panics is not caught, here or by
+    /// anything that reads a request.
+    ///
+    /// ```
+    /// use gather_schema::{Schema, TypeId, TypeKind, TypeRef, Value};
+    ///
+    /// let mut b = Schema::builder();
+    /// let even = b.define(TypeKind::Scalar, "Even").check(|value| match value.as_i32() {
+    ///     Some(number) if number % 2 == 0 => Ok(()),
+    ///     _ => Err("it is not an even integer".to_owned()),
+    /// });
+    /// let even = TypeRef::new(even.id());
+    /// let mut query = b.define(TypeKind::Object, "Query");
+    /// query.field("half", TypeRef::new(TypeId::INT)).argument("of", even);
+    /// let schema = b.build()?;
+    ///
+    /// let no_variable = |_: &str| None;
+    /// assert_eq!(schema.coerce(&Value::from(4), even, &no_variable).unwrap(), Some(Value::from(4)));
+    /// assert_eq!(schema.coerce(&Value::from(3), even, &no_variable).unwrap_err().problem, "it is not an even integer");
+    /// # Ok::<(), gather_schema::ErrorList>(())
+    /// ```
+    pub fn check(mut self, check: impl Fn(&Value) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        self.entry().check = Some(Arc::new(check));
         self
     }
 }
@@ -779,6 +844,15 @@ impl Assembler {
             entry.inputs.clear();
         }
 
+        if entry.check.is_some() && entry.kind.is_some() && (kind != TypeKind::Scalar || entry.built_in) {
+            let message = match entry.built_in {
+                true => format!("type `{}` is built in, and cannot have a check of its values", entry.name),
+                false => format!("type `{}` is {}, and cannot have a check of its values", entry.name, article(kind)),
+            };
+            self.errors.push(located(&self.sources, entry.meta.origin, message));
+            entry.check = None;
+        }
+
         let one_of = entry.meta.applied.iter().any(|applied| applied.directive == DirectiveId::ONE_OF);
         let specified = entry.meta.applied.iter().find(|applied| applied.directive == DirectiveId::SPECIFIED_BY);
         let specified_by = specified.and_then(|applied| match applied.arguments.iter().find(|(name, _)| &**name == "url") {
@@ -834,6 +908,7 @@ impl Assembler {
             possible_sorted: Run::default(),
             one_of,
             specified_by,
+            check: entry.check,
         });
     }
 
