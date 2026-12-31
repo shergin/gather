@@ -1,0 +1,112 @@
+"""Where queries start."""
+type Query {
+  books(
+    """Which books are wanted: all of them, if this is not given."""
+    filter: BookFilter
+    order: BookOrder! = TITLE
+    """How many of them at most."""
+    first: Int! = 10
+  ): [Book!]!
+  """The books and the authors with this in their title or name."""
+  search(text: String!): [Found!]!
+  node(id: ID!): Node
+  """Who is asking, if they said so."""
+  me: Reader
+}
+
+type Book implements Node {
+  id: ID!
+  title: String!
+  genre: Genre!
+  """The day it first came out."""
+  published: Date!
+  author: Author
+  """What readers say of it, the oldest first."""
+  reviews(first: Int! = 10): [Review!]!
+  """The mean of its ratings, if it has any."""
+  averageRating: Float
+  """
+  How many copies stand on the shelf now. Someone has to go and look, once for all the
+  books that are asked about.
+  """
+  copiesOnShelf: Int
+}
+
+enum Genre {
+  NOVEL
+  SCIENCE_FICTION
+  ESSAY
+}
+
+"""A day of the calendar, written as `1843-09-05`."""
+scalar Date
+
+type Author implements Node {
+  id: ID!
+  name: String!
+  born: Date!
+  """What the library has of them."""
+  books: [Book!]!
+}
+
+"""What a reader thought of a book."""
+type Review implements Node {
+  id: ID!
+  """From 1 to 5."""
+  rating: Int!
+  text: String!
+  """The day they finished the book."""
+  finished: Date
+  book: Book
+  reader: Reader
+}
+
+"""Someone who borrows books."""
+type Reader implements Node {
+  id: ID!
+  name: String!
+  """For the reader and for librarians only."""
+  email: String
+}
+
+"""A book has to be right in everything that is given here."""
+input BookFilter {
+  """A part of the title, in small or capital letters."""
+  title: String
+  genre: Genre
+  published: Period
+}
+
+"""A stretch of days, with the first and the last of them."""
+input Period {
+  from: Date! = "0001-01-01"
+  to: Date! = "9999-12-31"
+}
+
+enum BookOrder {
+  TITLE
+  OLDEST_FIRST
+  NEWEST_FIRST
+}
+
+"""What a search finds."""
+union Found = Book | Author
+
+"""Whatever has an id."""
+interface Node {
+  id: ID!
+}
+
+"""Where mutations start."""
+type Mutation {
+  """Adds a review by the reader who is asking."""
+  addReview(review: NewReview!): Review!
+}
+
+input NewReview {
+  book: ID!
+  """From 1 to 5."""
+  rating: Int!
+  text: String! = ""
+  finished: Date
+}

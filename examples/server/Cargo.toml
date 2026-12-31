@@ -1,0 +1,13 @@
+[package]
+name = "gather-example"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "A GraphQL server on the standard library, with Gather."
+
+[dependencies]
+gather = { path = "../../crates/gather" }
+gather-http = { path = "../../crates/gather-http" }
+
+[lints]
+workspace = true
