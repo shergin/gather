@@ -4,7 +4,7 @@
 mod kit;
 
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::task::{self, Poll, Wake, Waker};
@@ -49,7 +49,7 @@ struct Root(Arc<Two>);
 fn race(op: &Op<Root>) {
     let two = Arc::new(Two::default());
     let root = Root(two.clone());
-    let mut request = Box::pin(op.start(&root, Request::default()));
+    let mut request = pin!(op.start(&root, Request::default()));
     let flag = Arc::new(Flag(AtomicBool::new(false)));
     let waker = Waker::from(flag.clone());
     let mut cx = task::Context::from_waker(&waker);

@@ -6,7 +6,7 @@
 mod common;
 
 use std::future::{Future, poll_fn};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -689,7 +689,7 @@ fn a_wake_after_a_yield_is_spent_by_the_next_poll() {
             let world = cx.context::<World>();
             let wait = async move {
                 world.yields(0, 1).await;
-                let mut event = Box::pin(world.gate.wait(1));
+                let mut event = pin!(world.gate.wait(1));
                 poll_fn(|cx| {
                     world.polls.fetch_add(1, SeqCst);
                     event.as_mut().poll(cx)
