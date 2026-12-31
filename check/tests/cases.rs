@@ -3,6 +3,7 @@
 
 use gather_check::choices::bytes_for;
 use gather_check::cover::{Cover, Point, counted};
+use gather_check::model::{Kind, Outcome};
 use gather_check::runner::{Case, Mode, check, describe, shrink_case};
 
 /// Runs the cases of `seed`, and fails with the smallest case found for the first failure.
@@ -14,7 +15,13 @@ fn run_cases(seed: u64) -> Cover {
 /// Like [`run_cases`], for the cases of `seed` that `count` says yes to.
 #[track_caller]
 fn run_cases_that(seed: u64, count: impl Fn(&[u8]) -> bool) -> Cover {
-    let usual = if cfg!(miri) { 12 } else { 2500 };
+    run_so_many_that(seed, 2500, count)
+}
+
+/// Like [`run_cases_that`], for `usual` cases if nothing sets another number.
+#[track_caller]
+fn run_so_many_that(seed: u64, usual: usize, count: impl Fn(&[u8]) -> bool) -> Cover {
+    let usual = if cfg!(miri) { 12 } else { usual };
     let cases = std::env::var("GATHER_CHECK_CASES").map_or(usual, |cases| cases.parse().expect("GATHER_CHECK_CASES is a number"));
     for (index, bytes) in (0..).map(|index| (index, bytes_for(seed, index))).filter(|(_, bytes)| count(bytes)).take(cases) {
         if let Err(fault) = check(&bytes) {
@@ -309,6 +316,28 @@ fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
     ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);
+}
+
+/// And an object at a field that has no position for one, in every way to hand it over. A case in two
+/// hundred or so has one, so fewer are run.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_object_without_a_position() {
+    use Point::*;
+    let homeless = |outcome: &Outcome| *outcome == Outcome::Mistake(gather_check::model::Mistake::Object);
+    let cover = run_so_many_that(8, 1000, |bytes| {
+        let model = Case::read(bytes).model;
+        let fields = model.catalog.iter().flat_map(|node| node.outcomes.iter().enumerate().map(|(field, outcome)| (model.positions[node.position].fields[field].ty.kind, outcome)));
+        fields.filter(|(kind, _)| *kind == Kind::Whole).any(|(_, outcome)| has(outcome, &homeless))
+    });
+    let points = [Homeless, HomelessWritten, HomelessStored, HomelessItemWritten, HomelessItemStored, HomelessExtendWritten, HomelessExtendStored, HomelessExtendMany, HomelessFile];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
+/// Whether `is` says yes to `outcome` or to something in it.
+fn has(outcome: &Outcome, is: &impl Fn(&Outcome) -> bool) -> bool {
+    is(outcome) || matches!(outcome, Outcome::List(items) if items.iter().any(|item| has(item, is)))
 }
 
 /// And one key that finds objects at several positions.

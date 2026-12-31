@@ -354,7 +354,7 @@ pub enum Mistake {
     Unreported,
     /// An object that does not say which of several object types it is.
     Unnamed,
-    /// One object at a field that has none.
+    /// One object at a field that has none, or that was planned for objects without a position for them.
     Object,
     /// A list of objects where a leaf is declared.
     Objects,
@@ -1032,6 +1032,8 @@ impl Reader<'_, '_> {
         }
         // A needed field with mistakes makes them often: a frame is complete if none does.
         let mistakes = if shape.needed && shape.special { self.rates.mistake.saturating_mul(3) } else { self.rates.mistake };
+        // Few fields are of this kind, so mistakes at them may be made in every case.
+        let mistakes = if shape.kind == Kind::Whole { mistakes.max(24) } else { mistakes };
         if self.choices.odds(mistakes) && let Some(mistake) = self.mistake(shape, lists, id, is_item, objects) {
             hit(Point::Mistake);
             return mistake;
@@ -1096,6 +1098,12 @@ impl Reader<'_, '_> {
             hit(Point::Unnamed);
             return Some(Outcome::Mistake(Mistake::Unnamed));
         }
+        // One object that has no position, or a list of nothing else.
+        if lists < 2 && shape.kind == Kind::Whole && !self.choices.byte().is_multiple_of(3) {
+            hit(Point::Homeless);
+            let object = Outcome::Mistake(Mistake::Object);
+            return Some(if lists == 0 { object } else { Outcome::List(vec![object; 1 + self.choices.below(4)]) });
+        }
         let mistake = match self.choices.byte() % 7 {
             // What becomes of an effect that needs the field is of more interest than the rest.
             0..=4 if shape.needed && shape.special && !is_item => Mistake::Unreported,
@@ -1139,8 +1147,7 @@ impl Reader<'_, '_> {
             Mistake::List | Mistake::Objects => lists == 0,
             Mistake::Unnamed => false,
             Mistake::Unreported => !is_item && shape.special,
-            // At a field without a position an object is a mistake of the plan, where one is
-            // declared.
+            // Such a one was made above, or not.
             Mistake::Object => lists > 0 || shape.kind != Kind::Whole,
         };
         fits.then_some(Outcome::Mistake(mistake))

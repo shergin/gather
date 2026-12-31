@@ -106,8 +106,6 @@ pub enum Blunder {
     Context,
     /// A batcher asked for by a field that the writer computes.
     Batcher,
-    /// An object for a field that was planned without a position.
-    Homeless,
     /// A request without the variables that a field takes one of.
     Variables,
     /// A recipe that makes arguments of another type than the kernel reads. It is refused when
@@ -169,7 +167,7 @@ struct Asks {
 
 impl Blunder {
     /// Those that a case names. [`Blunder::Unmade`] is made in every case that lets it be.
-    pub const ALL: [Blunder; 12] = [
+    pub const ALL: [Blunder; 11] = [
         Blunder::File,
         Blunder::PastTheEnd,
         Blunder::Read,
@@ -179,7 +177,6 @@ impl Blunder {
         Blunder::Artifact,
         Blunder::Context,
         Blunder::Batcher,
-        Blunder::Homeless,
         Blunder::Variables,
         Blunder::Recipe,
     ];
@@ -196,7 +193,6 @@ impl Blunder {
             Blunder::Artifact => "has no artifact of type `gather_check::render::Stranger`",
             Blunder::Context => "no context value of type `gather_check::render::Stranger`",
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
-            Blunder::Homeless => "yields objects but has no child position",
             Blunder::Variables => "the request has no context value of type `gather_check::rig::Variables`, which field",
             Blunder::Recipe => "takes arguments of type `gather_check::render::Given` and was given `gather_check::render::Stranger`",
             Blunder::Unmade => "could not be made: no arguments from",

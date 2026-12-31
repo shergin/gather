@@ -317,6 +317,8 @@ pub(crate) enum NoChild {
     Unplanned(ObjectId),
     /// The field has a position per object type, and the object names none.
     Unnamed,
+    /// The field has no position at all: it was planned for no object.
+    Nowhere,
 }
 
 impl NoChild {
@@ -326,6 +328,7 @@ impl NoChild {
         match self {
             NoChild::Unplanned(object) => format!("an object of type {} is not a possible type of field `{}`", object.0, field.name),
             NoChild::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", field.name),
+            NoChild::Nowhere => format!("an object was returned for field `{}`, which was planned for none: it has no position for one", field.name),
         }
     }
 }
@@ -341,15 +344,16 @@ impl Plan {
     /// names none, its Rust type says it, if `rows` gives that and exactly one of the
     /// positions has rows of that type. An object that names a type the field was not
     /// planned for, or one that cannot be told, is a mistake of the resolver, and the error
-    /// says so. (A field of objects that was given no position at all is a mistake of the
-    /// plan, and panics.)
+    /// says so. So is an object at a field that was given no position at all, which is a
+    /// field of an abstract type that has no object types, or one whose kernel did not say
+    /// that it yields objects. (A kernel that says so is given a position, or the plan is
+    /// not built.)
     #[inline]
-    #[track_caller]
     pub(crate) fn child_for(&self, field: &Field, object: Option<ObjectId>, rows: impl FnOnce() -> Option<RowType>) -> Result<Pos, NoChild> {
         match (object, &field.children[..]) {
             (None, [child]) => Ok(*child),
             (Some(object), children) => children.iter().copied().find(|child| self.pos(*child).object == object).ok_or(NoChild::Unplanned(object)),
-            (None, []) => panic!("field `{}` yields objects but has no child position", field.name),
+            (None, []) => Err(NoChild::Nowhere),
             (None, children) => self.child_by_rows(children, rows()).ok_or(NoChild::Unnamed),
         }
     }

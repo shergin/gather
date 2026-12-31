@@ -851,17 +851,16 @@ fn a_typed_row_says_which_type_it_is_of() {
 }
 
 /// An interface that no object type implements, at a field whose resolver returns a row all
-/// the same. There is no type it could be of, which is an error of the schema's code or of
-/// the field, and nothing that a request should panic over.
+/// the same. There is no type it could be of, which is an error of the field, and nothing that
+/// a request should panic over.
 #[test]
-#[ignore = "waits for the engine: an object yielded at a field without a position panics"]
 fn a_member_of_a_type_without_object_types_does_not_panic() {
     let mut b = Schema::builder();
     let query = b.object::<Zoo>("Query");
     let ghost = b.interface("Ghost");
     b.declare(ghost, "name", STRING);
     b.field(query, "ghost", ghost, one::lent);
-    let Ok(schema) = b.build() else { return };
-    let service = serve(schema.serve().query(zoo()));
-    assert_eq!(panic_of(|| assert!(ask(&service, "{ ghost { name } }").contains(r#""data":{"ghost":null}"#))), None);
+    let service = service(b, zoo());
+    let error = "an object was returned for field `ghost`, which was planned for none: it has no position for one";
+    assert_eq!(ask(&service, "{ ghost { name } }"), failed(&[(error, r#"["ghost"]"#)], r#"{"ghost":null}"#));
 }

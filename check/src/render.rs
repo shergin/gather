@@ -799,18 +799,9 @@ impl Spec {
     }
 
     /// Whether the field has objects of a declared type and no position for them, so that its
-    /// kernel has to deliver text.
+    /// kernel has to deliver text. An object is a mistake there.
     fn is_homeless(&self) -> bool {
         self.children.is_empty() && self.ty.is_object()
-    }
-
-    /// Yields `obj` at such a field.
-    fn settle<'a>(&self, obj: &'a Obj, out: Yield<'_, 'a>) -> Flow {
-        match self.ty.depth() {
-            0 => out.one(obj),
-            depth if self.way.form & 1 == 0 => nest(depth, Object::from(obj), out),
-            depth => below(depth - 1, out, |out| out.list(|items| items.extend(std::slice::from_ref(obj)))),
-        }
     }
 
     /// Notes that `obj` is reported.
@@ -879,7 +870,17 @@ impl Spec {
                 }
                 self.give_list(source, items, level, start, out)
             }
-            Outcome::Mistake(Mistake::Object | Mistake::Unnamed) => out.one(any()),
+            Outcome::Mistake(Mistake::Object | Mistake::Unnamed) => {
+                if self.is_homeless() && level == self.ty.depth() {
+                    hit(match (level, source.stored) {
+                        (0, false) => Point::HomelessWritten,
+                        (0, true) => Point::HomelessStored,
+                        (_, false) => Point::HomelessItemWritten,
+                        (_, true) => Point::HomelessItemStored,
+                    });
+                }
+                out.one(any())
+            }
             Outcome::Mistake(Mistake::Objects) => {
                 hit(Point::YieldList);
                 out.list(|items| items.item().one(any()))
@@ -996,6 +997,21 @@ impl Spec {
                         }
                         hit(Point::ExtendUnnamed);
                         list.extend(if count == 1 { std::slice::from_ref(object) } else { &objects[..count] })
+                    }
+                    Outcome::Mistake(Mistake::Object) if extends => {
+                        let object = any.expect("a list with an object that has no place is given with one");
+                        // Here too any objects will do: those of whichever field has the most.
+                        let others = object.node.children.iter().max_by_key(|children| children.len()).map_or(&[][..], Vec::as_slice);
+                        while count < others.len() && self.items.joins(start, at + count - 1) && items.get(at + count) == Some(item) {
+                            count += 1;
+                        }
+                        if self.is_homeless() && level + 1 == self.ty.depth() {
+                            hit(if stored { Point::HomelessExtendStored } else { Point::HomelessExtendWritten });
+                            if count > 1 {
+                                hit(Point::HomelessExtendMany);
+                            }
+                        }
+                        list.extend(if count == 1 { std::slice::from_ref(object) } else { &others[..count] })
                     }
                     item => self.give_value(source, item, level + 1, start + at + 1, list.item()),
                 };
@@ -1346,6 +1362,13 @@ impl Given {
         } else {
             self.file_some(run, frame, obj)
         };
+        if self.is_homeless() && *self.outcome(obj) == Outcome::Mistake(Mistake::Object) {
+            // It cannot be filed either.
+            hit(Point::HomelessFile);
+            if let Some(filed) = frame.file(obj) {
+                run.fault(Class::Told, format!("{} has no position for objects, and one was filed as {filed:?}", self.name()));
+            }
+        }
         // A violation is stored with the result, and there is nobody to hand it to.
         hit(Point::FrameAt);
         let flow = self.give(run, obj, given, frame.at(row));
@@ -1631,7 +1654,6 @@ fn blunder<'s>(run: &'s Run, frame: &mut Frame<'_, 's>) {
                 _ => _ = frame.file(stranger),
             }
         }
-        Some(Blunder::Homeless) if spec.runs && spec.is_homeless() && run.makes(Blunder::Homeless) => _ = spec.settle(spec.sees(run, frame.row(0).get()), frame.at(0)),
         Some(Blunder::PastTheEnd) if run.makes(Blunder::PastTheEnd) => _ = frame.at(frame.len()).null(),
         Some(Blunder::Read) if run.makes(Blunder::Read) => _ = frame.row(0).get::<Stranger>(),
         Some(Blunder::Provided) if run.makes(Blunder::Provided) => _ = frame.provided(spec.provides).wanted(),
@@ -1671,9 +1693,6 @@ impl PureKernel for PureField {
         run.called(self.0.field, obj, self.0.stored);
         if !self.0.stored && run.blunder == Some(Blunder::Batcher) && run.makes(Blunder::Batcher) {
             cx.batcher(|| Queue::<0>(Mutex::default()));
-        }
-        if self.0.is_homeless() && run.makes(Blunder::Homeless) {
-            return self.0.settle(obj, out);
         }
         let given = given(run, cx);
         if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {

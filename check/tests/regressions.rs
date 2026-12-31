@@ -4,6 +4,7 @@
 //! valid ones. To see a case: `cargo run -p gather-check -- --bytes HEX`.
 
 use gather_check::choices::from_hex;
+use gather_check::cover::{Point, counted};
 use gather_check::runner::{Case, check, describe};
 
 /// The bytes, and the mistake that the case caught.
@@ -43,6 +44,14 @@ const CASES: &[(&str, &str)] = &[
     ("24000000002b00000000008500000000000000000000000000000000000000000000000000ce", "only the first row of a batch that failed kept the value of the failure"),
     ("72000000000a00000300002300000000000000000000ba000000000000000000060100000000420006000000005c0000000000000000006000000000600000000000000000000000000000000000000000000000000000f40000000000000000000200000000000000f4000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002", "an error written at two paths kept its value at the first only"),
     ("6e00000000020000000000890022c80000000000ac000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000001000000000000000000000000000000000000000000000000000000f4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001", "the value that an error kept was never dropped"),
+    ("0d000000000000000000000100fa020000ec15", "an object at a field planned without a position was to panic, and no longer did"),
+];
+
+/// Cases with an object at a field that has no position for one, and what the case has to reach.
+const HOMELESS: &[(&str, &str, Point)] = &[
+    ("18000000000000000000000100b408000000000000000000e801", "the object of a pure kernel was a panic", Point::HomelessWritten),
+    ("190000000000000000000001007c0296000000000000000000e801", "an object in a list was a panic", Point::HomelessItemWritten),
+    ("3a000000000000b70000007a0000960000000000000000000000000000000000000ca400000000bf000000000000000000000000000000000000e801", "the object of an effect was a panic", Point::HomelessStored),
 ];
 
 /// Cases that run with limits as well, and need them to fail.
@@ -72,6 +81,16 @@ fn kept_cases_pass() {
         assert!(!Case::read(&bytes).model.has_costs(), "{caught}: the case has costs, and it was found without");
         assert!(!Case::read(&bytes).model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
+    }
+}
+
+#[test]
+fn kept_cases_with_an_object_without_a_position_pass() {
+    for (hex, caught, point) in HOMELESS {
+        let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
+        let before = counted().hits[*point as usize];
+        assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
+        assert!(counted().hits[*point as usize] > before, "{caught}: the case has no such object any more");
     }
 }
 

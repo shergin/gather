@@ -490,6 +490,7 @@ fn text_is_the_value_it_stands_for() {
 #[test]
 fn mistakes_are_errors_that_name_what_was_declared() {
     let instead = |what: &str, ty: &str| format!("the resolver returned {what} where the field is declared as `{ty}`");
+    let nowhere = "an object was returned for field `f0`, which was planned for none: it has no position for one";
     for (marks, kind, outcome, message, at) in [
         ("!?!", Kind::Int, Outcome::Int(1), instead("an integer", "[[Int!]]!"), None),
         ("??!", Kind::Float, Outcome::Int(1), instead("an integer", "[Float!]"), Some(0)),
@@ -500,6 +501,9 @@ fn mistakes_are_errors_that_name_what_was_declared() {
         ("???", Kind::Object, Outcome::Object(0), instead("an object", "[Object]"), Some(0)),
         ("??", Kind::Object, Outcome::Bool(true), instead("a boolean", "Object"), Some(0)),
         ("??", Kind::Int, Outcome::Mistake(Mistake::Object), instead("an object", "Int"), Some(0)),
+        ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), instead("an object", "[Object!]"), None),
+        ("?", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), None),
+        ("?!", Kind::Whole, Outcome::Mistake(Mistake::Object), nowhere.to_owned(), Some(0)),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Two), "the resolver wrote more than one value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Nothing), "the resolver wrote no value".to_owned(), None),
         ("?", Kind::Int, Outcome::Mistake(Mistake::Unreported), "field `f0` was not resolved".to_owned(), None),
