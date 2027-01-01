@@ -354,8 +354,8 @@ Of a `Server`:
 | Name | Unless told otherwise | What it is |
 |---|---|---|
 | `path` | `/graphql` | the path that is answered at |
-| `grace` | the `time` of the handler | how long `serve` waits for what still runs, when it winds down |
-| `idle` | 30 seconds | how long a connection may take to send the head of a request. One of HTTP/1.1 that is kept for another request may wait for it as long, and is then closed |
+| `grace` | the `time` of the handler, and a second more | how long `serve` waits for what still runs, when it winds down |
+| `idle` | 30 seconds | how long a connection may take to send the head of a request. One of HTTP/1.1 that is kept for another request may wait for it as long, and is then closed. A day or more is no bound |
 
 What is asked of a document before it runs is set on the `Service`: how long its text may be, and
 the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
@@ -385,12 +385,15 @@ For a WebSocket:
   if it does not. A version of WebSocket other than 13 is answered with 426.
 - A ping frame is sent as often as `keep_alive` says. A client that has sent nothing since the ping
   before is taken for gone, and so is one that does not take a message in that time. The connection
-  is then dropped, with everything that runs on it.
+  is then dropped, with everything that runs on it. What counts is a whole message or frame, so one
+  message that takes longer to arrive than two `keep_alive`s is taken for silence.
 - One thing is sent before the next is read. A client that sends without a pause is answered as it
   goes, and one that is sent a great deal is still heard.
-- A binary message closes the connection with 4400.
-- A close is answered with a close, whichever side says it first. The client then has 5 seconds to
-  end the connection.
+- A binary message closes the connection with 4400, a message that is too long with 1009, text that
+  is not UTF-8 with 1007, and a frame that breaks the protocol of WebSockets with 1002.
+- A close is answered with a close, whichever side says it first, and the connection is ended when
+  that is done. A client has 5 seconds to answer. After a 1002, a 1007 or a 1009 the server reads on
+  for as long as that, or until the client ends the connection, so that the close is not lost.
 
 A `Server` asks a connection of HTTP/2 as often whether it is still there.
 
@@ -402,14 +405,17 @@ connections, and:
 - What has one answer goes on to it, in the time that it has: a query or a mutation, whether it is
   answered with one response, as a stream of events, or over a WebSocket.
 - A subscription has no end of its own, and is ended with a `complete`. One that has not opened yet
-  is refused over a WebSocket. As a stream of events it opens first, and ends at once.
+  is refused over a WebSocket. As a stream of events it opens first, and ends at once. If the answer
+  to an event is being made when the server winds down, it is cut short, and is sent as far as it
+  has got before the `complete`.
 - A WebSocket is closed with 1001 when no operation is left on it. Until then it takes more: a query
   or a mutation that is asked for is run, and a subscription is refused.
 
 `serve` returns when every connection has ended, or when the time of `grace` is over. What still
 runs then goes on until the runtime ends, which in a `#[tokio::main]` is when `main` returns. The
-grace is the handler's `time` unless you say otherwise. If a gate gives some callers a longer time,
-give the server a longer grace too, or their requests may be cut off without an answer.
+grace is the handler's `time` and a second more, unless you say otherwise: a request that used all
+of its time still has its answer sent. If a gate gives some callers a longer time, give the server a
+longer grace too, or their requests may be cut off without an answer.
 
 A server that the handler is mounted in stops accepting and waits for its requests itself.
 `Handler::shutdown` has the subscriptions end and the WebSockets close, and `Handler::idle` waits
