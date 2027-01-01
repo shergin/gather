@@ -982,7 +982,6 @@ fn what_is_wrong_with_parameters_says_so_and_where() {
 /// A block that no type can have, for a bound that is wrong whatever the parameter is, is an
 /// error as well, and not fields that are missing from the schema.
 #[test]
-#[ignore = "such a block is left out of the schema without a word"]
 fn a_block_that_no_type_has_is_an_error() {
     let of_block = |name, block: &str, says| by_the_compiler(item(name, &format!("trait Is {{}} struct Of<T>(T);\n{PAGE}#[resolvers] {block}"), says));
     check_refused(
@@ -1002,7 +1001,6 @@ fn parameters_that_are_rust_compile() {
 
 /// `Self` in a bound in the angle brackets, which is a bound like any other.
 #[test]
-#[ignore = "`Self` in a bound in angle brackets is taken for the type of an item that it is not in"]
 fn self_in_a_bound_compiles() {
     let item = |name, source: &str| (name, format!("trait Of<P> {{}}\n{source}"));
     check_accepted(
@@ -1019,7 +1017,6 @@ fn self_in_a_bound_compiles() {
 
 /// A constant with the name of a type that is there: a parameter all the same.
 #[test]
-#[ignore = "a constant is passed on by its name alone, which the compiler reads as a type's if there is one"]
 fn a_constant_named_as_a_type_compiles() {
     let source = "struct N;\n#[derive(Object)] struct Page<T: ObjectType, const N: usize> { items: Vec<T>, me: Option<Box<Self>> }
 #[resolvers] impl<T: ObjectType, const N: usize> Page<T, { N }> { fn a(&self, n: i32) -> Option<&Self> { None } async fn b(all: Vec<&Self>, n: i32) -> Vec<i32> { vec![n; all.len()] } }";
@@ -1028,7 +1025,6 @@ fn a_constant_named_as_a_type_compiles() {
 
 /// Braces after `where` that are an expression in angle brackets, and not the item's.
 #[test]
-#[ignore = "braces in a `where` are taken for the body of the item"]
 fn braces_in_a_where_compile() {
     let item = |name, source: &str| (name, format!("trait Is {{}} struct Of<const N: usize>; impl<const N: usize> Is for Of<N> {{}}\n{source}"));
     check_accepted(
