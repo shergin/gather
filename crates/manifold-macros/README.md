@@ -196,8 +196,8 @@ After `&self`, or after the `Vec<&Self>` of a batch, a method takes, in any orde
 - What the engine hands a resolver by its type: a reference to a context value, a
   `Lookup<L>`, the `FieldCx`.
 
-An `async` method holds nothing over an `.await` that is not `Send`, such as the guard of a lock. The
-compiler names what it is, and where it is held.
+An `async` method holds nothing over an `.await` that is not `Send`, such as the guard of a lock.
+If one does, the compiler names what that is, and where it is held.
 
 A method may name lifetimes, to say that its result is borrowed from a context value or from what a
 loader found: `fn titles<'a>(&self, first: i32, shelf: &'a Shelf) -> Vec<&'a str>`.

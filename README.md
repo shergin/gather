@@ -93,10 +93,9 @@ The form of a resolver is read from its signature. Nothing else marks it.
 The fields of the subscription type are apart: their methods return a stream of events
 ([Subscriptions](#subscriptions)).
 
-In a block, a batch is an `async` function that takes `Vec<&Self>` first, and it takes its arguments
-as one value. The values of a load's loader are rows of an object type. Any of the four can also be
-added with `SchemaBuilder::field`, to a type that derives `Object` or to one that is declared by
-hand. This program has all four:
+In a block, a batch is an `async` function that takes `Vec<&Self>` first. Any of the four can also
+be added with `SchemaBuilder::field`, to a type that derives `Object` or to one that is declared by
+hand. This program has all four, with a load that finds one object and one that finds many:
 
 ```rust
 use std::collections::HashMap;
@@ -111,10 +110,13 @@ use manifold::{
 struct Query { #[graphql(skip)] posts: Vec<Post> }
 
 #[derive(Object)]
-struct Post { title: String, #[graphql(skip)] author_id: i64 }
+struct Post { id: i64, title: String, #[graphql(skip)] author_id: i64 }
 
 #[derive(Object)]
 struct User { id: i64, name: String }
+
+#[derive(Object)]
+struct Comment { text: String }
 
 /// The arguments of `Query.posts`, as one value.
 #[derive(Arguments)]
@@ -155,15 +157,20 @@ impl Post {
         Ok(author.map(|user| format!("{} by {}", self.title, user.name)))
     }
 
-    /// A load: the key of the post's author.
+    /// A load: the key of the post's author. The field is `author: User`.
     fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(self.author_id)
+        users.load(self.author_id)
+    }
+
+    /// A load that finds many. The field is `comments: [Comment!]!`.
+    fn comments(&self, comments: Lookup<CommentsByPost>) -> Load<CommentsByPost> {
+        comments.load(self.id)
     }
 
     /// A batch: called once, with every post.
     #[graphql(cost = 5)]
-    async fn title_length(posts: Vec<&Self>) -> Vec<i32> {
-        posts.iter().map(|post| post.title.len() as i32).collect()
+    async fn headline(posts: Vec<&Self>, length: u32) -> Vec<String> {
+        posts.iter().map(|post| post.title.chars().take(length as usize).collect()).collect()
     }
 }
 
@@ -182,42 +189,88 @@ impl Loader for UserById {
     }
 }
 
+struct CommentsByPost { texts: HashMap<i64, Vec<String>> }
+
+impl Loader for CommentsByPost {
+    type Key = i64;
+    type Value = Vec<Comment>;
+
+    async fn load(&self, posts: &[i64]) -> Vec<Loaded<Vec<Comment>>> {
+        let comment = |text: &String| Comment { text: text.clone() };
+        let find = |post: &i64| match self.texts.get(post) {
+            Some(texts) => Loaded::Found(texts.iter().map(comment).collect()),
+            None => Loaded::Missing,
+        };
+        posts.iter().map(find).collect()
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Schema::builder();
     b.register::<Query>();
     let schema = b.build()?;
 
-    let post = |title: &str, author_id| Post { title: title.into(), author_id };
-    let posts = vec![post("Zero", 1), post("Notes", 1), post("Letters", 2)];
+    let post = |id, title: &str, author_id| Post { id, title: title.into(), author_id };
+    let posts = vec![post(1, "Zero", 1), post(2, "Notes", 1), post(3, "Letters", 2)];
     let service = schema.serve().query(Query { posts }).build()?;
 
     let users = UserById { names: HashMap::from([(1, "Ada".into())]) };
-    let context = Context::new().with(users).with(Cdn { host: "cdn.example".into() });
-    let document = "{ posts(skip: 1) { byline titleLength author { name avatar(px: 32) } } }";
+    let texts = HashMap::from([(2, vec!["More!".into(), "Yes".into()])]);
+    let comments = CommentsByPost { texts };
+    let cdn = Cdn { host: "cdn.example".into() };
+    let context = Context::new().with(users).with(comments).with(cdn);
+    let document = "{
+        posts(skip: 1) {
+            byline headline(length: 3) author { name avatar(px: 32) } comments { text }
+        }
+    }";
     let reply = block_on(service.execute(document, None, None, Request::new(&context)));
     assert_eq!(
         String::from_utf8(reply.to_json())?,
         concat!(
             r#"{"data":{"posts":["#,
-            r#"{"byline":"Notes by Ada","titleLength":5,"#,
-            r#""author":{"name":"Ada","avatar":"https://cdn.example/1-32.png"}},"#,
-            r#"{"byline":null,"titleLength":7,"author":null}]}}"#
+            r#"{"byline":"Notes by Ada","headline":"Not","#,
+            r#""author":{"name":"Ada","avatar":"https://cdn.example/1-32.png"},"#,
+            r#""comments":[{"text":"More!"},{"text":"Yes"}]},"#,
+            r#"{"byline":null,"headline":"Let","author":null,"comments":[]}]}}"#
         )
     );
     Ok(())
 }
 ```
 
-**A batch** returns one result for each parent, in order. If the `Vec` has another length, no result
-can be told to belong to a parent: the field fails for every one of them, with an error of kind
-`Mistake`, and the request goes on.
+**A batch** returns one result for each parent, in order, or that `Vec` in a `Result`: an `Err`
+fails the field for every parent. If the `Vec` has another length, no result can be told to belong
+to a parent: the field fails for every one of them, with an error of kind `Mistake`, and the request
+goes on.
+
+**A load** is a key, and its field is resolved with what the loader finds under that key, as by a
+method that returns a reference to it. So the loader's values say the type of the field:
+
+| `Loader::Value` | The field |
+|---|---|
+| `User` | `User` |
+| `Vec<Comment>` | `[Comment!]!` |
+| `Arc<User>`, `Vec<Arc<User>>` | `User`, `[User!]!` |
+| `i32` | `Int` |
+| an enum that derives `Union` or `Interface` | the union, the interface |
+
+Where a loader finds nothing under a key, it says `Loaded::Missing`. The field is null then, and a
+field that is a list is empty. This is why a field that is loaded and is not a list is nullable.
+`users.none()` is the same nothing, for an object that has no key. For a list that may be null the
+loader's values are `Option<Vec<Comment>>`, and it finds `None` where it is.
+
+Objects that ask for the same key share what was found. An effect of an object that was found runs
+once, however many objects refer to it, alone or in a list.
 
 **A loader** receives the keys that every field asked for since its last call. They are distinct
-unless it sets `SHARED` to `false`. It returns one result for each key, in order. A lookup that
-fails for a key is `Loaded::Failed`, with a message or with a [`Failure`](#what-holds-today) that
-keeps a value. Every object that asked for the key gets the error, and they share that value. A
+unless it sets `SHARED` to `false`, and then nothing that it finds is shared. It returns one result
+for each key, in order. A lookup that fails for a key is `Loaded::Failed`, with
+[what it failed with](#what-holds-today). Every object that asked for the key gets the error. A
 loader that returns another number of results than it was given keys fails every object that asked,
-as a batch does. Inside an `async` resolver, `users.get(key).await` joins the same queue.
+as a batch does. Inside an `async` resolver, `users.get(key).await` joins the same queue, and gives
+what was found by reference: this is for a field that makes something else of it, and a loader that
+is only asked this way may find anything.
 
 **Context values** and loaders are given to the request. A type that is a context value says so with
 `Resource`. An `Arc` of one is one too, taken as `&Arc<Store>`. If an operation selects a field
@@ -502,14 +555,24 @@ changes those bounds. The length of the variables is the caller's to bound.
 
 What a point stands for is up to the schema. The cost of a field is charged for every parent of a
 frame, before the resolver is called. A frame is paid for whole or not at all: if the request has
-not that many points left, the resolver is not called for any of its parents, and nothing else
-starts. A field that says nothing is free. A schema in which a pure field has a cost is refused when
-it is built.
+not that many points left, the resolver is not called for any of its parents. A field that says
+nothing is free. A schema in which a pure field has a cost is refused when it is built.
 
 A loader says what a key costs with `const COST: u32`, next to `SHARED`. Every key of a call is
 charged before the call is made, and without the points the call is not made. This comes on top of
 the cost of the field that asked. A batcher or a kernel written by hand charges what it knows its
 work comes to with `engine::Scope::charge`.
+
+When a request has not the points for what is about to start, nothing more of it starts: no
+resolver, no batch and no call of a loader, whatever they cost. What has started was paid for, and
+goes on to its end. What it brings is in the response, objects with their pure fields. A resolver
+that is waiting for a loader which is not called, or asks it later, is told: `get(key).await` gives
+it a `Failure` of kind `Cut`. With `?` its field fails with that, and a resolver that can do without
+goes on. A batcher written by hand tells those who wait for it in `engine::Batcher::refuse`. Without
+that the request ends where it is, and what is in flight is dropped.
+
+A stop ends a request where it is, and so does an object or a byte too many. What is in flight is
+then dropped, also if the points had run out before.
 
 `Response::spent` is how many points the request was charged, with or without a bound. It is what a
 rate limiter bills. It is never more than the budget. Points are counted as the work starts: nothing
@@ -519,9 +582,9 @@ estimates what a request will cost before it runs.
 `Cut::Objects` or `Cut::Bytes`. After a stop, or when the points or the objects are spent, each
 stored field that was not resolved is `null`, or what its type makes of that, with an error of kind
 `Cut`. Pure fields of the objects that did arrive are still computed. A response that is too long is
-not delivered: `data` is `null`, with an error of kind `Cut`. A request that was stopped with
-nothing of its response missing has `None`. In a mutation, the points and the objects are for all
-root fields together, and no root field runs after the one that was cut short.
+not delivered: `data` is `null`, with an error of kind `Cut`. A request whose response lacks nothing
+has `None`, though it was stopped or had no points left. In a mutation, the points and the objects
+are for all root fields together, and no root field runs after the one that was cut short.
 
 Some things the engine does not bound. A stop takes effect between polls, so a resolver that does
 not return is not interrupted. A loader is given every key that waits in one call; one that must not
@@ -551,6 +614,8 @@ has one that writes a log, and one for `tracing`.
 - **No `unsafe` in the library crates.** The workspace forbids it, and all eight inherit that. The
   benchmark package has `unsafe` of its own.
 - **The request future is `Send`.** An `async` resolver whose future is not `Send` does not compile.
+  For a method in a `#[resolvers]` block the compiler names what is held over an `.await`, such as
+  the guard of a lock.
 - **A document is valid before anything runs.** It is checked by every validation rule of the
   specification, and the variables are made into values of their types. A request that is wrong is
   refused with every error found at that step.
@@ -572,15 +637,16 @@ has one that writes a log, and one for `tracing`.
   arguments as another type than its field has them is refused there, and so are an object type
   without a field that its interface declares, and a kernel written by hand for rows of another
   type.
-- **An error says what kind of thing it is, and may carry the value it came from.** `Error::kind`
-  tells a failure of a resolver from a null where none may be, from a number that its type cannot
-  represent, and from a mistake of a resolver or a plan. A resolver can say otherwise of its own
-  failure, with `Failure::kind`. Whatever a resolver fails with becomes the message if it implements
-  `Display`. `Failure::of` also keeps the value itself, for the code that writes the response to
-  make extensions of, or to log: `Error::source` gives it back. Nothing else keeps it. A resolver
-  that returns `Result<T, MyError>`, or that turns a `MyError` into a `Failure` with `?`, gives the
-  message alone, so `extensions` that are made from `Error::source` need `Failure::of(value)`
-  wherever a resolver fails. The rows of a batch that failed as a whole share one value.
+- **An error says what kind of thing it is, and has the value it came from.** `Error::kind` tells a
+  failure of a resolver from a null where none may be, from a number that its type cannot represent,
+  and from a mistake of a resolver or a plan. A resolver can say otherwise of its own failure, with
+  `Failure::kind`. A resolver fails with any value that implements `Display`, `Send` and `Sync` and
+  borrows nothing: as the `E` of its `Result`, or of a `Result` in a list, or made a `Failure` by
+  `?`, where it may fail with several. What the value displays is the message, and the value itself
+  is kept, for the code that writes the response to make [extensions](#extensions) of, or to log:
+  `Error::source` gives it back. A `String` and a `&'static str` are a message and nothing else. The
+  rows of a batch that failed as a whole share one value, and so do the objects that asked a loader
+  for a key that failed.
 - **An error says where its field is.** `Reply::to_json` writes the message, the line and the column
   of the field in the document as `locations`, and the `path` in the response. A field that is
   selected several times is where its first selection is, also in a request that leaves that one out
@@ -600,7 +666,7 @@ function for each of the two, with `Endpoint::error_extensions` and `Endpoint::r
 use std::fmt;
 
 use futures::executor::block_on;
-use manifold::{Error, Failure, Object, Request, Schema, Value, resolvers};
+use manifold::{Error, Object, Request, Schema, Value, resolvers};
 
 /// The error of an application.
 struct Denied { code: &'static str }
@@ -616,15 +682,15 @@ struct Query { version: i32 }
 
 #[resolvers]
 impl Query {
-    fn secret(&self) -> Result<Option<String>, Failure> {
-        Err(Failure::of(Denied { code: "FORBIDDEN" }))
+    fn secret(&self) -> Result<Option<String>, Denied> {
+        Err(Denied { code: "FORBIDDEN" })
     }
 }
 
 /// The code of an error that has one.
 fn extensions(error: &Error) -> Option<Value> {
     let denied = error.source::<Denied>()?;
-    Some(Value::Object(vec![("code".into(), denied.code.into())]))
+    Some([("code", denied.code)].into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -633,7 +699,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = b.build()?.serve().query(Query { version: 7 }).build()?;
 
     let reply = block_on(service.execute("{ version secret }", None, None, Request::default()));
-    let own = Value::Object(vec![("server".into(), "north".into())]);
+    let own = Value::from([("server", "north")]);
     assert_eq!(
         String::from_utf8(reply.to_json_with(&extensions, Some(&own)))?,
         concat!(
@@ -798,8 +864,7 @@ all of them against all three servers, three times.
 ## Not there yet
 
 - Incremental delivery: `@defer` and `@stream`.
-- Arguments by name for a batch in a `#[resolvers]` block, and loads of anything but objects.
-- Loads for a field of an interface or a union whose object types are different Rust types.
+- A load that always finds something, for a field such as `author: User!`.
 - Object types with type parameters or lifetimes, in the derive.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.

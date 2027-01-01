@@ -16,6 +16,49 @@ The engine knows nothing of the Rust types that back a schema, of resolvers as a
 or of GraphQL documents. User code reaches it as *kernels*: resolvers with their types erased, which
 implement `PureKernel` or `EffectKernel` and are kept in a `KernelSet`.
 
+## What a kernel fails with
+
+A kernel fails a value with a `Failure`. Anything that can be displayed, is `Send` and `Sync` and
+borrows nothing is made one by `into()` or by `?`. What it displays is the message of the `Error` in
+the `Response`, and the value itself is kept with the error, for the layer that writes the response
+to make extensions of, or to log: `Error::source` gives it back. A `String` and a `&'static str` are
+a message and nothing else. One failure that is given to many rows is one value, which their errors
+share.
+
+## One result for many rows
+
+What a batcher found for several rows need not be stored for each. It reports it for the first, as
+any kernel does, and asks for what that row has then (`Frame::result`). The others are given the
+same (`Frame::share`): a leaf, null, a failure, an object or a list of objects. The rows then share
+the objects, so that an effect below them runs once for each object, and only the first takes room
+of the request's budget. Two fields can share a result if they are alike (`Frame::alike`): they are
+declared as one type, and their objects go to the same positions. Only of objects, and of lists of
+them, may the one be null and the other not. To share one object among the items of lists there is
+`Frame::file`.
+
+## A request that is cut short
+
+A request has a `Budget` and may have a `Stop`. It is cut short in one of two ways:
+
+| | It has not the points for what is to start | It is stopped, or has an object or a byte too many |
+|---|---|---|
+| An effect, or what a batcher holds | does not start, whatever it costs | does not start |
+| A task in flight | goes on to its end | is dropped |
+| The objects that a task brings | are taken, within the budget | there are none |
+| Pure fields that are stored | are computed | are left as they are |
+| A field that was not resolved | has an error of kind `Cut` | has an error of kind `Cut` |
+
+A request that has run out of points can still be stopped, or gather an object too many. It ends
+where it is then, and that is the reason that `Response::cut` gives. No request is charged more than
+its budget has.
+
+A task may wait for a batcher that is not released any more. So each batcher that holds something is
+told, with `Batcher::refuse`, in the place of `release`. It tells the futures that wait for it, with
+a failure of kind `Cut`, and holds nothing any more. Rows that it held may be left as they are. It
+is called again if something waits again. A batcher that does not write `refuse` still holds what it
+had. What is in flight may wait for that for ever, so the request ends where it is, as one that is
+stopped does.
+
 ## What an observer is told
 
 A `Request` may have an `Observer`, for a host that times what a request waits for, or draws it. It
@@ -28,9 +71,10 @@ is told of each piece of work that the request is made of, when that starts:
 | `Batch` | what a batcher started in one go | what `Batcher::name` returns, which is the name of its type unless it says otherwise | what `Batcher::waiting` returned |
 
 What `Observer::work` returns is a `Span`. It is kept for as long as the work goes on, and dropped
-when that has ended: when it is done, and also when the request is cut short or dropped, and when a
-kernel panics. Each part of the work runs inside `Span::run`, the first when it starts, and one each
-time that a task that it left behind is woken. With `None` nothing more is heard of that work.
+when that has ended: when it is done, and also when the request is stopped before that or dropped,
+and when a kernel panics. Each part of the work runs inside `Span::run`, the first when it starts,
+and one each time that a task that it left behind is woken. With `None` nothing more is heard of
+that work.
 
 - The operation is around everything else. Effects and batches are beside each other in it, and none
   is in another: what one effect yields is gathered with what others did before anything below it

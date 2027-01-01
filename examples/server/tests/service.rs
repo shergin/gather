@@ -85,6 +85,17 @@ async fn the_server_is_told_that_a_request_was_cut_short() {
     assert_eq!((response.spent, response.cut, response.errors.len()), (0, Some(Cut::Points), 3));
 }
 
+/// Someone is on their way to the shelf for the first three books when there are not the points for
+/// another three. What they find is in the answer.
+#[tokio::test]
+async fn what_was_paid_for_is_waited_for() {
+    let budget = Budget { points: 50, ..Budget::UNLIMITED };
+    let response = answered(&sample(), budget, r#"{"query":"{ a: books(first: 3) { copiesOnShelf } b: books(first: 3) { copiesOnShelf title } }"}"#).await;
+    let titles = ["Frankenstein", "From the Earth to the Moon", "Notes on the Analytical Engine"].map(|title| format!(r#"{{"copiesOnShelf":null,"title":"{title}"}}"#)).join(",");
+    assert_eq!(String::from_utf8(response.data).unwrap(), format!(r#"{{"a":[{{"copiesOnShelf":2}},{{"copiesOnShelf":1}},{{"copiesOnShelf":null}}],"b":[{titles}]}}"#));
+    assert_eq!((response.spent, response.cut, response.errors.len()), (30, Some(Cut::Points), 3));
+}
+
 #[tokio::test]
 async fn the_server_is_told_why_a_field_failed() {
     let library = sample();

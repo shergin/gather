@@ -272,9 +272,11 @@ once, when a subscription starts, with the field's arguments, and hands an `Even
 `Opening` that it finds in the context. If it fails instead, the subscription is refused, at
 `Step::Source`. So is one whose request was stopped before it had opened, with an error that says
 so. If the stop was there from the start, the source is not run. The error of a source that failed
-has the engine's error, `Error::failure`, with the value that the kernel failed with, if that was
-kept. One that has opened ends when the request is stopped. `Subscription::next` then asks the
-source for an event, runs the operation for it, and gives the reply, until the source has ended.
+has the engine's error, `Error::failure`, with the value that the kernel failed with and the place
+of the field. It has one too if the field's arguments could not be made, and if the request had not
+the points for what the source asked for, which is of kind `Cut`. A subscription that has opened
+ends when the request is stopped. `Subscription::next` then asks the source for an event, runs the
+operation for it, and gives the reply, until the source has ended.
 Each event is a run of its own, with the whole budget of the `Request`. For an observer the opening
 is an operation too, of the same name. A query or a mutation is taken by `subscribe` as well, and
 has one reply.
@@ -288,15 +290,15 @@ of `execute`, for a caller that has to know which kind of operation it is before
 
 - Those of an error are what a function makes of the engine's `Error`. It is asked about each error
   that is listed for an operation that ran, and about the one that a subscription could not be
-  opened for. It can read the value that a kernel failed with, if the kernel had it kept
-  (`manifold_engine::Failure::of`, `Error::source`). Every other error of a request that was refused
-  is this library's own, and has none.
+  opened for. It can read the value that a kernel failed with (`Error::source`), and the kind of the
+  error. Every other error of a request that was refused is this library's own, and has none.
 - Those of the response are a value, which is written after its `errors` and its `data`.
 
 ```rust
+use manifold_engine::ErrorKind;
 use manifold_plan::{Reply, Value};
 
-/// What a kernel fails with, by `Failure::of`.
+/// What a kernel fails with. What it displays is the message of the error.
 struct Denied {
     code: &'static str,
 }
@@ -304,10 +306,13 @@ struct Denied {
 /// A response whose errors have codes, and which says how long it took.
 fn respond(reply: &Reply, milliseconds: u32) -> Vec<u8> {
     let code = |error: &manifold_engine::Error| {
-        let denied = error.source::<Denied>()?;
-        Some(Value::Object(vec![("code".into(), denied.code.into())]))
+        let code = match error.kind {
+            ErrorKind::Cut => "CUT_SHORT",
+            _ => error.source::<Denied>()?.code,
+        };
+        Some([("code", code)].into())
     };
-    let took = Value::Object(vec![("milliseconds".into(), milliseconds.into())]);
+    let took = Value::from([("milliseconds", milliseconds)]);
     reply.to_json_with(&code, Some(&took))
 }
 ```

@@ -21,7 +21,7 @@ which is the time that a request has.
 | File | What is in it |
 |---|---|
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
-| `src/loaders.rs` | lookups by key, one call for all the objects that ask |
+| `src/loaders.rs` | lookups by key, one call for all the objects that ask: for one row, and for all the rows that belong to a key |
 | `src/date.rs` | `Date`, a scalar of the schema's own |
 | `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
@@ -35,9 +35,10 @@ is the same for a WebSocket. `replied` is told of each reply, and writes the log
 an observer as well, `Times` in the same file, which is told of its work and writes how long that
 took.
 
-`app::library` puts the handler together. It asks `Service::lacking` whether the context that requests
-are given has every context value and loader that a resolver takes, and fails with the list of what it
-lacks. The viewer is added for each request, so the check is made with a context that has one.
+`app::library` puts the handler together. It asks `Service::lacking` whether the context that
+requests are given has every context value and loader that a resolver takes, and fails with the list
+of what it lacks. The viewer is added for each request, so the check is made with a context that has
+one.
 
 ## Requests
 
@@ -77,7 +78,9 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Autho
 {"data":{"addReview":{"id":"review-4","finished":"2026-12-30","book":{"title":"Frankenstein","averageRating":4}}}}
 ```
 
-A field that this reader may not see. The rest is answered, and the error has a code:
+A field that this reader may not see. The rest is answered, and the error has a code. The resolver
+fails with a `Problem`, the example's own type. What that displays is the message, and
+`app::library` reads the code from the value:
 
 ```sh
 curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer reader-2' \
@@ -149,9 +152,9 @@ subscription to a book that is not there is refused, with an event that has the 
 
 ## A WebSocket
 
-The same address takes a WebSocket with the protocol `graphql-transport-ws`, which the client library
-`graphql-ws` speaks. This needs no library. Paste it into the console of a browser, or save it as
-`reviews.mjs` and run it with Node 22 or later:
+The same address takes a WebSocket with the protocol `graphql-transport-ws`, which the client
+library `graphql-ws` speaks. This needs no library. Paste it into the console of a browser, or save
+it as `reviews.mjs` and run it with Node 22 or later:
 
 ```js
 const socket = new WebSocket("ws://127.0.0.1:8080/graphql", "graphql-transport-ws");
@@ -182,10 +185,11 @@ connection is closed with the code 4403.
 
 ## Limits
 
-`app::library` says what one request may use: 1,000 points, 10,000 objects, 1 MiB of data, 50 errors,
-2 seconds, and a body of 64 KiB. `copiesOnShelf` costs 10 points for each book, and a request that
-asks for more than it can pay is cut short. After 2 seconds a request answers with what it has. In
-both cases the fields that are missing have an error with the code `CUT_SHORT`.
+`app::library` says what one request may use: 1,000 points, 10,000 objects, 1 MiB of data, 50
+errors, 2 seconds, and a body of 64 KiB. `copiesOnShelf` costs 10 points for each book. When a
+request has not the points for what is to start, nothing more of it starts, and what has started is
+waited for. After 2 seconds a request answers with what it has. In both cases the fields that are
+missing have an error with the code `CUT_SHORT`.
 
 A subscription lasts for longer than 2 seconds: the time is for it to begin. Each of its events is
 answered with the whole budget.
@@ -211,14 +215,15 @@ reader-2: points: 2, errors: 0
 reader-2: query, time: 24.0µs
 reader-2: points: 0, errors: 1
 nobody: refused at Validation, errors: 1
-nobody: query, time: 358.6µs
+nobody: query, time: 7.3ms
 nobody: points: 1000, errors: 120, cut short: Points
 ```
 
-The first query has two books of one author, and goes to the shelf, which takes 5 ms. An operation
-that has a name is called by it, `query Books`. A document that is refused is not run, and has no
-time. Each event of a subscription is a reply, and has both lines. The opening of a subscription has
-a line of its time before the first event comes.
+The first query has two books of one author, and goes to the shelf, which takes 5 ms. So does the
+last one, for the copies that it has the points for. An operation that has a name is called by it,
+`query Books`. A document that is refused is not run, and has no time. Each event of a subscription
+is a reply, and has both lines. The opening of a subscription has a line of its time before the
+first event comes.
 
 What is turned away before it gets to the schema has no line: a reader nobody knows, a body that is
 not JSON. A log of every request is a layer of tower around the handler, which `Server::wrap` puts
@@ -230,6 +235,7 @@ there.
 cargo test -p manifold-example
 ```
 
-`tests/http.rs` starts servers on free ports and speaks HTTP and WebSockets to them. `tests/service.rs`
-runs requests without a connection. It counts the calls of the loaders, and checks what the server is
-told of a request: its points, whether it was cut short, and why a field failed.
+`tests/http.rs` starts servers on free ports and speaks HTTP and WebSockets to them.
+`tests/service.rs` runs requests without a connection. It counts the calls of the loaders, and
+checks what the server is told of a request: its points, whether it was cut short, and why a field
+failed.
