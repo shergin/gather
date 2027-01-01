@@ -10,10 +10,12 @@ use futures_util::{SinkExt, StreamExt};
 use manifold::{Budget, Id};
 use manifold_example::app::{self, App, Shelf};
 use manifold_example::store::{Store, Tables};
-use manifold_server::{HandlerBuilder, Server};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use manifold_server::{Handler, HandlerBuilder, Server};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -25,10 +27,14 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A server of its own for each test, on a port that is free, for as long as the test runs.
 async fn start(library: HandlerBuilder<App>) -> SocketAddr {
+    start_until(library.build(), pending()).await.0
+}
+
+/// A server that runs until `shutdown` completes, and its task.
+async fn start_until(handler: Handler<App>, shutdown: impl Future<Output = ()> + Send + 'static) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(Server::new(library.build()).serve(listener, pending()));
-    address
+    (address, tokio::spawn(Server::new(handler).serve(listener, shutdown)))
 }
 
 async fn sample() -> SocketAddr {
@@ -261,6 +267,106 @@ async fn requests_run_beside_each_other() {
     assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
 }
 
+// ---- Events over HTTP -------------------------------------------------------------------
+
+/// A stream of events, read a line at a time.
+struct Events(BufReader<TcpStream>);
+
+impl Events {
+    /// Asks for a stream, and reads the head of the response: what is asked for has begun.
+    async fn open(server: SocketAddr, document: &str) -> Events {
+        let body = request(document, "null");
+        let mut stream = TcpStream::connect(server).await.unwrap();
+        // By HTTP/1.0 the body comes as it is, and not in chunks.
+        let head = format!("POST /graphql HTTP/1.0\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        stream.write_all((head + &body).as_bytes()).await.unwrap();
+        let mut events = Events(BufReader::new(stream));
+        assert!(events.line().await.ends_with(" 200 OK"));
+        let mut headers = Vec::new();
+        loop {
+            match events.line().await {
+                line if line.is_empty() => break,
+                line => headers.push(line.to_ascii_lowercase()),
+            }
+        }
+        assert!(headers.contains(&"content-type: text/event-stream".to_owned()), "{headers:?}");
+        events
+    }
+
+    /// The next line, or an empty one at the end.
+    async fn line(&mut self) -> String {
+        let mut line = String::new();
+        timeout(PATIENCE, self.0.read_line(&mut line)).await.unwrap().unwrap();
+        line.trim_end().to_owned()
+    }
+
+    /// The name and the data of the next event.
+    async fn next(&mut self) -> (String, String) {
+        let event = (self.line().await, self.line().await);
+        assert_eq!(self.line().await, "");
+        event
+    }
+
+    /// Reads the last event, and that the response ends with it.
+    async fn complete(mut self) {
+        assert_eq!(self.next().await, ("event: complete".to_owned(), "data:".to_owned()));
+        assert_eq!(timeout(PATIENCE, self.0.read(&mut [0])).await.unwrap().unwrap(), 0);
+    }
+}
+
+fn next(json: &str) -> (String, String) {
+    ("event: next".to_owned(), format!("data: {json}"))
+}
+
+const REVIEW: &str = "mutation ($book: ID!) { addReview(review: { book: $book, rating: 2 }) { id } }";
+
+#[tokio::test]
+async fn a_subscription_is_a_stream_of_events() {
+    let server = sample().await;
+    let mut all = Events::open(server, "subscription { reviewAdded { id reader { name } book { averageRating } } }").await;
+    let mut one = Events::open(server, r#"subscription { reviewAdded(book: "book-2") { id } }"#).await;
+    for (book, id) in [("book-1", "review-4"), ("book-2", "review-5")] {
+        check(&ask(server, BOB, REVIEW, &format!(r#"{{"book":"{book}"}}"#)).await, 200, &format!(r#"{{"data":{{"addReview":{{"id":"{id}"}}}}}}"#));
+    }
+    assert_eq!(one.next().await, next(r#"{"data":{"reviewAdded":{"id":"review-5"}}}"#));
+    // Each event is answered on its own, with what is in the store by then.
+    let (_, first) = all.next().await;
+    assert!(first.starts_with(r#"data: {"data":{"reviewAdded":{"id":"review-4","reader":{"name":"Bob"},"book":{"averageRating":3.6"#), "{first}");
+    assert_eq!(all.next().await, next(r#"{"data":{"reviewAdded":{"id":"review-5","reader":{"name":"Bob"},"book":{"averageRating":2}}}}"#));
+}
+
+#[tokio::test]
+async fn a_query_is_a_stream_of_one_event() {
+    let mut events = Events::open(sample().await, "{ me { id } }").await;
+    assert_eq!(events.next().await, next(r#"{"data":{"me":null}}"#));
+    events.complete().await;
+}
+
+#[tokio::test]
+async fn a_subscription_to_no_book_is_refused() {
+    let server = sample().await;
+    let document = r#"subscription { reviewAdded(book: "book-9") { id } }"#;
+    let refused = r#"{"errors":[{"message":"there is no `book-9`","locations":[{"line":1,"column":16}]}]}"#;
+    let mut events = Events::open(server, document).await;
+    assert_eq!(events.next().await, next(refused));
+    events.complete().await;
+
+    // A client that does not take events cannot have a subscription at all.
+    let answer = ask(server, "", document, "null").await;
+    assert_eq!(answer.status, 422);
+    assert!(answer.body.contains("`Accept: text/event-stream`"), "{}", answer.body);
+}
+
+#[tokio::test]
+async fn a_subscription_outlives_the_time_of_a_request() {
+    let time = Duration::from_millis(500);
+    let server = start(distant(Duration::ZERO).time(time)).await;
+    let mut events = Events::open(server, "subscription { reviewAdded { id } }").await;
+    sleep(time * 2).await;
+    check(&ask(server, BOB, REVIEW, r#"{"book":"book-1"}"#).await, 200, r#"{"data":{"addReview":{"id":"review-4"}}}"#);
+    assert_eq!(events.next().await, next(r#"{"data":{"reviewAdded":{"id":"review-4"}}}"#));
+}
+
 // ---- A WebSocket ------------------------------------------------------------------------
 
 /// A client of the protocol `graphql-transport-ws`.
@@ -324,6 +430,25 @@ impl Socket {
 const PAYLOAD: &str = r#"{"authorization":"Bearer reader-2"}"#;
 
 #[tokio::test]
+async fn a_websocket_has_queries_and_subscriptions() {
+    let server = sample().await;
+    let mut listener = Socket::admitted(server, "null").await;
+    listener.subscribe(1, r#"subscription { reviewAdded(book: "book-3") { id reader { name } } }"#).await;
+    // Operations start in their order: when the second is answered, the first has begun.
+    listener.subscribe(2, "{ me { name } }").await;
+    assert_eq!(listener.next().await, r#"{"id":"2","type":"next","payload":{"data":{"me":null}}}"#);
+    assert_eq!(listener.next().await, r#"{"id":"2","type":"complete"}"#);
+
+    let mut bob = Socket::admitted(server, PAYLOAD).await;
+    bob.subscribe(1, r#"mutation { addReview(review: { book: "book-3", rating: 5 }) { id } }"#).await;
+    assert_eq!(bob.next().await, r#"{"id":"1","type":"next","payload":{"data":{"addReview":{"id":"review-4"}}}}"#);
+    assert_eq!(listener.next().await, r#"{"id":"1","type":"next","payload":{"data":{"reviewAdded":{"id":"review-4","reader":{"name":"Bob"}}}}}"#);
+
+    listener.subscribe(3, "{ price }").await;
+    assert_eq!(listener.next().await, r#"{"id":"3","type":"error","payload":[{"message":"type `Query` has no field `price`","locations":[{"line":1,"column":3}]}]}"#);
+}
+
+#[tokio::test]
 async fn a_websocket_says_who_it_is() {
     let server = sample().await;
     let mut headed = Socket::open(server, Some("Bearer reader-1")).await;
@@ -361,6 +486,41 @@ async fn an_operation_of_a_websocket_that_takes_too_long_answers_with_what_it_ha
     assert!(answer.ends_with(r#""data":{"books":[{"title":"Frankenstein","copiesOnShelf":null}]}}}"#), "{answer}");
 }
 
+// ---- The end ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_server_that_is_told_to_end_finishes_what_it_has_begun() {
+    let handler = distant(Duration::from_secs(1)).time(PATIENCE).build();
+    let (shutdown, told) = oneshot::channel::<()>();
+    let (server, serving) = start_until(handler.clone(), async { _ = told.await }).await;
+    let events = Events::open(server, "subscription { reviewAdded { id } }").await;
+    let mut socket = Socket::admitted(server, "null").await;
+    socket.subscribe(1, "subscription { reviewAdded { id } }").await;
+    socket.subscribe(2, "{ me { id } }").await;
+    assert_eq!(socket.next().await, r#"{"id":"2","type":"next","payload":{"data":{"me":null}}}"#);
+    assert_eq!(socket.next().await, r#"{"id":"2","type":"complete"}"#);
+
+    let (answer, ()) = tokio::join!(ask(server, "", "{ books(first: 1) { author { name } copiesOnShelf } }", "null"), async {
+        // The request has begun when it asks the store for the author, and is at the shelf for
+        // a while yet.
+        let begun = async {
+            while handler.gate().store.lookups() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(PATIENCE, begun).await.unwrap();
+        shutdown.send(()).unwrap();
+        events.complete().await;
+        assert_eq!(socket.next().await, r#"{"id":"1","type":"complete"}"#);
+        assert_eq!(socket.closed().await, 1001);
+    });
+    check(&answer, 200, r#"{"data":{"books":[{"author":{"name":"Mary Shelley"},"copiesOnShelf":2}]}}"#);
+    // The client answers the close, and then the server has nothing left.
+    while let Ok(Some(Ok(_))) = timeout(PATIENCE, socket.0.next()).await {}
+    timeout(PATIENCE, serving).await.unwrap().unwrap();
+    assert!(TcpStream::connect(server).await.is_err());
+}
+
 /// What GraphiQL and other tools send first.
 const INTROSPECTION: &str = "query IntrospectionQuery {
   __schema {
@@ -384,7 +544,7 @@ fragment TypeRef on __Type { kind name ofType { kind name ofType { kind name ofT
 async fn a_tool_can_ask_for_the_schema() {
     let answer = ask(sample().await, "", INTROSPECTION, "null").await;
     assert_eq!(answer.status, 200);
-    let start = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":{"name":"Mutation"},"subscriptionType":null,"types":["#;
+    let start = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":{"name":"Mutation"},"subscriptionType":{"name":"Subscription"},"types":["#;
     assert!(answer.body.starts_with(start), "{}", &answer.body[..200]);
     for part in [
         r#""name":"Date","description":"A day of the calendar, written as `1843-09-05`.""#,

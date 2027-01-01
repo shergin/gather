@@ -3,7 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use manifold::{Args, Arguments, Enum, Failure, Id, InputObject, Interface, Load, Lookup, Object, Resource, Union, resolvers};
+use manifold::{Args, Arguments, Enum, EventStream, Failure, Id, InputObject, Interface, Load, Lookup, Object, Resource, Union, resolvers};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::Shelf;
 use crate::date::Date;
@@ -261,6 +262,32 @@ impl Mutation {
         }
         let NewReview { book, rating, text, finished } = review;
         Ok(store.add_review(|id| Review { id, rating, text, finished, book_id: book, reader_id: reader.id.clone() }))
+    }
+}
+
+// ---- Subscriptions ----------------------------------------------------------------------
+
+/// Where subscriptions start.
+#[derive(Object)]
+pub struct Subscription;
+
+#[resolvers]
+impl Subscription {
+    /// Each review that is added from now on: of one book, or of any if none is given.
+    fn review_added(&self, book: Option<Id>, store: &Arc<Store>) -> Result<EventStream<Arc<Review>>, Failure> {
+        if let Some(book) = book.as_ref().filter(|book| store.read().book(book).is_none()) {
+            return Err(Failure::of(Problem::NotFound(book.clone())));
+        }
+        Ok(EventStream::unfold((store.listen(), book), async |(mut added, book)| {
+            loop {
+                match added.recv().await {
+                    Ok(review) if book.as_ref().is_none_or(|book| review.book_id == *book) => return Some((review, (added, book))),
+                    // It is of another book, or some were missed and the next one is there.
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }))
     }
 }
 

@@ -12,7 +12,7 @@ use manifold_server::http::{HeaderValue, Response, StatusCode, header};
 use manifold_server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
 
 use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
-use crate::schema::{Mutation, Problem, Query, Reader, Viewer};
+use crate::schema::{Mutation, Problem, Query, Reader, Subscription, Viewer};
 use crate::store::{Store, Tables};
 
 /// A handler for the library, with what one request may use. Fails if something is wrong with
@@ -21,7 +21,8 @@ pub fn library(store: Store, shelf: Shelf) -> Result<HandlerBuilder<App>, Box<dy
     let mut b = Schema::builder();
     b.register::<Query>();
     b.register::<Mutation>();
-    let service = b.build()?.serve().query(Query).mutation(Mutation).build()?;
+    b.register::<Subscription>();
+    let service = b.build()?.serve().query(Query).mutation(Mutation).subscription(Subscription).build()?;
     let app = App::new(store, shelf);
     // Asked of the context that a request is given, with the viewer in it. A request that
     // selects a field whose resolver takes what is not there would panic.

@@ -110,3 +110,9 @@ input NewReview {
   text: String! = ""
   finished: Date
 }
+
+"""Where subscriptions start."""
+type Subscription {
+  """Each review that is added from now on: of one book, or of any if none is given."""
+  reviewAdded(book: ID): Review!
+}

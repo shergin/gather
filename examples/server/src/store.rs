@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use manifold::{Id, Resource};
+use tokio::sync::broadcast;
 
 use crate::schema::{Author, Book, Genre, Reader, Review};
 
@@ -14,6 +15,7 @@ use crate::schema::{Author, Book, Genre, Reader, Review};
 pub struct Store {
     tables: RwLock<Tables>,
     lookups: AtomicUsize,
+    added: broadcast::Sender<Arc<Review>>,
 }
 
 impl Resource for Store {}
@@ -27,7 +29,7 @@ pub struct Tables {
 
 impl Store {
     pub fn new(tables: Tables) -> Store {
-        Store { tables: RwLock::new(tables), lookups: AtomicUsize::new(0) }
+        Store { tables: RwLock::new(tables), lookups: AtomicUsize::new(0), added: broadcast::Sender::new(64) }
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Tables> {
@@ -45,12 +47,21 @@ impl Store {
         self.lookups.load(Ordering::Relaxed)
     }
 
-    /// Keeps a review, under an id that `review` is told.
+    /// Keeps a review, under an id that `review` is told, and tells whoever listens.
     pub fn add_review(&self, review: impl FnOnce(Id) -> Review) -> Arc<Review> {
         let mut tables = self.tables.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let review = Arc::new(review(Id(format!("review-{}", tables.reviews.len() + 1))));
         tables.reviews.push(review.clone());
+        // Told under the lock, so that reviews are heard of in their order. It fails if nobody
+        // listens, and that is fine.
+        let _ = self.added.send(review.clone());
         review
+    }
+
+    /// The reviews that are added from now on. A listener that falls more than 64 behind
+    /// misses the oldest of them.
+    pub fn listen(&self) -> broadcast::Receiver<Arc<Review>> {
+        self.added.subscribe()
     }
 }
 

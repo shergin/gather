@@ -3,12 +3,12 @@ name = "manifold-example"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "A GraphQL server with Manifold."
+description = "A GraphQL server with Manifold: queries, mutations and subscriptions over HTTP and WebSockets."
 
 [dependencies]
 manifold = { path = "../../crates/manifold" }
 manifold-server = { path = "../../crates/manifold-server" }
-tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 # The tests that run without a connection hand the endpoint a request themselves.
