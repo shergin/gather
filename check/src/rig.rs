@@ -1937,6 +1937,11 @@ impl Run {
         self.ledger.as_ref().is_some_and(|ledger| lock(ledger).was_interrupted())
     }
 
+    /// The request was dropped before it was polled.
+    pub fn check_unpolled(&self) {
+        self.with_ledger(|ledger| ledger.is_blank());
+    }
+
     /// Whether the last thing that the observer was told of is the call of a loader, with all the keys that
     /// it was asked for, that the points do not cover.
     fn lacks_points_for_told(&self) -> bool {

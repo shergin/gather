@@ -646,6 +646,9 @@ fn run_in(
         run.check_starts();
         run.check_spent(response);
     }
+    if cancel_after == Some(0) {
+        run.check_unpolled();
+    }
     if run.check_work(response.is_some()) {
         hit(if response.is_some() { Point::WorkCut } else { Point::WorkDropped });
     }

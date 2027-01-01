@@ -268,6 +268,11 @@ impl Ledger {
         self.has_ended(goes_on)
     }
 
+    /// The observer was told of nothing, as is right for a request that was never polled.
+    pub fn is_blank(&self) -> Wrong {
+        self.pieces.first().map_or(Ok(()), |piece| Err(format!("the observer was told of {piece}, and the request was never polled")))
+    }
+
     /// Every piece that is followed has ended, but for the operation if it `goes_on`.
     pub fn has_ended(&self, goes_on: bool) -> Wrong {
         match self.pieces.iter().skip(usize::from(goes_on)).find(|piece| piece.calls.is_some() && !piece.ended) {

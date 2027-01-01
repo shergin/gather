@@ -26,6 +26,8 @@ enum Hears {
     Opens,
     /// The root field of a serial operation is over, and the next one starts.
     Next,
+    /// The request was never polled.
+    Unpolled,
     Over,
     OverByCut,
 }
@@ -50,6 +52,7 @@ fn wrong(attention: Attention, heard: &[Hears]) -> Option<(usize, String)> {
             Ready(within) => ledger.polled(within).map(|()| ledger.flies(within, false, false)),
             Opens => ledger.is_outside(|| "a frame was opened".to_owned()),
             Next => ledger.is_over(true, false),
+            Unpolled => ledger.is_blank(),
             Over => ledger.is_over(false, false),
             OverByCut => ledger.is_over(false, true),
         }
@@ -132,6 +135,8 @@ fn what_is_left_at_the_end_is_found_out() {
     assert!(then(&[Ends(1), Leaves(0), Ends(0), Over]).unwrap().contains("ended before the futures"));
     // A cut drops the future.
     assert_eq!(then(&[Ends(1), Leaves(0), Ends(0), OverByCut]), None);
+    assert_eq!(wrong(ALL, &[Unpolled]), None);
+    assert!(wrong(ALL, &[Told(Operation, "query", 1), Unpolled]).unwrap().1.contains("never polled"));
     assert!(wrong(ALL, &[Over]).unwrap().1.contains("not told of an operation"));
     assert!(wrong(ALL, &[Told(Operation, "query", 1), Enters(0), Leaves(0), Over]).unwrap().1.contains("has not ended"));
 }
