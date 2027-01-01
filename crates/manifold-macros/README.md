@@ -324,7 +324,8 @@ struct. A block for `Page<Review>` alone does not compile, and neither does one 
 
 The struct may also have a `where` clause, defaults of its parameters, and constants:
 `struct Page<T: ObjectType = Review, const N: usize = 10>`. A constant is not in the name, so a
-schema has `Page<Review, N>` for one `N` only.
+schema has `Page<Review, N>` for one `N` only. Constants as parameters need Rust 1.89 or later. Types
+alone do not.
 
 An object type has no lifetimes. What is borrowed is what a method returns: `Vec<&T>`, and not
 `Page<&T>`.
