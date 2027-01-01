@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use manifold_engine::json::write_json_str;
-use manifold_engine::{AnyRow, Error as ExecutionError, Request, Response, Row};
+use manifold_engine::{AnyRow, Error as ExecutionError, ErrorKind, Request, Response, Row};
 use manifold_schema::{OperationType, Schema, Value};
 use manifold_syntax::Document;
 
@@ -131,9 +131,9 @@ impl Service {
     /// what carries subscriptions can carry every operation the same way.
     ///
     /// `request` is each event's: its context, with the event on top; and its budget, which
-    /// every event has whole. Its stop is the subscription's: an opening that waits is
-    /// given up and refused, and a subscription that has started ends
-    /// ([`Subscription::next`]).
+    /// every event has whole. Its stop is the subscription's: a request that is stopped
+    /// before its subscription has opened is refused, whether the opening was waiting or
+    /// not, and a subscription that has started ends ([`Subscription::next`]).
     ///
     /// # Panics
     ///
@@ -172,16 +172,30 @@ impl Service {
             OperationType::Subscription => {
                 let root = self.root(OperationType::Subscription);
                 plan.check_event(&variables, request.context);
+                // Whatever goes wrong, it goes wrong at the subscription's field.
+                let at = plan.opens_at();
+                let placed = |message: &str| match at {
+                    Some((span, location)) => Error::new(message).placed(span, location),
+                    None => Error::new(message),
+                };
+                // A request that is stopped before its subscription has opened has none, and
+                // is told so in the same words whenever the stop came: before anything was
+                // asked to open, while an opening waited, or as one that did not wait was done.
+                let stopped = || request.stop.is_some_and(|stop| stop.is_set());
+                let refused = |errors: Vec<Error>| Refusal { step: Step::Source, errors: ErrorList::new(errors) };
+                const STOPPED: &str = "the subscription was not opened: the request was stopped";
+                if stopped() {
+                    return Err(refused(vec![placed(STOPPED)]));
+                }
                 match plan.open(&self.kernels, Row::from(root), variables.clone(), request).await {
+                    // What was opened all the same is dropped here: nobody is to be sent its
+                    // events.
+                    Ok(_) if stopped() => return Err(refused(vec![placed(STOPPED)])),
                     Ok(source) => Rest::Events(source),
+                    // An opening that failed by itself says why, stopped or not.
                     Err(errors) => {
-                        // Whatever went wrong, it went wrong at the subscription's field.
-                        let at = plan.opens_at();
-                        let placed = |error: ExecutionError| match at {
-                            Some((span, location)) => Error::new(error.message).placed(span, location),
-                            None => Error::new(error.message),
-                        };
-                        return Err(Refusal { step: Step::Source, errors: ErrorList::new(errors.into_iter().map(placed).collect()) });
+                        let said = |error: ExecutionError| if error.kind == ErrorKind::Cut && stopped() { placed(STOPPED) } else { placed(&error.message) };
+                        return Err(refused(errors.into_iter().map(said).collect()));
                     }
                 }
             }
