@@ -45,7 +45,7 @@ impl<const COST: u32, const SHARED: bool> Loader for Priced<COST, SHARED> {
 }
 
 fn author<L: Loader<Key = i64>>(post: &Post, users: Lookup<L>) -> Load<L> {
-    users.one(post.author)
+    users.load(post.author)
 }
 
 async fn awaited_author<L: Loader<Key = i64, Value = User>>(post: &Post, users: Lookup<'_, L>) -> Result<Option<i64>, Failure> {
@@ -71,6 +71,12 @@ fn posts_plan(fields: impl FnOnce(&mut OperationBuilder, At<Post>, At<User>)) ->
 /// The error of field `name` of post `post` that there were not the points for.
 fn cut(post: usize, name: &str) -> String {
     format!(r#"field `{name}` was not resolved: {SPENT} @ ["posts",{post},"{name}"]"#)
+}
+
+/// The error of field `name` of post `post`, whose resolver was told that there are not the points
+/// for a key that it waited for, and failed with that.
+fn told(post: usize, name: &str) -> String {
+    format!(r#"{SPENT} @ ["posts",{post},"{name}"]"#)
 }
 
 /// Compares the whole response. Every error is one of a request that ran out of points.
@@ -156,8 +162,9 @@ fn a_loader_is_paid_for_every_key_of_a_call() {
     ];
     let (both, all) = (r#"{"posts":[{"author":{"id":7}},{"author":{"id":7}},{"author":{"id":8}}]}"#, r#"{"posts":[{"author":7},{"author":7},{"author":8}]}"#);
     let null = r#"{"posts":[{"author":null},{"author":null},{"author":null}]}"#;
-    let refused = [0, 1, 2].map(|post| cut(post, "author"));
-    for (ops, whole) in [(loads, both), (awaits, all)] {
+    // A load is a field that the request did not get to. A resolver that waits is told.
+    let refused = [cut, told].map(|error| [0, 1, 2].map(|post| error(post, "author")));
+    for (ops, whole, refused) in [(loads, both, &refused[0]), (awaits, all, &refused[1])] {
         let [shared, unshared] = &ops;
         // Distinct keys if the loader is shared, and every key if it is not.
         for (op, (context, calls), keys) in [(shared, priced::<4, true>(), vec![7, 8]), (unshared, priced::<4, false>(), vec![7, 7, 8])] {
@@ -168,7 +175,7 @@ fn a_loader_is_paid_for_every_key_of_a_call() {
             // One point fewer, and the loader is not called. The request answers at once.
             let mut request = Stepped::new(op.start(&root, points(&context, cost - 1)));
             let Poll::Ready(response) = request.poll() else { panic!("a request that is cut short answers at once") };
-            answers(&response, null, &refused, 0);
+            answers(&response, null, refused, 0);
             assert_eq!(calls.get().len(), 2);
         }
     }
@@ -213,13 +220,14 @@ fn a_second_call_is_paid_for_its_new_keys() {
                 answers(&response, r#"{"posts":[{"next":8},{"next":9}]}"#, &[], 12);
                 assert_eq!(calls.get(), [vec![7, 8], vec![9]]);
             }
-            // User 8 was there, and the first post has it. The second waits for user 9.
+            // User 8 was there, and the first post has it. The second waits for user 9, and is told
+            // that there are not the points.
             11 => {
-                answers(&response, r#"{"posts":[{"next":8},{"next":null}]}"#, &[cut(1, "next")], 8);
+                answers(&response, r#"{"posts":[{"next":8},{"next":null}]}"#, &[told(1, "next")], 8);
                 assert_eq!(calls.get(), [[7, 8]]);
             }
             _ => {
-                answers(&response, r#"{"posts":[{"next":null},{"next":null}]}"#, &[cut(0, "next"), cut(1, "next")], 0);
+                answers(&response, r#"{"posts":[{"next":null},{"next":null}]}"#, &[told(0, "next"), told(1, "next")], 0);
                 assert!(calls.get().is_empty());
             }
         }
@@ -228,7 +236,7 @@ fn a_second_call_is_paid_for_its_new_keys() {
 }
 
 /// The one resolver there is awaits a key that there are no points for. Nothing would ever wake
-/// the request, so it has to end by itself.
+/// the request, so the resolver is told, in the same poll, and fails with what it is told.
 #[test]
 fn a_refused_call_ends_the_request_at_once() {
     async fn name(_: &Query, users: Lookup<'_, Priced<1>>) -> Result<Option<String>, Failure> {
@@ -242,44 +250,51 @@ fn a_refused_call_ends_the_request_at_once() {
     let query = query(&[]);
     let mut request = Stepped::new(op.start(&query, points(&context, 0)));
     let Poll::Ready(response) = request.poll() else { panic!("a request that is cut short answers at once") };
-    let expected = format!(r#"field `name` was not resolved: {SPENT} @ ["name"]"#);
+    let expected = format!(r#"{SPENT} @ ["name"]"#);
     answers(&response, r#"{"name":null}"#, &[expected], 0);
     assert!(calls.get().is_empty());
     answers(&block_on(op.start(&query, points(&context, 1))), r#"{"name":"u1"}"#, &[], 1);
 }
 
-/// Futures that wait for keys which were not paid for are dropped, each once, and are not
-/// answered. A resolver that waits for something else goes with them.
+/// Futures that wait for keys which were not paid for are told, each once, and go on. A resolver
+/// that waits for something else is waited for. The loader is not called, and the response of a
+/// request whose resolvers do without it lacks nothing.
 #[test]
-fn what_waits_for_a_refused_call_is_dropped() {
+fn what_waits_for_a_refused_call_goes_on_without_it() {
     struct Turn(Arc<Gate>, Tally);
     impl Resource for Turn {}
     async fn waiting(post: &Post, users: Lookup<'_, Priced<4>>, turn: &Turn, answered: &Answered) -> i64 {
         let _token = turn.1.token("future");
-        let _ = users.get(post.author).await;
+        let failure = users.get(post.author).await.unwrap_err();
+        assert_eq!(failure, Failure::from(SPENT).kind(ErrorKind::Cut));
         answered.0.record(&[post.id]);
         post.id
     }
-    async fn never(post: &Post, turn: &Turn) -> i64 {
+    async fn slow(post: &Post, turn: &Turn) -> i64 {
         let _token = turn.1.token("other");
         turn.0.wait(post.id).await;
         post.id
     }
     let op = posts_plan(|b, post, _| {
         b.field(post, "waiting", Ty::INT, waiting);
-        b.field(post, "never", Ty::INT, never);
+        b.field(post, "slow", Ty::INT, slow);
     });
     let (context, calls) = priced::<4, true>();
     let (tally, answered) = (Tally::default(), Answered::default());
-    let context = context.with(Turn(Arc::default(), tally.clone())).with(answered.clone());
+    let gate = Arc::<Gate>::default();
+    let context = context.with(Turn(gate.clone(), tally.clone())).with(answered.clone());
     let root = query(&[7, 8]);
     let mut request = Stepped::new(op.start(&root, points(&context, 7)));
-    let Poll::Ready(response) = request.poll() else { panic!("a request that is cut short answers at once") };
-    let expected = [0, 1].map(|post| [cut(post, "waiting"), cut(post, "never")]).concat();
-    answers(&response, r#"{"posts":[{"waiting":null,"never":null},{"waiting":null,"never":null}]}"#, &expected, 0);
+    request.expect_parked();
+    assert_eq!(answered.0.get(), [[1], [2]]);
+    gate.open(2);
+    request.expect_parked();
+    gate.open(1);
+    answers(&request.expect_done(), r#"{"posts":[{"waiting":1,"slow":1},{"waiting":2,"slow":2}]}"#, &[], 0);
+    drop(request);
     assert_eq!((tally.made("future"), tally.made("other")), (2, 2));
     tally.assert_each_dropped_once();
-    assert!(calls.get().is_empty() && answered.0.get().is_empty());
+    assert!(calls.get().is_empty());
 }
 
 /// A field that loads costs what it says for every post, and its loader for every key. Two
@@ -316,7 +331,7 @@ fn a_field_and_its_loader_add_up() {
 fn a_mutation_pays_for_every_field() {
     struct Mutation;
     fn step<const KEY: i64>(_: &Mutation, users: Lookup<Priced<4>>) -> Load<Priced<4>> {
-        users.one(KEY)
+        users.load(KEY)
     }
     let mut b = Operation::builder();
     let (root, user) = (b.position::<Mutation>(), b.position::<User>());

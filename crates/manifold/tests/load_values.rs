@@ -86,9 +86,9 @@ fn rows_plan(fields: impl FnOnce(&mut OperationBuilder, At<Row>)) -> Op<Root> {
 fn as_data() -> Op<Root> {
     rows_plan(|b, row| {
         let (value, next) = (b.position::<Value>(), b.position::<Value>());
-        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Values>| values.one(row.id));
+        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Values>| values.load(row.id));
         b.field(value, "id", Ty::INT, |value: &Value| value.id);
-        b.field(value, "next", next.object(), |value: &Value, values: Lookup<Values>| values.one(value.id + 10));
+        b.field(value, "next", next.object(), |value: &Value, values: Lookup<Values>| values.load(value.id + 10));
         b.field(next, "id", Ty::INT, |value: &Value| value.id);
     })
 }
@@ -365,7 +365,7 @@ fn a_request_dropped_with_a_call_in_flight_drops_everything_once() {
     let op = rows_plan(|b, row| {
         let found = b.position::<Found>();
         b.field(row, "sum", Ty::INT, sum);
-        b.field(row, "found", found.object(), |row: &Row, found: Lookup<Tallied>, cx: FieldCx<'_>| found.one(Key::new(row.id, &cx.context::<Tallied>().tally)));
+        b.field(row, "found", found.object(), |row: &Row, found: Lookup<Tallied>, cx: FieldCx<'_>| found.load(Key::new(row.id, &cx.context::<Tallied>().tally)));
         b.field(found, "id", Ty::INT, |found: &Found| found.id);
     });
     for distinct in [2, 30] {

@@ -111,7 +111,7 @@ fn items_of_several_rows_do_not_mix() {
             let post = frame.row(index).get::<Post>();
             let _ = frame.at(index).list(|items| {
                 (0..post.id).try_for_each(|_| items.item().one(post))?;
-                items.item().fail(format_args!("end of {}", post.id))
+                items.item().fail(format!("end of {}", post.id))
             });
         }
     });

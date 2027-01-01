@@ -112,7 +112,7 @@ fn a_load_takes_them() {
     let recipe = FromVariable::default();
     let op = rows_plan(|b, row| {
         let user = b.position::<User>();
-        b.field(row, "user", user.object(), |row: &Row, Args(times): Args<Times>, users: Lookup<UserById>| -> Load<UserById> { users.one(row.id * times.by) }).args_from(recipe.clone());
+        b.field(row, "user", user.object(), |row: &Row, Args(times): Args<Times>, users: Lookup<UserById>| -> Load<UserById> { users.load(row.id * times.by) }).args_from(recipe.clone());
         b.field(user, "name", Ty::STRING, |user: &User| user.name.clone());
     });
     for (request, by) in [1, 2].into_iter().enumerate() {
@@ -224,7 +224,7 @@ impl Recipe for AtLeastOne {
     fn make(&self, context: &Context) -> Result<Times, Failure> {
         self.0.fetch_add(1, SeqCst);
         let by = context.get::<Variables>().expect("it was checked before the request ran").by;
-        if by < 1 { Err(Failure::of(Refused(by))) } else { Ok(Times { by }) }
+        if by < 1 { Err(Refused(by).into()) } else { Ok(Times { by }) }
     }
 }
 
@@ -298,7 +298,7 @@ fn a_batch_resolver_is_not_called_without_them() {
 fn a_load_is_not_made_without_them() {
     fn user(row: &Row, Args(times): Args<Times>, called: &Called, users: Lookup<UserById>) -> Load<UserById> {
         called.note();
-        users.one(row.id * times.by)
+        users.load(row.id * times.by)
     }
     let recipe = AtLeastOne::default();
     let op = rows_plan(|b, row| {

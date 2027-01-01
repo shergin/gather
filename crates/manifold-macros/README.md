@@ -87,9 +87,10 @@ Each method of the block that takes `&self` is a field. The method may be `async
 returns gives the type of the field. `Result<T, E>` has the type of `T`, and an `Err` is an
 error at the field.
 
-A method that returns `Load<L>` is a load: it gives the key, and the field is of the object type
-that the loader's values are the rows of, nullable. The values have to be rows of an object type.
-A loader of anything else is asked from an `async` method, with `get(key).await`.
+A method that returns `Load<L>` is a load: it gives the key, and the field is resolved with what the
+loader finds, as by a method that returns a reference to it. So a loader of `User`s makes a field of
+type `User`, and one of `Vec<Post>`s a list, `[Post!]!`. Where the loader finds nothing, a list is
+empty and any other field is null, so a field that is not a list is nullable.
 
 An `async` function that takes `Vec<&Self>` first is a batch: it is called once, with every object
 that waits. It returns a `Vec` with one result for each object, in order, or that `Vec` in a
@@ -108,6 +109,8 @@ struct Post {
 #[derive(Object)]
 struct User {
     name: String,
+    #[graphql(skip)]
+    id: i64,
 }
 
 struct UserById;
@@ -117,7 +120,27 @@ impl Loader for UserById {
     type Value = User;
 
     async fn load(&self, ids: &[i64]) -> Vec<Loaded<User>> {
-        ids.iter().map(|id| Loaded::Found(User { name: format!("user {id}") })).collect()
+        ids.iter().map(|id| Loaded::Found(User { name: format!("user {id}"), id: *id })).collect()
+    }
+}
+
+struct PostsByAuthor;
+
+impl Loader for PostsByAuthor {
+    type Key = i64;
+    type Value = Vec<Post>;
+
+    async fn load(&self, ids: &[i64]) -> Vec<Loaded<Vec<Post>>> {
+        let post = |id: &i64| Post { title: format!("by {id}"), author_id: *id };
+        ids.iter().map(|id| Loaded::Found(vec![post(id)])).collect()
+    }
+}
+
+#[resolvers]
+impl User {
+    /// A load of many. The field is `posts: [Post!]!`.
+    fn posts(&self, posts: Lookup<PostsByAuthor>) -> Load<PostsByAuthor> {
+        posts.load(self.id)
     }
 }
 
@@ -125,13 +148,13 @@ impl Loader for UserById {
 impl Post {
     /// A load. The field is `author: User`.
     fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(self.author_id)
+        users.load(self.author_id)
     }
 
-    /// A batch. The field is `titleLength: Int!`.
+    /// A batch. The field is `shortTitle(length: Int! = 20): String!`.
     #[graphql(cost = 5)]
-    async fn title_length(posts: Vec<&Self>) -> Vec<i32> {
-        posts.iter().map(|post| post.title.len() as i32).collect()
+    async fn short_title(posts: Vec<&Self>, #[graphql(default = 20)] length: u32) -> Vec<String> {
+        posts.iter().map(|post| post.title.chars().take(length as usize).collect()).collect()
     }
 }
 ```
@@ -169,10 +192,12 @@ After `&self`, or after the `Vec<&Self>` of a batch, a method takes, in any orde
   `&[T]` for a list. A type that is taken by value has to be `Clone`.
 - Or all the arguments as one value: `Args<A>`, written by that name and not by an alias. The
   field has the arguments that `A` declares (`manifold::Arguments`). A method takes its arguments
-  this way or by name, not both. A batch takes them this way only. `Args<ArgumentSet>` declares
-  no arguments.
+  this way or by name, not both. `Args<ArgumentSet>` declares no arguments.
 - What the engine hands a resolver by its type: a reference to a context value, a
   `Lookup<L>`, the `FieldCx`.
+
+An `async` method holds nothing over an `.await` that is not `Send`, such as the guard of a lock. The
+compiler names what it is, and where it is held.
 
 A method may name lifetimes, to say that its result is borrowed from a context value or from what a
 loader found: `fn titles<'a>(&self, first: i32, shelf: &'a Shelf) -> Vec<&'a str>`.

@@ -205,7 +205,7 @@ pub fn kernels(calls: &Calls, introspection: bool, boxed: bool) -> KernelMap {
         code.pure(name, |root: &Root, _, out| out.leaf(|sink| sink.str(root.seat)));
     }
     for name in ["Query.must", "Mutation.must", "Query.fail"] {
-        code.pure(name, |_: &Root, arguments, out| out.fail(text(arguments, "with")));
+        code.pure(name, |_: &Root, arguments, out| out.fail(text(arguments, "with").to_owned()));
     }
     for name in ["Query.wait", "Mutation.wait"] {
         code.waits(name);

@@ -28,6 +28,27 @@ impl ObjectType for User {
     fn fields(_: &mut SchemaBuilder, _: Type<Object<User>>) {}
 }
 
+struct Names;
+impl Loader for Names {
+    type Key = i32;
+    type Value = String;
+    async fn load(&self, _: &[i32]) -> Vec<Loaded<String>> { vec![] }
+}
+
+struct Users;
+impl Loader for Users {
+    type Key = i32;
+    type Value = Vec<User>;
+    async fn load(&self, _: &[i32]) -> Vec<Loaded<Vec<User>>> { vec![] }
+}
+
+struct Posts;
+impl Loader for Posts {
+    type Key = i32;
+    type Value = Post;
+    async fn load(&self, _: &[i32]) -> Vec<Loaded<Post>> { vec![] }
+}
+
 fn one(query: &Query) -> &User { &query.user }
 fn all(query: &Query) -> &[User] { &query.users }
 fn each(query: &Query) -> Vec<&User> { query.users.iter().collect() }
@@ -55,13 +76,16 @@ const RIGHT: &str = r#"
     b.member(found, user).member(found, post).implement(user, node).implement(node, node);
     b.field(query, "boxed", user, |_: &Query| None::<Box<User>>);
     b.field(query, "shared", user.list(), |_: &Query| Vec::<std::sync::Arc<User>>::new());
+    b.field(query, "name", STRING, |_: &Query, names: Lookup<Names>| names.load(1));
+    b.field(query, "users", user.list(), |_: &Query, users: Lookup<Users>| users.load(1));
+    b.field(query, "post", post, |_: &Query, posts: Lookup<Posts>| posts.load(1));
     b.subscribe(query, "events", user, |_: &Query| EventStream::of([User { id: 1 }]));
     b.subscribe(query, "eventsOfLists", user.list(), async |_: &Query| Ok::<_, String>(EventStream::of([vec![User { id: 1 }]])));
     b.subscribe(query, "eventsOfNodes", node, |_: &Query| EventStream::of([Some(User { id: 1 })]));
 "#;
 
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 32] = [
+const WRONG: [(&str, &str, &[&str]); 36] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -85,15 +109,27 @@ const WRONG: [(&str, &str, &[&str]); 32] = [
         &["this does not resolve a field of `Query` declared as `Member`"],
     ),
     (
-        "a_load_of_no_objects",
-        r#"struct Names; impl Loader for Names { type Key = i32; type Value = String; async fn load(&self, _: &[i32]) -> Vec<Loaded<String>> { vec![] } }
+        "a_load_of_no_type",
+        r#"struct Opaque; struct Opaques; impl Loader for Opaques { type Key = i32; type Value = Opaque; async fn load(&self, _: &[i32]) -> Vec<Loaded<Opaque>> { vec![] } }
 #[derive(Object)] struct Page { id: i32 }
-#[resolvers] impl Page { fn name(&self, names: Lookup<Names>) -> Load<Names> { names.one(self.id) } }"#,
-        &[
-            "String` is not the rows of an object type",
-            "a struct that is an object type derives `Object`",
-            "a method that returns `Load<L>` resolves a field of objects, which the loader's values are the rows of: a loader of anything else is asked from an `async` method, with `get(key).await`",
-        ],
+#[resolvers] impl Page { fn name(&self, all: Lookup<Opaques>) -> Load<Opaques> { all.load(self.id) } }"#,
+        &["`Opaque` has no GraphQL type as the result of a field", "Opaques>` to implement `OutputType`"],
+    ),
+    (
+        "a_load_of_leaves_for_an_object",
+        r#"b.field(query, "user", user, |_: &Query, names: Lookup<Names>| names.load(1));"#,
+        &["this does not resolve a field of `Query` declared as `Object<User>`", "a load, `fn(&Query, ..) -> Load<L>`, resolves a field that a function which returns `&L::Value` does"],
+    ),
+    ("a_load_of_objects_for_a_leaf", r#"b.field(query, "user", STRING, |_: &Query, users: Lookup<Users>| users.load(1));"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
+    (
+        "a_load_of_a_list_for_an_object",
+        r#"b.field(query, "user", user, |_: &Query, users: Lookup<Users>| users.load(1));"#,
+        &["this does not resolve a field of `Query` declared as `Object<User>`"],
+    ),
+    (
+        "a_load_of_rows_that_do_not_say_what_they_are",
+        r#"b.field(query, "node", node, |_: &Query, posts: Lookup<Posts>| posts.load(1));"#,
+        &["this does not resolve a field of `Query` declared as `Member`", "`Object::from(&row)`"],
     ),
     (
         "a_pointer_in_a_value_of_a_union",

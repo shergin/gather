@@ -69,7 +69,7 @@ fn waves_json(waves: &[&[i64]], row: impl Fn(i64) -> String) -> String {
 }
 
 fn by_key<L: Loader<Key = i64>>(row: &Row, loads: Lookup<L>) -> Load<L> {
-    loads.one(row.key)
+    loads.load(row.key)
 }
 
 async fn name_of(row: &Row, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
@@ -184,7 +184,7 @@ impl Loader for Counting {
 fn a_key_is_hashed_once() {
     let op = waves_plan(|b, row| {
         let value = b.position::<i64>();
-        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Counting>| values.one(CountedKey(row.key)));
+        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Counting>| values.load(CountedKey(row.key)));
         b.field(value, "id", Ty::INT, |value: &i64| *value);
     });
     let distinct: Vec<i64> = (0..300).collect();
@@ -275,7 +275,7 @@ fn an_object_is_one_row_at_every_position_it_goes_to() {
                 for position in order {
                     let user = user_position(b);
                     positions.push(user);
-                    let resolver = move |row: &Row, users: Lookup<UserById>| if asks(position, first, row.key) { users.one(row.key) } else { users.none() };
+                    let resolver = move |row: &Row, users: Lookup<UserById>| if asks(position, first, row.key) { users.load(row.key) } else { users.none() };
                     b.field(row, NAMES[position as usize], user.object(), resolver);
                 }
             });
@@ -503,7 +503,7 @@ enum End {
 fn the_keys_of_a_call_go_with_the_call() {
     let op = waves_plan(|b, row| {
         let value = b.position::<i64>();
-        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Keyed>, cx: FieldCx<'_>| values.one(cx.context::<Keyed>().drops.key(row.key)));
+        b.field(row, "value", value.object(), |row: &Row, values: Lookup<Keyed>, cx: FieldCx<'_>| values.load(cx.context::<Keyed>().drops.key(row.key)));
         b.field(value, "id", Ty::INT, |value: &i64| *value);
     });
     for size in [3, 30] {

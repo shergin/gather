@@ -327,7 +327,7 @@ fn awaited_load_shares_its_call_with_a_load_as_data() {
     }
 
     fn mentor(u: &User, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(u.mentor)
+        users.load(u.mentor)
     }
 
     for framed in [false, true] {
@@ -399,7 +399,7 @@ fn batch_over_references_with_a_context_value() {
 #[test]
 fn load_as_data_with_arguments() {
     fn person(p: &Post, users: Lookup<UserById>, Args(pick): Args<Pick>) -> Load<UserById> {
-        users.one(match pick {
+        users.load(match pick {
             Pick::Author => p.author,
             Pick::Editor => p.editor,
         })
@@ -584,7 +584,7 @@ fn missing_loader_is_reported_before_anything_runs() {
 
     fn mentor(u: &User, users: Lookup<UserById>) -> Load<UserById> {
         RAN.fetch_add(1, Relaxed);
-        users.one(u.mentor)
+        users.load(u.mentor)
     }
 
     let (built, query) = users_plan(|b, user| {

@@ -53,7 +53,7 @@ impl PureKernel for Does {
     }
 
     fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
-        let denied = || Failure::of(Denied { code: cx.args::<ArgumentSet>().get("code").and_then(Value::as_i32).unwrap_or(0) });
+        let denied = || Failure::from(Denied { code: cx.args::<ArgumentSet>().get("code").and_then(Value::as_i32).unwrap_or(0) });
         match self {
             Does::Deny => out.fail(denied()),
             Does::DenyBoth => out.list(|items| {
@@ -541,7 +541,7 @@ fn errors_are_equal_if_what_they_say_is() {
             match self.1.fetch_add(1, Relaxed) {
                 // The first has nothing but its words.
                 0 => out.fail(self.0),
-                number => out.fail(Failure::of(Numbered(self.0, number))),
+                number => out.fail(Failure::from(Numbered(self.0, number))),
             }
         }
     }

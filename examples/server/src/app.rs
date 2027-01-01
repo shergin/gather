@@ -11,7 +11,7 @@ use manifold::server::http::{HeaderValue, Response, StatusCode, header};
 use manifold::server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
 use manifold::{Budget, Context, ErrorKind, Id, Observer, Reply, Resource, Schema, Span, Value, Work, WorkKind};
 
-use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
+use crate::loaders::{AuthorById, BookById, BooksByAuthor, ReaderById, ReviewsByBook};
 use crate::schema::{Mutation, Problem, Query, Reader, Subscription, Viewer};
 use crate::store::{Store, Tables};
 
@@ -35,7 +35,7 @@ pub fn library(store: Store, shelf: Shelf) -> Result<HandlerBuilder<App>, Box<dy
             ErrorKind::Cut => "CUT_SHORT",
             _ => error.source::<Problem>()?.code(),
         };
-        Some(Value::Object(vec![("code".into(), code.into())]))
+        Some([("code", code)].into())
     });
     let budget = Budget { points: 1_000, objects: 10_000, bytes: 1 << 20, errors: 50 };
     Ok(Handler::builder(endpoint).gate(app).budget(budget).time(Duration::from_secs(2)).body(64 << 10))
@@ -55,8 +55,14 @@ pub struct App {
 impl App {
     fn new(store: Store, shelf: Shelf) -> App {
         let store = Arc::new(store);
-        let context =
-            Context::new().with(AuthorById(store.clone())).with(BookById(store.clone())).with(ReaderById(store.clone())).with(ReviewsByBook(store.clone())).with(store.clone()).with(shelf);
+        let context = Context::new()
+            .with(AuthorById(store.clone()))
+            .with(BookById(store.clone()))
+            .with(BooksByAuthor(store.clone()))
+            .with(ReaderById(store.clone()))
+            .with(ReviewsByBook(store.clone()))
+            .with(store.clone())
+            .with(shelf);
         App { store, context }
     }
 

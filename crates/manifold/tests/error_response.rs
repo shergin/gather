@@ -21,8 +21,8 @@ impl fmt::Display for MyError {
     }
 }
 
-fn denied<T>(code: &'static str) -> Result<T, Failure> {
-    Err(Failure::of(MyError { code }))
+fn denied<T>(code: &'static str) -> Result<T, MyError> {
+    Err(MyError { code })
 }
 
 #[derive(Interface)]
@@ -40,16 +40,17 @@ struct User {
 #[resolvers]
 impl User {
     /// Pure, and wrong for one of them.
-    fn mail(&self) -> Result<Option<String>, Failure> {
+    fn mail(&self) -> Result<Option<String>, MyError> {
         if self.id == 2 { denied("PRIVATE") } else { Ok(Some(format!("{}@example.com", self.name))) }
     }
 
+    /// By `?`, where a method may fail with several errors.
     async fn karma(&self) -> Result<i32, Failure> {
-        denied("CLOSED")
+        Ok(denied("CLOSED")?)
     }
 
     /// The batch fails as a whole.
-    async fn rank(users: Vec<&Self>) -> Result<Vec<Option<i32>>, Failure> {
+    async fn rank(users: Vec<&Self>) -> Result<Vec<Option<i32>>, MyError> {
         assert!(!users.is_empty());
         denied("LATE")
     }
@@ -153,14 +154,14 @@ struct Subscription;
 
 #[resolvers]
 impl Subscription {
-    fn comments(&self, first: u32) -> Result<EventStream<i32>, Failure> {
+    fn comments(&self, first: u32) -> Result<EventStream<i32>, MyError> {
         if first > 9 { denied("TOO_MANY") } else { Ok(EventStream::of([1])) }
     }
 
     async fn edits(&self, post: i32, posts: Lookup<'_, PostById>) -> Result<EventStream<i32>, Failure> {
         match posts.get(post).await? {
             Some(post) => Ok(EventStream::of([*post])),
-            None => denied("NOT_FOUND"),
+            None => Ok(denied("NOT_FOUND")?),
         }
     }
 }
@@ -192,7 +193,7 @@ fn what_a_subscription_could_not_be_opened_for() {
         assert_eq!(String::from_utf8(refusal.errors_json_with(&code)).unwrap(), expected);
     }
     let refusal = block_on(service.subscribe("subscription { edits(post: 1) }", None, None, request.budget(Budget { points: 4, ..Budget::UNLIMITED }))).unwrap_err();
-    let expected = r#"[{"message":"field `edits` was not resolved: the request had not enough points left","locations":[{"line":1,"column":16}],"extensions":{"code":"CUT_SHORT"}}]"#;
+    let expected = r#"[{"message":"the request had not enough points left","locations":[{"line":1,"column":16}],"extensions":{"code":"CUT_SHORT"}}]"#;
     assert_eq!(String::from_utf8(refusal.errors_json_with(&code)).unwrap(), expected);
     // With 5 points it is opened.
     assert!(block_on(service.subscribe("subscription { edits(post: 1) }", None, None, request)).is_ok());

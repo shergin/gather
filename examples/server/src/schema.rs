@@ -8,12 +8,12 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::Shelf;
 use crate::date::Date;
-use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
+use crate::loaders::{AuthorById, BookById, BooksByAuthor, ReaderById, ReviewsByBook};
 use crate::store::Store;
 
 // ---- Objects ----------------------------------------------------------------------------
 
-#[derive(Object, Clone)]
+#[derive(Object)]
 pub struct Book {
     pub id: Id,
     pub title: String,
@@ -27,7 +27,7 @@ pub struct Book {
 #[resolvers]
 impl Book {
     fn author(&self, authors: Lookup<AuthorById>) -> Load<AuthorById> {
-        authors.one(self.author_id.clone())
+        authors.load(self.author_id.clone())
     }
 
     /// What readers say of it, the oldest first.
@@ -60,7 +60,7 @@ pub enum Genre {
     Essay,
 }
 
-#[derive(Object, Clone)]
+#[derive(Object)]
 pub struct Author {
     pub id: Id,
     pub name: String,
@@ -70,13 +70,13 @@ pub struct Author {
 #[resolvers]
 impl Author {
     /// What the library has of them.
-    fn books(&self, store: &Arc<Store>) -> Vec<Arc<Book>> {
-        store.read().books.iter().filter(|book| book.author_id == self.id).cloned().collect()
+    fn books(&self, books: Lookup<BooksByAuthor>) -> Load<BooksByAuthor> {
+        books.load(self.id.clone())
     }
 }
 
 /// Someone who borrows books.
-#[derive(Object, Clone)]
+#[derive(Object)]
 pub struct Reader {
     pub id: Id,
     pub name: String,
@@ -89,17 +89,17 @@ pub struct Reader {
 #[resolvers]
 impl Reader {
     /// For the reader and for librarians only.
-    fn email(&self, viewer: &Viewer) -> Result<Option<&str>, Failure> {
+    fn email(&self, viewer: &Viewer) -> Result<Option<&str>, Problem> {
         let asking = viewer.known()?;
         if asking.id != self.id && !asking.librarian {
-            return Err(Failure::of(Problem::Forbidden));
+            return Err(Problem::Forbidden);
         }
         Ok(Some(&self.email))
     }
 }
 
 /// What a reader thought of a book.
-#[derive(Object, Clone)]
+#[derive(Object)]
 pub struct Review {
     pub id: Id,
     /// From 1 to 5.
@@ -116,11 +116,11 @@ pub struct Review {
 #[resolvers]
 impl Review {
     fn book(&self, books: Lookup<BookById>) -> Load<BookById> {
-        books.one(self.book_id.clone())
+        books.load(self.book_id.clone())
     }
 
     fn reader(&self, readers: Lookup<ReaderById>) -> Load<ReaderById> {
-        readers.one(self.reader_id.clone())
+        readers.load(self.reader_id.clone())
     }
 }
 
@@ -252,13 +252,13 @@ pub struct NewReview {
 #[resolvers]
 impl Mutation {
     /// Adds a review by the reader who is asking.
-    fn add_review(&self, review: NewReview, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Failure> {
+    fn add_review(&self, review: NewReview, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Problem> {
         let reader = viewer.known()?;
         if !(1..=5).contains(&review.rating) {
-            return Err(Failure::of(Problem::Invalid("a rating is from 1 to 5")));
+            return Err(Problem::Invalid("a rating is from 1 to 5"));
         }
         if store.read().book(&review.book).is_none() {
-            return Err(Failure::of(Problem::NotFound(review.book)));
+            return Err(Problem::NotFound(review.book));
         }
         let NewReview { book, rating, text, finished } = review;
         Ok(store.add_review(|id| Review { id, rating, text, finished, book_id: book, reader_id: reader.id.clone() }))
@@ -274,9 +274,9 @@ pub struct Subscription;
 #[resolvers]
 impl Subscription {
     /// Each review that is added from now on: of one book, or of any if none is given.
-    fn review_added(&self, book: Option<Id>, store: &Arc<Store>) -> Result<EventStream<Arc<Review>>, Failure> {
+    fn review_added(&self, book: Option<Id>, store: &Arc<Store>) -> Result<EventStream<Arc<Review>>, Problem> {
         if let Some(book) = book.as_ref().filter(|book| store.read().book(book).is_none()) {
-            return Err(Failure::of(Problem::NotFound(book.clone())));
+            return Err(Problem::NotFound(book.clone()));
         }
         Ok(EventStream::unfold((store.listen(), book), async |(mut added, book)| {
             loop {
@@ -299,13 +299,13 @@ pub struct Viewer(pub Option<Arc<Reader>>);
 impl Resource for Viewer {}
 
 impl Viewer {
-    fn known(&self) -> Result<&Reader, Failure> {
-        self.0.as_deref().ok_or_else(|| Failure::of(Problem::Unauthenticated))
+    fn known(&self) -> Result<&Reader, Problem> {
+        self.0.as_deref().ok_or(Problem::Unauthenticated)
     }
 }
 
-/// Why a field fails. A resolver fails with `Failure::of(problem)` and not with the problem
-/// itself, which would keep its message and lose its code.
+/// Why a field fails. The message of the error is what it displays, and its code is read from the
+/// problem itself, which the error has.
 #[derive(Debug)]
 pub enum Problem {
     Unauthenticated,

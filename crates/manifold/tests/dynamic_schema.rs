@@ -70,7 +70,7 @@ impl OutputRef for Value {
             Value::Float(v) => sink.float(*v),
             Value::Str(v) => sink.str(v),
             Value::List(items) => items.emit_ref(sink),
-            Value::Object(_) | Value::Objects(_) | Value::Native(_) => sink.error(format_args!("{} is not a leaf", self.what())),
+            Value::Object(_) | Value::Objects(_) | Value::Native(_) => sink.error(format!("{} is not a leaf", self.what())),
         }
     }
 }
@@ -733,8 +733,8 @@ impl Planner<'_> {
 fn load(row: &Dynamic, column: &str, table: &Arc<str>, tables: Lookup<Tables>) -> Load<Tables> {
     match row.get(column) {
         Value::Null => tables.none(),
-        Value::Int(id) => tables.one((table.clone(), *id)),
-        other => tables.fail(format_args!("`{column}` holds {}, not a key", other.what())),
+        Value::Int(id) => tables.load((table.clone(), *id)),
+        other => tables.fail(format!("`{column}` holds {}, not a key", other.what())),
     }
 }
 

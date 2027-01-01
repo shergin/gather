@@ -743,12 +743,21 @@ fn arguments_as_a_type_of_the_kernels_own() {
 // ---- A source that does not open --------------------------------------------------------
 
 /// What is said of it is the kernel's message at the place of the field, and no more: neither the
-/// kind of the failure nor a value that it kept, which the refusal has for whoever is handed it.
+/// kind of the failure nor the value that it was made of, which the refusal has for whoever is
+/// handed it.
 #[test]
 fn a_source_that_fails() {
+    /// Who may hear it instead.
+    #[derive(Debug, PartialEq)]
+    struct Private(i32);
+    impl std::fmt::Display for Private {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("this is not yours to hear")
+        }
+    }
     for way in WAYS {
         let service = service(way, |_, cx, out| match cx.key() {
-            "kept" => out.fail(Failure::of("this is not yours to hear")),
+            "kept" => out.fail(Private(7)),
             "kind" => out.fail(Failure::from("this one is a mistake").kind(ErrorKind::Mistake)),
             "opened" => {
                 cx.context::<Opening>().open(events([Int(1)]));
@@ -765,10 +774,12 @@ fn a_source_that_fails() {
         }
         let refusal = |document: &str| block_on(service.subscribe(document, None, None, Request::default())).unwrap_err();
         assert_eq!(written(&Reply::Refused(refusal("subscription { must }"))), r#"{"errors":[{"message":"there is nothing to hear","locations":[{"line":1,"column":16}]}]}"#);
-        for (key, kind, kept) in [("plain", ErrorKind::Failed, None), ("kept", ErrorKind::Failed, Some("this is not yours to hear")), ("kind", ErrorKind::Mistake, None)] {
+        for (key, kind, kept) in [("plain", ErrorKind::Failed, None), ("kept", ErrorKind::Failed, Some(&Private(7))), ("kind", ErrorKind::Mistake, None)] {
             let refusal = refusal(&format!("subscription {{ {key}: must }}"));
             let failure = refusal.errors[0].failure().unwrap();
-            assert_eq!((failure.kind, failure.source::<&str>().copied(), failure.path_json()), (kind, kept, format!(r#"["{key}"]"#)), "{way:?}");
+            assert_eq!((failure.kind, failure.source::<Private>(), failure.path_json()), (kind, kept, format!(r#"["{key}"]"#)), "{way:?}");
+            // A failure of a text has nothing but its message.
+            assert_eq!(failure.source.is_some(), kept.is_some(), "{way:?}");
         }
     }
 }

@@ -68,7 +68,7 @@ impl Recipe for FromVariable {
     fn make(&self, context: &Context) -> Result<Times, Failure> {
         self.asked.fetch_add(1, SeqCst);
         let variables = context.get::<Variables>().expect("it was checked before the request ran");
-        variables.0[self.index].map(Times).ok_or_else(|| Failure::of(IsNull(self.index)))
+        variables.0[self.index].map(Times).ok_or_else(|| Failure::from(IsNull(self.index)))
     }
 }
 

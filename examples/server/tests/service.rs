@@ -35,6 +35,21 @@ async fn two_fields_share_the_call_of_a_loader() {
     assert_eq!(library.gate().store.lookups(), 1);
 }
 
+/// The books of every author in one call, and a second one for what is asked of the books.
+#[tokio::test]
+async fn a_load_may_find_a_list() {
+    let library = sample();
+    let answer = run(&library, r#"{ search(text: "l") { ... on Author { name books { title author { name } } } } }"#).await;
+    let mary = ["Frankenstein", "The Last Man"].map(|title| format!(r#"{{"title":"{title}","author":{{"name":"Mary Shelley"}}}}"#)).join(",");
+    let jules = r#"{"title":"From the Earth to the Moon","author":{"name":"Jules Verne"}}"#;
+    let ada = r#"{"title":"Notes on the Analytical Engine","author":{"name":"Ada Lovelace"}}"#;
+    let authors = [("Mary Shelley", mary.as_str()), ("Jules Verne", jules), ("Ada Lovelace", ada)];
+    let authors = authors.map(|(name, books)| format!(r#"{{"name":"{name}","books":[{books}]}}"#)).join(",");
+    // The two books that the search finds are not authors, and come first.
+    assert_eq!(answer, format!(r#"{{"data":{{"search":[{{}},{{}},{authors}]}}}}"#));
+    assert_eq!(library.gate().store.lookups(), 2);
+}
+
 /// What the server gets for a body: the status, and the reply if there is one.
 async fn answer(library: &Handler<App>, budget: Budget, body: &str) -> (u16, Option<Reply>) {
     let request = HttpRequest { method: "POST", query: "", content_type: Some("application/json"), accept: None, body: body.as_bytes() };
@@ -92,7 +107,7 @@ fn a_request_lacks_nothing() {
     let service = library.endpoint().service();
     assert_eq!(service.lacking(&library.gate().context(None)), [""; 0]);
     let lacking = service.lacking(&Context::new());
-    assert_eq!(lacking.len(), 7, "{lacking:#?}");
+    assert_eq!(lacking.len(), 8, "{lacking:#?}");
     assert!(lacking.contains(&"the context has no context value of type `manifold_example::schema::Viewer`".to_owned()), "{lacking:#?}");
     assert!(lacking.contains(&"the context has no loader `manifold_example::loaders::BookById`".to_owned()), "{lacking:#?}");
 }

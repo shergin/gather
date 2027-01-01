@@ -132,7 +132,7 @@ fn descriptions_that_are_not_the_documentation() {
 
         #[graphql(description = "Of a load.")]
         fn load(&self, posts: Lookup<PostByTitle>) -> manifold::Load<PostByTitle> {
-            posts.one(self.name.clone())
+            posts.load(self.name.clone())
         }
     }
     struct PostByTitle;

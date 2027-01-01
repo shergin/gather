@@ -418,7 +418,7 @@ fn a_service_runs_resolvers_of_every_form() {
         user.posts.last()
     }
     fn friend(user: &User, users: Lookup<UserById>) -> Load<UserById> {
-        if user.id == 3 { users.none() } else { users.one(user.id + 10) }
+        if user.id == 3 { users.none() } else { users.load(user.id + 10) }
     }
     struct Ranked(AtomicUsize);
     impl Resource for Ranked {}
@@ -862,7 +862,7 @@ fn a_resolver_reads_the_arguments_its_field_has() {
         queries.into_iter().map(|query| pure(query, Args(args.0))).collect()
     }
     fn load(_: &Query, Args(First(first)): Args<First>, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(*first as i64)
+        users.load(*first as i64)
     }
     fn by_name(_: &Query, Args(args): Args<ArgumentSet>) -> i32 {
         args.iter().count() as i32

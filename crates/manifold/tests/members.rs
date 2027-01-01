@@ -835,7 +835,7 @@ fn a_typed_row_says_which_type_it_is_of() {
         Money { object: ObjectId(0), worth: 1 }
     }
     fn loaded(purse: &Purse, Args(args): Args<ArgumentSet>, by_id: Lookup<MoneyById>) -> Load<MoneyById> {
-        by_id.one((purse.0[1].object.0, args.get("worth").and_then(Value::as_i32).unwrap_or(0)))
+        by_id.load((purse.0[1].object.0, args.get("worth").and_then(Value::as_i32).unwrap_or(0)))
     }
     for interface in [false, true] {
         let mut b = Schema::builder();

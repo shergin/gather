@@ -31,7 +31,7 @@ fn query(authors: &[i64]) -> Query {
 }
 
 fn author(post: &Post, users: Lookup<UserById>) -> Load<UserById> {
-    users.one(post.author)
+    users.load(post.author)
 }
 
 async fn awaited_author<'a>(post: &'a Post, users: Lookup<'a, UserById>) -> Result<Option<&'a User>, Failure> {
@@ -112,7 +112,7 @@ fn a_stop_while_a_loader_runs() {
 fn a_stop_keeps_waiting_keys_from_their_loader() {
     fn halting(post: &Post, users: Lookup<UserById>, halt: &Halt) -> Load<UserById> {
         halt.0.now();
-        users.one(post.author)
+        users.load(post.author)
     }
     let (context, calls) = users(None);
     let stop = Arc::new(Stop::new());
@@ -347,7 +347,7 @@ fn no_loader_is_called_after_a_refusal() {
         }
     }
     fn editor(post: &Post, users: Lookup<UserByPost>) -> Load<UserByPost> {
-        users.one(post.id)
+        users.load(post.id)
     }
     let op = posts_plan(|b, post, user| {
         b.field(post, "author", user.object(), author);
@@ -405,7 +405,7 @@ fn the_errors_of_a_failed_batch_are_counted_one_by_one() {
 fn a_mutation_that_is_stopped_runs_no_further_field() {
     struct Mutation;
     fn step<const KEY: i64>(_: &Mutation, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(KEY)
+        users.load(KEY)
     }
     let gate = Arc::<Gate>::default();
     let (context, calls) = users(Some(&gate));

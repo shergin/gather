@@ -604,7 +604,7 @@ fn with_errors(ty: Ty, json: &'static str, errors: &[(&str, Vec<PathStep>)]) -> 
             for row in (0..frame.len()).rev() {
                 let raw = match frame.row(row).get::<Thing>().id {
                     2 => Raw::new("[2]"),
-                    _ => errors.iter().fold(Raw::new(json), |raw, (message, path)| raw.error(message.as_str(), path.clone())),
+                    _ => errors.iter().fold(Raw::new(json), |raw, (message, path)| raw.error(message.clone(), path.clone())),
                 };
                 let _ = frame.at(row).raw(raw);
             }

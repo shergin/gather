@@ -81,7 +81,7 @@ fn give<'a>(value: Option<&'a Value>, out: Yield<'_, 'a>) -> Flow {
         Some(Value::Text(value)) => out.leaf(|sink| sink.str(value)),
         Some(Value::One(child)) => out.one(engine::Object::from(child).of(child.object())),
         Some(Value::Many(children)) => out.list(|items| children.iter().try_for_each(|child| items.item().one(engine::Object::from(child).of(child.object())))),
-        Some(Value::Failed(message)) => out.fail(message),
+        Some(Value::Failed(message)) => out.fail(*message),
     }
 }
 
@@ -352,7 +352,7 @@ fn deliver<'s>(frame: &mut Frame<'_, 's>, row: usize, provides: usize, within: &
                 let found = entities[index].as_ref().and_then(|found| found.at(&path(column, within)));
                 give(found, column.at(row))
             }
-            Err(message) => column.at(row).fail(message),
+            Err(message) => column.at(row).fail(message.clone()),
         };
     });
 }
@@ -678,7 +678,7 @@ impl Loader for UserById {
 
 fn author(review: &Entity, users: Lookup<UserById>) -> Load<UserById> {
     match review.at("author.id") {
-        Some(Value::Int(id)) => users.one(*id),
+        Some(Value::Int(id)) => users.load(*id),
         _ => users.none(),
     }
 }
@@ -1143,7 +1143,7 @@ impl Batcher for Pages {
                     match answer.as_ref().map(|found| found[index].as_ref().and_then(|found| found.at("reviews"))) {
                         Ok(Some(Value::Many(reviews))) => drop(frame.at(row).list(|items| reviews.iter().take(first).try_for_each(|review| items.item().one(review)))),
                         Ok(_) => drop(frame.at(row).null()),
-                        Err(message) => drop(frame.at(row).fail(message)),
+                        Err(message) => drop(frame.at(row).fail(message.clone())),
                     }
                 }
             }
@@ -1222,7 +1222,7 @@ impl EffectKernel for Complete {
                 match answer.as_ref().map(|found| &found[index]) {
                     Ok(Some(found)) => drop(frame.at(row).one(found)),
                     Ok(None) => drop(frame.at(row).null()),
-                    Err(message) => drop(frame.at(row).fail(message)),
+                    Err(message) => drop(frame.at(row).fail(message.clone())),
                 }
             }
         });

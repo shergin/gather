@@ -228,7 +228,7 @@ async fn batch(posts: Vec<&Post>, Args(times): Args<'_, Times>) -> Vec<i32> {
 }
 
 fn load(post: &Post, tens: Lookup<Tens>, Args(times): Args<Times>) -> Load<Tens> {
-    tens.one(post.id + times.by)
+    tens.load(post.id + times.by)
 }
 
 #[test]

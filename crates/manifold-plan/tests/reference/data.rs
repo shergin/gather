@@ -269,7 +269,7 @@ impl Resolver {
     fn give<'a>(&self, world: &'a World, held: &'a Held, arguments: &str, out: Yield<'_, 'a>) -> Flow {
         match held {
             Held::Null => out.null(),
-            Held::Failure(message) => out.fail(message.as_str()),
+            Held::Failure(message) => out.fail(message.clone()),
             Held::Int(number) => out.leaf(|sink| sink.int(*number)),
             Held::Float(number) => out.leaf(|sink| sink.float(*number)),
             Held::Text(text) => out.leaf(|sink| sink.str(text)),
@@ -351,7 +351,7 @@ impl Opener {
                 cx.context::<Opening>().open(Given { events: events.clone().into_iter(), clock: cx.context::<Arc<Clock>>().clone(), seed: self.seed, until: None });
                 out.null()
             }
-            Err(message) => out.fail(message.as_str()),
+            Err(message) => out.fail(message.clone()),
         }
     }
 }

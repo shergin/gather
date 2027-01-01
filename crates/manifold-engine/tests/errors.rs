@@ -35,7 +35,7 @@ impl fmt::Display for Denied {
 
 impl Root {
     fn denied(&self, code: i64) -> Failure {
-        Failure::of(Denied { code, _token: self.drops.token() })
+        Failure::from(Denied { code, _token: self.drops.token() })
     }
 }
 
@@ -104,7 +104,7 @@ const KINDS: [ErrorKind; 4] = [ErrorKind::Failed, ErrorKind::Null, ErrorKind::Un
 fn a_kernel_says_of_what_kind_its_failure_is() {
     /// The failures of the four kinds, which keep their numbers.
     fn failures() -> [Failure; 4] {
-        std::array::from_fn(|index| Failure::of(index).kind(KINDS[index]))
+        std::array::from_fn(|index| Failure::from(index).kind(KINDS[index]))
     }
     let by_yield: Give = |_, out| out.list(|items| failures().into_iter().try_for_each(|failure| items.item().fail(failure)));
     let by_sink: Give = |_, out| out.leaf(|s| s.list(failures(), |s, failure| s.error(failure)));
@@ -323,13 +323,18 @@ fn an_error_with_raw_text_keeps_its_value() {
     check_kept(Ty::SCALAR.list(), &[], item, &[(r#"["v",0,0]"#, 5)]);
 }
 
+/// A failure of a text has the text as its message, and no value: there is no more to say.
 #[test]
 fn a_kept_value_is_read_as_its_own_type_only() {
-    let response = run("in place", Ty::INT, &[], |_, out| out.fail(Failure::of(404_u16)), &root());
+    let response = run("in place", Ty::INT, &[], |_, out| out.fail(Failure::from(404_u16)), &root());
     let error = &response.errors[0];
     assert_eq!((&*error.message, error.source(), error.source::<i32>()), ("404", Some(&404_u16), None));
-    let plain = run("in place", Ty::INT, &[], |_, out| out.fail(404_u16), &root());
-    assert_eq!((&*plain.errors[0].message, plain.errors[0].source::<u16>()), ("404", None));
+    let texts: [Give; 2] = [|_, out| out.fail("404"), |_, out| out.fail("404".to_string())];
+    for text in texts {
+        let plain = run("in place", Ty::INT, &[], text, &root());
+        assert_eq!(&*plain.errors[0].message, "404");
+        assert!(plain.errors[0].source.is_none() && plain.errors[0].source::<&str>().is_none() && plain.errors[0].source::<String>().is_none());
+    }
 }
 
 /// `{ v { x } }` with an effect for `x` that sees all the items of `v`.
@@ -351,7 +356,7 @@ fn clones_of_a_failure_share_its_value() {
     let drops = Drops::default();
     let token = drops.clone();
     let (ready, at) = over_items(Ty::OBJECT.list(), Ty::INT.list(), move |frame| {
-        let failure = Failure::of(Denied { code: 9, _token: token.token() });
+        let failure = Failure::from(Denied { code: 9, _token: token.token() });
         assert_eq!(failure.message(), "denied with 9");
         let _ = frame.at(0).fail(failure.clone());
         let _ = frame.at(1).list(|items| items.item().fail(failure.clone()));
@@ -379,7 +384,7 @@ fn a_row_written_twice_has_its_error_with_its_value_twice() {
     schema.effect(query, "v", Ty::OBJECT.list(), shared).child(item);
     let drops = Drops::default();
     let token = drops.clone();
-    schema.effect(item, "x", Ty::INT, effect(move |frame, _| _ = frame.at(0).fail(Failure::of(Denied { code: 1, _token: token.token() }))));
+    schema.effect(item, "x", Ty::INT, effect(move |frame, _| _ = frame.at(0).fail(Failure::from(Denied { code: 1, _token: token.token() }))));
     let response = schema.build().run(query, &root());
     check(&response, r#"{"v":[{"x":null},{"x":null}]}"#, &[r#"denied with 1 @ ["v",0,"x"]"#, r#"denied with 1 @ ["v",1,"x"]"#]);
     let [one, other] = sources(&response)[..] else { panic!("both errors keep a value") };
@@ -396,7 +401,7 @@ fn a_value_kept_for_a_row_that_is_not_written_is_dropped_with_the_scope() {
     let token = drops.clone();
     let fail = move |frame: &mut Frame<'_, '_>| {
         for row in 0..frame.len() {
-            let _ = frame.at(row).fail(Failure::of(Denied { code: row as i64, _token: token.token() }));
+            let _ = frame.at(row).fail(Failure::from(Denied { code: row as i64, _token: token.token() }));
         }
     };
     let (ready, at) = over_items(Ty::OBJECT.non_null().list(), Ty::INT.non_null(), fail);
@@ -434,7 +439,7 @@ fn a_value_kept_when_the_request_is_dropped_is_dropped_once() {
     let token = drops.clone();
     let gate = Gate::new();
     let (ready, at) = over_items(Ty::OBJECT.list(), Ty::INT, move |frame| {
-        let _ = frame.at(0).fail(Failure::of(Denied { code: 0, _token: token.token() }));
+        let _ = frame.at(0).fail(Failure::from(Denied { code: 0, _token: token.token() }));
         let gate = gate.clone();
         frame.once(async move { gate.wait(1).await }, |frame, ()| _ = frame.at(1).fail("late"));
     });
@@ -470,12 +475,13 @@ fn errors_are_compared_with_what_they_kept() {
 
 #[test]
 fn failures_are_compared_with_what_they_kept() {
-    let failure = Failure::of("x");
+    // A `char` is kept, and a text is not.
+    let failure = Failure::from('x');
     assert_eq!(failure, failure.clone());
     assert_eq!(failure, failure.clone().kind(ErrorKind::Failed));
     assert_eq!(Failure::from("x"), Failure::from("x"));
     assert_ne!(failure, failure.clone().kind(ErrorKind::Null));
-    assert_ne!(failure, Failure::of("x"));
+    assert_ne!(failure, Failure::from('x'));
     assert_ne!(failure, Failure::from("x"));
     assert_ne!(Failure::from("x"), failure);
     assert_ne!(Failure::from("x"), Failure::from("y"));
@@ -492,5 +498,5 @@ fn errors_and_failures_are_printed() {
     error.place = Some(Place { line: 3, column: 14 });
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: true, place: Place { line: 3, column: 14 } }"#);
     assert_eq!(format!("{:?}", Failure::from("x")), r#"Failure { message: "x", kind: Failed, source: false }"#);
-    assert_eq!(format!("{:?}", Failure::of("x").kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
+    assert_eq!(format!("{:?}", Failure::from('x').kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
 }

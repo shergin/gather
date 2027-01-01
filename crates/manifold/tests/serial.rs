@@ -55,7 +55,7 @@ fn likes(post: &Post, store: &Store) -> i64 {
 }
 
 fn author(post: &Post, users: Lookup<UserById>) -> Load<UserById> {
-    users.one(post.id)
+    users.load(post.id)
 }
 
 async fn author_name(post: &Post, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {

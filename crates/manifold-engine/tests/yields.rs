@@ -203,8 +203,8 @@ fn lists_of_lists_of_objects() {
 /// Item by item at both levels, at the outer one, at the inner one, and all in one leaf.
 #[test]
 fn lists_of_lists_of_leaves() {
-    const ITEMS: [Result<Option<i64>, &str>; 3] = [Ok(Some(1)), Ok(None), Err("a")];
-    fn int(sink: &mut Sink, item: Result<Option<i64>, &str>) -> Flow {
+    const ITEMS: [Result<Option<i64>, &'static str>; 3] = [Ok(Some(1)), Ok(None), Err("a")];
+    fn int(sink: &mut Sink, item: Result<Option<i64>, &'static str>) -> Flow {
         match item {
             Ok(Some(value)) => sink.int(value),
             Ok(None) => sink.null(),

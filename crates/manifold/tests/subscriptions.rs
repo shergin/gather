@@ -493,8 +493,10 @@ fn openers_that_fail() {
     }
     let fails = |root: &Root| if root.base == 100 { Err("nobody is here") } else { Ok(EventStream::of([1])) };
     assert_eq!(refused(&one_field(INT, fails), "subscription { x }", None), (Step::Source, vec!["nobody is here, at line 1, column 16".to_owned()]));
-    let kept = async |_: &Root| -> Result<EventStream<i32>, Failure> { Err(Failure::of(Denied)) };
-    assert_eq!(refused(&one_field(INT, kept), "subscription { ... { x } }", None), (Step::Source, vec!["this is not yours to hear, at line 1, column 22".to_owned()]));
+    let kept = one_field(INT, async |_: &Root| Err::<EventStream<i32>, _>(Denied));
+    assert_eq!(refused(&kept, "subscription { ... { x } }", None), (Step::Source, vec!["this is not yours to hear, at line 1, column 22".to_owned()]));
+    let refusal = block_on(kept.subscribe("subscription { x }", None, None, Request::default())).unwrap_err();
+    assert!(refusal.errors[0].failure().unwrap().source::<Denied>().is_some());
     let opens = |_: &Root| Ok::<_, Denied>(EventStream::of([1]));
     answers(&one_field(INT, opens), "subscription { x }", &[r#"{"x":1}"#]);
 }

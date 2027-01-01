@@ -295,10 +295,10 @@ fn no_effect_starts_after_a_refusal() {
 }
 
 /// A task is in flight and a batcher holds work when the last effect of the frame is refused:
-/// the task is not polled again, and the batcher is not released.
+/// the task goes on to its end, and the batcher is not released.
 #[test]
-fn neither_a_task_nor_a_batcher_goes_on_after_a_refusal() {
-    for (budget, polls, releases) in [(1, 3, 1), (0, 2, 0)] {
+fn a_task_goes_on_after_a_refusal_and_a_batcher_does_not() {
+    for (budget, releases) in [(1, 1), (0, 0)] {
         let (polled, released) = (Log::default(), Log::default());
         let mut schema = Schema::new();
         let root = schema.position::<Node>();
@@ -320,15 +320,16 @@ fn neither_a_task_nor_a_batcher_goes_on_after_a_refusal() {
         if budget == 1 {
             answers(&response, r#"{"task":1,"batch":9,"last":9}"#, &[], None, 1);
         } else {
-            answers(&response, r#"{"task":null,"batch":null,"last":null}"#, &["task", "batch", "last"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
+            answers(&response, r#"{"task":1,"batch":null,"last":null}"#, &["batch", "last"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
         }
         // Where it was made it is polled by the frame and once more with its own waker.
-        assert_eq!(polled.get().len(), polls);
+        assert_eq!(polled.get().len(), 3);
         assert_eq!(released.get().len(), releases);
     }
 }
 
-/// Two positions wait for their frames. Between them the points run out.
+/// Two positions wait for their frames. Between them the points run out. Both open all the same:
+/// the second may have pure fields that are stored. No effect starts on it.
 #[test]
 fn frames_are_paid_for_one_by_one() {
     let log = Log::default();
@@ -341,11 +342,11 @@ fn frames_are_paid_for_one_by_one() {
     schema.effect(right, "c", Ty::INT, call(&log, 3)).cost(1);
     schema.effect(right, "d", Ty::INT, call(&log, 4)).cost(1);
     let (ready, tree) = (schema.build(), node(0, &[1, 2]));
-    // Budget, frames opened at `left` and `right`, effects started.
-    for (budget, opened, starts) in [(1, [1, 0], 0), (3, [1, 0], 1), (4, [1, 1], 2), (7, [1, 1], 3), (8, [1, 1], 4)] {
+    // Budget, effects started.
+    for (budget, starts) in [(1, 0), (3, 1), (4, 2), (7, 3), (8, 4)] {
         let (frames, before) = (Frames::default(), log.get().len());
         let response = ready.run_with(root, &tree, points(budget).observer(&frames));
-        assert_eq!([left, right].map(|pos| frames.at(pos).len()), opened, "budget {budget}");
+        assert_eq!([left, right].map(|pos| frames.at(pos)), [[2], [2]], "budget {budget}");
         assert_eq!(log.get()[before..], [1, 2, 3, 4][..starts]);
         let cell = |started: usize, id: i64| if started < starts { id.to_string() } else { "null".to_string() };
         let side = |a: &str, at: usize, b: &str| {
@@ -503,7 +504,8 @@ fn a_refused_batcher_ends_a_request_that_waits() {
     assert_eq!(log.get(), [0i64; 0]);
 }
 
-/// What a callback charges when its future is done.
+/// What a callback charges when its future is done. One that is refused ends neither the request
+/// nor the future beside it, whose callback is refused in its turn.
 #[test]
 fn a_callback_may_charge_too() {
     for (budget, spent) in [(5, 5), (4, 0)] {
@@ -530,9 +532,9 @@ fn a_callback_may_charge_too() {
         let mut request = Stepped::new(ready.execute(root, &one, points(budget)));
         request.expect_parked();
         gate.open(1);
+        request.expect_parked();
+        gate.open(2);
         if budget == 5 {
-            request.expect_parked();
-            gate.open(2);
             answers(&request.expect_done(), r#"{"first":5,"second":null}"#, &[root_cut("second", SPENT)], Some(Cut::Points), spent);
         } else {
             answers(&request.expect_done(), r#"{"first":null,"second":null}"#, &["first", "second"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), spent);

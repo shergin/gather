@@ -177,17 +177,17 @@ fn a_load_is_a_field_of_what_its_loader_finds() {
         /// Who wrote it,
         /// if they are known.
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
 
         #[graphql(name = "by", deprecated = "use `author`")]
         fn renamed<'a>(&'a self, users: Lookup<'a, UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
 
         #[graphql(cost = 3)]
         fn costly(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
 
         #[graphql(skip)]
@@ -202,7 +202,7 @@ fn a_load_is_a_field_of_what_its_loader_finds() {
 
         #[cfg(not(any()))]
         fn here(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id + 1)
+            users.load(self.author_id + 1)
         }
     }
     let _ = Post::skipped;
@@ -240,7 +240,7 @@ fn what_a_load_may_ask_for_and_find() {
             match self.author_id {
                 100 => users.none(),
                 200 => users.fail(format!("`{}` has no author", self.title)),
-                id => users.one(id),
+                id => users.load(id),
             }
         }
     }
@@ -279,7 +279,7 @@ fn a_loader_with_a_wrong_number_of_results() {
     #[resolvers]
     impl Post {
         fn author(&self, users: Lookup<First>) -> Load<First> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
     }
 
@@ -310,16 +310,16 @@ fn a_load_with_arguments() {
             only: Option<&str>,
         ) -> Load<UserById> {
             assert_eq!(mark.0, "!");
-            if only.is_some_and(|only| only != self.title) { users.none() } else { users.one(self.author_id + i64::from(next)) }
+            if only.is_some_and(|only| only != self.title) { users.none() } else { users.load(self.author_id + i64::from(next)) }
         }
 
         fn as_one(&self, Args(times): Args<Times>, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id * i64::from(times.by) + i64::from(times.plus.unwrap_or(0)))
+            users.load(self.author_id * i64::from(times.by) + i64::from(times.plus.unwrap_or(0)))
         }
 
         fn marked(&self, mark: &Mark, cx: FieldCx<'_>, users: Lookup<UserById>) -> Load<UserById> {
             assert_eq!(cx.context::<Mark>().0, mark.0);
-            users.one(mark.0.len() as i64)
+            users.load(mark.0.len() as i64)
         }
     }
 
@@ -356,7 +356,7 @@ fn one_call_for_every_way_to_ask() {
     #[resolvers]
     impl Post {
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
 
         async fn byline(&self, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
@@ -372,7 +372,7 @@ fn one_call_for_every_way_to_ask() {
     let mut b = Schema::builder();
     b.register::<Query>();
     let (post, user) = (b.register::<Post>(), b.register::<User>());
-    b.field(post, "byHand", user, |post: &Post, users: Lookup<UserById>| users.one(post.author_id + 1));
+    b.field(post, "byHand", user, |post: &Post, users: Lookup<UserById>| users.load(post.author_id + 1));
     let service = b.build().unwrap().serve().query(posts([("a", 1), ("b", 2)])).build().unwrap();
     let bench = Bench::new();
     let reply = block_on(service.execute("{ posts { author { id } byline editor byHand { id } } }", None, None, Request::new(&bench.context)));
@@ -412,7 +412,7 @@ fn a_load_of_the_type_itself() {
     #[resolvers]
     impl Query {
         fn next(&self, nodes: Lookup<NodeById>) -> Load<NodeById> {
-            nodes.one((self.id + Self::STEP).into())
+            nodes.load((self.id + Self::STEP).into())
         }
 
         async fn twice(nodes: Vec<&Self>) -> Vec<i32> {
@@ -775,7 +775,7 @@ fn a_cost_is_charged_for_every_object() {
 
         #[graphql(cost = 2)]
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
     }
 
@@ -898,7 +898,7 @@ fn a_batch_in_nested_lists() {
         }
 
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
     }
 
@@ -963,7 +963,7 @@ fn a_batch_below_a_load() {
     #[resolvers]
     impl Post {
         fn writer(&self, writers: Lookup<WriterById>) -> Load<WriterById> {
-            writers.one(self.writer)
+            writers.load(self.writer)
         }
     }
 
@@ -995,7 +995,7 @@ fn a_batch_and_a_load_under_a_condition() {
         }
 
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
     }
 
@@ -1033,7 +1033,7 @@ fn batches_and_loads_in_a_mutation() {
 
         fn ban(&self, users: Lookup<UserById>, id: i32, seen: &Seen) -> Load<UserById> {
             seen.add(format!("ban {id}"));
-            users.one(id.into())
+            users.load(id.into())
         }
     }
 
@@ -1175,7 +1175,7 @@ fn blocks_of_one_form() {
     #[resolvers]
     impl Loads {
         fn first(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(1)
+            users.load(1)
         }
     }
 
@@ -1205,7 +1205,7 @@ fn blocks_of_one_form() {
         }
 
         fn second(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(2)
+            users.load(2)
         }
     }
 
@@ -1301,7 +1301,7 @@ mod all_four_forms {
 
         /// A load: the key of the post's author.
         fn author(&self, users: Lookup<UserById>) -> Load<UserById> {
-            users.one(self.author_id)
+            users.load(self.author_id)
         }
 
         /// A batch: called once, with every post.
@@ -1384,7 +1384,7 @@ impl<T: Send + Sync + 'static> Loader for By<T> {
 ";
 
 const NO_VEC: &str = "a batch returns one result for each object, in a `Vec`: `async fn lengths(posts: Vec<&Self>) -> Vec<i32>`; a function that is no field is marked `#[graphql(skip)]`";
-const NO_NAMES: &str = "a batch cannot take arguments by name yet: take them as one value, `Args<A>`";
+const NO_GENERICS: &str = "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`";
 const NO_RETURN: &str = "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`";
 const NO_FIELD: &str = "`name` is said of a field, and a function that does not take `&self` is none";
 const NO_BATCH: &str = "`name` is said of a field, and a function that takes `Vec<&Self>` is one only if it is `async`";
@@ -1392,9 +1392,6 @@ const NO_CHANGE: &str = "a batch is lent its objects, and does not change them: 
 
 /// Blocks that the macro refuses, each with what it says at each [`HERE`], and nothing else.
 const REFUSED: &[(&str, &str, &[&str])] = &[
-    ("arguments_by_name", "async fn /*^*/a(all: Vec<&Self>, n: i32) -> Vec<i32> { vec![] }", &[NO_NAMES]),
-    ("a_string_by_name", "async fn /*^*/a(all: Vec<&Query>, mark: &Mark, text: &str) -> Vec<i32> { vec![] }", &[NO_NAMES]),
-    ("an_argument_with_a_default", "async fn /*^*/a(all: Vec<&Self>, #[graphql(default = 1)] n: i32) -> Vec<i32> { vec![] }", &[NO_NAMES]),
     (
         "arguments_by_name_and_as_one",
         "async fn a(all: Vec<&Self>, n: i32, /*^*/args: Args<'_, ArgumentSet>) -> Vec<i32> { vec![] }",
@@ -1430,11 +1427,11 @@ const REFUSED: &[(&str, &str, &[&str])] = &[
     ),
     (
         "several_mistakes",
-        "async fn /*^*/a(all: Vec<&Self>, n: i32) -> Vec<i32> { vec![] }
-    async fn /*^*/b(all: Vec<&Self>) -> i32 { 1 }
-    async fn c(all: Vec<&Self>) -> Vec<i32> { Self::a(all.clone(), Self::b(all).await).await }
-    #[graphql(/*^*/costs = 1)] fn d(&self, posts: Lookup<By<Post>>) -> Load<By<Post>> { posts.one(1) }",
-        &[NO_NAMES, NO_VEC, "`costs` is not an option here"],
+        "async fn /*^*/a<T: Into<i32>>(all: Vec<&Self>, n: i32) -> Vec<i32> { vec![] }
+    async fn /*^*/b(all: Vec<&Self>, n: i32) -> i32 { 1 }
+    async fn c(all: Vec<&Self>) -> Vec<i32> { Self::a::<i32>(all.clone(), Self::b(all, 1).await).await }
+    #[graphql(/*^*/costs = 1)] fn d(&self, posts: Lookup<By<Post>>) -> Load<By<Post>> { posts.load(1) }",
+        &[NO_GENERICS, NO_VEC, "`costs` is not an option here"],
     ),
 ];
 
@@ -1442,22 +1439,15 @@ const OBJECT: &str = "this does not resolve a field of `Query` declared as `mani
 const NO_TYPE: &str = "`Duration` has no GraphQL type as the result of a field";
 
 /// Blocks that the macro takes and the compiler refuses. It says this among other things.
-/// A method that resolves no field of the type it returns is told of at its name. That a loader
-/// finds no objects is told of at the `#[resolvers]`, which is where the place is for a block
-/// that has none.
+/// A method that resolves no field of the type it returns is told of at its name.
 const REFUSED_BY_THE_COMPILER: &[(&str, &str, &[&str])] = &[
-    ("a_load_of_no_type", "fn a(&self, all: Lookup<Times>) -> Load<Times> { all.one(1) }", &["`Duration` is not the rows of an object type"]),
+    ("a_load_of_no_type", "fn a(&self, all: Lookup<Times>) -> Load<Times> { all.load(1) }", &[NO_TYPE]),
     ("a_batch_of_no_type", "async fn a(all: Vec<&Self>) -> Vec</*^*/std::time::Duration> { vec![] }", &[NO_TYPE]),
-    // These have a GraphQL type, and are no objects.
-    ("a_load_of_a_string", "fn a(&self, all: Lookup<By<String>>) -> Load<By<String>> { all.one(1) }", &["String` is not the rows of an object type"]),
-    ("a_load_of_a_number", "fn a(&self, all: Lookup<By<i32>>) -> Load<By<i32>> { all.one(1) }", &["`i32` is not the rows of an object type"]),
-    ("a_load_of_an_enum", "fn a(&self, all: Lookup<By<Size>>) -> Load<By<Size>> { all.one(1) }", &["`Size` is not the rows of an object type"]),
-    ("a_load_of_a_pointer", "fn a(&self, all: Lookup<By<std::sync::Arc<Post>>>) -> Load<By<std::sync::Arc<Post>>> { all.one(1) }", &["`Arc<Post>` is not the rows of an object type"]),
-    ("a_load_of_an_option", "fn a(&self, all: Lookup<By<Option<Post>>>) -> Load<By<Option<Post>>> { all.one(1) }", &["`Option<Post>` is not the rows of an object type"]),
-    ("a_load_of_a_list", "fn a(&self, all: Lookup<By<Vec<Post>>>) -> Load<By<Vec<Post>>> { all.one(1) }", &["`Vec<Post>` is not the rows of an object type"]),
-    ("a_load_of_a_union", "fn a(&self, all: Lookup<By<Found>>) -> Load<By<Found>> { all.one(1) }", &["`Found` is not the rows of an object type"]),
-    ("a_load_that_is_async", "async fn /*^*/a(&self, all: Lookup<'_, By<Post>>) -> Load<By<Post>> { all.one(1) }", &[OBJECT]),
-    ("a_load_in_a_result", "fn /*^*/a(&self, all: Lookup<By<Post>>) -> Result<Load<By<Post>>, String> { Ok(all.one(1)) }", &[OBJECT]),
+    ("a_load_of_a_list_of_no_type", "fn a(&self, all: Lookup<By<Vec<std::time::Duration>>>) -> Load<By<Vec<std::time::Duration>>> { all.load(1) }", &[NO_TYPE]),
+    // A loader says itself which keys failed, with `Loaded::Failed`.
+    ("a_load_of_a_result", "fn /*^*/a(&self, all: Lookup<By<Result<Post, String>>>) -> Load<By<Result<Post, String>>> { all.load(1) }", &[OBJECT]),
+    ("a_load_that_is_async", "async fn /*^*/a(&self, all: Lookup<'_, By<Post>>) -> Load<By<Post>> { all.load(1) }", &[OBJECT]),
+    ("a_load_in_a_result", "fn /*^*/a(&self, all: Lookup<By<Post>>) -> Result<Load<By<Post>>, String> { Ok(all.load(1)) }", &[OBJECT]),
     ("a_batch_of_loads", "async fn /*^*/a(all: Vec<&Self>, posts: Lookup<'_, By<Post>>) -> Vec<Load<By<Post>>> { vec![] }", &[OBJECT]),
 ];
 

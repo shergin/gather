@@ -34,7 +34,7 @@ fn posts(authors: &[i64]) -> Root {
 
 fn author<L: Loader<Key = i64>>(post: &Post, loads: Lookup<L>) -> Load<L> {
     match post.author {
-        Some(id) => loads.one(id),
+        Some(id) => loads.load(id),
         None => loads.none(),
     }
 }
@@ -258,7 +258,7 @@ fn keys_from_two_positions_travel_in_one_call() {
         b.field(query, "photos", photo.list(), by_ref(|r: &Root| &r.photos[..]));
         let (author_pos, owner_pos) = (user_position(&mut b, framed), user_position(&mut b, framed));
         b.field(post, "author", author_pos.object(), author::<UserById>);
-        b.field(photo, "owner", owner_pos.object(), |p: &Photo, users: Lookup<UserById>| users.one(p.owner));
+        b.field(photo, "owner", owner_pos.object(), |p: &Photo, users: Lookup<UserById>| users.load(p.owner));
         let op = Op::new(b, query);
         let (data, calls, _) = users_and_calls();
         let mut root = posts(&[1, 2]);
@@ -455,7 +455,7 @@ fn a_key_in_flight_is_not_sent_again() {
 
 /// The manager of user `k` is user `k + 1`, up to user 3, who has none.
 fn boss(user: &User, users: Lookup<UserById>) -> Load<UserById> {
-    if user.id < 3 { users.one(user.id + 1) } else { users.none() }
+    if user.id < 3 { users.load(user.id + 1) } else { users.none() }
 }
 
 /// Loads below loads, by the same loader: one call per level, and only for new keys.
@@ -510,7 +510,7 @@ fn two_loaders_in_one_request() {
     let op = posts_plan(|b, post| {
         let (by_id, by_name) = (user_position(b, false), user_position(b, false));
         b.field(post, "author", by_id.object(), author::<UserById>);
-        b.field(post, "named", by_name.object(), |p: &Post, l: Lookup<ByName>| l.one(format!("n{}", p.author.unwrap())));
+        b.field(post, "named", by_name.object(), |p: &Post, l: Lookup<ByName>| l.load(format!("n{}", p.author.unwrap())));
     });
     let named = Arc::<AtomicUsize>::default();
     let (data, calls, _) = users_and_calls();
@@ -602,8 +602,8 @@ fn many_frames_that_reach_one_loader_share_its_rows() {
     b.field(query, "posts", post.list(), by_ref(|r: &Root| &r.posts[..]));
     b.field(query, "photos", photo.list(), by_ref(|r: &Root| &r.photos[..]));
     b.field(post, "author", user.object(), author::<UserById>);
-    b.field(post, "editor", user.object(), |p: &Post, users: Lookup<UserById>| users.one(p.author.unwrap() + 1));
-    b.field(photo, "owner", user.object(), |p: &Photo, users: Lookup<UserById>| users.one(p.owner));
+    b.field(post, "editor", user.object(), |p: &Post, users: Lookup<UserById>| users.load(p.author.unwrap() + 1));
+    b.field(photo, "owner", user.object(), |p: &Photo, users: Lookup<UserById>| users.load(p.owner));
     let op = Op::new(b, query);
     let (data, calls, ran) = users_and_calls();
     let mut root = posts(&[1, 2, 1]);
@@ -867,7 +867,7 @@ fn a_handle_made_from_the_field_context() {
         author_name(post, Lookup::of(cx)).await
     }
     fn author_from_context(post: &Post, cx: FieldCx<'_>) -> Load<UserById> {
-        Lookup::of(cx).one(post.author.unwrap())
+        Lookup::of(cx).load(post.author.unwrap())
     }
     let op = posts_plan(|b, post| {
         let user = user_position(b, false);

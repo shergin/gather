@@ -158,8 +158,8 @@ fn author_plan<Form>(author_of: impl Resolver<Post, Object<Author>, Form>) -> Pl
 
 pub fn load(root: Root) -> Vec<Case> {
     vec![
-        run("manifold", root, author_plan(|p: &Post, authors: Lookup<AuthorById>| authors.one(p.author))),
-        run("manifold (unshared)", root, author_plan(|p: &Post, authors: Lookup<AuthorByIdUnshared>| authors.one(p.author))),
+        run("manifold", root, author_plan(|p: &Post, authors: Lookup<AuthorById>| authors.load(p.author))),
+        run("manifold (unshared)", root, author_plan(|p: &Post, authors: Lookup<AuthorByIdUnshared>| authors.load(p.author))),
     ]
 }
 
@@ -204,7 +204,7 @@ where
 pub fn deep_async(root: Root) -> Vec<Case> {
     // The resolver the baselines call, once per object.
     let main = chain_plan(|_: &Root| node_by_id(1), || |n: &Node| node_by_id(n.id + 1));
-    let loader = chain_plan(|_: &Root, nodes: Lookup<NodeById>| nodes.one(1), || |n: &Node, nodes: Lookup<NodeById>| nodes.one(n.id + 1));
+    let loader = chain_plan(|_: &Root, nodes: Lookup<NodeById>| nodes.load(1), || |n: &Node, nodes: Lookup<NodeById>| nodes.load(n.id + 1));
     vec![run("manifold", root, main), run("manifold (Loader)", root, loader)]
 }
 
@@ -269,13 +269,13 @@ pub fn mixed(root: FeedRoot) -> Case {
     b.field(query, "feed", Ty::OBJECT.list(), Feed { post: POST, photo: PHOTO, event: EVENT }).child(post.pos()).child(photo.pos()).child(event.pos());
     b.field(post, "id", Ty::INT, |e: &PostEntry| e.id);
     b.field(post, "label", Ty::STRING, by_ref(|e: &PostEntry| &e.title));
-    b.field(post, "owner", author.object(), |e: &PostEntry, a: Lookup<AuthorById>| a.one(e.owner));
+    b.field(post, "owner", author.object(), |e: &PostEntry, a: Lookup<AuthorById>| a.load(e.owner));
     b.field(photo, "id", Ty::INT, |e: &PhotoEntry| e.id);
     b.field(photo, "label", Ty::STRING, by_ref(|e: &PhotoEntry| &e.caption));
-    b.field(photo, "owner", author.object(), |e: &PhotoEntry, a: Lookup<AuthorById>| a.one(e.owner));
+    b.field(photo, "owner", author.object(), |e: &PhotoEntry, a: Lookup<AuthorById>| a.load(e.owner));
     b.field(event, "id", Ty::INT, |e: &EventEntry| e.id);
     b.field(event, "label", Ty::STRING, by_ref(|e: &EventEntry| &e.venue));
-    b.field(event, "owner", author.object(), |e: &EventEntry, a: Lookup<AuthorById>| a.one(e.owner));
+    b.field(event, "owner", author.object(), |e: &EventEntry, a: Lookup<AuthorById>| a.load(e.owner));
     author_fields(&mut b, author);
     run("manifold", root, finish(b, query))
 }
@@ -299,9 +299,9 @@ fn two_plan(shared: bool) -> Plan<TwoRoot> {
     b.field(query, "posts", post.list(), |r: &TwoRoot| r.posts);
     b.field(query, "comments", comment.list(), |r: &TwoRoot| r.comments);
     b.field(post, "id", Ty::INT, |p: &Post| p.id);
-    b.field(post, "author", post_author.object(), |p: &Post, a: Lookup<AuthorById>| a.one(p.author));
+    b.field(post, "author", post_author.object(), |p: &Post, a: Lookup<AuthorById>| a.load(p.author));
     b.field(comment, "id", Ty::INT, |c: &Comment| c.id);
-    b.field(comment, "author", comment_author.object(), |c: &Comment, a: Lookup<AuthorById>| a.one(c.author));
+    b.field(comment, "author", comment_author.object(), |c: &Comment, a: Lookup<AuthorById>| a.load(c.author));
     finish(b, query)
 }
 

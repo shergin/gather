@@ -29,7 +29,7 @@ impl fmt::Display for Denied {
 }
 
 fn denied(code: i64) -> Failure {
-    Failure::of(Denied { code })
+    Denied { code }.into()
 }
 
 /// Runs `{ users { <fields> } }` over users 1, 2 and 3.
@@ -136,9 +136,10 @@ fn a_failed_row_of_a_batch_keeps_its_own_value() {
     assert_eq!(codes(&response), [Some(1), Some(3)]);
 }
 
-/// What can be displayed is a message, and nothing else is kept of it.
+/// What a resolver fails with is kept as it is, with no `Failure` in between. A text is a message,
+/// and there is nothing else to keep of it.
 #[test]
-fn an_error_that_is_not_a_failure_gives_its_message_only() {
+fn an_error_that_is_not_a_failure_is_kept() {
     async fn batch(_: Vec<&User>) -> Result<Vec<i64>, Denied> {
         Err(Denied { code: 4 })
     }
@@ -147,7 +148,8 @@ fn an_error_that_is_not_a_failure_gives_its_message_only() {
         b.field(user, "denied", Ty::INT, |user: &User| Err::<i64, _>(Denied { code: user.id }));
         b.field(user, "batch", Ty::INT, batch);
     });
-    assert_eq!(codes(&response), [None; 9]);
+    assert_eq!(codes(&response), [None, Some(1), Some(4), None, Some(2), Some(4), None, Some(3), Some(4)]);
+    assert!(response.errors.iter().step_by(3).all(|error| error.source.is_none()));
     let messages: Vec<&str> = response.errors[..3].iter().map(|error| &*error.message).collect();
     assert_eq!(messages, ["no", "denied with 1", "denied with 4"]);
 }
@@ -172,7 +174,7 @@ struct Tree {
 }
 
 fn by_key(tree: &Tree, loads: Lookup<Nobody>) -> Load<Nobody> {
-    loads.one(tree.key)
+    loads.load(tree.key)
 }
 
 async fn get(tree: &Tree, loads: Lookup<'_, Nobody>) -> Result<i64, Failure> {
@@ -238,7 +240,7 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     }
     let mut b = Operation::builder();
     let (query, found) = (b.position::<User>(), b.position::<User>());
-    b.field(query, "one", found.object(), |user: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.one(user.id) });
+    b.field(query, "one", found.object(), |user: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.load(user.id) });
     b.field(query, "get", Ty::INT, wait);
     b.field(query, "no_key", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail("no key") });
     b.field(query, "denied", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });

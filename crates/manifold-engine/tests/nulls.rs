@@ -55,7 +55,7 @@ fn check_leaf(ty: Ty, write: Write, expected: &str, errors: &[&str]) {
 const V_NULL: &str = r#"{"me":{"name":"A","v":null}}"#;
 const ME_NULL: &str = r#"{"me":null}"#;
 
-fn item(sink: &mut Sink, value: Result<i64, &str>) -> Flow {
+fn item(sink: &mut Sink, value: Result<i64, &'static str>) -> Flow {
     match value {
         Ok(value) => sink.int(value),
         Err(error) => sink.error(error),

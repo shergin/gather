@@ -98,7 +98,7 @@ fn a_get_polled_on_other_threads_next_to_other_work() {
         let user = b.position::<User>();
         b.field(row, "chain", Ty::STRING, chain);
         b.field(row, "wait", Ty::INT, wait);
-        b.field(row, "user", user.object(), |row: &Row, users: Lookup<UserById>| users.one(row.id + 1));
+        b.field(row, "user", user.object(), |row: &Row, users: Lookup<UserById>| users.load(row.id + 1));
         b.field(user, "name", Ty::STRING, user_name);
         b.field(user, "hello", Ty::STRING, hello);
     });
@@ -175,7 +175,7 @@ fn a_request_polled_on_other_threads() {
     let op = rows_plan(|b, row| {
         let user = b.position::<User>();
         b.field(row, "name", Ty::STRING, name_from_elsewhere);
-        b.field(row, "user", user.object(), |row: &Row, users: Lookup<UserById>| users.one(row.id));
+        b.field(row, "user", user.object(), |row: &Row, users: Lookup<UserById>| users.load(row.id));
         b.field(user, "hello", Ty::STRING, hello);
     });
     let gate = Arc::<Gate>::default();
@@ -249,7 +249,7 @@ fn gets_on_other_threads_and_calls_answered_by_other_threads() {
         let op = rows_plan(|b, row| {
             let user = b.position::<User>();
             b.field(row, "sum", Ty::INT, chain);
-            b.field(row, "user", user.object(), |row: &Row, users: Lookup<Remote>| users.one(row.id + 3));
+            b.field(row, "user", user.object(), |row: &Row, users: Lookup<Remote>| users.load(row.id + 3));
             b.field(user, "hello", Ty::STRING, hello);
         });
         let expected: Vec<String> = (1..4).map(|id| format!(r#"{{"sum":{},"user":{{"hello":"hi {}"}}}}"#, id * 9 + 15, id + 3)).collect();

@@ -507,7 +507,7 @@ fn faulty_plan() -> Op<Query> {
     b.field(item, "wait", Ty::INT, wait_item);
     b.field(item, "copy", copy.object(), copy_item);
     b.field(copy, "id", Ty::INT, |item: &Item| item.id);
-    b.field(item, "load", value.object(), |item: &Item, values: Lookup<ValueByKey>| values.one(key(item.id)));
+    b.field(item, "load", value.object(), |item: &Item, values: Lookup<ValueByKey>| values.load(key(item.id)));
     b.field(value, "id", Ty::INT, value_id);
     b.field(value, "wait", Ty::INT, wait_value);
     b.field(item, "awaited", Ty::INT, awaited);
@@ -783,7 +783,7 @@ fn a_panic_in_a_key_drops_everything_once_and_leaves_the_next_request_alone() {
         b.field(query, "rows", row.list(), by_ref(|r: &Root| &r.0));
         b.field(value, "ok", Ty::BOOLEAN, |_: &Token| true);
         if as_data {
-            b.field(row, "found", value.object(), |key: &Superstitious, loads: Lookup<ByKey>| loads.one(key.clone()));
+            b.field(row, "found", value.object(), |key: &Superstitious, loads: Lookup<ByKey>| loads.load(key.clone()));
         } else {
             b.field(row, "found", Ty::BOOLEAN, awaited);
         }

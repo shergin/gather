@@ -72,7 +72,7 @@ impl Query {
 
     /// A load, with an argument by name.
     fn user(&self, id: i32, users: Lookup<UserById>) -> Load<UserById> {
-        users.one(id)
+        users.load(id)
     }
 
     fn plain(&self) -> i32 {
