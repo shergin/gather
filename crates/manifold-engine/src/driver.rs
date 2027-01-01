@@ -296,7 +296,10 @@ impl<'s> Driver<'s> {
     fn is_over(&mut self) -> bool {
         if !self.core.over {
             if self.stop.is_some_and(Stop::is_set) {
-                self.core.end(Cut::Stop);
+                // With nothing in flight, a request that had run out of points loses nothing by
+                // being stopped: what it lacks, it lacks for the points.
+                let spent = self.core.cut.filter(|_| self.tasks.live == 0);
+                self.core.end(spent.unwrap_or(Cut::Stop));
             } else if self.core.store.encoder.out.len() > self.bytes {
                 self.core.end(Cut::Bytes);
             } else {
