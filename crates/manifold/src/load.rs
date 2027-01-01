@@ -501,9 +501,14 @@ impl<L: Loader> Queue<L> {
 }
 
 impl<L: Loader> Batcher for Queue<L> {
-    fn waiting(&self) -> bool {
+    fn waiting(&self) -> usize {
         let state = self.lock();
-        state.open < state.entries.len()
+        state.entries.len() - state.open
+    }
+
+    /// The loader's name, which is what an application knows it by.
+    fn name(&self) -> &str {
+        type_name::<L>()
     }
 
     /// Sends the waiting keys in one call.

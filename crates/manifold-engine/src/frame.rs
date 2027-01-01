@@ -67,7 +67,9 @@ impl<'s> Scope<'_, 's> {
 
     /// Hands a task to the driver, which polls it at once and keeps it if it is not done.
     pub fn spawn(&mut self, task: Box<dyn Task<'s> + 's>) {
-        self.core.spawned.push(task);
+        // What a piece of work spawns is a part of it.
+        let span = self.core.span.clone();
+        self.core.spawned.push((task, span));
     }
 
     /// Keeps `value` until the scope ends. The reference lives as long as the rows do.

@@ -39,6 +39,10 @@ struct Literal {
 /// What the engine is to do for one operation, with what a request needs to run it: the
 /// variables the operation defines, and what each of the plan's conditions asks of them.
 ///
+/// An observer of a request ([`Request::observer`]) is told of the operation by what it is and
+/// its name, `query Books`, or `query` if it has none, and of the effect of a field by its
+/// type and name in the schema, `Book.reviews`.
+///
 /// It is made once for an operation ([`KernelMap::plan`]) and serves every request that
 /// runs the operation: it holds nothing of a request. It does not need the document it was
 /// made from, which can be let go.
@@ -308,7 +312,7 @@ impl KernelMap {
         let defaults: usize = operation.variables().iter().filter_map(|variable| variable.default_value()).map(bytes_made).sum();
         let planned = planner.weigh(defaults, operation.span()).and_then(|()| planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span()));
         // A subscription has a second plan, which opens it.
-        let planned = planned.and_then(|(root, _)| Ok((root, if planner.subscribes { Some(planner.open(operation.root_type())?) } else { None })));
+        let planned = planned.and_then(|(root, _)| Ok((root, if planner.subscribes { Some(planner.open(operation)?) } else { None })));
         let (root, mut open) = planned.map_err(|mut error| {
             locate(std::slice::from_mut(&mut error), operation.set.source());
             error
@@ -323,6 +327,7 @@ impl KernelMap {
         for (field, (_, location)) in written {
             builder.place(field, Place { line: location.line, column: location.column });
         }
+        builder.name(called(operation));
         Ok(OperationPlan {
             work: budget.work - work,
             plan: builder.build(),
@@ -333,6 +338,13 @@ impl KernelMap {
             conditions: conditions.iter().map(|conjunction| conjunctions[*conjunction as usize].iter().copied().collect()).collect(),
         })
     }
+}
+
+/// What an observer is told that an operation is called: what it is, and its name if it has
+/// one.
+fn called(operation: Operation<'_>) -> String {
+    let kind = operation.operation_type();
+    operation.name().map_or_else(|| kind.to_string(), |name| format!("{kind} {name}"))
 }
 
 /// The selections of one field of a position: every selection of it that applies, in the
@@ -711,6 +723,9 @@ impl<'a> Planner<'a> {
         for child in children {
             field = field.child(child);
         }
+        if kernel.is_effect() {
+            field = field.name(format!("{}.{}", parent.name(), definition.name()));
+        }
         if cost != 0 {
             field = field.cost(cost);
         }
@@ -735,8 +750,8 @@ impl<'a> Planner<'a> {
     /// The plan that opens a subscription: the field that it selects at its root, alone, as
     /// a field of nothing in particular that the kernel of its source resolves, with the
     /// field's arguments. With it, where it starts and where the field is written.
-    fn open(&mut self, object: TypeId) -> Result<(Plan, Pos, (Span, Location)), Error> {
-        let schema = self.schema;
+    fn open(&mut self, operation: Operation<'_>) -> Result<(Plan, Pos, (Span, Location)), Error> {
+        let (schema, object) = (self.schema, operation.root_type());
         let parent = schema.type_definition(object);
         // Binding holds a subscription to one field at its root, which is none of
         // introspection.
@@ -751,8 +766,9 @@ impl<'a> Planner<'a> {
         let rows = self.map.rows(object).ok_or_else(|| Error::new(format!("type `{}` has no rows in the kernel map", parent.name())).at(at))?;
         let recipe = self.arguments(own, first)?;
         let mut builder = PlanBuilder::new();
+        builder.name(called(operation));
         let pos = builder.position(object_id(object), rows);
-        let field = builder.field(self.map.kernels(), pos, key, Ty::SCALAR, source.kernel);
+        let field = builder.field(self.map.kernels(), pos, key, Ty::SCALAR, source.kernel).name(format!("{}.{}", parent.name(), own.name()));
         match (self.map.reader(own.id()), recipe.constant()) {
             (Some(reader), _) => reader.give(field, recipe),
             (None, Some(arguments)) => field.args(arguments),

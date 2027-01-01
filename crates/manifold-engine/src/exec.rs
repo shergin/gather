@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
@@ -10,6 +11,7 @@ use std::task::Waker;
 use crate::driver::Driver;
 use crate::json::write_json_str;
 use crate::kernel::KernelSet;
+use crate::observe::{Observer, Work, WorkKind, part};
 use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Place, Plan, Pos, When};
 use crate::row::Row;
@@ -18,15 +20,6 @@ use crate::sink::{ErrorKind, RawError, Sink, Source, Step};
 use crate::writer::{Open, Walk, cut_entry};
 
 static NO_CONTEXT: Context = Context::new();
-
-/// Told what the resolve phase does, as it does it. Calls are per frame, so their number
-/// follows the operation and not the size of the result.
-pub trait Observer: Sync {
-    /// A frame of `rows` rows was opened at `pos`.
-    fn frame(&self, pos: Pos, rows: usize) {
-        let _ = (pos, rows);
-    }
-}
 
 /// What a request may use. A request that would use more is cut short ([`Cut`]). Errors
 /// beyond the budget are counted and not listed.
@@ -165,6 +158,7 @@ pub struct Request<'r> {
     pub context: &'r Context,
     /// The conditions that hold for this request: bit `n` for `When::bit(n)`.
     pub conditions: u64,
+    /// Who is told what the request does, if anyone is.
     pub observer: Option<&'r dyn Observer>,
     /// Whether the request lets company arrive before it starts what waited for it
     /// ([`Request::patient`]).
@@ -214,6 +208,7 @@ impl<'r> Request<'r> {
         self
     }
 
+    /// The request, of which `observer` is told what it does.
     pub fn observer(mut self, observer: &'r dyn Observer) -> Self {
         self.observer = Some(observer);
         self
@@ -410,7 +405,14 @@ pub fn execute<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: impl I
     plan.check(kernels, request.context);
     plan.own(at);
     plan.pos(at).admit(root.row_type());
-    run(kernels, plan, at, root, request)
+    observed(plan, request.observer, move || run(kernels, plan, at, root, request))
+}
+
+/// Runs an operation as the piece of work that it is for an observer.
+async fn observed<'a, F: Future<Output = Response>>(plan: &'a Plan, observer: Option<&'a dyn Observer>, run: impl FnOnce() -> F) -> Response {
+    let span = observer.and_then(|observer| observer.work(Work { kind: WorkKind::Operation, name: plan.name(), size: 1 }));
+    let mut running = pin!(run());
+    poll_fn(|cx| part(&span, || running.as_mut().poll(cx))).await
 }
 
 async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
@@ -470,7 +472,7 @@ pub fn execute_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root:
         let alone = field.kind != FieldKind::Provided && field.provides.is_empty() && field.needs.is_empty();
         assert!(alone, "root field `{}` needs, provides or is provided by another field: it cannot be resolved by itself, as a serial operation requires", field.name);
     }
-    run_serial(kernels, plan, at, root, request)
+    observed(plan, request.observer, move || run_serial(kernels, plan, at, root, request))
 }
 
 async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {

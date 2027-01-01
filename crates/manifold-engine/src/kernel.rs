@@ -87,9 +87,17 @@ pub trait EffectKernel: Send + Sync {
 /// several things of one kind, the subgraphs of a gateway or one lookup under different
 /// parameters, holds a queue for each and starts one call per queue.
 pub trait Batcher: Any + Send + Sync {
-    /// Whether anything is waiting to be started. A [patient](crate::Request::patient)
-    /// request asks, to know whether there is anything to let company arrive for.
-    fn waiting(&self) -> bool;
+    /// How many things are waiting to be started, and 0 if nothing is: for a loader's queue,
+    /// keys. A [patient](crate::Request::patient) request asks, to know whether there is
+    /// anything to let company arrive for, and an observer is told
+    /// ([`WorkKind::Batch`](crate::WorkKind::Batch)).
+    fn waiting(&self) -> usize;
+
+    /// What an observer is told that the batcher is called. Unless it says otherwise, the
+    /// name of its type.
+    fn name(&self) -> &str {
+        type_name::<Self>()
+    }
 
     /// Starts what was waiting. Called when the request is quiescent. Returns whether
     /// anything was started.
@@ -115,6 +123,13 @@ pub struct KernelSet {
     id: u32,
     pure: Vec<Box<dyn PureKernel>>,
     effects: Vec<Box<dyn EffectKernel>>,
+}
+
+impl KernelId {
+    /// Whether the kernel is an effect, and not pure.
+    pub fn is_effect(self) -> bool {
+        self.effect
+    }
 }
 
 impl Default for KernelSet {

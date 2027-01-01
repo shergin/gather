@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::frame::Scope;
+use crate::observe::Kept;
 
 /// Work in flight. Like a future, but each poll is handed the scope, so that it can report
 /// what has completed.
@@ -157,6 +158,8 @@ pub(crate) struct Entry<'s> {
     pub(crate) task: Box<dyn Task<'s> + 's>,
     pub(crate) node: Arc<Node>,
     pub(crate) waker: Waker,
+    /// The span of the work that the task is a part of, if an observer follows it.
+    pub(crate) span: Kept<'s>,
 }
 
 /// The tasks of a scope that have not finished, by number. Numbers are not reused, so a

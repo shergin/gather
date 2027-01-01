@@ -35,12 +35,14 @@
 //! | `writer` | the write phase |
 //! | `scope` | the request's context values, and what one execution shares |
 //! | `exec` | a request in, a response out |
+//! | `observe` | what an observer is told of a request |
 
 mod driver;
 mod exec;
 mod frame;
 pub mod json;
 mod kernel;
+mod observe;
 mod owners;
 mod plan;
 mod row;
@@ -53,9 +55,10 @@ mod tasks;
 mod ty;
 mod writer;
 
-pub use exec::{Budget, Cut, Error, Observer, PathStep, Request, Response, Stop, execute, execute_serial};
+pub use exec::{Budget, Cut, Error, PathStep, Request, Response, Stop, execute, execute_serial};
 pub use frame::{Encoded, Frame, ItemList, Needed, Object, Raw, RowId, Scope, Target, Yield};
 pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, PureKernel, Requirement};
+pub use observe::{Observer, Span, Work, WorkKind};
 pub use owners::{KeptId, OwnerSet};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Place, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};

@@ -18,9 +18,10 @@
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use crate::exec::{Budget, Cut, Observer, Request, Stop};
+use crate::exec::{Budget, Cut, Request, Stop};
 use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
+use crate::observe::{Kept, Observer, Work, WorkKind, part};
 use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Plan, Pos};
 use crate::row::{AnyRow, Row, RowType};
@@ -28,6 +29,9 @@ use crate::scope::{Env, Shared};
 use crate::spare::Spare;
 use crate::store::{Store, Value};
 use crate::tasks::{Entry, Node, Task, Tasks};
+
+/// A task with the span of the work that it is a part of.
+type Spawned<'s> = (Box<dyn Task<'s> + 's>, Kept<'s>);
 
 /// What a scope is while it is resolved, without its tasks: this is what a kernel, a task
 /// or a batcher can reach, through a [`Frame`] or a [`Scope`].
@@ -44,9 +48,12 @@ pub(crate) struct Core<'s> {
     dirty: Vec<Pos>,
     /// Effects on a frame that have not started, because a field they need is not complete.
     deferred: Vec<Target>,
-    /// Tasks that were spawned and that the driver has not taken yet.
-    pub(crate) spawned: Vec<Box<dyn Task<'s> + 's>>,
+    /// Tasks that were spawned and that the driver has not taken yet, each with the span of
+    /// the work that spawned it.
+    pub(crate) spawned: Vec<Spawned<'s>>,
     observer: Option<&'s dyn Observer>,
+    /// The span of the work that runs just now, if an observer follows it.
+    pub(crate) span: Kept<'s>,
     /// How many rows the store may hold, the root among them.
     limit: usize,
     /// How many points the request may still be charged, and how many it was.
@@ -82,6 +89,21 @@ impl Core<'_> {
             self.cut.get_or_insert(Cut::Points);
         }
         covered
+    }
+}
+
+impl<'s> Core<'s> {
+    /// Runs a part of the work that `span` is for. What is spawned meanwhile belongs to it.
+    #[inline]
+    fn part<R>(&mut self, span: &Kept<'s>, run: impl FnOnce(&mut Self) -> R) -> R {
+        if span.is_none() {
+            return run(self);
+        }
+        // One piece of work does not run inside another, so there was none before.
+        self.span.clone_from(span);
+        let result = part(span, || run(self));
+        self.span = None;
+        result
     }
 }
 
@@ -138,7 +160,7 @@ pub(crate) struct Driver<'s> {
     /// been at the point of starting what waits since.
     around: bool,
     /// Tasks being taken: `spawned`, swapped out.
-    admitting: Vec<Box<dyn Task<'s> + 's>>,
+    admitting: Vec<Spawned<'s>>,
     /// For a root object that is resolved one field at a time: its position, and the one
     /// field this scope resolves.
     only: Option<(Pos, u16)>,
@@ -170,7 +192,7 @@ impl<'s> Driver<'s> {
         let (store, dirty, deferred, spawned) = (Store::new(plan, &mut spare), spare.dirty, spare.deferred, Vec::new());
         // The root is a row too, and is not counted.
         let limit = left.objects.saturating_add(1);
-        let core = Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, limit, points: left.points, spent: 0, cut: None };
+        let core = Core { plan, kernels, env, owners, bits, store, dirty, deferred, spawned, observer: request.observer, span: None, limit, points: left.points, spent: 0, cut: None };
         let (woken, yielded, admitting) = (spare.woken, spare.yielded, Vec::new());
         let (patient, stop, bytes) = (request.patient, request.stop, left.bytes);
         Driver { core, shared, tasks: Tasks::default(), woken, yielded, patient, stop, bytes, around: false, admitting, only: None }
@@ -289,7 +311,8 @@ impl<'s> Driver<'s> {
             return;
         };
         entry.node.begin_poll();
-        let poll = entry.task.poll(&mut Context::from_waker(&entry.waker), &mut Scope { core: &mut self.core });
+        let Entry { task, waker, span, .. } = entry;
+        let poll = self.core.part(span, |core| task.poll(&mut Context::from_waker(waker), &mut Scope { core }));
         let yielded = entry.node.end_poll(poll.is_ready());
         match poll {
             Poll::Ready(()) => {
@@ -307,7 +330,7 @@ impl<'s> Driver<'s> {
     fn admit(&mut self) {
         while !self.core.spawned.is_empty() {
             std::mem::swap(&mut self.core.spawned, &mut self.admitting);
-            for mut task in self.admitting.drain(..) {
+            for (mut task, span) in self.admitting.drain(..) {
                 // Spawned before the request was cut short, and dropped as it is.
                 if self.core.cut.is_some() {
                     continue;
@@ -315,10 +338,10 @@ impl<'s> Driver<'s> {
                 let id = u32::try_from(self.tasks.slab.len()).expect("too many tasks in one scope");
                 let node = Node::new(Arc::clone(self.shared.signal()), id);
                 let waker = Waker::from(Arc::clone(&node));
-                let poll = task.poll(&mut Context::from_waker(&waker), &mut Scope { core: &mut self.core });
+                let poll = self.core.part(&span, |core| task.poll(&mut Context::from_waker(&waker), &mut Scope { core }));
                 let yielded = node.end_poll(poll.is_ready());
                 if poll.is_pending() {
-                    self.tasks.slab.push(Some(Entry { task, node, waker }));
+                    self.tasks.slab.push(Some(Entry { task, node, waker, span }));
                     self.tasks.live += 1;
                     if yielded {
                         self.yielded.push(id);
@@ -405,7 +428,8 @@ impl<'s> Driver<'s> {
                         frame.provided(index).fail_for_needs();
                     }
                 }
-                kernels.effect_at(kernel).start(&mut frame, cx)
+                let span = self.core.observer.and_then(|observer| observer.work(Work { kind: WorkKind::Effect, name: field.called(), size: target.len as usize }));
+                self.core.part(&span, |core| kernels.effect_at(kernel).start(&mut Frame { core, target }, cx));
             }
             FieldKind::Pure(kernel) => {
                 let kernel = kernels.pure_at(kernel);
@@ -478,7 +502,12 @@ impl<'s> Driver<'s> {
             if self.core.cut.is_some() {
                 break;
             }
-            started |= batcher.release(&mut Scope { core: &mut self.core });
+            let span = self.core.observer.and_then(|observer| match batcher.waiting() {
+                // Nothing will start.
+                0 => None,
+                size => observer.work(Work { kind: WorkKind::Batch, name: batcher.name(), size }),
+            });
+            started |= self.core.part(&span, |core| batcher.release(&mut Scope { core }));
         }
         self.admit();
         started

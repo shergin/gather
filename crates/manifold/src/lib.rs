@@ -170,5 +170,5 @@ pub use manifold_server as server;
 pub use manifold_engine as engine;
 pub use manifold_engine::{
     AnyRow, Budget, Context, Cut, EffectKernel, Enumeration, Error, ErrorKind, Failure, FieldCx, FieldId, FieldRef, Flow, Frame, Kernel, KernelSet, Manifest, Needed, ObjectId, Observer,
-    PathStep, Plan, Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Stop, Ty, When, Yield,
+    PathStep, Plan, Pos, PureKernel, Recipe, Request, Response, Row, RowType, Sink, Span, Stop, Ty, When, Work, WorkKind, Yield,
 };

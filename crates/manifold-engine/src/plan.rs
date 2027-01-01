@@ -129,6 +129,8 @@ pub struct Place {
 /// One merged field of a position.
 pub struct Field {
     pub(crate) name: Box<str>,
+    /// What an observer is told that the field is called, if that is not its key.
+    called: Option<Box<str>>,
     pub(crate) ty: Ty,
     pub(crate) kind: FieldKind,
     /// Where the field's objects go: one position, or one per object type for a field of an
@@ -171,6 +173,13 @@ pub struct Field {
     /// The column that holds the field's results, if it is stored.
     pub(crate) col: usize,
     pub(crate) seg: Seg,
+}
+
+impl Field {
+    /// What an observer is told that the field is called.
+    pub(crate) fn called(&self) -> &str {
+        self.called.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// One entry of a position's emission list: an occurrence of a field in the response.
@@ -282,6 +291,8 @@ pub struct Plan {
     /// Where each field was written, by the number of its key, for the fields that were
     /// said to be written anywhere: as long as the highest such number asks.
     places: Vec<Option<Place>>,
+    /// What an observer is told that the plan is called.
+    name: Box<str>,
 }
 
 /// What a plan holds for a field whose arguments depend on the request: plain data, such as
@@ -430,6 +441,11 @@ impl Plan {
         self.places.get(key as usize).copied().flatten()
     }
 
+    /// What the plan is called ([`PlanBuilder::name`]): nothing, if it was not said.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The number of positions.
     pub fn positions(&self) -> usize {
         self.positions.len()
@@ -481,8 +497,24 @@ impl Default for PlanBuilder {
 impl PlanBuilder {
     pub fn new() -> Self {
         static PLANS: AtomicU32 = AtomicU32::new(1);
-        let plan = Plan { positions: Vec::new(), keys: Vec::new(), id: PLANS.fetch_add(1, Relaxed), kernels: 0, requirements: Vec::new(), cells: 0, enumerations: None, places: Vec::new() };
+        let plan = Plan {
+            positions: Vec::new(),
+            keys: Vec::new(),
+            id: PLANS.fetch_add(1, Relaxed),
+            kernels: 0,
+            requirements: Vec::new(),
+            cells: 0,
+            enumerations: None,
+            places: Vec::new(),
+            name: Box::default(),
+        };
         PlanBuilder { plan, enumerations: Vec::new() }
+    }
+
+    /// Says what the plan is called: what an observer is told of a request that runs it
+    /// ([`WorkKind::Operation`](crate::WorkKind::Operation)).
+    pub fn name(&mut self, name: impl Into<Box<str>>) {
+        self.plan.name = name.into();
     }
 
     /// Declares an enum, and gives the type of a field that is one of its values: a leaf
@@ -575,6 +607,7 @@ impl PlanBuilder {
         let index = u16::try_from(position.fields.len()).expect("too many fields in one position");
         position.fields.push(Field {
             name: key.into(),
+            called: None,
             ty,
             kind,
             children: Vec::new(),
@@ -878,6 +911,14 @@ impl FieldRef<'_> {
         let twice = field.children.iter().any(|known| positions[known.index()].object == positions[child.index()].object);
         assert!(!twice, "field `{}` already has a child position for that object type", field.name);
         self.field().children.push(child);
+        self
+    }
+
+    /// What an observer is told that the field is called, when its effect starts on a frame
+    /// ([`WorkKind::Effect`](crate::WorkKind::Effect)). Unless this is said, its response
+    /// key.
+    pub fn name(mut self, name: impl Into<Box<str>>) -> Self {
+        self.field().called = Some(name.into());
         self
     }
 

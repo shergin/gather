@@ -109,7 +109,7 @@ impl Shared {
 
     /// Whether any batcher of the scope holds work that waits to be started.
     pub(crate) fn waiting(&self) -> bool {
-        self.batchers().any(|batcher| batcher.waiting())
+        self.batchers().any(|batcher| batcher.waiting() > 0)
     }
 }
 
