@@ -252,6 +252,73 @@ fn a_type_with_directives_answers() {
     );
 }
 
+#[test]
+fn the_example_of_the_readme() {
+    use manifold::data::DirectiveLocation;
+    use manifold::{Directive, Enum, Object, STRING, Schema, SchemaError, resolvers};
+
+    /// Who looks after a part of the schema.
+    fn owner(team: &str) -> Directive {
+        Directive::new("owner").argument("team", team)
+    }
+
+    #[derive(Enum, Clone, Copy)]
+    enum Order {
+        Title,
+        #[graphql(directives = [owner("search")])]
+        BestMatch,
+    }
+
+    #[derive(Object)]
+    #[graphql(directives = [owner("library")])]
+    struct Query {
+        #[graphql(directives = [owner("accounts"), owner(Self::SECOND)])]
+        readers: i32,
+    }
+
+    #[resolvers]
+    impl Query {
+        const SECOND: &str = "support";
+
+        #[graphql(directives = [owner("search")])]
+        fn titles(&self, word: &str, #[graphql(directives = [owner("library")], default = Order::Title)] order: Order) -> Vec<String> {
+            match order {
+                Order::Title => vec![format!("About {word}")],
+                Order::BestMatch => vec![word.to_owned()],
+            }
+        }
+    }
+
+    /// What the directive is, and where it may stand, is said once, of the schema.
+    fn schema() -> Result<Schema, SchemaError> {
+        let mut b = Schema::builder();
+        b.register::<Query>();
+        let mut owner = b.data().directive("owner").repeatable();
+        for place in [DirectiveLocation::Object, DirectiveLocation::FieldDefinition, DirectiveLocation::ArgumentDefinition, DirectiveLocation::EnumValue] {
+            owner = owner.location(place);
+        }
+        owner.argument("team", STRING.non_null().written());
+        b.build()
+    }
+
+    let schema = schema().unwrap();
+    assert_eq!(
+        schema.definition().to_string(),
+        r#"directive @owner(team: String!) repeatable on OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | ENUM_VALUE
+
+type Query @owner(team: "library") {
+  readers: Int! @owner(team: "accounts") @owner(team: "support")
+  titles(word: String!, order: Order! = TITLE @owner(team: "library")): [String!]! @owner(team: "search")
+}
+
+enum Order {
+  TITLE
+  BEST_MATCH @owner(team: "search")
+}"#
+    );
+    data(&serve(schema.serve().query(Query { readers: 2 })), r#"{ readers titles(word: "ants") }"#, r#"{"readers":2,"titles":["About ants"]}"#);
+}
+
 // ---- By hand -----------------------------------------------------------------------------
 
 /// A scalar of the schema's own, which has its directives from the builder alone.

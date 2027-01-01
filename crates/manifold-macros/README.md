@@ -593,6 +593,103 @@ These hold for both:
 - The documentation of the enum is the description. That of its values is not in the schema, and
   the values take no options.
 
+## Directives
+
+The option `directives` applies directives of the schema's own. It is given a list of
+`manifold::Directive`s. One of those is a value, so a directive that is applied often is a function
+that makes one.
+
+```rust
+use manifold::data::DirectiveLocation;
+use manifold::{Directive, Enum, Object, STRING, Schema, SchemaError, resolvers};
+
+/// Who looks after a part of the schema.
+fn owner(team: &str) -> Directive {
+    Directive::new("owner").argument("team", team)
+}
+
+#[derive(Enum, Clone, Copy)]
+enum Order {
+    Title,
+    #[graphql(directives = [owner("search")])]
+    BestMatch,
+}
+
+#[derive(Object)]
+#[graphql(directives = [owner("library")])]
+struct Query {
+    #[graphql(directives = [owner("accounts"), owner(Self::SECOND)])]
+    readers: i32,
+}
+
+#[resolvers]
+impl Query {
+    const SECOND: &str = "support";
+
+    #[graphql(directives = [owner("search")])]
+    fn titles(
+        &self,
+        word: &str,
+        #[graphql(directives = [owner("library")], default = Order::Title)] order: Order,
+    ) -> Vec<String> {
+        match order {
+            Order::Title => vec![format!("About {word}")],
+            Order::BestMatch => vec![word.to_owned()],
+        }
+    }
+}
+
+/// What the directive is, and where it may stand, is said once, of the schema.
+fn schema() -> Result<Schema, SchemaError> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let mut owner = b.data().directive("owner").repeatable();
+    for place in [
+        DirectiveLocation::Object,
+        DirectiveLocation::FieldDefinition,
+        DirectiveLocation::ArgumentDefinition,
+        DirectiveLocation::EnumValue,
+    ] {
+        owner = owner.location(place);
+    }
+    owner.argument("team", STRING.non_null().written());
+    b.build()
+}
+```
+
+In the schema this is:
+
+```graphql
+directive @owner(team: String!) repeatable on OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | ENUM_VALUE
+
+type Query @owner(team: "library") {
+  readers: Int! @owner(team: "accounts") @owner(team: "support")
+  titles(word: String!, order: Order! = TITLE @owner(team: "library")): [String!]! @owner(team: "search")
+}
+
+enum Order {
+  TITLE
+  BEST_MATCH @owner(team: "search")
+}
+```
+
+**The list** is an expression: an array, a `Vec`, or anything else that can be gone through and gives
+directives. It may be empty. One directive is a list of one, and stands in brackets too. The
+expression may name what is in scope where the type is, `Self`, and the parameters of a type that has
+some. The list is made each time that the type is added to a schema.
+
+**An argument** of a directive is given anything that `manifold::Value` is made from. For a value of an
+enum that is the value of a type that derives `Enum`, or `Value::enumeration("BEST_MATCH")`.
+
+**What is wrong** with a directive is an error when the schema is built: one that the schema does not
+define, one that may not stand where it is, one that is there twice and is not `repeatable`, and an
+argument that does not fit.
+
+An interface has the fields of its object types without the directives that the option gives them.
+`Scalar` has no such option: directives are applied to a scalar with `SchemaBuilder::apply`, which
+takes any type of the schema. For what is added by hand there are `FieldBuilder::apply`,
+`FieldBuilder::apply_to_argument` and `ArgumentList::apply`.
+
 ## Names and descriptions
 
 A field and an argument are named as GraphQL writes names: `created_at` is `createdAt`. So is a
@@ -621,6 +718,7 @@ For `Object` and `#[resolvers]`:
 |---|---|---|
 | struct | `name = ".."` | the name of the object type; `{T}` in it is the name of the type parameter `T` |
 | struct, field, method, parameter | `description = ".."` | the description, in place of the documentation; empty for none |
+| struct, field, method, parameter | `directives = [..]` | [directives](#directives) of the schema's own on the type, the field or the argument |
 | field | `name = ".."` | the name of the field |
 | field | `skip` | the field is not in the schema |
 | field | `deprecated = ".."` | the field is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
@@ -638,6 +736,9 @@ For the other derives:
 | `Enum`, `Scalar`, `Union`, `Interface`, `InputObject` | type | `description = ".."` | the description, in place of the documentation; empty for none |
 | `Enum` | value | `description = ".."` | the same, of the value |
 | `InputObject`, `Arguments` | field | `description = ".."` | the same, of the field or of the argument |
+| `Enum`, `Union`, `Interface`, `InputObject` | type | `directives = [..]` | [directives](#directives) of the schema's own on the type |
+| `Enum` | value | `directives = [..]` | the same, on the value |
+| `InputObject`, `Arguments` | field | `directives = [..]` | the same, on the field or on the argument |
 | `Enum` | enum | `name = ".."` | the name of the enum |
 | `Enum` | value | `name = ".."` | the name of the value |
 | `Enum` | value | `deprecated = ".."` | the value is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
