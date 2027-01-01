@@ -940,6 +940,53 @@ fn errors_that_are_not_listed() {
     assert_eq!(counts, [(1, 1), (1, 0)]);
 }
 
+/// What a request may list and how long its answers may be is for its answers. An opening that
+/// fails is refused, and in the kernel's words, whatever the request lists: also where a source
+/// was handed over before the failure.
+#[test]
+fn an_opening_that_fails_with_no_errors_listed() {
+    for way in WAYS {
+        let service = service(way, |_, cx, out| {
+            if cx.key() == "opened" {
+                cx.context::<Opening>().open(events([Int(1)]));
+            }
+            out.fail("there is nothing to hear")
+        });
+        for key in ["plain", "opened"] {
+            for errors in [0, 1] {
+                let request = Request::default().budget(Points { errors, ..Points::UNLIMITED });
+                let document = format!("subscription {{ {key}: number }}");
+                assert_eq!(refused(&service, &document, None, request), at_source("there is nothing to hear", 16), "{way:?}, {key}, {errors} listed");
+            }
+        }
+    }
+}
+
+/// The same of an opening that is stopped.
+#[test]
+fn an_opening_that_is_stopped_with_no_errors_listed() {
+    let stop = Stop::new();
+    stop.now();
+    for way in [Way::Effect, Way::Waits] {
+        let service = giving(way, || vec![Int(1)]);
+        let request = Request::default().stop(&stop).budget(Points { errors: 0, ..Points::UNLIMITED });
+        assert_eq!(refused(&service, "subscription { number }", None, request), at_source("field `number` was not resolved: the request was stopped", 16), "{way:?}");
+    }
+}
+
+/// An opening has no answer to measure: `{"number":1}` takes 12 bytes, and the `null` that an
+/// opening comes to would take 15.
+#[test]
+fn an_opening_is_not_held_to_the_length_of_an_answer() {
+    for way in WAYS {
+        let service = giving(way, || vec![Int(1), Int(10)]);
+        let request = Request::default().budget(Points { bytes: 12, ..Points::UNLIMITED });
+        let mut subscription = subscribed(&service, "subscription { number }", None, request);
+        let answers = [(); 2].map(|()| next(&mut subscription)).map(|response| (String::from_utf8(response.data).unwrap(), response.cut));
+        assert_eq!(answers, [(r#"{"number":1}"#.to_owned(), None), ("null".to_owned(), Some(Cut::Bytes))], "{way:?}");
+    }
+}
+
 /// A stop ends the event that is being answered, and every one after it: it is not taken back.
 #[test]
 fn a_stop() {
