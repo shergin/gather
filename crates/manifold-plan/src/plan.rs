@@ -270,7 +270,6 @@ impl KernelMap {
     ///
     /// The error is of the operation, for this version of the planner or for the engine:
     ///
-    /// - a subscription is not planned yet;
     /// - `__schema` or `__type` is selected, and the map was told that its schema does not
     ///   answer for itself;
     /// - `@skip` and `@include` are given variables in more than 63 combinations;

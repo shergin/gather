@@ -269,6 +269,9 @@ impl Subscription<'_> {
     /// failed for this event; a field that fails for one event says nothing of the next.
     ///
     /// For a query or a mutation there is one reply, and then none.
+    ///
+    /// Giving up this future while it waits for an event loses nothing. While an event is
+    /// being answered it loses that event, and for a query or a mutation the one reply.
     pub async fn next(&mut self) -> Option<Reply> {
         let root = self.service.root(self.plan.operation_type());
         match &mut self.rest {
@@ -419,19 +422,18 @@ pub enum Step {
     /// The document has no operation of the name that was given, or has several and none
     /// was named.
     Operation,
-    /// The operation is not planned: it goes past a limit of a plan or of planning, or it
-    /// is of a kind that this version does not run.
+    /// The operation is not planned: it goes past a limit of a plan or of planning.
     Planning,
     /// The variables are not JSON, or not values of the types the operation defines them
     /// with.
     Variables,
     /// A subscription could not be opened: the arguments of its field could not be made,
-    /// or the kernel that opens it failed.
+    /// or the kernel that opens it failed. That kernel may have run, and nothing else has.
     Source,
 }
 
-/// A request that was refused before anything ran: at which step, and every reason that was
-/// found there.
+/// A request that was refused before its operation ran: at which step, and every reason that
+/// was found there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub step: Step,

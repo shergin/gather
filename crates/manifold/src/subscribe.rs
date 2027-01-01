@@ -104,8 +104,8 @@ type Poller<T> = Box<dyn FnMut(&mut TaskContext<'_>) -> Poll<Option<T>> + Send>;
 
 impl<T: 'static> EventStream<T> {
     /// A stream that asks `poll` for each event: `Ready(Some(event))`, `Ready(None)` when
-    /// there are no more, or `Pending`, with the task woken when that changes. It is not
-    /// asked again once it has said that there are no more.
+    /// there are no more, or `Pending`, with the task woken when that changes. A
+    /// subscription does not ask it again once it has said that there are no more.
     pub fn poll_fn(poll: impl FnMut(&mut TaskContext<'_>) -> Poll<Option<T>> + Send + 'static) -> Self {
         EventStream { poll: Box::new(poll) }
     }
