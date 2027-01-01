@@ -13,11 +13,11 @@ readme = "../../README.md"
 [dependencies]
 # The typed layer is built on the engine's public interface, which still changes with every
 # release: the two are published together, at the same version.
-manifold-engine = { version = "=0.2.0", path = "../manifold-engine" }
+manifold-engine = { version = "=0.2.1", path = "../manifold-engine" }
 # A schema is built as data and planned by the crates above the engine.
-manifold-schema = { version = "=0.2.0", path = "../manifold-schema" }
-manifold-plan = { version = "=0.2.0", path = "../manifold-plan" }
-manifold-macros = { version = "=0.2.0", path = "../manifold-macros" }
+manifold-schema = { version = "=0.2.1", path = "../manifold-schema" }
+manifold-plan = { version = "=0.2.1", path = "../manifold-plan" }
+manifold-macros = { version = "=0.2.1", path = "../manifold-macros" }
 
 [dev-dependencies]
 futures = "0.3"
