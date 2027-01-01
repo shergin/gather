@@ -8,19 +8,22 @@ use std::fmt;
 use http_kit::{JSON, Kit, RESPONSE, TEXT, asking, block_on, encoded, get, post};
 use manifold::{Failure, Object, Schema, resolvers};
 use manifold_engine::{Budget, Cut, ErrorKind, Request, Response, Stop};
-use manifold_http::{Endpoint, HttpRequest, HttpResponse};
+use manifold_http::{Answer, Endpoint, HttpRequest, HttpResponse};
 use manifold_plan::{Refusal, Reply, Step, Value};
 
 /// The `Accept` header of a client of each media type.
 const CLIENTS: [&str; 2] = ["application/graphql-response+json", "application/json, application/graphql-response+json;q=0.5"];
 
 /// The response to `http` and its reply. The response is, to the byte, the one that comes
-/// without a reply: both are asked for, each of an endpoint that `make` makes.
+/// without a reply, and the one that is served to a client that does not take events: each is
+/// asked for of an endpoint that `make` makes.
 #[track_caller]
 fn both(make: &dyn Fn() -> Endpoint, http: HttpRequest<'_>, request: &dyn Fn() -> Request<'static>) -> (HttpResponse, Option<Reply>) {
     let alone = block_on(make().answer(http, request()));
     let (response, reply) = block_on(make().answer_with_reply(http, request()));
     assert_eq!(response, alone, "{http:?}");
+    let Answer::Whole(served) = block_on(make().serve(http, request())) else { panic!("{http:?}\nis answered with events") };
+    assert_eq!(response, served, "{http:?}");
     (response, reply)
 }
 

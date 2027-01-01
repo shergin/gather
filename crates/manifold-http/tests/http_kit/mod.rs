@@ -22,6 +22,8 @@ pub const RESPONSE: &str = "application/graphql-response+json; charset=utf-8";
 pub const JSON: &str = "application/json; charset=utf-8";
 /// The media type of a response with status 406.
 pub const TEXT: &str = "text/plain; charset=utf-8";
+/// The media type of a stream of events, as a request and a response say it.
+pub const EVENTS: &str = "text/event-stream";
 
 /// Runs a future that never waits for anything outside.
 pub fn block_on<F: Future>(future: F) -> F::Output {
@@ -329,6 +331,9 @@ pub fn encoded(text: &str) -> String {
 pub struct Kit {
     pub endpoint: Endpoint,
     root: Root,
+    /// The same endpoint again, over objects of its own each time. What the first is asked to
+    /// answer these are asked to serve, by clients that differ in what they say of events.
+    served: [(Endpoint, Root); 3],
 }
 
 /// One response, as text.
@@ -346,10 +351,14 @@ impl Kit {
     }
 
     /// The same, with something more said of the endpoint.
-    pub fn with(more: impl FnOnce(Endpoint) -> Endpoint) -> Kit {
-        let root = Root::default();
-        let service = Service::builder(kernels(&root)).query(root.clone()).mutation(root.clone()).subscription(root.clone()).build();
-        Kit { endpoint: more(Endpoint::new(service.unwrap_or_else(|errors| panic!("{errors}")))), root }
+    pub fn with(more: impl Fn(Endpoint) -> Endpoint) -> Kit {
+        let make = || {
+            let root = Root::default();
+            let service = Service::builder(kernels(&root)).query(root.clone()).mutation(root.clone()).subscription(root.clone()).build();
+            (more(Endpoint::new(service.unwrap_or_else(|errors| panic!("{errors}")))), root)
+        };
+        let (endpoint, root) = make();
+        Kit { endpoint, root, served: [(); 3].map(|()| make()) }
     }
 
     /// What the mutations have made of the counter, which starts at 0.
@@ -372,14 +381,52 @@ impl Kit {
     #[track_caller]
     pub fn ask_within<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Answer {
         let before = self.calls();
-        let HttpResponse { status, content_type, allow, body } = block_on(self.endpoint.answer(http, request));
-        let body = String::from_utf8(body).expect("a body is UTF-8");
-        let answer = Answer { status, content_type, allow, body };
+        let answer = Answer::from(block_on(self.endpoint.answer(http, request)));
         answer.check();
-        if status >= 400 {
+        if answer.status >= 400 {
             assert_eq!(self.calls(), before, "something ran for {http:?}, which is refused: {answer:?}");
         }
+        self.check_served(http, request, &answer, self.calls() - before);
         answer
+    }
+
+    /// What holds for `Endpoint::serve`, where `Endpoint::answer` gives `answer` for the same
+    /// request and calls so many kernels. A client that is served one response has the same one.
+    /// One that is served events takes events, and the body of that response is the one answer in
+    /// them.
+    #[track_caller]
+    fn check_served<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>, answer: &Answer, called: usize) {
+        // A client that takes events as well may take more than the one of the answer does, and
+        // for a subscription there is more than one answer.
+        let another = answer.status == 406 || answer.body.contains("a subscription is answered once for each event");
+        let more = http.accept.map_or(EVENTS.to_owned(), |accept| format!("{accept}, {EVENTS}"));
+        for (accept, (endpoint, root)) in [http.accept, Some(&more), Some(EVENTS)].into_iter().zip(&self.served) {
+            let http = HttpRequest { accept, ..http };
+            let takes_events = accept.is_some_and(|accept| accept.to_ascii_lowercase().contains(EVENTS));
+            let before = root.calls.load(Ordering::Relaxed);
+            match block_on(endpoint.serve(http, request)) {
+                manifold_http::Answer::Whole(served) => {
+                    let served = Answer::from(served);
+                    let same = match accept {
+                        // It takes no media type that a response is in.
+                        Some(EVENTS) => Answer { content_type: RESPONSE, ..answer.clone() },
+                        _ => answer.clone(),
+                    };
+                    let is_refused = matches!(served.status, 405 | 415);
+                    let right = if takes_events && answer.status == 406 { is_refused || served == same } else { served == same };
+                    assert!(right && (is_refused || accept != Some(EVENTS)), "{http:?}\nis served {served:?}, and not {same:?}");
+                }
+                manifold_http::Answer::Events(mut body) => {
+                    assert!(takes_events && !matches!(answer.status, 405 | 415), "{http:?}\nis served events, and not {answer:?}");
+                    let stream: Vec<u8> = std::iter::from_fn(|| block_on(body.next())).flatten().collect();
+                    let (answers, complete) = told(&stream);
+                    assert!(complete && answers.len() == 1 && (another || answers[0] == answer.body), "{http:?}\nis told {answers:?}, and not {answer:?}");
+                }
+            }
+            assert!(another || (root.calls.load(Ordering::Relaxed) - before, root.count.load(Ordering::Relaxed)) == (called, self.count()), "{http:?}");
+            // What only one of them was asked to do is not for the next request to see.
+            root.count.store(self.count(), Ordering::Relaxed);
+        }
     }
 
     /// The data that `http` is answered with. Nothing is wrong with it.
@@ -405,6 +452,13 @@ impl Kit {
         let (status, messages) = self.refused(http);
         let [message] = &messages[..] else { panic!("{http:?}\nis refused with {messages:?}") };
         (status, message.clone())
+    }
+}
+
+impl From<HttpResponse> for Answer {
+    #[track_caller]
+    fn from(HttpResponse { status, content_type, allow, body }: HttpResponse) -> Answer {
+        Answer { status, content_type, allow, body: String::from_utf8(body).expect("a body is UTF-8") }
     }
 }
 
@@ -455,6 +509,68 @@ impl Answer {
         };
         errors.iter().map(message).collect()
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Event streams
+// ---------------------------------------------------------------------------------------
+
+/// An event that whoever reads a stream is told of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub ty: String,
+    pub data: String,
+    /// The last id that the stream gave by then.
+    pub id: String,
+}
+
+/// Reads an event stream, as the HTML standard has one interpreted (9.2.6).
+#[track_caller]
+pub fn events(stream: &[u8]) -> Vec<Event> {
+    let stream = std::str::from_utf8(stream).expect("an event stream is UTF-8");
+    let mut rest = stream.strip_prefix('\u{feff}').unwrap_or(stream);
+    let (mut events, mut ty, mut data, mut id) = (Vec::new(), String::new(), String::new(), String::new());
+    // A line that does not end is not read, and neither is an event that no empty line ends.
+    while let Some(end) = rest.find(['\r', '\n']) {
+        let (line, after) = rest.split_at(end);
+        rest = after.strip_prefix("\r\n").unwrap_or(&after[1..]);
+        if line.is_empty() {
+            // Each line of data put a line feed after it: no data is not the same as empty data.
+            if let Some(data) = data.strip_suffix('\n') {
+                let ty = if ty.is_empty() { "message" } else { &ty };
+                events.push(Event { ty: ty.to_owned(), data: data.to_owned(), id: id.clone() });
+            }
+            (ty, data) = (String::new(), String::new());
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => ty = value.to_owned(),
+            "data" => data.extend([value, "\n"]),
+            "id" if !value.contains('\0') => id = value.to_owned(),
+            // A comment, how long to wait before connecting again, and what means nothing.
+            _ => {}
+        }
+    }
+    events
+}
+
+/// What a client of the protocol is told by a stream, as much of it as there is: the data of
+/// each event `next`, and whether it was told `complete`, after which there is nothing.
+#[track_caller]
+pub fn told(stream: &[u8]) -> (Vec<String>, bool) {
+    let (mut answers, mut complete) = (Vec::new(), false);
+    for event in events(stream) {
+        assert!(!complete, "after `complete` there is {event:?}");
+        assert_eq!(event.id, "", "the protocol gives events no ids");
+        match &*event.ty {
+            "next" => answers.push(event.data),
+            "complete" => complete = true,
+            _ => panic!("the protocol has no {event:?}"),
+        }
+    }
+    (answers, complete)
 }
 
 // ---------------------------------------------------------------------------------------

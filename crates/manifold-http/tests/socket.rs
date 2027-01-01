@@ -2,6 +2,7 @@
 //! for what its client sends. Each test holds [`Socket`] to the protocol's own text.
 
 mod http_kit;
+mod hub_kit;
 mod socket_kit;
 
 use std::collections::{BTreeMap, VecDeque};
