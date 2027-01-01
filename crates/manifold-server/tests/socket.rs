@@ -425,10 +425,12 @@ async fn a_client_that_closes_is_answered_with_a_close() {
     let served = Kit::new().serve().await;
     for acknowledged in [true, false] {
         let mut client = if acknowledged { connect(served.address).await } else { open(served.address).await };
+        let start = Instant::now();
         client.send(Message::Close(Some(CloseFrame { code: 1000.into(), reason: "done".into() }))).await;
         assert_eq!(client.hear().await, "1000: done", "acknowledged: {acknowledged}");
-        // The server has ended the connection, as is its part.
+        // The server ends the connection, as is its part, and does so at once.
         assert!(client.frame().await.is_none());
+        assert!(start.elapsed() < ms(4_000), "{:?}", start.elapsed());
     }
 }
 

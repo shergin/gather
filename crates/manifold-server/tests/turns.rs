@@ -166,6 +166,21 @@ async fn a_ping_goes_out_whatever_else_was_sent() {
 }
 
 #[tokio::test]
+async fn an_answer_that_has_arrived_is_seen_before_it_is_missed() {
+    let served = Kit::built(|handler| handler.keep_alive(ms(200))).serve().await;
+    let mut client = connect(served.address).await;
+    for _ in 0..3 {
+        pings(&mut client, 1, |_| {}).await;
+        client.say(PONG).await;
+        // Nothing runs in the meantime, the server neither. Then the answer is there to be read,
+        // and the time of the next ping has come too.
+        std::thread::sleep(ms(300));
+    }
+    client.say(PING).await;
+    assert_eq!(client.hear().await, PONG);
+}
+
+#[tokio::test]
 async fn a_client_that_says_nothing_is_dropped_without_a_close() {
     let kit = Kit::built(|handler| handler.keep_alive(ms(100)));
     let served = kit.serve().await;
