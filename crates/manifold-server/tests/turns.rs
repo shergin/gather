@@ -83,7 +83,6 @@ async fn what_is_sent_without_reading_is_answered_in_its_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "an operation is not polled for as long as there is a `pong` to send each time the socket is asked"]
 async fn a_client_that_sends_without_a_pause_does_not_keep_an_operation_past_its_time() {
     let served = Kit::built(|handler| handler.time(ms(200))).serve().await;
     let mut client = connect(served.address).await;
@@ -197,7 +196,6 @@ async fn a_client_that_takes_nothing_is_dropped() {
 }
 
 #[tokio::test]
-#[ignore = "the time of a ping is looked at only when there is nothing else to send"]
 async fn a_ping_goes_out_while_a_source_always_has_an_event() {
     let kit = Kit::built(|handler| handler.keep_alive(ms(300)));
     let served = kit.serve().await;

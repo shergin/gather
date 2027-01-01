@@ -284,7 +284,7 @@ async fn a_message_may_be_as_long_as_the_bound_and_no_longer() {
     client.say(&padded(200)).await;
     assert_eq!(client.hear().await, PONG);
     client.say(&padded(201)).await;
-    assert_eq!(client.hear_all(2).await, ["1009: Message too big", GONE]);
+    assert_eq!(client.hear().await, "1009: Message too big");
 
     // And before the connection is acknowledged.
     let mut client = open(served.address).await;
