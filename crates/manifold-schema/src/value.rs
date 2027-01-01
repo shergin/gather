@@ -168,6 +168,14 @@ impl From<u32> for Value {
     }
 }
 
+impl From<u64> for Value {
+    /// Its digits, all of them: an integer of the language has no bound, though the type `Int`
+    /// has one.
+    fn from(value: u64) -> Self {
+        Value::Int(value.to_string().into())
+    }
+}
+
 impl From<f32> for Value {
     /// The number as an `f32` is written: `0.1`, where the `f64` equal to it has more
     /// digits.
@@ -199,6 +207,14 @@ impl From<String> for Value {
 impl<T: Into<Value>> From<Vec<T>> for Value {
     fn from(items: Vec<T>) -> Value {
         Value::List(items.into_iter().map(Into::into).collect())
+    }
+}
+
+/// An object, of its fields with their names: `[("code", "FORBIDDEN")]`. Where the values are of
+/// several Rust types, each is made a [`Value`] first.
+impl<K: Into<Box<str>>, V: Into<Value>, const N: usize> From<[(K, V); N]> for Value {
+    fn from(fields: [(K, V); N]) -> Value {
+        Value::Object(fields.into_iter().map(|(name, value)| (name.into(), value.into())).collect())
     }
 }
 
