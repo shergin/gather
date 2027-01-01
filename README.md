@@ -729,6 +729,6 @@ additional terms or conditions.
 
 ## Special thanks
 
-Our warmest thanks go to Faisal Arshed (<mail@farshed.me>), who graciously donated the crate name
+Our warmest thanks go to [Faisal Arshed](https://farshed.me/), who graciously donated the crate name
 `manifold` to this project. It was a kind and generous gift, and we are honored to carry the name
 forward.
