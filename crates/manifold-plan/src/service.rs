@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use manifold_engine::json::write_json_str;
-use manifold_engine::{AnyRow, Error as ExecutionError, ErrorKind, Request, Response, Row};
+use manifold_engine::{AnyRow, Error as ExecutionError, ErrorKind, Request, Response, Row, Stop};
 use manifold_schema::{OperationType, Schema, Value};
 use manifold_syntax::Document;
 
@@ -201,7 +201,7 @@ impl Service {
             }
             _ => Rest::Once,
         };
-        Ok(Subscription { service: self, plan, variables, request, rest })
+        Ok(Subscription { service: self, plan, variables, request, rest, end: Arc::default() })
     }
 
     /// The object that operations of one kind start at. A service is built with the object
@@ -283,6 +283,8 @@ pub struct Subscription<'a> {
     variables: VariableSet,
     request: Request<'a>,
     rest: Rest,
+    /// Ends it between two events.
+    end: Arc<Stop>,
 }
 
 impl Subscription<'_> {
@@ -290,9 +292,10 @@ impl Subscription<'_> {
     /// for it, and gives what it comes to. `None` when the source has ended, after which
     /// there is nothing more.
     ///
-    /// A request that is stopped ([`Stop`](manifold_engine::Stop)) ends its subscription. An
-    /// event that is being answered has its reply, which is cut short. After that, or at
-    /// once if an event is waited for, this is `None`, and the source is dropped.
+    /// A request that is stopped ([`Stop`]) ends its subscription. An event that is being
+    /// answered has its reply, which is cut short. After that, or at once if an event is
+    /// waited for, this is `None`, and the source is dropped. [`end`](Subscription::end) is
+    /// what ends it and cuts nothing short.
     ///
     /// An event is asked for when this is called and not before, and the event before it
     /// has been answered by then: events are answered one at a time, in order. A reply is
@@ -306,10 +309,10 @@ impl Subscription<'_> {
     pub async fn next(&mut self) -> Option<Reply> {
         let root = self.service.root(self.plan.operation_type());
         match &mut self.rest {
-            Rest::Events(source) => match std::future::poll_fn(|cx| match self.request.stop {
+            Rest::Events(source) => match std::future::poll_fn(|cx| {
                 // Looked at first: a source is asked for nothing that would not be answered.
-                Some(stop) if stop.listen(cx.waker()) => Poll::Ready(None),
-                _ => source.poll_next(cx),
+                let stopped = self.request.stop.is_some_and(|stop| stop.listen(cx.waker()));
+                if stopped || self.end.listen(cx.waker()) { Poll::Ready(None) } else { source.poll_next(cx) }
             })
             .await
             {
@@ -325,6 +328,15 @@ impl Subscription<'_> {
             }
             Rest::Ended => None,
         }
+    }
+
+    /// What ends the subscription between two events, for a server that winds down and is to
+    /// cut nobody's answer short. When its [`now`](Stop::now) is called, an event that is being
+    /// answered has its whole reply. After that, or at once if an event is waited for,
+    /// [`next`](Subscription::next) is `None`, and the source is dropped. A query or a mutation
+    /// has one reply, which is not touched by this.
+    pub fn end(&self) -> Arc<Stop> {
+        self.end.clone()
     }
 
     /// Whether this is a subscription in the schema's sense, with a source of events, and

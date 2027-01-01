@@ -17,9 +17,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering::{Acquire, Release};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -95,12 +93,16 @@ struct Shared {
     stop: Stop,
     /// An answer that the operation has left for the socket to send.
     left: Mutex<Option<Reply>>,
-    /// Whether the operation is a subscription that has opened. From then on its time does
-    /// not bound it.
-    open: AtomicBool,
+    /// For a subscription that has opened: what ends it between two events. From then on
+    /// its time does not bound it.
+    end: OnceLock<Arc<Stop>>,
 }
 
 impl Shared {
+    fn is_open(&self) -> bool {
+        self.end.get().is_some()
+    }
+
     fn take(&self) -> Option<Reply> {
         self.left.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
@@ -145,7 +147,7 @@ async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, v
         Err(refusal) => return Some(refusal),
     };
     if subscription.is_stream() {
-        shared.open.store(true, Release);
+        shared.end.get_or_init(|| subscription.end());
     }
     while let Some(reply) = subscription.next().await {
         shared.leave(reply).await;
@@ -243,6 +245,9 @@ pub struct Socket<'a> {
     most: usize,
     /// Whether the connection winds down: a subscription is not started any more.
     leaving: bool,
+    /// The operation that is being asked what it has. It is one only while that is asked, so
+    /// if there is one before that, a panic came out of it.
+    asked: Option<usize>,
 }
 
 impl<'a> Socket<'a> {
@@ -286,7 +291,7 @@ impl<'a> Socket<'a> {
     /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
         let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
-        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, spoke: false, closed: None, time: None, most: usize::MAX, leaving: false }
+        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, spoke: false, closed: None, time: None, most: usize::MAX, leaving: false, asked: None }
     }
 
     /// Says how long an operation may take: a query or a mutation to its answer, and a
@@ -321,7 +326,7 @@ impl<'a> Socket<'a> {
     /// operation is bounded by a time now. It changes as operations start and end, so a
     /// server asks again each time it has fed the socket or sent something for it.
     pub fn deadline(&self) -> Option<Instant> {
-        self.operations.iter().filter(|operation| !operation.shared.open.load(Acquire)).filter_map(|operation| operation.deadline).min()
+        self.operations.iter().filter(|operation| !operation.shared.is_open()).filter_map(|operation| operation.deadline).min()
     }
 
     /// Stops the operations whose time was over by `now`. What comes of that is sent as
@@ -335,7 +340,7 @@ impl<'a> Socket<'a> {
             if operation.deadline.is_some_and(|deadline| deadline <= now) {
                 operation.deadline = None;
                 // A subscription that opened in the time it had goes on.
-                if !operation.shared.open.load(Acquire) {
+                if !operation.shared.is_open() {
                     operation.shared.stop.now();
                 }
             }
@@ -350,13 +355,12 @@ impl<'a> Socket<'a> {
     /// ([`time`](Socket::time)). When no operation is left ([`operations`](Socket::operations))
     /// the server closes the connection.
     ///
-    /// A subscription is ended as a stop ends it. So if the answer to one of its events is
-    /// being made just then, that answer is cut short, and is sent as far as it has got
-    /// before the `complete`.
+    /// Nobody's answer is cut short: if the answer to an event of a subscription is being made
+    /// just then, it is sent whole before the `complete`.
     pub fn wind_down(&mut self) {
         self.leaving = true;
         for operation in self.operations.iter_mut().filter(|operation| operation.stream) {
-            operation.shared.stop.now();
+            operation.shared.end.get().map_or(&operation.shared.stop, |end| &**end).now();
             // It is stopped already, and no time is over for it any more.
             operation.deadline = None;
         }
@@ -387,6 +391,17 @@ impl<'a> Socket<'a> {
         self.turn = 0;
         self.outbox.clear();
         self.closed = Some(Close::new(code, reason));
+    }
+
+    /// Ends the operation that a panic came out of, if one did, and keeps the `error` that says
+    /// so.
+    fn bury(&mut self) {
+        if let Some(at) = self.asked.take() {
+            let id = std::mem::take(&mut self.operations[at].id);
+            self.operations.remove(at);
+            self.turn -= usize::from(at < self.turn);
+            self.turn_away(&id, &Wrong::new(500, "the server failed to answer this operation").errors_json());
+        }
     }
 
     /// Keeps the `error` that turns away the operation of this id, which was not started.
@@ -424,6 +439,7 @@ impl<'a> Socket<'a> {
         if self.closed.is_some() {
             return;
         }
+        self.bury();
         let message = match params::message(text) {
             Ok(message) => message,
             Err(wrong) => return self.close(4400, wrong),
@@ -486,6 +502,10 @@ impl<'a> Socket<'a> {
     /// `error` the refusal of the service. The `error` that turns an operation away because
     /// the connection runs as many as it may ([`limit`](Socket::limit)), or because its
     /// document is not one that the endpoint answers, has none: the service was not asked.
+    ///
+    /// If a resolver panics, the panic comes out of this, and ends the operation that it was
+    /// resolving for, and no other. A server that contains panics calls this again: it then
+    /// gives the `error` that says so to the client, and the other operations go on.
     pub async fn next(&mut self) -> (Frame, Option<Reply>) {
         std::future::poll_fn(|cx| self.poll_next(cx)).await
     }
@@ -494,6 +514,7 @@ impl<'a> Socket<'a> {
         if let Some(close) = &self.closed {
             return Poll::Ready((Frame::Close(close.clone()), None));
         }
+        self.bury();
         // What is said for the connection, a `pong` say, and what its operations have to say
         // take turns. A client that keeps the first coming, a `ping` after every `pong`, would
         // otherwise keep every operation from being asked: none would answer, and none would
@@ -514,8 +535,10 @@ impl<'a> Socket<'a> {
         let running = self.operations.len();
         for offset in 0..running {
             let at = (self.turn + offset) % running;
+            self.asked = Some(at);
             let operation = &mut self.operations[at];
             let ended = operation.running.as_mut().poll(cx);
+            self.asked = None;
             // An operation that has left an answer waits for it to be taken, and has not
             // ended.
             let left = operation.shared.take();

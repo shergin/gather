@@ -219,8 +219,10 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
         // thing is read before the next goes out. So a client that sends without a pause is
         // answered as it goes, and what it is owed does not pile up here; and one that is sent
         // a great deal is still heard when it says that it has had enough.
-        match unconstrained(socket.next()).now_or_never() {
-            Some(said) => {
+        match contained(unconstrained(socket.next())).now_or_never() {
+            // The operation that panicked has ended, and the next turn says so to its client.
+            Some(Err(_)) => continue,
+            Some(Ok(said)) => {
                 deliver(shared, &context, wire, said).await?;
                 // That may have been the end of the last operation. Then there is nothing to
                 // wait for below: what is still to be said is said, one thing a turn, and the
@@ -266,7 +268,12 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
                 unanswered = true;
                 beat.set(sleep(shared.keep_alive));
             }
-            said = unconstrained(socket.next()) => deliver(shared, &context, wire, said).await?,
+            said = contained(unconstrained(socket.next())) => {
+                // If an operation panicked, the next turn says so to its client.
+                if let Ok(said) = said {
+                    deliver(shared, &context, wire, said).await?;
+                }
+            }
             () = at(deadline) => socket.expire(Instant::now()),
         }
     }

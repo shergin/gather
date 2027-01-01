@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use manifold_engine::json::write_json_str;
-use manifold_engine::{Context, Error, Request};
+use manifold_engine::{Context, Error, Request, Stop};
 use manifold_plan::{OperationPlan, OperationType, Refusal, Reply, Service, Step, Subscription, Value};
 
 use crate::media::{self, Media, Stream};
@@ -150,15 +150,16 @@ pub enum Answer<'a> {
 /// A server writes each piece as it comes, and ends the response when there are no more.
 /// Dropping the body ends what it is the answers of: a subscription stops, and its source
 /// is dropped. That is how a client ends a subscription, by closing the connection, which
-/// the server sees and drops the body for. A server that is to end one itself stops the
-/// request ([`Stop`](manifold_engine::Stop)), and the body ends with `complete`.
+/// the server sees and drops the body for. A server that is to end one itself has the body
+/// wind down ([`wind_down`](EventBody::wind_down)), or stops the request
+/// ([`Stop`]) to end it at once; either way it ends with `complete`.
 pub struct EventBody<'a> {
     state: Events<'a>,
     /// What the answers are written by, and the context of the request.
     endpoint: &'a Endpoint,
     context: &'a Context,
-    /// Whether the answers are those of a subscription.
-    stream: bool,
+    /// If the answers are those of a subscription: what ends it between two events.
+    end: Option<Arc<Stop>>,
 }
 
 /// A subscription that is asked for its next answer, and handed back with it.
@@ -188,17 +189,17 @@ impl<'a> EventBody<'a> {
     const COMPLETE: &'static [u8] = b"event: complete\ndata: \n\n";
 
     fn said(endpoint: &'a Endpoint, context: &'a Context, wrong: &Wrong) -> Self {
-        EventBody { state: Events::Said(Self::event(&wrong.to_json()), None), endpoint, context, stream: false }
+        EventBody { state: Events::Said(Self::event(&wrong.to_json()), None), endpoint, context, end: None }
     }
 
     fn refused(endpoint: &'a Endpoint, context: &'a Context, refusal: Refusal) -> Self {
         let reply = Reply::Refused(refusal);
-        EventBody { state: Events::Said(Self::event(&endpoint.written(context, &reply)), Some(reply)), endpoint, context, stream: false }
+        EventBody { state: Events::Said(Self::event(&endpoint.written(context, &reply)), Some(reply)), endpoint, context, end: None }
     }
 
     fn live(endpoint: &'a Endpoint, context: &'a Context, subscription: Subscription<'a>) -> Self {
-        let stream = subscription.is_stream();
-        EventBody { state: Events::Live(Self::waiting(subscription)), endpoint, context, stream }
+        let end = subscription.is_stream().then(|| subscription.end());
+        EventBody { state: Events::Live(Self::waiting(subscription)), endpoint, context, end }
     }
 
     fn waiting(mut subscription: Subscription<'a>) -> Waiting<'a> {
@@ -235,7 +236,17 @@ impl<'a> EventBody<'a> {
     /// one answer: a subscription that has started is stopped when the server or the client is
     /// done with it, and not by a clock.
     pub fn is_stream(&self) -> bool {
-        self.stream
+        self.end.is_some()
+    }
+
+    /// Has the body wind down, for a server that is to leave and is to cut nobody's answer
+    /// short. A subscription ends: an event that is being answered has its whole answer, and
+    /// then, or at once if an event is waited for, comes `complete`. What has one answer is not
+    /// touched, and goes on to it.
+    pub fn wind_down(&self) {
+        if let Some(end) = &self.end {
+            end.now();
+        }
     }
 
     /// The next piece of the body, and `None` when the body has ended: the bytes of one

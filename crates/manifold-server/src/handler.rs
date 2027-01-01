@@ -244,8 +244,8 @@ impl<G: Gate> Handler<G> {
     /// the time that it has. A WebSocket is closed with 1001 when its last operation has
     /// ended.
     ///
-    /// A subscription is ended as a stop ends it: if the answer to one of its events is being
-    /// made just then, that answer is cut short, and is sent as far as it has got.
+    /// Nobody's answer is cut short: if the answer to an event of a subscription is being made
+    /// just then, it is sent whole before the `complete`.
     ///
     /// New requests are answered as before: to stop them from coming is for whatever accepts
     /// connections. A subscription that is asked for from now on is not kept: as a stream of
@@ -375,9 +375,7 @@ async fn stream<G: Gate>(shared: &Shared<G>, mut events: EventBody<'_>, context:
             // What has one answer goes on to it, as it does where it is answered whole.
             () = wound_down(&mut down), if !winding_down => {
                 winding_down = true;
-                if events.is_stream() {
-                    stop.now();
-                }
+                events.wind_down();
             }
             () = at(deadline), if timed => {
                 timed = false;
