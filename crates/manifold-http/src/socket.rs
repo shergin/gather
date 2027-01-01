@@ -7,7 +7,11 @@
 //! with [`Socket::hello`], which is where a connection is authenticated; from then on a
 //! [`Socket`] takes them, runs the operations that the client asks for, and gives the
 //! messages that answer them.
+//!
+//! How long a message may be, and how many operations one connection may run
+//! ([`Socket::operations`]), is the server's to bound.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -24,12 +28,15 @@ use crate::params::{self, Params};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Close {
     pub code: u16,
+    /// In words, and short enough for a close frame, which has room for 123 bytes.
     pub reason: String,
 }
 
 impl Close {
     fn new(code: u16, reason: impl Into<String>) -> Close {
-        Close { code, reason: reason.into() }
+        let mut reason = reason.into();
+        reason.truncate(cut(&reason, 123));
+        Close { code, reason }
     }
 
     /// What a server closes a connection with that it does not accept: one whose
@@ -89,26 +96,63 @@ struct Operation<'a> {
 /// sent for them.
 ///
 /// A server feeds it the client's messages ([`receive`](Socket::receive)) and sends what
-/// it gives ([`next`](Socket::next)), each as it comes, whichever comes first:
+/// it gives ([`next`](Socket::next)), each as it comes, whichever comes first. Waiting for
+/// `next` may be given up at any time, to take a message say: what was being waited for is
+/// kept, and the next call waits for it again. Dropping the socket ends every operation on
+/// it. A server that is to end them itself, and go on to close the connection, stops the
+/// request ([`Stop`](manifold_engine::Stop)): each subscription then ends with a `complete`.
 ///
-/// ```ignore
-/// loop {
-///     tokio::select! {
-///         message = websocket.recv() => match message {
-///             Some(text) => socket.receive(&text),
-///             None => break,
-///         },
-///         frame = socket.next() => match frame {
-///             Frame::Text(text) => websocket.send(text).await,
-///             Frame::Close(close) => return websocket.close(close.code, close.reason).await,
-///         },
+/// ```
+/// use manifold::{EventStream, Object, Request, Schema, resolvers};
+/// use manifold_http::{Endpoint, Frame, Hello, Socket};
+///
+/// #[derive(Object)]
+/// struct Query { version: i32 }
+///
+/// #[derive(Object)]
+/// struct Subscription;
+///
+/// #[resolvers]
+/// impl Subscription {
+///     fn ticks(&self, to: i32) -> EventStream<i32> {
+///         EventStream::of(1..=to)
 ///     }
 /// }
-/// ```
 ///
-/// Waiting for [`next`](Socket::next) may be given up at any time, to take a message say:
-/// what was being waited for is kept, and the next call waits for it again. Dropping the
-/// socket ends every operation on it.
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// b.register::<Subscription>();
+/// let endpoint = Endpoint::new(b.build()?.serve().query(Query { version: 1 }).subscription(Subscription).build()?);
+///
+/// // The client speaks first, and the server decides by the payload whether it goes on.
+/// let Ok(Hello::Init(payload)) = Socket::hello(r#"{ "type": "connection_init" }"#) else { unreachable!() };
+/// assert_eq!(payload, None);
+/// let mut socket = Socket::new(&endpoint, Request::default());
+/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"type":"connection_ack"}"#.into()));
+///
+/// // In a server: this for each message that comes, and a message sent for each `next`.
+/// socket.receive(r#"{ "id": "1", "type": "subscribe", "payload": { "query": "subscription { ticks(to: 2) }" } }"#);
+/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":1}}}"#.into()));
+/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":2}}}"#.into()));
+/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"complete"}"#.into()));
+///
+/// socket.receive("what is this?");
+/// let Frame::Close(close) = pollster(socket.next()) else { unreachable!() };
+/// assert_eq!(close.code, 4400);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
 pub struct Socket<'a> {
     endpoint: &'a Endpoint,
     request: Request<'a>,
@@ -123,6 +167,11 @@ pub struct Socket<'a> {
 impl<'a> Socket<'a> {
     /// The name of the protocol, for the `Sec-WebSocket-Protocol` header of the handshake.
     pub const PROTOCOL: &'static str = "graphql-transport-ws";
+
+    /// The message `ping`, which a server may send at any time, to see whether the client is
+    /// still there or to keep the connection from being taken for dead. It is answered with a
+    /// `pong`, which [`receive`](Socket::receive) takes and makes nothing of.
+    pub const PING: &'static str = r#"{"type":"ping"}"#;
 
     /// The message `pong`, which answers a `ping`.
     pub const PONG: &'static str = r#"{"type":"pong"}"#;
@@ -147,8 +196,9 @@ impl<'a> Socket<'a> {
     /// A connection whose `connection_init` the server took. The first message it has to
     /// send acknowledges it: `connection_ack`.
     ///
-    /// `request` is what every operation of the connection is run with: its context, and
-    /// what each answer may use.
+    /// `request` is what every operation of the connection is run with: its context, which
+    /// is where a server puts who the client is; its budget, which each answer has whole; and
+    /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
         let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
         Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None }
@@ -211,7 +261,7 @@ impl<'a> Socket<'a> {
                 let subscribing = self.endpoint.service().subscribe(&document.unwrap_or_default(), operation.as_deref(), variables.as_deref(), self.request);
                 let waiting: Waiting<'a> = Box::pin(async move {
                     match subscribing.await {
-                        Ok(subscription) => step(subscription).await,
+                        Ok(subscription) => ask(subscription).await,
                         Err(refusal) => Step::Refused(refusal),
                     }
                 });
@@ -229,15 +279,21 @@ impl<'a> Socket<'a> {
     /// What is to be sent next: waits until there is something. After it says that the
     /// connection is to be closed, it says nothing else.
     pub async fn next(&mut self) -> Frame {
+        self.next_with_reply().await.0
+    }
+
+    /// [`next`](Self::next), with the reply that the message was written from, if it was
+    /// written from one, for a `next` and for an `error`: what a server logs and bills by.
+    pub async fn next_with_reply(&mut self) -> (Frame, Option<Reply>) {
         std::future::poll_fn(|cx| self.poll_next(cx)).await
     }
 
-    fn poll_next(&mut self, cx: &mut TaskContext<'_>) -> Poll<Frame> {
+    fn poll_next(&mut self, cx: &mut TaskContext<'_>) -> Poll<(Frame, Option<Reply>)> {
         if let Some(close) = &self.closed {
-            return Poll::Ready(Frame::Close(close.clone()));
+            return Poll::Ready((Frame::Close(close.clone()), None));
         }
         if let Some(text) = self.outbox.pop_front() {
-            return Poll::Ready(Frame::Text(text));
+            return Poll::Ready((Frame::Text(text), None));
         }
         let running = self.operations.len();
         for offset in 0..running {
@@ -245,50 +301,56 @@ impl<'a> Socket<'a> {
             let Poll::Ready(step) = self.operations[at].waiting.as_mut().poll(cx) else { continue };
             let mut text = b"{\"id\":".to_vec();
             write_json_str(&mut text, &self.operations[at].id);
-            match step {
+            let reply = match step {
                 Step::Next(subscription, reply) => {
                     text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
                     text.extend_from_slice(&self.endpoint.written(&reply));
-                    self.operations[at].waiting = Box::pin(step_of(subscription));
+                    self.operations[at].waiting = Box::pin(ask(subscription));
                     self.turn = at + 1;
+                    Some(reply)
                 }
                 Step::Refused(refusal) => {
                     text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
                     text.extend_from_slice(&refusal.errors_json());
                     self.operations.remove(at);
                     self.turn = at;
+                    Some(Reply::Refused(refusal))
                 }
                 Step::Ended => {
                     text.extend_from_slice(b",\"type\":\"complete\"");
                     self.operations.remove(at);
                     self.turn = at;
+                    None
                 }
-            }
+            };
             text.push(b'}');
-            // What is written is JSON, which is UTF-8.
-            return Poll::Ready(Frame::Text(String::from_utf8(text).unwrap_or_default()));
+            // An engine writes strings and what kernels hand over as strings.
+            let text = String::from_utf8(text).expect("a reply is UTF-8");
+            return Poll::Ready((Frame::Text(text), reply));
         }
         Poll::Pending
     }
 }
 
 /// Asks a subscription for its next answer.
-async fn step(mut subscription: Subscription<'_>) -> Step<'_> {
+async fn ask(mut subscription: Subscription<'_>) -> Step<'_> {
     match subscription.next().await {
         Some(reply) => Step::Next(subscription, reply),
         None => Step::Ended,
     }
 }
 
-fn step_of<'a>(subscription: Subscription<'a>) -> impl Future<Output = Step<'a>> + Send + 'a {
-    step(subscription)
+/// How many bytes of `text` are at most `most` and end no character in its middle.
+fn cut(text: &str, most: usize) -> usize {
+    (0..=most.min(text.len())).rev().find(|end| text.is_char_boundary(*end)).unwrap_or(0)
 }
 
-/// The start of `text`, if it is long: for a reason that quotes what a client sent.
-fn brief(text: &str) -> std::borrow::Cow<'_, str> {
-    match text.char_indices().nth(40) {
-        Some((end, _)) => format!("{}...", &text[..end]).into(),
-        None => text.into(),
+/// The start of `text`, if it is long: for a reason that quotes what a client sent, and has
+/// room for what it says of it.
+fn brief(text: &str) -> Cow<'_, str> {
+    match cut(text, 64) {
+        end if end < text.len() => format!("{}...", &text[..end]).into(),
+        _ => text.into(),
     }
 }
 

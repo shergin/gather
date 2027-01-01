@@ -7,7 +7,9 @@
 //!
 //! It knows no HTTP server and brings none. Whatever receives requests hands over the method,
 //! the query of the URL, two headers and the body ([`HttpRequest`]), and sends back the
-//! status, the content type and the body it is given ([`HttpResponse`]).
+//! status, the content type and the body it is given ([`HttpResponse`]). A subscription is
+//! answered with a stream of server-sent events ([`EventBody`]), or over a WebSocket, for
+//! which a [`Socket`] says what to send for the messages that come.
 //!
 //! The parts, each a module with one job:
 //!
@@ -16,6 +18,7 @@
 //! | `endpoint` | the endpoint: which requests are answered, and with what status |
 //! | `params` | the parameters of a request, read from a body of JSON or from the query of a URL |
 //! | `media` | media types: what a body is in, and what a response is to be in |
+//! | `socket` | one connection of the protocol `graphql-transport-ws`: messages in, messages out |
 
 /// The readme's example, so that it is compiled and run with the documentation tests.
 #[cfg(doctest)]

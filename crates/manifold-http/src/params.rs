@@ -116,7 +116,8 @@ pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
 }
 
 /// A message of the WebSocket protocol, as far as it is read here: its type, its id if it
-/// has one, and its payload as the JSON it is given in, if it has one that is not null.
+/// has one, and its payload as the JSON it is given in, which is that of an object, if it
+/// has one that is not null.
 pub(crate) struct Message<'a> {
     pub(crate) ty: Cow<'a, str>,
     pub(crate) id: Option<Cow<'a, str>>,
@@ -124,12 +125,14 @@ pub(crate) struct Message<'a> {
 }
 
 /// Reads a message of the WebSocket protocol: an object with `type`, a string, and maybe
-/// with `id`, a string, and `payload`. A member of another name is passed over. What is
-/// wrong with a text that is no such message comes back in words.
+/// with `id`, a string, and `payload`, an object or null. Each is given once, and a member of
+/// another name is passed over. What is wrong with a text that is no such message comes back
+/// in words.
 pub(crate) fn message(text: &str) -> Result<Message<'_>, String> {
     let mut lexer = SliceLexer::new(text.as_bytes());
     let offset = |lexer: &SliceLexer<'_>| text.len() - lexer.as_slice().len();
     let (mut ty, mut id, mut payload) = (None, None, None);
+    let mut seen = [false; 3];
     let mut shape: Option<String> = None;
     let read = lexer.exactly_one(SliceLexer::ws_peek, |next, lexer| {
         if next != b'{' {
@@ -143,18 +146,25 @@ pub(crate) fn message(text: &str) -> Result<Message<'_>, String> {
             lexer.expect(SliceLexer::ws_peek, b':').ok_or(Expect::Colon)?;
             let next = lexer.ws_peek().ok_or(Expect::Value)?;
             let start = offset(lexer);
-            match (&*name, next) {
-                ("type", b'"') => ty = Some(lexer.discarded().str_string()?),
-                ("id", b'"') => id = Some(lexer.discarded().str_string()?),
-                ("type" | "id", _) => {
+            let known = ["type", "id", "payload"].iter().position(|known| *known == name);
+            if known.is_some_and(|known| std::mem::replace(&mut seen[known], true)) {
+                shape.get_or_insert_with(|| format!("the `{name}` of the message is given twice"));
+            }
+            match (known, next) {
+                (Some(0), b'"') => ty = Some(lexer.discarded().str_string()?),
+                (Some(1), b'"') => id = Some(lexer.discarded().str_string()?),
+                (Some(0 | 1), _) => {
                     skip(next, lexer, MAX_DEPTH)?;
                     shape.get_or_insert_with(|| format!("the `{name}` of the message is not a string"));
                 }
-                ("payload", _) => {
+                (Some(_), _) => {
                     skip(next, lexer, MAX_DEPTH)?;
-                    payload = (next != b'n').then(|| &text[start..offset(lexer)]);
+                    payload = (next == b'{').then(|| &text[start..offset(lexer)]);
+                    if !matches!(next, b'{' | b'n') {
+                        shape.get_or_insert_with(|| format!("the `{name}` of the message is not an object"));
+                    }
                 }
-                _ => skip(next, lexer, MAX_DEPTH)?,
+                (None, _) => skip(next, lexer, MAX_DEPTH)?,
             }
             Ok(())
         })
