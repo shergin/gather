@@ -28,6 +28,11 @@ impl ObjectType for User {
     fn fields(_: &mut SchemaBuilder, _: Type<Object<User>>) {}
 }
 
+impl OutputType for User {
+    type Kind = Object<User>;
+    fn ty(schema: &mut SchemaBuilder) -> Type<Object<User>> { object_type::<User>(schema) }
+}
+
 struct Count(std::sync::Mutex<i32>);
 impl Resource for Count {}
 

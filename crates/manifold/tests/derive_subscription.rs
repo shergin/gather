@@ -440,6 +440,14 @@ fn a_method_with_an_alias_is_added_by_hand() {
             Subscription::resolvers(schema, this);
         }
     }
+
+    impl OutputType for Subscription {
+        type Kind = manifold::Object<Subscription>;
+
+        fn ty(schema: &mut SchemaBuilder) -> Type<manifold::Object<Subscription>> {
+            object_type::<Subscription>(schema)
+        }
+    }
     let service = service(Subscription);
     check_events(&service, "subscription { aliased }", &[r#"{"aliased":1}"#]);
     check_events(&service, "subscription { other }", &[r#"{"other":2}"#]);

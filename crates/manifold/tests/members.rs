@@ -43,6 +43,14 @@ impl ObjectType for Cat {
     }
 }
 
+impl OutputType for Cat {
+    type Kind = Object<Cat>;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Object<Cat>> {
+        object_type::<Cat>(schema)
+    }
+}
+
 impl ObjectType for Dog {
     const NAME: &'static str = "Dog";
 
@@ -53,6 +61,14 @@ impl ObjectType for Dog {
         schema.field(this, "name", STRING.non_null(), |dog: &Dog| dog.name.to_owned());
         schema.field(this, "tricks", INT.non_null(), |dog: &Dog| dog.tricks);
         schema.field(this, "nap", STRING.non_null(), nap);
+    }
+}
+
+impl OutputType for Dog {
+    type Kind = Object<Dog>;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Object<Dog>> {
+        object_type::<Dog>(schema)
     }
 }
 
@@ -600,6 +616,14 @@ fn a_row_of_another_type_is_an_error() {
 
         fn fields(schema: &mut SchemaBuilder, this: Type<Object<Fish>>) {
             schema.field(this, "scales", INT, |_: &Fish| 100);
+        }
+    }
+
+    impl OutputType for Fish {
+        type Kind = Object<Fish>;
+
+        fn ty(schema: &mut SchemaBuilder) -> Type<Object<Fish>> {
+            object_type::<Fish>(schema)
         }
     }
     struct Pond {

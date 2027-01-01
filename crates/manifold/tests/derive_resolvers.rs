@@ -313,7 +313,7 @@ fn a_block_without_fields() {
 /// An object type that is written by hand puts the fields of its block where it wants them.
 #[test]
 fn a_block_of_a_type_written_by_hand() {
-    use manifold::{INT, ObjectType, Resolvers};
+    use manifold::{INT, ObjectType, OutputType, Resolvers, object_type};
 
     struct Query(i32);
 
@@ -324,6 +324,14 @@ fn a_block_of_a_type_written_by_hand() {
             schema.field(this, "first", INT.non_null(), |query: &Query| query.0);
             Query::resolvers(schema, this);
             schema.field(this, "last", INT.non_null(), |query: &Query| query.0 + 2);
+        }
+    }
+
+    impl OutputType for Query {
+        type Kind = manifold::Object<Query>;
+
+        fn ty(schema: &mut SchemaBuilder) -> Type<manifold::Object<Query>> {
+            object_type::<Query>(schema)
         }
     }
 

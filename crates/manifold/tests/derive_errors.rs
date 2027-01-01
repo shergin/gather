@@ -58,6 +58,7 @@ fn by_the_compiler(case: Refused) -> Refused {
 const NO_STRUCT: &str = "`Object` is derived for a struct with named fields, or with nothing in it";
 const NO_TYPES: &str = "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`";
 const DESCRIPTION: &str = "`description` is given a string: `description = \"...\"`";
+const NO_LIFETIME: &str = "an object type has no lifetime: its objects are kept as long as a request needs them, and borrow nothing; what is borrowed is what a resolver returns";
 const NO_BLOCK: &str = "`resolvers` is for an `impl` block of a type: `impl User { .. }`";
 
 fn refused() -> Vec<Refused> {
@@ -67,8 +68,7 @@ fn refused() -> Vec<Refused> {
         item("a_union", "#[derive(Object)] /*^*/union Query { a: i32 }", NO_STRUCT),
         item("a_tuple_struct", "#[derive(Object)] struct Query/*^*/(i32);", NO_STRUCT),
         item("a_tuple_struct_with_nothing_in_it", "#[derive(Object)] struct Query/*^*/();", NO_STRUCT),
-        item("a_generic_struct", "#[derive(Object)] struct Query/*^*/<T> { x: T }", "`Object` is not derived for a struct with parameters: an object type is one Rust type"),
-        item("a_struct_with_a_lifetime", "#[derive(Object)] struct Query/*^*/<'a> { x: &'a str }", "`Object` is not derived for a struct with parameters"),
+        item("a_struct_with_a_lifetime", "#[derive(Object)] struct Query</*^*/'a> { x: &'a str }", NO_LIFETIME),
         // Options.
         item(
             "an_unknown_option",
@@ -124,7 +124,7 @@ fn refused() -> Vec<Refused> {
             "`resolvers` takes nothing: what a method is to the schema is said on the method",
         ),
         item("a_block_of_a_trait", &format!("{QUERY}trait A {{}}\n#[resolvers] impl A /*^*/for Query {{}}"), "`resolvers` is for an `impl` block of a type itself, not of a trait for it"),
-        item("a_generic_block", &format!("{QUERY}#[resolvers] impl/*^*/<'a> Query {{}}"), "`resolvers` is not for an `impl` block with parameters: an object type is one Rust type"),
+        item("a_block_with_a_lifetime", &format!("{QUERY}#[resolvers] impl</*^*/'a> Query {{}}"), NO_LIFETIME),
         item("a_block_that_is_a_struct", "#[resolvers] /*^*/struct Query { x: i32 }", NO_BLOCK),
         by_the_compiler(item("a_block_of_no_object_type", "struct Query;\n#[resolvers] impl /*^*/Query { fn a(&self) -> i32 { 1 } }", "`Query")),
         by_the_compiler(item(
@@ -346,6 +346,7 @@ fn rest(query: Query) -> i32 {{ query.a(1, 2) }}"
             "a_block_of_a_type_by_hand",
             "struct Hand;
 impl ObjectType for Hand { const NAME: &'static str = \"Hand\"; fn fields(schema: &mut SchemaBuilder, this: Type<manifold::Object<Self>>) { Hand::resolvers(schema, this) } }
+impl OutputType for Hand { type Kind = manifold::Object<Self>; fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> { object_type::<Self>(schema) } }
 #[resolvers] impl Hand { #[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 } }",
             COSTS,
         ),

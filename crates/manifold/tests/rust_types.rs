@@ -62,12 +62,28 @@ impl ObjectType for Book {
     }
 }
 
+impl OutputType for Book {
+    type Kind = Object<Book>;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Object<Book>> {
+        object_type::<Book>(schema)
+    }
+}
+
 impl ObjectType for Library {
     const NAME: &'static str = "Query";
 
     fn fields(schema: &mut SchemaBuilder, this: Type<Object<Library>>) {
         let authors = <&[Author]>::ty(schema);
         schema.field(this, "authors", authors, Library::authors);
+    }
+}
+
+impl OutputType for Library {
+    type Kind = Object<Library>;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Object<Library>> {
+        object_type::<Library>(schema)
     }
 }
 
@@ -148,6 +164,14 @@ fn a_name_is_registered_for_one_rust_type() {
 
         fn fields(schema: &mut SchemaBuilder, this: Type<Object<Impostor>>) {
             schema.field(this, "fake", BOOLEAN, |_: &Impostor| true);
+        }
+    }
+
+    impl OutputType for Impostor {
+        type Kind = Object<Impostor>;
+
+        fn ty(schema: &mut SchemaBuilder) -> Type<Object<Impostor>> {
+            object_type::<Impostor>(schema)
         }
     }
     let mut b = Schema::builder();

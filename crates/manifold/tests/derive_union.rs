@@ -598,21 +598,19 @@ fn what_is_refused_says_why_and_where() {
             "#[derive(Union)] #[graphql(/*^*/fields = [\"id\"])] enum Found { User(User) }",
             "`fields` is not an option here: there is `name`, `description`",
         ),
-        // Rows and values of a union at once, by hand: the two ways to yield it are both there.
+        // Rows and values of a union at once, by hand: a type is of one kind, and says which.
         by_the_compiler(
             "an_object_type_that_is_a_union",
             "struct Both;
+impl OutputType for Both { type Kind = manifold::Object<Both>; fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> { object_type::<Both>(schema) } }
 impl ObjectType for Both { const NAME: &'static str = \"Both\"; fn fields(_: &mut SchemaBuilder, _: Type<manifold::Object<Both>>) {} }
-impl UnionType for Both {
+impl UnionType for /*^*/Both {
     const NAME: &'static str = \"Both\";
     fn members(_: &mut SchemaBuilder, _: Type<Member>) {}
     fn yield_object<'a>(self, _: Yield<'_, 'a>) -> Flow where Self: 'a { todo!() }
     fn lend_object<'a>(&'a self, _: Yield<'_, 'a>) -> Flow { todo!() }
-}
-fn schema(b: &mut SchemaBuilder, query: Type<manifold::Object<Query>>, both: Type<Member>) {
-    b./*^*/field(query, \"both\", both, |_: &Query| Both);
 }",
-            "type annotations needed",
+            "type mismatch resolving `<Both as OutputType>::Kind == Member`",
         ),
     ]);
     check_refused("union_refused", cases);
