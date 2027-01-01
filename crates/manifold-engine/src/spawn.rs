@@ -21,15 +21,14 @@ use crate::tasks::Task;
 
 impl<'s> Scope<'_, 's> {
     /// Runs one future, and hands its result to `done`: now if it is ready on its first
-    /// poll, or when it completes. Once the request is cut short the future is dropped
-    /// without being polled, and `done` is not called.
+    /// poll, or when it completes. Once the request is over, stopped say, the future is
+    /// dropped without being polled, and `done` is not called.
     pub fn once<F, D>(&mut self, future: F, done: D)
     where
         F: Future + Send + 's,
         D: FnOnce(&mut Scope<'_, 's>, F::Output) + Send + 's,
     {
-        // A request that is cut short starts nothing more: the future is dropped as it is.
-        if self.core.cut.is_some() {
+        if self.core.over {
             return;
         }
         let mut future = Box::pin(future);
@@ -61,8 +60,8 @@ where
 
 impl<'s> Frame<'_, 's> {
     /// Runs one future for the whole frame, and hands its result to `done` with the frame:
-    /// now if it is ready on its first poll, or when it completes. Once the request is cut
-    /// short the future is dropped without being polled, and `done` is not called.
+    /// now if it is ready on its first poll, or when it completes. Once the request is over,
+    /// stopped say, the future is dropped without being polled, and `done` is not called.
     pub fn once<F, D>(&mut self, future: F, done: D)
     where
         F: Future + Send + 's,
@@ -87,9 +86,8 @@ impl<'s> Frame<'_, 's> {
         let mut spare: Option<Pin<Box<Option<F>>>> = None;
         let mut waiting: Vec<Cell<F>> = Vec::new();
         for row in 0..self.len() {
-            // A request that is cut short starts nothing more: the rows that are left stay
-            // as they are.
-            if self.core.cut.is_some() {
+            // Once the request is over the rows that are left stay as they are.
+            if self.core.over {
                 break;
             }
             let future = make(self.row(row));
@@ -178,9 +176,9 @@ impl<F, D> Each<F, D> {
         F: Future,
         D: Fn(&mut Frame<'_, 's>, usize, F::Output),
     {
-        // Nothing goes on once the request is cut short, and a row before this one may have
-        // been what cut it. The driver drops the task when it next looks.
-        if scope.core.cut.is_some() {
+        // Nothing goes on once the request is over, and a row before this one may have been
+        // what ended it. The driver drops the task when it next looks.
+        if scope.core.over {
             return;
         }
         let cell = &mut self.cells[index];

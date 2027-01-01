@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use manifold_engine::{Batcher, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, KeptId, Manifest, ResultId, RowType, Scope, Target, Yield};
+use manifold_engine::{Batcher, Cut, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, KeptId, Manifest, ResultId, RowType, Scope, Target, Yield};
 
 use crate::param::{Call, ParamList};
 use crate::resolve::{Kind, Sig, Yielded};
@@ -252,6 +252,8 @@ enum Entry {
     /// The loader returned another number of results than it was given keys: the index of
     /// the failure in `State::failures`.
     Mistake(u32),
+    /// It was not sent, and will not be: the request had not the points for anything more.
+    Refused,
 }
 
 /// What a loader returned in one call. The scope keeps it as it is, and everything that was
@@ -419,6 +421,7 @@ impl<L: Loader> State<L> {
             Entry::Open | Entry::Sent => None,
             Entry::Got { call, at, .. } => Some(Ok((call, at))),
             Entry::Mistake(failure) => Some(Err(self.failures[failure as usize].clone())),
+            Entry::Refused => Some(Err(Failure::from(Cut::Points.to_string()).kind(ErrorKind::Cut))),
         }
     }
 
@@ -428,7 +431,8 @@ impl<L: Loader> State<L> {
         let (client, lend) = (waiting.client, waiting.lend);
         waiting.rows.retain(|&(row, entry)| {
             match self.entries[entry as usize] {
-                Entry::Open | Entry::Sent => return true,
+                // What a field is that the request did not get to, the writer says.
+                Entry::Open | Entry::Sent | Entry::Refused => return true,
                 Entry::Got { call, at, .. } => {
                     // The first row that has the entry is given what was found, and the
                     // others, from any frame, what that row has.
@@ -562,6 +566,19 @@ impl<L: Loader> Batcher for Queue<L> {
         };
         scope.once(call, move |scope: &mut Scope<'_, 's>, (sent, loaded)| scope.batcher(Queue::<L>::new).arrived(first, sent, loaded, scope));
         true
+    }
+
+    /// Every `get` that waits for a key which was not sent fails.
+    fn refuse<'s>(&self, _: &mut Scope<'_, 's>) {
+        let wakers = {
+            let mut state = self.lock();
+            let (first, end) = (state.open, state.entries.len());
+            state.open = end;
+            state.entries[first..].fill(Entry::Refused);
+            state.answer_tickets()
+        };
+        // Outside the lock: a waker may run arbitrary code.
+        wakers.into_iter().for_each(Waker::wake);
     }
 }
 

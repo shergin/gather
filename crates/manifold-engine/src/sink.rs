@@ -541,6 +541,7 @@ impl Sink {
     #[cold]
     #[inline(never)]
     pub(crate) fn record(&mut self, raised: Raised) {
+        self.short |= raised.kind == ErrorKind::Cut;
         if self.errors.len() >= self.listed {
             self.unlisted += 1;
             return;
@@ -552,6 +553,7 @@ impl Sink {
     #[cold]
     #[inline(never)]
     pub(crate) fn record_at(&mut self, raised: Raised, relative: &[Rel]) {
+        self.short |= raised.kind == ErrorKind::Cut;
         if self.errors.len() >= self.listed {
             self.unlisted += 1;
             return;

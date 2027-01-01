@@ -32,7 +32,8 @@ pub struct Budget {
     /// ([`FieldRef::cost`](crate::FieldRef::cost)), and a batcher or a kernel charges what
     /// it knows its work comes to ([`Scope::charge`](crate::Scope::charge)). A charge is
     /// made before the work starts. A request that has not enough points left for it is cut
-    /// short, and the work does not start: no request is charged more than this.
+    /// short, and neither that work nor any other starts: no request is charged more than
+    /// this. What has started by then was paid for, and goes on to its end.
     pub points: u64,
     /// Objects the resolve phase may gather, the root not counted. A value that would bring
     /// more is not taken, and the request is cut short: no request holds more than this.
@@ -129,8 +130,8 @@ pub enum Cut {
     /// It was stopped ([`Stop::now`]).
     Stop,
     /// It had not enough points left for work that was about to start
-    /// ([`Budget::points`]). That work, and everything not resolved by then, is an error of
-    /// kind [`ErrorKind::Cut`].
+    /// ([`Budget::points`]). That work, and everything that had not started by then, is an
+    /// error of kind [`ErrorKind::Cut`]. What had started is in the response.
     Points,
     /// It had gathered as many objects as its budget allows ([`Budget::objects`]). The
     /// value that would have brought more, and everything not resolved by then, is an

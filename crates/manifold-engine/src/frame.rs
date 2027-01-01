@@ -64,8 +64,8 @@ impl<'s> Scope<'_, 's> {
     /// is about to send, a kernel that knows better than its field's cost what its work
     /// comes to. Returns whether the request had them ([`Budget::points`](crate::Budget)).
     /// If not, nothing is charged, the work must not start, and the request is cut short:
-    /// nothing else starts either, and the response says so if it then lacks something
-    /// ([`Response::cut`](crate::Response)).
+    /// nothing else starts either, what has started goes on, and the response says so if it
+    /// then lacks something ([`Response::cut`](crate::Response)).
     pub fn charge(&mut self, points: u64) -> bool {
         self.core.charge(points)
     }
@@ -605,7 +605,7 @@ impl<'s> Frame<'_, 's> {
         let Listed::File { filing, .. } = items.0 else { unreachable!("a list that is stored was made by a frame") };
         let value = filing.finish(self.core);
         // A list that the request had no room for all of is not there at all.
-        if self.core.cut.is_some() {
+        if self.core.over {
             return UNSET;
         }
         Slot { value, errors: 0 }

@@ -286,10 +286,7 @@ impl Walk<'_> {
             Value::Null if slot.errors != 0 => sink.null_after_error(),
             Value::Null => sink.null(),
             Value::Unset => match self.cut {
-                Some(cut) => {
-                    sink.short = true;
-                    sink.raise(ErrorKind::Cut, unresolved(field, cut))
-                }
+                Some(cut) => sink.raise(ErrorKind::Cut, unresolved(field, cut)),
                 None => sink.raise(ErrorKind::Mistake, format_args!("field `{}` was not resolved", field.name)),
             },
         }

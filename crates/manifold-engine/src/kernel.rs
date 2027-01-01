@@ -102,6 +102,22 @@ pub trait Batcher: Any + Send + Sync {
     /// Starts what was waiting. Called when the request is quiescent. Returns whether
     /// anything was started.
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool;
+
+    /// What is waiting will not be started: the request has not the points for anything more
+    /// ([`Cut::Points`](crate::Cut::Points)), and what has started goes on without it. Called in
+    /// the place of [`release`](Batcher::release), and again if something waits again.
+    ///
+    /// A batcher that futures wait for tells them so, with a failure of kind
+    /// [`ErrorKind::Cut`](crate::ErrorKind::Cut), and holds nothing any more. Rows whose fields
+    /// wait for it may be left as they are: the response says of each that the request did not
+    /// get to it.
+    ///
+    /// Unless this is written it does nothing. What is in flight may wait for what the batcher
+    /// then still holds, and is dropped: the request ends where it is, as one that is stopped
+    /// does.
+    fn refuse<'s>(&self, scope: &mut Scope<'_, 's>) {
+        let _ = scope;
+    }
 }
 
 /// A kernel of either kind.
