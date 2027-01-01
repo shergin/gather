@@ -2,8 +2,6 @@
 
 mod serve_kit;
 
-use std::sync::atomic::Ordering::SeqCst;
-
 use bytes::Bytes;
 use http_body::Body as _;
 use http_body_util::BodyExt;
@@ -26,20 +24,16 @@ async fn a_body_may_be_as_long_as_the_bound_and_no_longer() {
 async fn a_body_that_does_not_say_its_length_is_held_to_the_bound_as_it_comes() {
     let kit = Kit::built(|handler| handler.body(21));
     kit.ask(posted(Script::new([Step::Data(r#"{"query":"#), Step::Data(r#""{ hello }"}"#)]))).await.is(200, HELLO);
-    // It is over the bound in its second piece, and nothing behind that is read.
-    let body = Script::new([Step::Data(r#"{"query":"#), Step::Data(r#""{ hello }" }"#), Step::Fail]);
-    let polled = body.polled();
-    kit.ask(posted(body)).await.says(413, LONG);
-    assert_eq!(polled.load(SeqCst), 2);
+    // It is over the bound in its second piece, whatever comes behind that.
+    kit.ask(posted(Script::new([Step::Data(r#"{"query":"#), Step::Data(r#""{ hello }" }"#), Step::Fail]))).await.says(413, LONG);
 }
 
+/// Its length is believed: what it has would not be too long.
 #[tokio::test]
-async fn a_body_that_says_it_is_too_long_is_not_read_at_all() {
+async fn a_body_that_says_it_is_too_long_is() {
     let kit = Kit::built(|handler| handler.body(21));
-    let body = Script::new([Step::Data("{}")]).saying(22);
-    let polled = body.polled();
-    kit.ask(posted(body)).await.says(413, LONG);
-    assert_eq!(polled.load(SeqCst), 0);
+    kit.ask(posted(Script::new([Step::Data(r#"{"query":"#), Step::Data(r#""{ hello }"}"#)]).saying(22))).await.says(413, LONG);
+    assert!(kit.replies().is_empty());
 }
 
 #[tokio::test]

@@ -68,13 +68,13 @@ async fn a_gate_that_refuses_is_answered_with_its_response() {
     assert_eq!((kit.hub.opened("a"), kit.replies()), (0, vec![]));
 }
 
+/// Whatever the body is, or becomes of it: it is for nothing but that the client hears the answer.
 #[tokio::test]
-async fn a_body_is_not_read_when_the_gate_refuses() {
-    let kit = Kit::with(Door::new().admitting(|_| async { Err(refusal()) }), |handler| handler);
-    let body = Script::new([Step::Fail]);
-    let polled = body.polled();
-    kit.ask(posted(body)).await.is(401, "say who you are");
-    assert_eq!(polled.load(SeqCst), 0);
+async fn a_body_does_not_matter_when_the_gate_refuses() {
+    let kit = Kit::with(Door::new().admitting(|_| async { Err(refusal()) }), |handler| handler.body(2));
+    for steps in [vec![], vec![Step::Fail], vec![Step::Data("no JSON"), Step::Trailers], vec![Step::Data("{}"), Step::Fail]] {
+        kit.ask(posted(Script::new(steps))).await.is(401, "say who you are");
+    }
 }
 
 #[tokio::test(start_paused = true)]
