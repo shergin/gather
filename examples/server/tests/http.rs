@@ -18,6 +18,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const BOB: &str = "Authorization: Bearer reader-2";
@@ -446,6 +448,10 @@ async fn a_websocket_has_queries_and_subscriptions() {
 
     listener.subscribe(3, "{ price }").await;
     assert_eq!(listener.next().await, r#"{"id":"3","type":"error","payload":[{"message":"type `Query` has no field `price`","locations":[{"line":1,"column":3}]}]}"#);
+
+    // A client that is done closes the connection, and the close is answered.
+    listener.0.close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() })).await.unwrap();
+    assert_eq!(listener.closed().await, 1000);
 }
 
 #[tokio::test]
@@ -500,21 +506,34 @@ async fn a_server_that_is_told_to_end_finishes_what_it_has_begun() {
     assert_eq!(socket.next().await, r#"{"id":"2","type":"next","payload":{"data":{"me":null}}}"#);
     assert_eq!(socket.next().await, r#"{"id":"2","type":"complete"}"#);
 
-    let (answer, ()) = tokio::join!(ask(server, "", "{ books(first: 1) { author { name } copiesOnShelf } }", "null"), async {
-        // The request has begun when it asks the store for the author, and is at the shelf for
-        // a while yet.
+    let document = "{ books(first: 1) { author { name } copiesOnShelf } }";
+    let data = r#"{"data":{"books":[{"author":{"name":"Mary Shelley"},"copiesOnShelf":2}]}}"#;
+    socket.subscribe(3, document).await;
+    let (answer, ()) = tokio::join!(ask(server, "", document, "null"), async {
+        // Both requests have begun when each has asked the store for the author, and are at the
+        // shelf for a while yet.
         let begun = async {
-            while handler.gate().store.lookups() == 0 {
+            while handler.gate().store.lookups() < 2 {
                 sleep(Duration::from_millis(1)).await;
             }
         };
         timeout(PATIENCE, begun).await.unwrap();
         shutdown.send(()).unwrap();
         events.complete().await;
-        assert_eq!(socket.next().await, r#"{"id":"1","type":"complete"}"#);
-        assert_eq!(socket.closed().await, 1001);
+        // The subscription ends, the query is answered whole, and then the connection is closed.
+        let mut said = Vec::new();
+        let code: u16 = loop {
+            match socket.message().await {
+                Message::Close(close) => break close.unwrap().code.into(),
+                message => said.push(message.into_text().unwrap().to_string()),
+            }
+        };
+        let (ended, answered): (Vec<_>, Vec<_>) = said.into_iter().partition(|text| text.starts_with(r#"{"id":"1""#));
+        assert_eq!(ended, [r#"{"id":"1","type":"complete"}"#]);
+        assert_eq!(answered, [format!(r#"{{"id":"3","type":"next","payload":{data}}}"#), r#"{"id":"3","type":"complete"}"#.to_owned()]);
+        assert_eq!(code, 1001);
     });
-    check(&answer, 200, r#"{"data":{"books":[{"author":{"name":"Mary Shelley"},"copiesOnShelf":2}]}}"#);
+    check(&answer, 200, data);
     // The client answers the close, and then the server has nothing left.
     while let Ok(Some(Ok(_))) = timeout(PATIENCE, socket.0.next()).await {}
     timeout(PATIENCE, serving).await.unwrap().unwrap();

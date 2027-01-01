@@ -11,8 +11,9 @@ cargo run -p manifold-example
 ```
 
 It serves `http://127.0.0.1:8080/graphql`. The environment variable `ADDRESS` gives another address,
-such as `127.0.0.1:3000`. Ctrl-C ends it: requests that run are finished, streams of events and
-WebSockets are ended, and the process exits when that is done, or after 10 seconds.
+such as `127.0.0.1:3000`. Ctrl-C ends it: queries and mutations that run go on to their answers,
+subscriptions are ended, and the process exits when every connection has ended, or after 2 seconds,
+which is the time that a request has.
 
 ## Where to look
 
@@ -200,7 +201,8 @@ nobody: points: 1000, errors: 120, cut short: Points
 ```
 
 What is turned away before it gets to the schema has no line: a reader nobody knows, a body that is
-not JSON.
+not JSON. A log of every request is a layer of tower around the handler, which `Server::wrap` puts
+there.
 
 ## Tests
 
