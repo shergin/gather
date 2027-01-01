@@ -59,12 +59,15 @@ async fn a_websocket_whose_source_always_has_an_event_ends_too() {
     client.say(&subscribe("1", "subscription { always(say: 4) }")).await;
     assert_eq!(client.hear().await, data("1", r#"{"always":4}"#));
     kit.handler.shutdown();
-    let last = loop {
-        let text = client.hear().await;
-        if text != data("1", r#"{"always":4}"#) {
-            break text;
+    let last = soon(async {
+        loop {
+            let text = client.hear().await;
+            if text != data("1", r#"{"always":4}"#) {
+                break text;
+            }
         }
-    };
+    })
+    .await;
     assert_eq!((last, client.hear().await), (complete("1"), AWAY.to_owned()));
 }
 

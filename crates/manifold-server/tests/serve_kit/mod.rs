@@ -577,6 +577,7 @@ impl<B: http_body::Body<Data = Bytes, Error: std::fmt::Debug> + Unpin> Pieces<B>
         let mut rest = Vec::new();
         while let Some(frame) = soon(self.0.frame()).await {
             rest.push(text(frame.expect("the stream broke")));
+            assert!(rest.len() < 10_000, "there is no end to it");
         }
         rest
     }
