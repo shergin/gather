@@ -8,13 +8,13 @@ use std::time::Instant;
 
 use http::{Response, StatusCode};
 use manifold::{Budget, Context, Value};
-use manifold_server::{Admission, Body, Close, Gate, Handler};
-use serve_kit::{Door, Kit, Viewer, endpoint, listen, ms, viewer};
+use manifold_server::{Admission, Body, Close, Gate, Handler, HandlerBuilder};
+use serve_kit::{Door, Hub, Kit, Viewer, endpoint, listen, ms, viewer};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use wire_kit::{ACK, GONE, INIT, PING, PONG, complete, connect, data, handshake, heard, open, open_with, serve, subscribe};
+use wire_kit::{ACK, Client, GONE, INIT, PING, PONG, Served, complete, connect, data, handshake, heard, open, open_with, serve, subscribe};
 
 const HELLO: &str = r#"{"hello":"hello, world"}"#;
 const BINARY: &str = "4400: a message of this protocol is text, and a binary one was sent";
@@ -132,6 +132,102 @@ async fn a_gate_that_does_not_answer_a_connection_in_time_is_given_up() {
     let mut client = open(served.address).await;
     client.say(INIT).await;
     assert_eq!(client.hear().await, "4408: Connection initialisation timeout");
+}
+
+/// A gate that is asked and has not answered yet, and a client whose `connection_init` it has. The
+/// gate answers when `a` has a number.
+async fn being_asked(kit: &mut Option<Kit>, more: impl FnOnce(HandlerBuilder<Door>) -> HandlerBuilder<Door>) -> (Served, Client) {
+    let hub = Hub::default();
+    let asked = hub.clone();
+    let door = Door::new().greeting(move |_, _| {
+        let hub = asked.clone();
+        async move {
+            hub.number("a").await;
+            Ok(viewer("Ada"))
+        }
+    });
+    let kit = kit.insert(Kit { hub, ..Kit::with(door, more) });
+    let served = kit.serve().await;
+    let mut client = open(served.address).await;
+    client.say(INIT).await;
+    kit.hub.until("a", |channel| channel.opened == 1).await;
+    (served, client)
+}
+
+/// The client is not in yet, and asks for what only one that is may ask for. It is closed for it at
+/// once, and the gate is not asked any more.
+#[tokio::test]
+async fn a_client_that_does_not_wait_for_the_gate_is_closed() {
+    for (text, close) in [
+        (INIT.to_owned(), "4429: Too many initialisation requests"),
+        (r#"{"type":"connection_init","payload":{"token":"another"}}"#.to_owned(), "4429: Too many initialisation requests"),
+        (subscribe("1", "{ hello }"), "4401: Unauthorized"),
+        (subscribe("1", &listen("b")), "4401: Unauthorized"),
+        (complete("1"), "4400: `complete` is not a message to start a connection with"),
+        ("{}".to_owned(), "4400: the message has no `type`, which is a string"),
+    ] {
+        let mut kit = None;
+        let (_served, mut client) = being_asked(&mut kit, |handler| handler.hello(ms(3_600_000))).await;
+        client.say(&text).await;
+        assert_eq!(client.hear_all(2).await, [close, GONE], "{text}");
+        let kit = kit.unwrap();
+        kit.hub.until("a", |channel| channel.dropped == 1).await;
+        assert_eq!((kit.hub.taken("a"), kit.replies()), (0, vec![]), "{text}");
+        wire_kit::soon(kit.handler.idle()).await;
+    }
+    let mut kit = None;
+    let (_served, mut client) = being_asked(&mut kit, |handler| handler.hello(ms(3_600_000))).await;
+    client.send(Message::binary(PING)).await;
+    assert_eq!(client.hear().await, BINARY);
+}
+
+/// Of either kind, and as many as it sends. They give it no more time.
+#[tokio::test]
+async fn a_ping_is_answered_while_the_gate_is_asked() {
+    let mut kit = None;
+    let (_served, mut client) = being_asked(&mut kit, |handler| handler.hello(ms(3_600_000))).await;
+    for _ in 0..3 {
+        client.say(PING).await;
+        client.say(PONG).await;
+        assert_eq!(client.hear().await, PONG);
+        client.send(Message::Ping("one".into())).await;
+        assert_eq!(client.frame().await.unwrap().unwrap(), Message::Pong("one".into()));
+    }
+    // Then it is let in, and whatever it asks for is answered.
+    kit.as_ref().unwrap().hub.send("a", 1);
+    assert_eq!(client.hear().await, ACK);
+    client.say(&subscribe("1", "{ viewer }")).await;
+    assert_eq!(client.hear_all(2).await, [data("1", r#"{"viewer":"Ada"}"#), complete("1")]);
+
+    let mut kit = None;
+    let start = Instant::now();
+    let (_served, mut client) = being_asked(&mut kit, |handler| handler.hello(ms(300))).await;
+    let close = loop {
+        client.say(PING).await;
+        let text = client.hear().await;
+        if text != PONG {
+            break text;
+        }
+        sleep(ms(20)).await;
+    };
+    assert_eq!((&*close, start.elapsed() >= ms(300)), ("4408: Connection initialisation timeout", true));
+}
+
+/// The gate is not left to ask its database for somebody who has gone.
+#[tokio::test]
+async fn a_client_that_goes_while_the_gate_is_asked_is_noticed() {
+    for closes in [true, false] {
+        let mut kit = None;
+        let (_served, mut client) = being_asked(&mut kit, |handler| handler.hello(ms(3_600_000))).await;
+        let kit = kit.unwrap();
+        if closes {
+            client.send(Message::Close(Some(CloseFrame { code: 1000.into(), reason: "done".into() }))).await;
+            assert_eq!(client.hear().await, "1000: done");
+        }
+        drop(client);
+        kit.hub.until("a", |channel| channel.dropped == 1).await;
+        wire_kit::soon(kit.handler.idle()).await;
+    }
 }
 
 #[tokio::test]
