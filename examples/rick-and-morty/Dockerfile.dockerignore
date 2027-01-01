@@ -1,0 +1,13 @@
+# What the build of the image is given: nothing but this. Cargo reads the manifest of every member of
+# the workspace, also of those that are not built.
+*
+!Cargo.toml
+!Cargo.lock
+!benches
+!check
+!crates
+!examples
+**/target
+**/.DS_Store
+# `rust-toolchain.toml` is not here, and is not to be: it asks for `stable` by that name, and rustup
+# would fetch a second toolchain beside the one that the image has.
