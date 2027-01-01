@@ -586,7 +586,7 @@ fn errors(crate_name: &str, programs: &[(&str, String)]) -> Option<Vec<Vec<Strin
     std::fs::write(at.join("Cargo.toml"), manifest).unwrap();
     std::fs::copy(Path::new(library).join("../../Cargo.lock"), at.join("Cargo.lock")).unwrap();
     let mut command = Command::new(cargo);
-    command.args(["check", "--offline", "--bins", "--keep-going", "--message-format=short"]).current_dir(&at).env("CARGO_TARGET_DIR", all.join("target"));
+    command.args(["check", "--offline", "--bins", "--keep-going", "--message-format=short", "--color=never"]).current_dir(&at).env("CARGO_TARGET_DIR", all.join("target"));
     for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
         command.env_remove(name);
     }
