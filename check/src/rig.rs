@@ -14,7 +14,7 @@ use manifold_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, S
 
 use crate::cover::{Point, hit};
 use crate::ledger::{Attention, Ledger, Wrong};
-use crate::limits::{Halt, Meter, Shape};
+use crate::limits::{Halt, Meter, Shape, Unmade};
 use crate::model::{Argument, Entry, Failing, Model, Obj, Work};
 use crate::reference::{self, Quiet};
 use crate::typed;
@@ -86,6 +86,9 @@ pub enum Class {
     Work,
     /// A request without an observer did something else than the same request with one.
     Unwatched,
+    /// A request that had run out of points started something all the same, or did not finish what it had
+    /// started, or a batcher was not told that what it holds will not start, or was told so without reason.
+    Closed,
 }
 
 /// Something found wrong while a request ran.
@@ -126,6 +129,8 @@ pub enum Blunder {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Object(usize),
+    /// What finds the objects with these numbers, as a list.
+    Objects(Vec<usize>),
     /// A key under which there is nothing.
     Missing(usize),
     /// A key whose lookup fails with this.
@@ -136,8 +141,10 @@ pub enum Key {
 #[derive(Clone)]
 pub struct Ask {
     key: Key,
-    /// What the key finds where the field's objects go, if it finds an object.
-    arrives: Option<usize>,
+    /// What the key finds where the field's objects go: none if it finds nothing, or if the lookup fails.
+    arrives: Vec<usize>,
+    /// Which of the loader's clients the field is, if the loader is shared and the answer is not awaited.
+    client: usize,
     object: usize,
     field: usize,
     at: usize,
@@ -146,6 +153,23 @@ pub struct Ask {
     frame: (usize, usize),
     /// Whether a future awaits the answer.
     awaited: bool,
+}
+
+/// One of the loaders of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Desk {
+    /// Whether what is found under a key is shared by all who ask for it.
+    pub shared: bool,
+    /// Whether a list is found under a key, and not one object.
+    pub many: bool,
+}
+
+impl Desk {
+    pub const ALL: [Desk; 4] = [Desk { shared: false, many: false }, Desk { shared: true, many: false }, Desk { shared: false, many: true }, Desk { shared: true, many: true }];
+
+    fn index(self) -> usize {
+        usize::from(self.shared) + 2 * usize::from(self.many)
+    }
 }
 
 /// What one loader was asked for.
@@ -157,18 +181,21 @@ struct Asks {
     sent: HashSet<Key>,
     /// The keys whose call failed as a whole, and with what message.
     failed: HashMap<Key, String>,
-    /// The objects it has filed as rows.
-    filed: HashSet<usize>,
+    /// The fields that loads as data resolve, if it is shared: one of those that are alike, by position and
+    /// field. Under one key they have one result together, and others have another one.
+    clients: Vec<(usize, usize)>,
+    /// The results whose objects are rows, by client and key.
+    filed: HashSet<(usize, Key)>,
     /// The same, when they have really been loaded.
-    made: HashSet<usize>,
+    made: HashSet<(usize, Key)>,
     /// The keys that have an answer, if it is shared.
     answered: HashSet<Key>,
+    /// The keys that will have none, because the request ran out of points, if it is shared.
+    refused: HashSet<Key>,
     /// Loads as data that have no answer yet, if it is shared.
     pending: Vec<Ask>,
-    /// The position where the first object became a row that it has loaded, if it is shared.
-    first: Option<usize>,
-    /// By key and position, if it is shared: the frame that asked first for the row that the key's
-    /// object is there.
+    /// By key and client, if it is shared: the frame that asked first for the row that the key's object is
+    /// for the client.
     landed: BTreeMap<(usize, usize), (usize, usize)>,
 }
 
@@ -365,7 +392,7 @@ impl Waiting<'_> {
     fn go_on(&mut self, cx: &mut Context<'_>) -> Poll<Token> {
         self.polls += 1;
         self.run.polled(self.id);
-        self.run.goes_on(!self.own_waker && self.polls == 1);
+        self.run.polls(!self.own_waker && self.polls == 1);
         while self.at < self.wait.steps() {
             match self.wait.step(self.at) {
                 step @ (Step::Yield | Step::Cross) => {
@@ -430,8 +457,9 @@ impl Waiting<'_> {
     fn flies(&mut self, in_flight: bool, dropped: bool) {
         if in_flight != std::mem::replace(&mut self.in_flight, in_flight) {
             {
-                let count = &mut lock(&self.run.calls).in_flight;
-                *count = if in_flight { *count + 1 } else { *count - 1 };
+                let calls = &mut *lock(&self.run.calls);
+                calls.in_flight = if in_flight { calls.in_flight + 1 } else { calls.in_flight - 1 };
+                calls.meter.interrupted |= dropped;
             }
             self.run.flies_within(self.within, in_flight, dropped);
         }
@@ -509,8 +537,8 @@ struct Calls {
     /// The fields that were delivered as text, by object and field.
     delivered: HashSet<(usize, usize)>,
     arguments: Arguments,
-    /// By loader: the one that is not shared, and the one that is.
-    asks: [Asks; 2],
+    /// By loader ([`Desk::index`]).
+    asks: [Asks; 4],
     meter: Meter,
     /// How many kernels were called and futures polled.
     steps: usize,
@@ -521,6 +549,21 @@ struct Calls {
     /// How many rows the checker's own batchers were asked for and have not released.
     queued: usize,
     turns: Turns,
+    /// The frame that was opened last, and how far the engine is seen to have got with it.
+    opening: Option<Opening>,
+    /// The effects of objects that have no result and are right not to, by object and field: their kernel had
+    /// not the points to go on, or what they waited for was not started.
+    excused: HashSet<(usize, usize)>,
+    /// How often a batcher was told that what it holds will not start, and how many kernels had been called
+    /// and futures polled when that happened last.
+    refusals: usize,
+    refused_at: usize,
+    /// Whether the response is being written, or what the scope's root field comes to: nothing is resolved any
+    /// more, and what kernels report then is no row.
+    writing: bool,
+    /// Whether loads as data were left when the request ran out of points. Nobody sees when the loader is
+    /// told that it will not be called for them.
+    unseen: bool,
     /// What was done, in order, if another run is to be held against this one.
     trace: Option<Vec<Act>>,
 }
@@ -533,11 +576,29 @@ pub enum Act {
     /// A kernel was called, by position and field, for this object.
     Calls(usize, usize, usize),
     /// A loader was called with these keys.
-    Loads(bool, Vec<Key>),
+    Loads(Desk, Vec<Key>),
     /// A batcher started so many rows.
     Releases(usize),
+    /// A batcher was told that so many rows will not be started.
+    Refuses(usize),
+    /// The answer that a resolver awaited will not come, by object and field.
+    Lost(usize, usize),
     /// The future with this number was polled.
     Polls(usize),
+}
+
+/// A frame that was just opened. The engine goes through the fields that start with it, in order, and does
+/// nothing else before it is done with them but what comes of it.
+#[derive(Clone, Copy, Debug)]
+struct Opening {
+    position: usize,
+    /// Its number at the position, and its rows.
+    frame: usize,
+    rows: usize,
+    /// The first field that the engine is not seen to have got past.
+    next: usize,
+    /// Whether the request had run out of points before.
+    closed: bool,
 }
 
 /// What the rig knows of the polls of the request, to tell when it goes around and when a future
@@ -663,6 +724,7 @@ pub struct Run {
     ledger: Option<Mutex<Ledger>>,
     /// What the plan is called.
     title: String,
+    refusals: [u8; 8],
 }
 
 /// How a request runs, besides what its rendering says.
@@ -685,6 +747,23 @@ pub struct Manner {
     pub unwatched: bool,
     /// Whether notes are taken of what it does, for another run to be held against.
     pub traced: bool,
+    /// What batchers and resolvers do when the points run out. The rendering says so.
+    pub refusals: [u8; 8],
+}
+
+/// What a batcher does when it is told that what it holds will not be started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It lets go of its rows, and leaves them as they are.
+    Leaves,
+    /// It answers them itself, with what it would have been told.
+    Answers,
+    /// It fails them, with an error of its own.
+    Fails,
+    /// It does nothing, and holds them still.
+    Holds,
+    /// It lets go of one of them, and holds the others.
+    HoldsSome,
 }
 
 /// The context value that holds the request's variables.
@@ -739,6 +818,7 @@ impl Run {
             stopped: AtomicBool::new(false),
             ledger: (!manner.unwatched).then(|| Mutex::new(Ledger::new(manner.attention))),
             title,
+            refusals: manner.refusals,
         };
         run.arrived(&model.data);
         run
@@ -758,7 +838,10 @@ impl Run {
             return;
         }
         // What was refused never arrived, and what waited never starts.
-        if matches!(class, Class::Frames | Class::Early | Class::Around | Class::Idle | Class::Loads) && self.is_full() {
+        if matches!(class, Class::Frames | Class::Early | Class::Around | Class::Idle | Class::Loads) && self.is_over() {
+            return;
+        }
+        if class == Class::Around && lock(&self.calls).unseen {
             return;
         }
         lock(&self.faults).push(Fault { class, text });
@@ -865,14 +948,14 @@ impl Run {
         f(&mut calls.meter, calls.arguments.root)
     }
 
-    /// Whether objects or points were refused.
-    pub fn is_full(&self) -> bool {
-        lock(&self.calls).meter.is_full()
+    /// Whether the request ended where it was, for something that is seen here.
+    fn is_over(&self) -> bool {
+        lock(&self.calls).meter.is_over()
     }
 
     /// Whether the request may have been cut short.
     pub fn may_be_cut(&self) -> bool {
-        self.was_stopped() || self.elsewhere.load(Ordering::SeqCst) || self.with_meter(|meter, _| meter.is_stopped() || meter.is_full() || meter.has_stored_too_much())
+        self.was_stopped() || self.elsewhere.load(Ordering::SeqCst) || self.with_meter(|meter, _| meter.is_stopped() || meter.is_closed() || meter.has_stored_too_much())
     }
 
     /// How many objects were taken.
@@ -942,17 +1025,30 @@ impl Run {
     /// A future is polled. After an object was refused none is, not even where it is given to the
     /// engine. `by_task` says that a task written by hand polls it for the first time: such a task
     /// goes on until it returns, and the engine has no part in that.
-    fn goes_on(&self, by_task: bool) {
-        if self.between.load(Ordering::SeqCst) || (!by_task && self.is_full()) {
-            self.fault(Class::AfterCut, "a future was polled after the request was cut short".to_owned());
+    fn polls(&self, by_task: bool) {
+        if !by_task {
+            self.goes_on("a future was polled");
         }
         self.steps(false);
     }
 
-    /// Work starts that must not after the request was cut short.
-    pub fn begins(&self, what: &str) {
-        if self.between.load(Ordering::SeqCst) || self.is_full() {
-            self.fault(Class::AfterCut, format!("{what} after the request was cut short"));
+    /// Something happens that does not once the request is over.
+    pub fn goes_on(&self, what: &str) {
+        let (closed, over) = self.with_meter(|meter, _| (meter.is_closed(), meter.is_over()));
+        if over || self.between.load(Ordering::SeqCst) {
+            self.fault(Class::AfterCut, format!("{what} after the request was over"));
+        } else if closed {
+            hit(Point::ClosedGoesOn);
+        }
+    }
+
+    /// Work starts, which none does once the request has run out of points.
+    pub fn starts_work(&self, what: impl FnOnce() -> String) {
+        let (closed, over) = self.with_meter(|meter, _| (meter.is_closed(), meter.is_over()));
+        if over || self.between.load(Ordering::SeqCst) {
+            self.fault(Class::AfterCut, format!("{} after the request was over", what()));
+        } else if closed {
+            self.fault(Class::Closed, format!("{} after the request had run out of points", what()));
         }
     }
 
@@ -1007,6 +1103,7 @@ impl Run {
 
     /// A poll of the request begins.
     pub fn begins_poll(&self) {
+        self.gets_past_the_frame();
         let mut calls = lock(&self.calls);
         let turns = &mut calls.turns;
         turns.woken = std::mem::take(&mut turns.outside);
@@ -1024,8 +1121,9 @@ impl Run {
 
     /// A poll of the request ended and left it pending. `woken` says whether it woke itself.
     pub fn pauses(&self, woken: bool) {
-        self.goes_past_a_cut(!woken);
-        let mut calls = lock(&self.calls);
+        self.goes_past_the_end();
+        self.gets_past_the_frame();
+        let calls = lock(&self.calls);
         if !calls.turns.yielded.is_empty() {
             drop(calls);
             if !woken {
@@ -1033,8 +1131,17 @@ impl Run {
             }
             return;
         }
+        drop(calls);
+        // Every effect has started that has what it needs, or was refused the points.
+        self.settles(usize::MAX);
+        let mut calls = lock(&self.calls);
         let waits = calls.waits(&self.opaque);
         if !woken {
+            // That something still waits tells that an effect was refused, of which nobody knew.
+            if waits.is_some() && !calls.meter.is_closed() && self.may_be_closed(&calls) {
+                self.closes(&mut calls, Point::PointsDeferred);
+            }
+            let waits = if calls.meter.is_closed() && calls.leaves_loads() { calls.waits(&self.opaque) } else { waits };
             let around = calls.turns.around;
             drop(calls);
             if let Some(what) = waits {
@@ -1066,8 +1173,8 @@ impl Run {
     }
 
     /// The request, or the scope of a root field, is over.
-    pub fn is_over(&self) {
-        self.settles();
+    pub fn ends_scope(&self) {
+        self.ends_work();
         let turns = std::mem::take(&mut lock(&self.calls).turns);
         if turns.around && !self.threaded && !self.may_be_cut() {
             self.fault(Class::Around, "the request went around, and ended with nothing to start".to_owned());
@@ -1078,7 +1185,8 @@ impl Run {
     }
 
     /// Something that waited starts, of all that does: `what` is the first that is seen.
-    pub fn starts_waiting(&self, what: &str) {
+    pub fn starts_waiting(&self, what: &str, waited: usize) {
+        self.settles(waited);
         if self.threaded {
             return;
         }
@@ -1184,13 +1292,16 @@ impl Run {
     /// writes in place runs wherever the row is written.
     pub fn called(&self, field: usize, obj: &Obj, stored: bool) {
         let (id, position) = (obj.node.id, obj.node.position);
+        if !stored {
+            self.ends_work();
+        }
         self.acts(|| Act::Calls(position, field, id));
         if self.starts[position][field] == Starts::Unseen {
             self.with_ledger(|ledger| ledger.is_outside(|| format!("field {field} of position {position} was computed")));
         }
         self.runs_kernel(position, field);
         if stored {
-            self.begins("a kernel was called");
+            self.goes_on("a kernel was called");
         } else if self.in_flight() > 0 {
             self.fault(Class::AfterCut, "the response is being written, and a future is still there".to_owned());
         }
@@ -1230,7 +1341,7 @@ impl Run {
                 calls.forget(&self.model);
             }
             calls.meter.enters(field);
-            another && (calls.meter.is_stopped() || calls.meter.is_full())
+            another && (calls.meter.is_stopped() || calls.meter.is_closed())
         };
         if late {
             self.fault(Class::AfterCut, format!("root field {field} was run after the request was cut short"));
@@ -1318,7 +1429,16 @@ impl Run {
         }
         let prepared = self.is_prepared(position, field);
         if prepared && stored {
-            self.begins("arguments were made");
+            // They are made for a field when the engine gets to it.
+            let is_effect = self.is_effect(position, leader);
+            if is_effect && fields.fields[leader].links.needs.is_empty() {
+                self.gets_to(position, leader);
+            }
+            if is_effect {
+                self.starts_work(|| format!("the arguments of field {field} of position {position} were made"));
+            } else {
+                self.goes_on("arguments were made");
+            }
         }
         let wrong = {
             let calls = &mut *lock(&self.calls);
@@ -1330,13 +1450,13 @@ impl Run {
             if prepared && fails {
                 if self.serial && position == self.model.root {
                     hit(Point::RefusedSerial);
-                    calls.meter.fails(Some(field), self.model.data.node.id, field, true);
+                    calls.meter.is_unmade(Some(field), self.model.data.node.id, field, Unmade::Reached);
                 } else if fields.fields[leader].links.needs.is_empty() && !self.opaque[position] {
                     // It is resolved on the first frame of its position.
                     let rows = calls.places[position].frames.first().map_or(&[][..], |(from, len)| &calls.places[position].arrived[*from..][..*len]);
                     for (row, other) in rows.iter().flat_map(|row| (0..fields.fields.len()).map(move |other| (*row, other))) {
                         if fields.leader(other) == leader {
-                            calls.meter.fails(arguments.root, row, other, true);
+                            calls.meter.is_unmade(arguments.root, row, other, Unmade::Reached);
                         }
                     }
                 }
@@ -1460,6 +1580,11 @@ impl Run {
         lock(&self.calls).queued -= rows;
     }
 
+    /// A batcher holds on to `rows` that it was about to release.
+    pub fn queued_again(&self, rows: usize) {
+        lock(&self.calls).queued += rows;
+    }
+
     /// The number `id` stands for, by value.
     pub fn copy_of(&self, id: usize) -> Obj {
         Obj { node: self.model.catalog[id].clone(), token: Some(self.token()) }
@@ -1489,6 +1614,7 @@ impl Run {
         drop(calls);
         // The engine charges for the frame before the first of its rows is resolved.
         if let Some(rows) = rows {
+            self.starts_effect(position, field);
             self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows));
             self.paid(self.model.positions[position].fields[field].cost, rows, || format!("field {field} of position {position} started"));
         }
@@ -1500,29 +1626,31 @@ impl Run {
 
     /// `obj` asks a loader for `key`, for its field `field`. A load as data makes the loaded
     /// object a row, once for every row that asks or, if the loader is shared, once.
-    pub fn asks(&self, shared: bool, key: &Key, field: usize, obj: &Obj, as_data: bool) {
+    pub fn asks(&self, desk: Desk, key: &Key, field: usize, obj: &Obj, as_data: bool) {
+        let shared = desk.shared;
         let mut calls = lock(&self.calls);
         let calls = &mut *calls;
         calls.clock += 1;
         let position = obj.node.position;
-        let arrives = match (key, &self.model.positions[position].fields[field].children[..]) {
-            (Key::Object(id), [child]) => Some(self.model.found(*id, *child).unwrap_or(*id)),
+        let children = &self.model.positions[position].fields[field].children;
+        let arrives = match (key, &children[..]) {
+            (Key::Object(id), [child]) => vec![self.model.found(*id, *child).unwrap_or(*id)],
             // The object says itself which of the positions is its own.
-            (Key::Object(id), _) => Some(*id),
-            _ => None,
+            (Key::Object(id), _) => vec![*id],
+            (Key::Objects(ids), _) => ids.clone(),
+            _ => vec![],
         };
         // The resolver was called for the row just now.
         let place = &calls.places[position];
         let frame = if as_data { place.firsts.iter().rposition(|first| *first < place.called[field]).unwrap_or(0) } else { 0 };
-        let ask = Ask { key: key.clone(), arrives, object: obj.node.id, field, at: calls.clock, frame: (position, frame), awaited: !as_data };
-        let asks = &mut calls.asks[usize::from(shared)];
+        let asks = &mut calls.asks[desk.index()];
+        let client = if as_data && shared { asks.client(&self.model, (position, field)) } else { 0 };
+        let ask = Ask { key: key.clone(), arrives: arrives.clone(), client, object: obj.node.id, field, at: calls.clock, frame: (position, frame), awaited: !as_data };
         if as_data && shared {
             asks.pending.push(ask.clone());
         }
-        if let (Some(id), true) = (arrives, as_data)
-            && (!shared || asks.filed.insert(id))
-        {
-            calls.rows[id] += 1;
+        if as_data && (!shared || asks.filed.insert((client, key.clone()))) {
+            arrives.into_iter().for_each(|id| calls.rows[id] += 1);
         }
         if shared && asks.sent.contains(key) {
             hit(Point::LoaderKnown);
@@ -1540,28 +1668,30 @@ impl Run {
     /// A resolver has returned a load as data for its field `field` of `obj`. The loader takes in the
     /// keys of a frame when the resolver was called for all of it. Those that are answered already
     /// are reported then, in order.
-    pub fn asked(&self, field: usize, obj: &Obj) {
+    pub fn asked(&self, desk: Desk, field: usize, obj: &Obj) {
         let calls = &mut *lock(&self.calls);
         let place = &calls.places[obj.node.position];
         let called = place.called[field];
         if called != place.framed && !place.firsts.contains(&called) {
             return;
         }
-        let state = &mut calls.asks[1];
+        let state = &mut calls.asks[desk.index()];
         let known: Vec<Ask> = state.pending.extract_if(.., |ask| state.answered.contains(&ask.key)).collect();
-        calls.answer(&self.model, true, &known);
+        calls.answer(&self.model, desk, &known);
     }
 
     /// A loader is called with `keys`. Returns who asked for them.
-    pub fn loads(&self, shared: bool, cost: u32, keys: &[Key]) -> Vec<Ask> {
-        self.acts(|| Act::Loads(shared, keys.to_vec()));
+    pub fn loads(&self, desk: Desk, cost: u32, keys: &[Key]) -> Vec<Ask> {
+        let shared = desk.shared;
+        self.acts(|| Act::Loads(desk, keys.to_vec()));
         hit(Point::WorkLoad);
-        self.with_ledger(|ledger| ledger.starts(WorkKind::Batch, typed::loader_name(shared, cost), keys.len()));
-        self.starts_waiting("a loader was called");
-        self.begins("a loader was called");
+        self.with_ledger(|ledger| ledger.starts(WorkKind::Batch, typed::loader_name(desk, cost), keys.len()));
+        let waited = lock(&self.calls).asks[desk.index()].open.iter().map(|ask| ask.at).max().unwrap_or(0);
+        self.starts_waiting("a loader was called", waited);
+        self.starts_work(|| "a loader was called".to_owned());
         self.paid(cost, keys.len(), || "a loader was called".to_owned());
         let mut calls = lock(&self.calls);
-        let asks = &mut calls.asks[usize::from(shared)];
+        let asks = &mut calls.asks[desk.index()];
         let known: Vec<Ask> = asks.open.extract_if(.., |ask| ask.at == 0).collect();
         let open = std::mem::take(&mut asks.open);
         asks.open = known;
@@ -1592,16 +1722,16 @@ impl Run {
 
     /// The call that `asks` waited for returns what it was asked for. Loads as data report what was
     /// found now, in the order in which they were asked for.
-    pub fn answers(&self, shared: bool, keys: &[Key], asks: &[Ask]) {
+    pub fn answers(&self, desk: Desk, keys: &[Key], asks: &[Ask]) {
         let calls = &mut *lock(&self.calls);
-        let answered: Vec<Ask> = if shared {
-            let state = &mut calls.asks[1];
+        let answered: Vec<Ask> = if desk.shared {
+            let state = &mut calls.asks[desk.index()];
             state.answered.extend(keys.iter().cloned());
             state.pending.extract_if(.., |ask| keys.contains(&ask.key)).collect()
         } else {
             asks.iter().filter(|ask| !ask.awaited).cloned().collect()
         };
-        calls.answer(&self.model, shared, &answered);
+        calls.answer(&self.model, desk, &answered);
     }
 
     /// Whether a call returns a wrong number of results now: once, in a run that is there for it.
@@ -1624,15 +1754,15 @@ impl Run {
     }
 
     /// The call that `asks` waited for failed as a whole.
-    pub fn fail_load(&self, shared: bool, asks: Vec<Ask>, message: String) {
+    pub fn fail_load(&self, desk: Desk, asks: Vec<Ask>, message: String) {
         let mut calls = lock(&self.calls);
         let calls = &mut *calls;
         let mut failed = asks;
-        if shared {
+        if desk.shared {
             let keys: HashSet<Key> = failed.iter().map(|ask| ask.key.clone()).collect();
-            let late = calls.asks[1].open.iter().filter(|ask| ask.at == 0 && keys.contains(&ask.key)).cloned();
+            let late = calls.asks[desk.index()].open.iter().filter(|ask| ask.at == 0 && keys.contains(&ask.key)).cloned();
             failed.extend(late.collect::<Vec<_>>());
-            calls.asks[1].failed.extend(keys.into_iter().map(|key| (key, message.clone())));
+            calls.asks[desk.index()].failed.extend(keys.into_iter().map(|key| (key, message.clone())));
         }
         for ask in failed {
             calls.overrides.insert((ask.object, ask.field), message.clone());
@@ -1648,6 +1778,7 @@ impl Run {
     pub fn started(&self, position: usize, field: usize, rows: &[usize]) {
         self.enters_unwatched(position, field);
         self.acts(|| Act::Starts(position, field, rows.to_vec()));
+        self.starts_effect(position, field);
         self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows.len()));
         self.paid(self.model.positions[position].fields[field].cost, rows.len(), || format!("field {field} of position {position} started"));
         let needs = &self.model.positions[position].fields[field].links.needs;
@@ -1700,6 +1831,14 @@ impl Run {
 }
 
 impl Asks {
+    /// The number of the client that `field`, a position and a field, is.
+    fn client(&mut self, model: &Model, field: (usize, usize)) -> usize {
+        self.clients.iter().position(|client| model.is_alike(*client, field)).unwrap_or_else(|| {
+            self.clients.push(field);
+            self.clients.len() - 1
+        })
+    }
+
     /// The keys that were asked for since the last call: each once, if the loader is `shared`.
     fn wanted(&self, shared: bool) -> Vec<&Key> {
         let mut keys: Vec<&Key> = Vec::new();
@@ -1711,20 +1850,19 @@ impl Asks {
         keys
     }
 
-    /// The object of `key` became a row at `position`, where it was none, for a field of `frame`.
-    fn lands(&mut self, key: usize, position: usize, frame: (usize, usize)) {
-        let first = *self.first.get_or_insert(position);
+    /// The object of `key` became a row for `client`, where it was none, for a field of `frame`.
+    fn lands(&mut self, key: usize, client: usize, frame: (usize, usize)) {
         for (&(_, other), before) in self.landed.range((key, 0)..=(key, usize::MAX)) {
-            hit(if position == first {
+            hit(if client == 0 {
                 Point::LoaderOtherFirst
-            } else if other == first {
+            } else if other == 0 {
                 Point::LoaderFirstOther
             } else {
                 Point::LoaderOthers
             });
             hit(if *before == frame { Point::LoaderOneFrame } else { Point::LoaderTwoFrames });
         }
-        self.landed.insert((key, position), frame);
+        self.landed.insert((key, client), frame);
     }
 }
 
@@ -1753,22 +1891,41 @@ impl Calls {
     }
 
     /// What was asked for in `asks` is there, and is reported.
-    fn answer(&mut self, model: &Model, shared: bool, asks: &[Ask]) {
+    fn answer(&mut self, model: &Model, desk: Desk, asks: &[Ask]) {
         for ask in asks {
-            let children = &model.positions[model.catalog[ask.object].position].fields[ask.field].children;
-            let (shape, fresh) = match ask.arrives {
-                Some(id) if children.contains(&model.catalog[id].position) && !(shared && self.asks[1].made.contains(&id)) => (Shape::One, vec![id]),
-                _ => (Shape::Plain, vec![]),
+            let position = model.catalog[ask.object].position;
+            let children = &model.positions[position].fields[ask.field].children;
+            let result = (ask.client, ask.key.clone());
+            let planned: Vec<usize> = ask.arrives.iter().copied().filter(|id| children.contains(&model.catalog[*id].position)).collect();
+            let known = desk.shared && self.asks[desk.index()].made.contains(&result);
+            // What another row was given already is no object more, and takes no room.
+            let (shape, fresh) = match (&ask.key, &planned[..]) {
+                (Key::Failed(_), _) => (Shape::Plain, vec![]),
+                _ if known => (Shape::Plain, vec![]),
+                _ if desk.many => (Shape::List, planned),
+                (_, []) => (Shape::Plain, vec![]),
+                _ => (Shape::One, planned),
             };
-            let (gathered, full) = (self.meter.gathered, self.meter.is_full());
-            self.meter.hands(self.arguments.root, (ask.object, ask.field), shape, &fresh, || 0);
-            if shared && self.meter.gathered > gathered {
-                if let (Key::Object(key), [id]) = (&ask.key, &fresh[..]) {
-                    self.asks[1].lands(*key, model.catalog[*id].position, ask.frame);
-                }
-                self.asks[1].made.extend(fresh);
+            if known {
+                let asks = &self.asks[desk.index()];
+                hit(match asks.clients[ask.client] == (position, ask.field) {
+                    _ if !desk.many => Point::LoaderSharedOne,
+                    true => Point::LoaderSharedList,
+                    false => Point::LoaderSharedAlike,
+                });
             }
-            if self.meter.is_full() && !full {
+            let over = self.meter.is_over();
+            self.meter.hands(self.arguments.root, (ask.object, ask.field), shape, &fresh, || 0);
+            if desk.shared && shape != Shape::Plain && !self.meter.is_over() {
+                let asks = &mut self.asks[desk.index()];
+                match ask.key {
+                    Key::Object(key) => asks.lands(key, ask.client, ask.frame),
+                    _ if asks.made.iter().any(|(client, key)| *client != ask.client && *key == ask.key) => hit(Point::LoaderListTwice),
+                    _ => {}
+                }
+                asks.made.insert(result);
+            }
+            if self.meter.is_over() && !over {
                 hit(Point::ObjectsLoaded);
             }
         }
@@ -1777,6 +1934,7 @@ impl Calls {
     /// Forgets what the scope of one root field had: nothing of it is there for the next.
     fn forget(&mut self, model: &Model) {
         let root = model.data.node.id;
+        self.writing = false;
         for id in (0..model.nodes).filter(|id| *id != root) {
             self.rows[id] = 0;
             self.ran[id * Model::MOST_FIELDS..][..Model::MOST_FIELDS].fill(0);
@@ -1789,6 +1947,29 @@ impl Calls {
         let place = &mut self.places[model.root];
         place.arrived.push(root);
         place.waiting_since = Some(0);
+    }
+
+    /// The request has run out of points, and nothing of it can run. So every loader was told that it will not
+    /// be called, and what awaits no answer heard nothing. Returns whether there was any.
+    fn leaves_loads(&mut self) -> bool {
+        let mut any = false;
+        for asks in &mut self.asks {
+            for ask in asks.open.extract_if(.., |ask| ask.at > 0 && !ask.awaited) {
+                hit(Point::LoadRefused);
+                self.excused.insert((ask.object, ask.field));
+                asks.refused.insert(ask.key);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Every object that was taken is a row of some frame when a request ends by itself, and there is no other
+    /// row: what several objects have together is taken once. It is not known what is taken of a call that
+    /// failed as a whole.
+    fn lost_rows(&self) -> Option<String> {
+        let (framed, gathered) = (self.meter.framed, self.meter.gathered);
+        (framed != gathered && self.overrides.is_empty()).then(|| format!("the frames of the request have {framed} objects, and {gathered} were taken"))
     }
 
     /// What waits to start, if something does. Rows that arrive at `opaque` positions are not known.
@@ -1815,6 +1996,12 @@ impl Calls {
         if let Some((future, _)) = self.runnable.iter().find(|(_, woken)| *woken < since) {
             return Some(format!("future {future} had been woken and was not polled"));
         }
+        // None starts once the request has run out of points.
+        if self.meter.is_closed() { None } else { self.overdue(model, work, opaque, refusing, since) }
+    }
+
+    /// An effect that had what it needs before `since`, and has not started.
+    fn overdue(&self, model: &Model, work: &[Work], opaque: &[bool], refusing: &[Vec<Option<usize>>], since: usize) -> Option<String> {
         for (index, (place, position)) in self.places.iter().zip(model.positions.iter()).enumerate() {
             if opaque[index] || place.frames.is_empty() || position.fields.iter().all(|field| field.links.needs.is_empty()) {
                 continue;
@@ -1850,12 +2037,16 @@ impl Run {
     /// run, if it is followed.
     pub fn tells(&self, work: Told<'_>) -> Option<(usize, usize)> {
         if work.kind != WorkKind::Operation {
-            self.begins("the observer was told of work");
+            self.starts_work(|| format!("the observer was told of {:?} {:?}", work.kind, work.name));
         }
+        let refused = work.kind == WorkKind::Batch && self.refuses_call(work.name, work.size);
         let mut followed = None;
         self.with_ledger(|ledger| {
             let (number, calls, wrong) = ledger.tells((work.kind, work.name, work.size), &self.title);
             followed = calls.map(|calls| (number, calls));
+            if refused {
+                ledger.is_refused();
+            }
             wrong
         });
         followed
@@ -1913,9 +2104,10 @@ impl Run {
     }
 
     /// A batcher is asked for its name, or how much waits. If nobody observes the request, the one is asked
-    /// by nobody, and the other only if the request is patient.
+    /// by nobody, and the other only if the request is patient, or may have run out of points.
     pub fn asks_batcher(&self, for_name: bool) {
-        if self.ledger.is_none() && (for_name || !self.patient) {
+        let has_reason = self.patient || self.with_meter(|meter, _| meter.bound != u64::MAX);
+        if self.ledger.is_none() && (for_name || !has_reason) {
             self.fault(Class::Unwatched, format!("a batcher was asked {}, and nobody observes the request", if for_name { "for its name" } else { "how much waits" }));
         }
     }
@@ -1923,16 +2115,7 @@ impl Run {
     /// The request is over, and `done` says that it has its response: every piece of work has ended. Returns
     /// whether some was still going on then.
     pub fn check_work(&self, done: bool) -> bool {
-        let refused = done && self.lacks_points_for_told();
-        if refused {
-            hit(Point::WorkRefused);
-        }
-        self.with_ledger(|ledger| {
-            if refused {
-                ledger.is_refused();
-            }
-            if done { ledger.is_over(false) } else { ledger.has_ended(false) }
-        });
+        self.with_ledger(|ledger| if done { ledger.is_over(false) } else { ledger.has_ended(false) });
         self.ledger.as_ref().is_some_and(|ledger| lock(ledger).was_interrupted())
     }
 
@@ -1941,15 +2124,26 @@ impl Run {
         self.with_ledger(|ledger| ledger.is_blank());
     }
 
-    /// Whether the last thing that the observer was told of is the call of a loader, with all the keys that
-    /// it was asked for, that the points do not cover.
-    fn lacks_points_for_told(&self) -> bool {
-        let Some((name, size)) = self.ledger.as_ref().and_then(|ledger| lock(ledger).not_started()) else { return false };
-        let calls = lock(&self.calls);
-        [false, true].into_iter().any(|shared| {
-            let cost = self.model.loads[usize::from(shared)];
-            name == typed::loader_name(shared, cost) && size == calls.asks[usize::from(shared)].wanted(shared).len() && !calls.meter.covers(u64::from(cost) * size as u64)
-        })
+    /// The observer is told of the batch called `name`, for `size` things. If it is the call of a loader that
+    /// the points do not cover, the loader is not called, and nobody else is told. Returns whether it is.
+    fn refuses_call(&self, name: &str, size: usize) -> bool {
+        let cost = |desk: Desk| self.model.loads[usize::from(desk.shared)];
+        let Some(desk) = Desk::ALL.into_iter().find(|desk| name == typed::loader_name(*desk, cost(*desk))) else { return false };
+        let (wanted, waited) = {
+            let asks = &lock(&self.calls).asks[desk.index()];
+            (asks.wanted(desk.shared).len(), asks.open.iter().map(|ask| ask.at).max().unwrap_or(0))
+        };
+        if wanted != size {
+            self.fault(Class::Loads, format!("the observer was told of a call of a loader with {size} keys, and {wanted} were asked for since its last call"));
+        }
+        self.settles(waited);
+        let calls = &mut *lock(&self.calls);
+        let refused = !calls.meter.is_closed() && !calls.meter.covers(u64::from(cost(desk)) * size as u64);
+        if refused {
+            hit(Point::WorkRefused);
+            self.closes(calls, Point::PointsLoader);
+        }
+        refused
     }
 
     /// Takes a note of what the request does, if another run is to be held against it.
@@ -1981,6 +2175,7 @@ impl Awaiting<'_> {
 impl Drop for Awaiting<'_> {
     fn drop(&mut self) {
         self.run.flies_within(self.within, false, !self.there);
+        lock(&self.run.calls).meter.interrupted |= !self.there;
     }
 }
 
@@ -1998,9 +2193,9 @@ impl Run {
     /// Charges the request `points` for what a kernel or a batcher is about to do, and holds the
     /// answer against what is known of the request. `point` is hit if they are refused.
     pub fn charge(&self, scope: &mut Scope<'_, '_>, points: u64, point: Point) -> bool {
-        let before = self.with_meter(|meter, _| meter.refusal());
+        let (before, covered) = self.with_meter(|meter, _| (meter.refusal(), meter.covers(points)));
         if points == 0 {
-            // It goes on whatever the answer is, and nothing it does then is taken.
+            // It goes on whatever the answer is.
             if before.is_some() && self.model.has_costs() {
                 hit(if before == Some(Cut::Points) { Point::ScopeCharge } else { Point::PointsAfterCut });
                 if scope.charge(0) {
@@ -2010,173 +2205,390 @@ impl Run {
             return true;
         }
         hit(Point::ScopeCharge);
-        let expected = self.with_meter(|meter, root| meter.charges(root, points));
         let charged = scope.charge(points);
-        if charged != expected {
-            self.fault(Class::Limits, format!("`Scope::charge` said {charged} of {points} points, where {expected} is right"));
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            // The engine may have refused an effect its points since, and nobody was told.
+            let wrong = charged != (before.is_none() && covered) && (charged || before.is_some() || !self.may_be_closed(calls));
+            if charged {
+                calls.meter.pays(points);
+            } else if before.is_none() {
+                self.closes(calls, if covered { Point::PointsStart } else { point });
+            } else if before != Some(Cut::Points) {
+                hit(Point::PointsAfterCut);
+            }
+            wrong
+        };
+        let left = if covered { "were" } else { "were not" };
+        if wrong {
+            self.fault(Class::Limits, format!("`Scope::charge` said {charged} of {points} points, which {left} there, and the request was cut short before that for {before:?}"));
         }
-        if !charged {
-            match before {
-                None => self.refused(point),
-                Some(Cut::Points) => {}
-                Some(_) => hit(Point::PointsAfterCut),
-            }
-            // Nothing is charged from here on, not even nothing.
-            if scope.charge(0) || scope.charge(1) {
-                self.fault(Class::Limits, "`Scope::charge` said yes after it had said no".to_owned());
-            }
+        // Nothing is charged from here on, not even nothing.
+        if !charged && (scope.charge(0) || scope.charge(1)) {
+            self.fault(Class::Limits, "`Scope::charge` said yes after it had said no".to_owned());
         }
         charged
     }
 
-    /// Points were refused at `point`, for the first time.
-    fn refused(&self, point: Point) {
+    /// The request runs out of points: work was refused them at `point`. Nothing starts from here on.
+    fn closes(&self, calls: &mut Calls, point: Point) {
         hit(point);
-        let calls = lock(&self.calls);
         if calls.in_flight > 0 {
             hit(Point::PointsInFlight);
         }
         if self.serial && calls.meter.spent > 0 && calls.arguments.scope > 0 {
             hit(Point::PointsSerial);
         }
+        calls.unseen |= calls.asks.iter().flat_map(|asks| &asks.open).any(|ask| ask.at > 0 && !ask.awaited);
+        // Nothing was seen of a root field whose own effect is refused.
+        let root = calls.arguments.root.filter(|_| !calls.arguments.unseen);
+        calls.meter.closes(root);
     }
 
-    /// The request returned to its executor. One that is cut short does not: it is ready in the same
-    /// poll, whatever is in flight. `idle` says that nothing of it can run, so that it has got to all
-    /// that waited.
-    pub fn goes_past_a_cut(&self, idle: bool) {
-        let cut = {
-            let calls = lock(&self.calls);
-            match (calls.meter.refusal(), self.refused_at_once(&calls)) {
-                (Some(cut), _) => Some(cut.to_string()),
-                (None, Err(text)) => Some(text),
-                (None, Ok(Some(_))) => Some("an effect was refused the points for its frame".to_owned()),
-                (None, Ok(None)) => self.refused_later(&calls, idle).filter(|_| idle).map(|point| format!("work was refused the points for it ({point:?})")),
-            }
-        };
-        if let Some(cut) = cut {
-            self.fault(Class::AfterCut, format!("the request is pending after it was cut short: {cut}"));
+    /// The request returned to its executor. One that is over does not: it is ready in the same
+    /// poll, whatever is in flight.
+    pub fn goes_past_the_end(&self) {
+        if let Some(cut) = self.with_meter(|meter, _| meter.refusal().filter(|_| meter.is_over())) {
+            self.fault(Class::AfterCut, format!("the request is pending after it was over: {cut}"));
         }
     }
 
-    /// The request, or the scope of a root field, is over. If the points did not cover an effect or
-    /// the call of a loader, nobody was told, and it is found here from what did not start.
-    fn settles(&self) {
-        let mut fault = None;
-        let found = {
-            let calls = &mut *lock(&self.calls);
-            if calls.meter.is_full() || self.between.load(Ordering::SeqCst) {
-                return;
-            }
-            match self.refused_at_once(calls) {
-                Ok(None) => {
-                    let left = self.refused_later(calls, false);
-                    if left.is_some() && (calls.meter.may_have_ended() || self.elsewhere.load(Ordering::SeqCst)) {
-                        calls.meter.is_unsure();
-                        return;
+    /// Whether the effect of `field` of `position` starts when a frame is opened there: it runs for the
+    /// request, and needs no others. `alone` is the field that a scope of a serial operation is for.
+    fn starts_at_once(&self, position: usize, field: usize, alone: Option<usize>) -> bool {
+        let links = &self.model.positions[position].fields[field].links;
+        let is_in_scope = !self.serial || position != self.model.root || alone == Some(field);
+        self.work[position].starts[field] && links.needs.is_empty() && links.provided_by.is_none() && is_in_scope && self.is_effect(position, field)
+    }
+
+    /// Whether an effect resolves `field` of `position`.
+    fn is_effect(&self, position: usize, field: usize) -> bool {
+        self.starts[position][field] != Starts::Unseen || self.unmade_effects[position][field]
+    }
+
+    /// What the effect of `field` of `position` costs for `rows` objects.
+    fn costs(&self, position: usize, field: usize, rows: usize) -> u64 {
+        u64::from(self.model.positions[position].fields[field].cost) * rows as u64
+    }
+
+    /// The root field of a serial operation whose scope this is. If nothing was seen of it, it is the next
+    /// one that has an effect.
+    fn root_field(&self, calls: &Calls) -> Option<usize> {
+        if !calls.arguments.unseen {
+            return calls.arguments.root;
+        }
+        let root = self.model.root;
+        let next = |entry: &Entry| entry.when.is_some_and(|when| when.holds(self.model.conditions)) && self.is_effect(root, entry.field) && !calls.meter.entered().contains(&entry.field);
+        self.model.positions[root].entries.iter().find(|entry| next(entry)).map(|entry| entry.field)
+    }
+
+    /// The engine has gone through the fields that start with the frame that was opened last, up to the field
+    /// `to`. Those of them that did not start were refused the points, and the first of them closed the
+    /// request.
+    fn goes_through(&self, calls: &mut Calls, to: Option<usize>) -> Wrong {
+        let Some(opening) = calls.opening else { return Ok(()) };
+        let Opening { position, frame, rows, next, closed } = opening;
+        let fields = &self.model.positions[position].fields;
+        let (alone, end) = (self.root_field(calls), to.unwrap_or(fields.len()));
+        // If the request ran out of points since it was seen to get to a field, nobody knows if that was
+        // before it got to the next.
+        let sure = !calls.meter.is_closed();
+        let mut wrong = Ok(());
+        for field in (next..end).filter(|field| self.starts_at_once(position, *field, alone)) {
+            if self.unmade_effects[position][field] {
+                // It fails for want of arguments, if the engine gets to it.
+                let root = calls.arguments.root;
+                let (from, len) = calls.places[position].frames[frame];
+                let unmade = match (calls.meter.is_over(), calls.meter.is_closed()) {
+                    (_, false) => Unmade::Reached,
+                    _ if closed || sure => Unmade::Passed,
+                    // A pure field after it may have ended the request since.
+                    (true, _) => Unmade::Opened(calls.meter.frames()),
+                    (false, _) => Unmade::Unknown,
+                };
+                if !self.opaque[position] && (!self.serial || position != self.model.root) {
+                    let objects = calls.places[position].arrived[from..][..len].to_vec();
+                    for id in objects {
+                        let all = (0..fields.len()).filter(|other| self.model.positions[position].leader(*other) == field);
+                        all.for_each(|other| calls.meter.is_unmade(root, id, other, unmade));
                     }
-                    left.map(|point| (point, calls.arguments.root))
                 }
-                Ok(found) => found,
-                Err(text) => {
-                    fault = Some(text);
-                    None
-                }
+                continue;
             }
+            let points = self.costs(position, field, rows);
+            if calls.meter.is_closed() {
+                continue;
+            }
+            if calls.meter.covers(points) && self.refused_deferred(calls, 0).is_none() {
+                wrong = Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it"));
+            }
+            self.closes(calls, if self.serial && position == self.model.root { Point::PointsRoot } else { Point::PointsStart });
+        }
+        calls.opening = to.map(|to| Opening { next: next.max(to), ..opening });
+        wrong
+    }
+
+    /// The engine has got to `field` of the frame that was opened last, whose effect needs no others.
+    fn gets_to(&self, position: usize, field: usize) {
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            let there = calls.opening.is_some_and(|opening| opening.position == position && opening.next <= field);
+            self.goes_through(calls, there.then_some(field))
         };
-        if let Some(text) = fault {
+        if let Err(text) = wrong {
             self.fault(Class::Starts, text);
         }
-        if let Some((point, root)) = found {
-            if point == Point::PointsLoader {
-                let told = |ledger: &mut Ledger| ledger.not_started().map(|_| ()).ok_or_else(|| "a loader was refused the points for a call, and the observer was not told of it".to_owned());
-                self.with_ledger(told);
-            }
-            self.with_meter(|meter, _| meter.refuses_points(root));
-            self.refused(point);
+    }
+
+    /// The engine is done with the frame that was opened last.
+    fn gets_past_the_frame(&self) {
+        let wrong = self.goes_through(&mut lock(&self.calls), None);
+        if let Err(text) = wrong {
+            self.fault(Class::Starts, text);
         }
     }
 
-    /// The effect that was refused when its frame was opened. All that need nothing start then, in the
-    /// order of the fields, and only a refusal keeps one from it: a stop is not looked at in between.
-    fn refused_at_once(&self, calls: &Calls) -> Result<Option<(Point, Option<usize>)>, String> {
-        for (position, place) in calls.places.iter().enumerate() {
-            let fields = &self.model.positions[position].fields;
-            let alone = self.serial && position == self.model.root;
-            // A root field of a serial operation has the frame of the root to itself. If nothing was
-            // seen of it, it is the next one that has an effect.
-            let only = if !alone {
-                None
-            } else if calls.arguments.unseen {
-                let next = |entry: &Entry| {
-                    entry.when.is_some_and(|when| when.holds(self.model.conditions)) && self.starts[position][entry.field] != Starts::Unseen && !calls.meter.entered().contains(&entry.field)
-                };
-                self.model.positions[position].entries.iter().find(|entry| next(entry)).map(|entry| entry.field)
-            } else {
-                calls.arguments.root
-            };
-            for (frame, _) in place.frames.iter().enumerate() {
-                let rows = place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
-                let mut refused = None;
-                for (field, planned) in fields.iter().enumerate() {
-                    let works = self.work[position].starts[field] && planned.links.needs.is_empty() && planned.links.provided_by.is_none();
-                    if !works || self.starts[position][field] == Starts::Unseen || (alone && only != Some(field)) {
-                        continue;
-                    }
-                    let started = match self.starts[position][field] {
-                        Starts::Rows => place.called.get(field).is_some_and(|called| *called > place.firsts[frame]),
-                        _ => place.started.get(field).is_some_and(|started| started.len() > frame),
-                    };
-                    let points = u64::from(planned.cost) * rows as u64;
-                    match refused {
-                        None if started => {}
-                        None if calls.meter.covers(points) => {
-                            return Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it"));
-                        }
-                        None => refused = Some(field),
-                        Some(before) if started => return Err(format!("field {field} of position {position} started on frame {frame} after field {before} was refused")),
-                        Some(_) => {}
-                    }
-                }
-                if refused.is_some() {
-                    let root = calls.arguments.root.filter(|_| !calls.arguments.unseen);
-                    return Ok(Some((if alone { Point::PointsRoot } else { Point::PointsStart }, root)));
-                }
+    /// The effect of `field` of `position` starts.
+    fn starts_effect(&self, position: usize, field: usize) {
+        if self.model.positions[position].fields[field].links.needs.is_empty() {
+            self.gets_to(position, field);
+            if let Some(opening) = &mut lock(&self.calls).opening {
+                opening.next = opening.next.max(field + 1);
             }
+        } else {
+            self.gets_past_the_frame();
         }
-        Ok(None)
+        self.starts_work(|| format!("field {field} of position {position} was started"));
     }
 
-    /// Whether an effect that needs other fields or the call of a loader is left that the points do not
-    /// cover. Such work starts when nothing else can run. Which of several is the first is not told: it
-    /// makes no difference, as none of them started. `ready` asks for effects that have what they need.
-    fn refused_later(&self, calls: &Calls, ready: bool) -> Option<Point> {
-        for (position, place) in calls.places.iter().enumerate() {
+    /// Whether an effect that needs others is left that the points do not cover, and was refused them if it
+    /// had what it needs before the time `before`. `Some(false)` if it may still wait for that, or if
+    /// nobody knows.
+    fn refused_deferred(&self, calls: &Calls, before: usize) -> Option<bool> {
+        let mut found = None;
+        for (position, place) in calls.places.iter().enumerate().filter(|(_, place)| !place.frames.is_empty()) {
             for (field, planned) in self.model.positions[position].fields.iter().enumerate() {
-                if !self.work[position].starts[field] || planned.links.needs.is_empty() || self.starts[position][field] == Starts::Unseen {
+                if planned.links.needs.is_empty() || planned.cost == 0 || !self.work[position].starts[field] || self.starts[position][field] == Starts::Unseen {
                     continue;
                 }
                 let started = |frame: &usize| place.started.get(field).is_some_and(|started| started.contains(frame));
-                let refused = |frame: usize| {
+                for frame in (0..place.frames.len()).filter(|frame| !started(frame)) {
                     let rows = place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
-                    !calls.meter.covers(u64::from(planned.cost) * rows as u64)
-                };
-                let waits = |frame: usize| {
+                    if calls.meter.covers(self.costs(position, field, rows)) {
+                        continue;
+                    }
                     let (from, len) = place.frames[frame];
-                    let there = |row: &usize| planned.links.needs.iter().all(|need| calls.reported[row * Model::MOST_FIELDS + need] > 0);
-                    ready && (self.opaque[position] || !place.arrived[from..][..len].iter().all(there))
-                };
-                if (0..place.frames.len()).any(|frame| !started(&frame) && refused(frame) && !waits(frame)) {
-                    return Some(Point::PointsDeferred);
+                    let there = |row: &usize| planned.links.needs.iter().all(|need| (1..before).contains(&calls.reported[row * Model::MOST_FIELDS + need]));
+                    if !self.opaque[position] && place.arrived[from..][..len].iter().all(there) {
+                        return Some(true);
+                    }
+                    found = Some(false);
                 }
             }
         }
-        for (shared, asks) in calls.asks.iter().enumerate() {
-            if !calls.meter.covers(u64::from(self.model.loads[shared]) * asks.wanted(shared == 1).len() as u64) {
-                return Some(Point::PointsLoader);
+        found
+    }
+
+    /// Whether the engine may have refused an effect its points, as far as is seen here.
+    fn may_be_closed(&self, calls: &Calls) -> bool {
+        let refused = |opening: Opening| {
+            let alone = self.root_field(calls);
+            let mut fields = opening.next..self.model.positions[opening.position].fields.len();
+            fields.any(|field| {
+                let starts = self.starts_at_once(opening.position, field, alone) && !self.unmade_effects[opening.position][field];
+                starts && !calls.meter.covers(self.costs(opening.position, field, opening.rows))
+            })
+        };
+        calls.opening.is_some_and(refused) || self.refused_deferred(calls, 0).is_some()
+    }
+
+    /// The request has come to start what has waited since `waited` or longer. Before that it has gone through
+    /// the fields of every frame, and has started every effect that had what it needs by then. If one
+    /// did not start, it was refused the points.
+    fn settles(&self, waited: usize) {
+        self.gets_past_the_frame();
+        let calls = &mut *lock(&self.calls);
+        if calls.meter.is_closed() {
+            return;
+        }
+        let refused = match self.refused_deferred(calls, waited) {
+            None => false,
+            Some(true) => true,
+            // Another one that should have started tells that it was.
+            Some(false) => calls.overdue(&self.model, &self.work, &self.opaque, &self.refusing, waited).is_some(),
+        };
+        if refused {
+            self.closes(calls, Point::PointsDeferred);
+        }
+    }
+
+    /// A batcher is told that what it holds will not be started: `rows`, the last of which it was asked for at
+    /// `asked`. It lets go of all but `held` of them.
+    pub fn refuses(&self, rows: usize, asked: usize, held: usize) {
+        self.acts(|| Act::Refuses(rows));
+        let too_late = {
+            let calls = lock(&self.calls);
+            calls.meter.is_over() && calls.refusals > 0 && calls.refused_at == calls.steps
+        };
+        if too_late {
+            // What another batcher answered when it was told ended the request, just before.
+            hit(Point::RefusedTooLate);
+        } else {
+            self.is_told("a batcher was told that what it holds will not start", asked);
+        }
+        self.released(asked);
+        if rows == 0 {
+            self.fault(Class::Closed, "a batcher that held nothing was told that it will not start".to_owned());
+        }
+        let calls = &mut *lock(&self.calls);
+        calls.refusals += 1;
+        calls.refused_at = calls.steps;
+        if calls.refusals == 3 {
+            // There are two batchers.
+            hit(Point::RefusedAgain);
+        }
+        calls.queued -= rows - held;
+        if held > 0 {
+            if calls.in_flight > 0 {
+                hit(Point::RefusedInFlight);
+            }
+            let root = calls.arguments.root;
+            calls.meter.holds(root);
+        }
+    }
+
+    /// Somebody is told that something will not start, which has waited since `waited`. That is so only once
+    /// the request has run out of points.
+    fn is_told(&self, what: &str, waited: usize) {
+        self.starts_waiting(what, waited);
+        self.goes_on(what);
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            let (closed, may_be) = (calls.meter.is_closed(), self.may_be_closed(calls));
+            if !closed {
+                self.closes(calls, Point::PointsDeferred);
+            }
+            !closed && !may_be
+        };
+        if wrong {
+            self.fault(Class::Closed, format!("{what}, and the request had not run out of points"));
+        }
+    }
+
+    /// A resolver that awaited `key` for its field `field` of `obj` is told that it will not be loaded.
+    pub fn loses(&self, desk: Desk, key: &Key, field: usize, obj: &Obj) {
+        self.acts(|| Act::Lost(obj.node.id, field));
+        hit(Point::GetRefused);
+        let (known, sent, waited) = {
+            let asks = &mut lock(&self.calls).asks[desk.index()];
+            let own = asks.open.iter().position(|ask| ask.awaited && ask.object == obj.node.id && ask.field == field && ask.key == *key);
+            let waited = own.map_or(0, |own| asks.open.remove(own).at);
+            (desk.shared && !asks.refused.insert(key.clone()), desk.shared && asks.sent.contains(key), waited)
+        };
+        if known {
+            // It is told at once, or with the one before it.
+            hit(Point::GetRefusedAgain);
+            self.goes_on("a resolver was told that a key will not be loaded");
+        } else {
+            self.is_told("a loader was told that it will not be called", waited);
+        }
+        if sent {
+            self.fault(Class::Loads, format!("field {field} of object #{} was told that {key:?} will not be loaded, and the loader was called with it", obj.node.id));
+        }
+    }
+
+    /// The field `field` of `obj` failed with `message`, because what it waited for was not started.
+    pub fn fails_unstarted(&self, field: usize, obj: &Obj, message: &str) {
+        self.with_meter(|meter, root| meter.fails(root, obj.node.id, field, message));
+    }
+
+    /// The effect of `field` has no result for `obj`, and is right not to.
+    pub fn excuses(&self, field: usize, obj: &Obj) {
+        lock(&self.calls).excused.insert((obj.node.id, field));
+    }
+
+    /// What the batcher with number `queue` does when what it holds will not be started.
+    pub fn refusal(&self, queue: usize) -> Refusal {
+        match self.refusals[queue] % 8 {
+            0 | 1 => Refusal::Leaves,
+            2 | 3 => Refusal::Answers,
+            4 => Refusal::Fails,
+            5 | 6 => Refusal::Holds,
+            _ => Refusal::HoldsSome,
+        }
+    }
+
+    /// Whether the resolver of `field` of `position` goes on without what it awaited when that will not be
+    /// loaded, and does not fail with it.
+    pub fn does_without(&self, position: usize, field: usize) -> bool {
+        self.refusals[(position + field) % 8] >> 4 & 1 == 1
+    }
+
+    /// The request, or the scope of a root field, is over. What it did last is found here from what did not
+    /// start.
+    fn ends_work(&self) {
+        if std::mem::replace(&mut lock(&self.calls).writing, true) {
+            return;
+        }
+        self.gets_past_the_frame();
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            let ended = calls.meter.may_have_ended() || self.between.load(Ordering::SeqCst) || self.elsewhere.load(Ordering::SeqCst);
+            if !calls.meter.is_closed() && self.refused_deferred(calls, usize::MAX).is_some() {
+                if ended && !self.between.load(Ordering::SeqCst) {
+                    calls.meter.is_unsure();
+                } else if !ended {
+                    self.closes(calls, Point::PointsDeferred);
+                }
+            }
+            if ended || calls.meter.is_over() { None } else { calls.lost_rows().or_else(|| self.left_undone(calls)) }
+        };
+        if let Some(text) = wrong {
+            self.fault(Class::Closed, text);
+        }
+    }
+
+    /// What a request has left undone that ended by itself.
+    fn left_undone(&self, calls: &mut Calls) -> Option<String> {
+        if calls.meter.on && calls.meter.interrupted {
+            return Some("the request ended by itself, and a future was dropped that was not ready".to_owned());
+        }
+        if !calls.meter.is_closed() {
+            return None;
+        }
+        calls.leaves_loads();
+        if let Some(what) = calls.waits(&self.opaque) {
+            return Some(format!("the request ended by itself, and {what}"));
+        }
+        let root = calls.arguments.root;
+        for (position, place) in calls.places.iter().enumerate().filter(|(position, _)| !self.opaque[*position]) {
+            let fields = &self.model.positions[position];
+            for field in (0..fields.fields.len()).filter(|field| self.work[position].runs[*field] && self.refusing[position][*field].is_none()) {
+                let leader = fields.leader(field);
+                let rows = match self.starts[position][leader] {
+                    Starts::Unseen => continue,
+                    Starts::Rows => &place.arrived[..place.called.get(leader).copied().unwrap_or(0)],
+                    Starts::Frames => {
+                        let frames = place.started.get(leader).into_iter().flatten().map(|frame| place.frames[*frame]);
+                        let mut rows = frames.flat_map(|(from, len)| &place.arrived[from..][..len]);
+                        let lost = |id: &&usize| !self.is_done(calls, root, **id, field, leader);
+                        if let Some(id) = rows.find(lost) {
+                            return Some(format!("the effect of field {field} of position {position} started for object #{id}, and has no result"));
+                        }
+                        continue;
+                    }
+                };
+                if let Some(id) = rows.iter().find(|id| !self.is_done(calls, root, **id, field, leader)) {
+                    return Some(format!("the resolver of field {field} of position {position} was called for object #{id}, and has no result"));
+                }
             }
         }
         None
+    }
+
+    /// Whether `field` of the object with number `id` has a result, or is right to have none.
+    fn is_done(&self, calls: &Calls, root: Option<usize>, id: usize, field: usize, leader: usize) -> bool {
+        calls.meter.is_answered(root, id, field) || calls.excused.contains(&(id, leader)) || reference::is_unreported(&self.model, &self.model.catalog[id], field)
     }
 
     /// How many points were charged for all that was seen.
@@ -2203,8 +2615,9 @@ impl Run {
             self.next_scope();
         }
         self.with_ledger(|ledger| ledger.is_outside(|| "a frame was opened".to_owned()));
-        self.starts_waiting("a frame was opened");
-        self.begins("a frame was opened");
+        let waited = lock(&self.calls).places[position].waiting_since.unwrap_or(0);
+        self.starts_waiting("a frame was opened", waited);
+        self.goes_on("a frame was opened");
         let mut calls = lock(&self.calls);
         if position != self.model.root {
             calls.meter.framed += rows;
@@ -2224,6 +2637,10 @@ impl Run {
         let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
         let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
         self.opens(&mut calls, position, rows);
+        calls.opening = Some(Opening { position, frame: calls.places[position].frames.len() - 1, rows, next: 0, closed: calls.meter.is_closed() });
+        if calls.meter.is_closed() {
+            hit(Point::ClosedFrame);
+        }
         let overtaken = calls.overtaken(&self.model, &self.work, &self.opaque, &self.refusing, since.unwrap_or(0));
         drop(calls);
         if rows == 0 || (!self.opaque[position] && before + rows != arrived) {
@@ -2258,10 +2675,10 @@ impl Run {
             }
             let (from, len) = *calls.places[position].frames.last().expect("a frame was just opened");
             let objects = calls.places[position].arrived[from..][..len].to_vec();
-            let root = calls.arguments.root;
+            let (root, opened) = (calls.arguments.root, Unmade::Opened(calls.meter.frames()));
             for id in objects {
                 for other in (0..planned.fields.len()).filter(|other| planned.leader(*other) == field) {
-                    calls.meter.fails(root, id, other, false);
+                    calls.meter.is_unmade(root, id, other, opened);
                 }
                 if planned.fields[field].links.needs.is_empty() {
                     calls.fails(&self.model, &self.refusing, position, id, field);
@@ -2274,7 +2691,7 @@ impl Run {
     /// its errors keep.
     fn next_scope(&self) {
         self.check_starts();
-        self.is_over();
+        self.ends_scope();
         self.with_ledger(|ledger| ledger.is_over(true));
         let kept = lock(&self.drops.0).iter().filter(|fate| fate.drops == 0 && !fate.kept).count();
         if kept > 0 {
@@ -2289,7 +2706,7 @@ impl Run {
     /// position: when a request has its response, or the scope of a root field ends.
     pub fn check_starts(&self) {
         self.follows(None);
-        self.settles();
+        self.ends_work();
         let cut = self.may_be_cut();
         let calls = lock(&self.calls);
         let mut wrong = None;

@@ -743,6 +743,13 @@ impl Model {
         self.others = Arc::new(others);
     }
 
+    /// Whether two fields, each by position and field, can share what a loader found: they are declared as the
+    /// same type, but for whether the whole may be null, and their objects go to the same positions.
+    pub fn is_alike(&self, one: (usize, usize), other: (usize, usize)) -> bool {
+        let [one, other] = [one, other].map(|(position, field)| &self.positions[position].fields[field]);
+        one.ty.kind == other.ty.kind && one.ty.non_null[1..] == other.ty.non_null[1..] && one.children == other.children
+    }
+
     /// What the plan says that `field` of `position` is called, if it says so: for every other field.
     pub fn name(&self, position: usize, field: usize) -> Option<String> {
         (position + field).is_multiple_of(2).then(|| format!("Type{position}.{}", self.positions[position].fields[field].key))

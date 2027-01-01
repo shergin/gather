@@ -16,10 +16,10 @@ use crate::ledger::Attention;
 use crate::limits::{Limits, Seen, accounts};
 use crate::model::{Argument, Model};
 use crate::reference::{self, Expected};
-use crate::render::{Built, Handing, Pending, Rendering};
+use crate::render::{Built, Handing, NOT_ANSWERED, Pending, Rendering};
 use crate::rig::{Blunder, Class, Fault, Kept, Manner, Run, Shared, Variables};
 use crate::shrink::shrink;
-use crate::typed;
+use crate::typed::{self, LOST};
 
 /// A case as its bytes describe it.
 pub struct Case {
@@ -78,6 +78,11 @@ impl Case {
         // And how the observer takes what it is told at the very end.
         let attention = if choices.odds(128) { Attention::read(&mut choices) } else { Attention::default() };
         let unwatched = choices.odds(64);
+        // What batchers and resolvers do without points is told by the schedule, and by what is left.
+        let refusals = [(); 8].map(|()| choices.byte());
+        for rendering in &mut renderings {
+            rendering.refuse(&refusals);
+        }
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits, attention, unwatched }
     }
 }
@@ -304,7 +309,9 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
         Some(Cut::Bytes) if response.data != b"null" => return wrong("the response is refused and has data".to_owned()),
         Some(cut @ (Cut::Stop | Cut::Points | Cut::Objects)) => {
             let reason = cut.to_string();
-            if cuts == 0 || response.errors.iter().any(|error| error.kind == ErrorKind::Cut && !error.message.ends_with(&reason)) {
+            // What awaited something that was not started may have failed with that.
+            let other = |error: &Error| !error.message.ends_with(&reason) && ![LOST, NOT_ANSWERED].contains(&&*error.message);
+            if cuts == 0 || response.errors.iter().any(|error| error.kind == ErrorKind::Cut && other(error)) {
                 return wrong(format!("`cut` is {cut:?}, and the errors are {:?}", response.errors));
             }
         }
@@ -339,6 +346,19 @@ fn judge_limited(model: &Model, rendering: &Rendering, manner: Manner, unlimited
 /// Notes what cut a request short, and what came of it.
 fn count_cut(expected: &Expected, run: &Run, refusal: Option<Cut>, serial: bool) {
     let stopped = run.may_be_cut() && refusal.is_none();
+    // Whether the request had run out of points before something else ended it.
+    let (closed, over) = run.with_meter(|meter, _| (meter.has_run_out(), meter.is_over()));
+    if closed {
+        match expected.cut {
+            Some(Cut::Stop) if run.with_meter(|meter, _| meter.interrupted) => hit(Point::ClosedStop),
+            Some(Cut::Stop) => hit(Point::ClosedStopRows),
+            Some(Cut::Objects) => hit(Point::ClosedObjects),
+            Some(Cut::Bytes) => hit(Point::ClosedBytes),
+            _ if over => hit(Point::ClosedHeld),
+            _ if run.with_meter(|meter, _| meter.is_stopped()) => hit(Point::ClosedStopUnshown),
+            _ => hit(Point::ClosedEnds),
+        }
+    }
     match expected.cut {
         Some(Cut::Stop) => hit(Point::CutStop),
         Some(Cut::Points) => hit(Point::CutPoints),
@@ -593,7 +613,7 @@ fn run_in(
     made: &mut bool,
     overrides: &mut HashMap<(usize, usize), String>,
 ) -> Result<Option<Answer>, Fault> {
-    let manner = Manner { patient: rendering.patient, ..manner };
+    let manner = Manner { patient: rendering.patient, refusals: rendering.refusals, ..manner };
     let run = Arc::new(Run::new(model, rendering.title(model), rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
@@ -695,7 +715,7 @@ fn drive(mut future: Pending<'_>, run: &Run, rendering: &Rendering, cancel_after
             if spurious {
                 return fault(Class::LostWake, "the request was ready, and nothing had woken it".to_owned());
             }
-            run.is_over();
+            run.ends_scope();
             return ended(run, response);
         }
         if run.was_stopped() {
@@ -839,7 +859,7 @@ fn drive_threaded(mut future: Pending<'_>, run: &Run, rendering: &Rendering, can
                 drop(end);
                 return ended(run, response);
             }
-            run.goes_past_a_cut(false);
+            run.goes_past_the_end();
             if stopped {
                 return Err(Fault { class: Class::AfterCut, text: format!("the request was stopped, and is pending after {} polls", polls + 1) });
             }

@@ -37,6 +37,7 @@ fn waiting(mode: render::Mode) -> Case {
         loads: [Wait(0); 2],
         steps: [0; 8],
         items: Handing::default(),
+        refusals: [0; 8],
     };
     Case {
         model: Arc::new(model),

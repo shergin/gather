@@ -21,7 +21,7 @@ use crate::json::Value;
 use crate::limits::Shape;
 use crate::model::{Argument, Condition, Enumerated, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
-use crate::rig::{Awaiting, Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
+use crate::rig::{Awaiting, Blunder, Class, Refusal, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
 
 /// When an effect reports.
@@ -196,6 +196,8 @@ pub struct Rendering {
     pub steps: [u8; 8],
     /// How the items of lists are handed over.
     pub items: Handing,
+    /// What batchers and resolvers do when the request runs out of points.
+    pub refusals: [u8; 8],
 }
 
 impl Rendering {
@@ -225,6 +227,7 @@ impl Rendering {
                 if effect {
                     way.mode = match choices.byte() % 5 {
                         0 | 1 if typed::can_load(field) => Mode::TypedLoad,
+                        1 if typed::can_load_list(field) => Mode::TypedLoad,
                         2 if typed::can_get(field) => Mode::TypedGet,
                         3 => Mode::TypedBatch,
                         _ => Mode::TypedEach,
@@ -237,7 +240,18 @@ impl Rendering {
             way
         };
         let ways = model.positions.iter().map(|position| position.fields.iter().map(&mut way).collect()).collect();
-        Rendering { ways, reversed: flags & 1 == 1, typed: flags & 2 == 0, meddles: flags & 4 != 0, builder, patient: flags & 16 != 0, loads, steps, items: Handing::default() }
+        Rendering {
+            ways,
+            reversed: flags & 1 == 1,
+            typed: flags & 2 == 0,
+            meddles: flags & 4 != 0,
+            builder,
+            patient: flags & 16 != 0,
+            loads,
+            steps,
+            items: Handing::default(),
+            refusals: [0; 8],
+        }
     }
 
     /// Has loads find the objects of more fields, most of them by the loader that is shared. The
@@ -246,17 +260,24 @@ impl Rendering {
         let fields = model.positions.iter().flat_map(|position| &position.fields);
         for (index, (way, field)) in self.ways.iter_mut().flatten().zip(fields).enumerate() {
             let decision = decisions[(index + turn) % decisions.len()];
-            if decision.is_multiple_of(8) || !typed::can_key(field) {
+            let lists = decision % 2 == 1 && typed::can_load_list(field);
+            if decision.is_multiple_of(8) || !(lists || typed::can_key(field)) {
                 continue;
             }
             way.typed = true;
             way.whole = None;
-            way.mode = if typed::can_load(field) && (decision % 8 != 1 || !typed::can_get(field)) { Mode::TypedLoad } else { Mode::TypedGet };
+            way.mode = if lists || typed::can_load(field) && (decision % 8 != 1 || !typed::can_get(field)) { Mode::TypedLoad } else { Mode::TypedGet };
             if decision < 0xe0 {
                 way.form &= 0x7f;
             }
             self.builder = true;
         }
+    }
+
+    /// Says what batchers and resolvers do when the request runs out of points: the steps of the schedule
+    /// do, each with a byte of `more`.
+    pub fn refuse(&mut self, more: &[u8; 8]) {
+        self.refusals = std::array::from_fn(|at| self.steps[at] ^ more[at]);
     }
 
     /// Whether any future has to wait.
@@ -725,7 +746,7 @@ impl Spec {
         (self.typed && !self.children.is_empty()).then(RowType::of::<Obj>)
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("field {} of position {}", self.field, self.position)
     }
 
@@ -1614,6 +1635,12 @@ fn answer<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
         Mode::Batch | Mode::LateBatch => run.is_in_batch(spec.queue()),
         _ => run.is_in_effect(spec.position, spec.field),
     }
+    answer_row(run, frame, row);
+}
+
+/// Like [`answer`], whatever it is a part of.
+fn answer_row<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
+    let spec = given(run, frame.cx());
     if run.blunder.is_some() {
         blunder(run, frame);
     }
@@ -1854,6 +1881,7 @@ impl EffectKernel for EffectField {
         let at_once = matches!(spec.way.mode, Mode::Once | Mode::Each | Mode::PerRow | Mode::Chain);
         let own = spec.own * frame.len() as u64;
         if at_once && !run.charge(&mut frame.scope(), own, Point::PointsKernel) {
+            (0..frame.len()).for_each(|row| run.excuses(spec.field, spec.sees(run, frame.row(row).get())));
             return;
         }
         match spec.way.mode {
@@ -1861,6 +1889,8 @@ impl EffectKernel for EffectField {
             Mode::Sync => {
                 for at in 0..frame.len() {
                     if !run.charge(&mut frame.scope(), spec.own, Point::PointsKernel) {
+                        let left = (at..frame.len()).map(|at| spec.nth(at, frame.len()));
+                        left.for_each(|row| run.excuses(spec.field, spec.sees(run, frame.row(row).get())));
                         return;
                     }
                     answer(run, frame, spec.nth(at, frame.len()));
@@ -1875,7 +1905,7 @@ impl EffectKernel for EffectField {
                 let task = run.task();
                 frame.each(
                     move |row| {
-                        run.begins("a future was made for a row");
+                        run.goes_on("a future was made for a row");
                         run.wait_with(task, spec.way.wait(spec.sees(run, row.get()).node.id))
                     },
                     move |frame, row, _token| answer(run, frame, row),
@@ -1889,7 +1919,7 @@ impl EffectKernel for EffectField {
                     let obj = spec.sees(run, frame.row(row).get());
                     hit(Point::FrameScope);
                     hit(Point::ScopeOnce);
-                    if run.is_full() {
+                    if run.with_meter(|meter, _| meter.is_over()) {
                         hit(Point::OnceDropped);
                     }
                     frame.scope().once(run.wait(spec.way.wait(obj.node.id)), move |scope, _token| {
@@ -1922,7 +1952,7 @@ impl EffectKernel for EffectField {
                 let task = run.task();
                 frame.each(
                     move |row| {
-                        run.begins("a future was made for a row");
+                        run.goes_on("a future was made for a row");
                         run.wait_with(task, spec.way.wait(spec.sees(run, row.get()).node.id))
                     },
                     move |frame, row, _token| {
@@ -2007,8 +2037,8 @@ impl<const N: usize> Batcher for Queue<N> {
         };
         hit(Point::Release);
         run.starts_batch(if N == 1 { OTHER_QUEUE } else { type_name::<Self>() }, asked.len());
-        run.starts_waiting("a batcher was released");
-        run.begins("a batcher was released");
+        run.starts_waiting("a batcher was released", last.at);
+        run.starts_work(|| "a batcher was released".to_owned());
         run.unqueued(asked.len());
         run.released(last.at);
         hit(Point::ScopeBatcher);
@@ -2026,7 +2056,9 @@ impl<const N: usize> Batcher for Queue<N> {
         let own = asked.iter().map(|asked| given(run, scope.frame(asked.target).cx()).own).sum();
         let returns = spec.way.form & 2 != 0;
         if !run.charge(scope, own, if returns { Point::PointsBatcherTrue } else { Point::PointsBatcher }) {
-            // Nothing was started. Saying that something was must not matter.
+            // Nothing was started, and the rows wait as before. Saying that something was must not matter.
+            run.queued_again(asked.len());
+            *self.lock() = asked;
             return returns;
         }
         let fill = move |scope: &mut Scope<'_, 's>| asked.iter().for_each(|asked| answer(run, &mut scope.frame(asked.target), asked.row));
@@ -2039,7 +2071,60 @@ impl<const N: usize> Batcher for Queue<N> {
         }
         true
     }
+
+    fn refuse<'s>(&self, scope: &mut Scope<'_, 's>) {
+        hit(Point::BatcherRefuse);
+        let run: &'s Run = &scope.context::<Shared>().0;
+        let mut asked = std::mem::take(&mut *self.lock());
+        let (rows, last) = (asked.len(), asked.last().map_or(0, |asked| asked.at));
+        let refusal = run.refusal(N);
+        hit(match refusal {
+            Refusal::Leaves => Point::RefusedLeaves,
+            Refusal::Answers => Point::RefusedAnswers,
+            Refusal::Fails => Point::RefusedFails,
+            Refusal::Holds => Point::RefusedHolds,
+            Refusal::HoldsSome => Point::RefusedHoldsSome,
+        });
+        let held = match refusal {
+            Refusal::Leaves | Refusal::Answers | Refusal::Fails => 0,
+            Refusal::Holds => rows,
+            // One that holds a single row lets go of none.
+            Refusal::HoldsSome => (rows - rows / 2).max(rows.min(1)),
+        };
+        *self.lock() = asked.drain(..held).collect();
+        run.refuses(rows, last, held);
+        for Asked { target, row, .. } in asked {
+            let mut frame = scope.frame(target);
+            if refusal == Refusal::Answers {
+                answer_row(run, &mut frame, row);
+                continue;
+            }
+            let spec = given(run, frame.cx());
+            let obj = spec.sees(run, frame.row(row).get());
+            if refusal != Refusal::Fails || !check_needs(spec, run, &frame, row) {
+                run.excuses(spec.field, obj);
+                continue;
+            }
+            let fail = |frame: &mut Frame<'_, 's>| {
+                let own = given(run, frame.cx());
+                if own.runs {
+                    run.fails_unstarted(own.field, obj, NOT_ANSWERED);
+                }
+                let _ = frame.at(row).fail(Failure::from(NOT_ANSWERED).kind(ErrorKind::Cut));
+            };
+            fail(&mut frame);
+            for index in 0..spec.provides {
+                let mut other = frame.provided(index);
+                if !lacks_arguments(run, &other) {
+                    fail(&mut other);
+                }
+            }
+        }
+    }
 }
+
+/// What a batcher fails its rows with when they will not be started.
+pub const NOT_ANSWERED: &str = "nobody was asked for this any more";
 
 // ---- A task ------------------------------------------------------------------------------
 
@@ -2064,7 +2149,7 @@ struct ByHand<'s> {
 impl<'s> Task<'s> for ByHand<'s> {
     fn poll(&mut self, cx: &mut TaskContext<'_>, scope: &mut Scope<'_, 's>) -> Poll<()> {
         let (spec, run) = (self.spec, self.run);
-        run.begins("a task was polled");
+        run.goes_on("a task was polled");
         run.is_in_effect(spec.position, spec.field);
         if let Some(unpolled) = self.unpolled.take() {
             unpolled.is_there();
@@ -2083,6 +2168,9 @@ impl<'s> Task<'s> for ByHand<'s> {
             }
             self.waiting = None;
             if !run.charge(scope, spec.own, Point::PointsTask) {
+                let frame = scope.frame(self.target);
+                let left = (self.at..self.rows).map(|at| spec.nth(at, self.rows));
+                left.for_each(|row| run.excuses(spec.field, spec.sees(run, frame.row(row).get())));
                 return Poll::Ready(());
             }
             answer(run, &mut scope.frame(self.target), row);

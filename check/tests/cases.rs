@@ -5,6 +5,7 @@ use manifold_check::choices::bytes_for;
 use manifold_check::cover::{Cover, Point, counted};
 use manifold_check::ledger::Attention;
 use manifold_check::model::{Kind, Outcome};
+use manifold_check::render::{self, Way};
 use manifold_check::runner::{Case, Mode, check, describe, shrink_case};
 
 /// Runs the cases of `seed`, and fails with the smallest case found for the first failure.
@@ -380,6 +381,47 @@ fn the_cases_of_a_seed_cover_every_kind_of_work() {
     assert_eq!(missed, []);
 }
 
+/// And what goes on when the points have run out, and how it ends. Much of it takes another limit as well, or
+/// a batcher or a loader, so still more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_end_of_a_closed_request() {
+    use Point::*;
+    let cover = run_so_many_that(11, 3500, |bytes| {
+        let case = Case::read(bytes);
+        let other = case.limits.halt.is_some() || case.limits.objects.is_some();
+        let asks = |way: &Way| matches!(way.mode, render::Mode::Batch | render::Mode::LateBatch | render::Mode::TypedGet | render::Mode::TypedLoad);
+        case.limits.points.is_some() && (other || case.renderings[0].ways.iter().flatten().any(asks))
+    });
+    let points = [
+        BatcherRefuse,
+        RefusedLeaves,
+        RefusedFails,
+        RefusedAnswers,
+        RefusedAgain,
+        RefusedHolds,
+        RefusedHoldsSome,
+        RefusedInFlight,
+        LoadRefused,
+        GetRefused,
+        GetRefusedAgain,
+        GetPassedOn,
+        GetHandled,
+        ClosedGoesOn,
+        ClosedFrame,
+        ClosedTakes,
+        ClosedPure,
+        ClosedEnds,
+        ClosedHeld,
+        ClosedStop,
+        ClosedStopUnshown,
+        ClosedObjects,
+        ClosedBytes,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
 /// And an object at a field that has no position for one, in every way to hand it over, or a row of
 /// another position. A case in two hundred or so has one, so fewer are run.
 #[test]
@@ -424,7 +466,24 @@ fn has(outcome: &Outcome, is: &impl Fn(&Outcome) -> bool) -> bool {
 fn the_cases_of_a_seed_cover_every_way_to_share_a_key() {
     use Point::*;
     let cover = run_cases_that(7, |bytes| Case::read(bytes).model.shares_keys());
-    let points = [SharedKey, TypedLoad, TypedGet, LoaderKnown, LoaderJoined, LoaderFirstOther, LoaderOtherFirst, LoaderOneFrame, LoaderTwoFrames, LoaderOthers, Abstract];
+    let points = [
+        SharedKey,
+        TypedLoad,
+        TypedLoadList,
+        TypedGet,
+        LoaderKnown,
+        LoaderJoined,
+        LoaderFirstOther,
+        LoaderOtherFirst,
+        LoaderOneFrame,
+        LoaderTwoFrames,
+        LoaderOthers,
+        LoaderSharedOne,
+        LoaderSharedList,
+        LoaderSharedAlike,
+        LoaderListTwice,
+        Abstract,
+    ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);
 }

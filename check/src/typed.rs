@@ -8,13 +8,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use manifold::engine::{Context, FieldCx, FieldRef, Flow, ObjectId, Sink};
-use manifold::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
+use manifold::{Args, At, Declared, ErrorKind, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
 use manifold::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
 use crate::render::{Given, Known, Mode, Spec, write};
-use crate::rig::{Key, Run, Shared, Wait};
+use crate::rig::{Class, Desk, Key, Run, Shared, Wait};
 
 impl Resource for Shared {}
 
@@ -48,6 +48,15 @@ impl Given {
 /// it is not for a field that an effect needs.
 pub fn can_load(field: &Field) -> bool {
     field.ty.kind == Kind::Object && field.ty.depth() == 0 && !field.links.needed
+}
+
+/// Whether `field` can be resolved by the load of a list. A loader finds no nulls and no failures in one, and
+/// where it finds none at all the list is empty.
+pub fn can_load_list(field: &Field) -> bool {
+    let seen = &field.seen;
+    let linked = field.links.provides || !field.links.needs.is_empty() || field.links.provided_by.is_some() || field.links.needed;
+    let plain = !field.special && !seen.irregular && !seen.text_errors && !seen.has_nulls() && !seen.failing_items;
+    field.ty.kind == Kind::Object && field.ty.depth() == 1 && !linked && plain && !(seen.unplanned && !field.is_abstract())
 }
 
 /// Whether `field` can be resolved by a resolver that awaits loads. One that fails fails the whole
@@ -430,7 +439,7 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
             };
         }
         let ty = if non_null[marked - 1] { object.list().non_null() } else { object.list() };
-        if spec.way.mode == Mode::TypedGet {
+        if matches!(spec.way.mode, Mode::TypedGet | Mode::TypedLoad) {
             return add_list_load(builder, at, spec, ty);
         }
         if marked == 2 {
@@ -482,7 +491,7 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
         };
     }
     let ty = if non_null[marked - 1] { any.list().non_null() } else { any.list() };
-    if spec.way.mode == Mode::TypedGet {
+    if matches!(spec.way.mode, Mode::TypedGet | Mode::TypedLoad) {
         return add_any_list_load(builder, at, spec, ty);
     }
     if marked == 2 {
@@ -521,16 +530,18 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
 
 // ---- Loads ------------------------------------------------------------------------------
 
-/// What an observer is told that a loader is called: the one that is `shared` or the other, with what a key
-/// costs there.
-pub fn loader_name(shared: bool, cost: u32) -> &'static str {
-    match (shared, cost) {
-        (true, 0) => type_name::<ById<true, 0>>(),
-        (true, 1) => type_name::<ById<true, 1>>(),
-        (true, 3) => type_name::<ById<true, 3>>(),
-        (false, 0) => type_name::<ById<false, 0>>(),
-        (false, 1) => type_name::<ById<false, 1>>(),
-        (false, 3) => type_name::<ById<false, 3>>(),
+/// What an observer is told that a loader is called, with what a key costs there.
+pub fn loader_name(desk: Desk, cost: u32) -> &'static str {
+    fn of<const SHARED: bool, const COST: u32>(many: bool) -> &'static str {
+        if many { type_name::<ManyById<SHARED, COST>>() } else { type_name::<ById<SHARED, COST>>() }
+    }
+    match (desk.shared, cost) {
+        (true, 0) => of::<true, 0>(desk.many),
+        (true, 1) => of::<true, 1>(desk.many),
+        (true, 3) => of::<true, 3>(desk.many),
+        (false, 0) => of::<false, 0>(desk.many),
+        (false, 1) => of::<false, 1>(desk.many),
+        (false, 3) => of::<false, 3>(desk.many),
         (_, cost) => unreachable!("no loader costs {cost}"),
     }
 }
@@ -549,40 +560,79 @@ impl<const SHARED: bool, const COST: u32> Loader for ById<SHARED, COST> {
     const COST: u32 = COST;
 
     fn load<'a>(&'a self, keys: &'a [Key]) -> impl Future<Output = Vec<Loaded<Obj>>> + Send + 'a {
-        hit(if SHARED { Point::LoaderShared } else { Point::LoaderUnshared });
-        let asks = self.run.loads(SHARED, COST, keys);
-        async move {
-            drop(self.run.wait(self.wait).await);
-            self.run.is_in_batch(type_name::<Self>());
-            let answer = |key: &Key| match key {
-                Key::Object(id) => {
-                    hit(Point::LoadedFound);
-                    Loaded::Found(self.run.copy_of(*id))
-                }
-                Key::Missing(_) => {
-                    hit(Point::LoadedMissing);
-                    Loaded::Missing
-                }
-                Key::Failed(failing) => {
-                    hit(Point::LoadedFailed);
-                    Loaded::Failed(self.run.failure(failing, Point::KeptLoad))
-                }
-            };
-            let mut loaded: Vec<Loaded<Obj>> = keys.iter().map(answer).collect();
-            if self.run.miscounts() {
-                // One result too many or too few: the whole call fails.
-                hit(Point::LoaderMiscounts);
-                if keys.len().is_multiple_of(2) {
-                    loaded.push(Loaded::Missing)
-                } else {
-                    drop(loaded.pop())
-                }
-                self.run.fail_load(SHARED, asks, format!("loader `{}` returned {} results for {} keys", type_name::<Self>(), loaded.len(), keys.len()));
-            } else {
-                self.run.answers(SHARED, keys, &asks);
+        let find = |key: &Key| match key {
+            Key::Object(id) => Some(self.run.copy_of(*id)),
+            _ => None,
+        };
+        find_all(&self.run, self.wait, Desk { shared: SHARED, many: false }, COST, keys, type_name::<Self>(), find)
+    }
+}
+
+/// Looks lists of objects up.
+pub struct ManyById<const SHARED: bool, const COST: u32> {
+    pub run: Arc<Run>,
+    pub wait: Wait,
+}
+
+impl<const SHARED: bool, const COST: u32> Loader for ManyById<SHARED, COST> {
+    type Key = Key;
+    type Value = Vec<Obj>;
+
+    const SHARED: bool = SHARED;
+    const COST: u32 = COST;
+
+    fn load<'a>(&'a self, keys: &'a [Key]) -> impl Future<Output = Vec<Loaded<Vec<Obj>>>> + Send + 'a {
+        let find = |key: &Key| match key {
+            Key::Objects(ids) => Some(ids.iter().map(|id| self.run.copy_of(*id)).collect()),
+            _ => None,
+        };
+        find_all(&self.run, self.wait, Desk { shared: SHARED, many: true }, COST, keys, type_name::<Self>(), find)
+    }
+}
+
+/// One call of the loader called `name`, which finds under a key what `find` says.
+fn find_all<'a, V: Send + 'a>(
+    run: &'a Run,
+    wait: Wait,
+    desk: Desk,
+    cost: u32,
+    keys: &'a [Key],
+    name: &'static str,
+    find: impl Fn(&Key) -> Option<V> + Send + 'a,
+) -> impl Future<Output = Vec<Loaded<V>>> + Send + 'a {
+    hit(if desk.shared { Point::LoaderShared } else { Point::LoaderUnshared });
+    let asks = run.loads(desk, cost, keys);
+    async move {
+        drop(run.wait(wait).await);
+        run.is_in_batch(name);
+        let answer = |key: &Key| match (key, find(key)) {
+            (_, Some(found)) => {
+                hit(Point::LoadedFound);
+                Loaded::Found(found)
             }
-            loaded
+            (Key::Failed(failing), None) => {
+                hit(Point::LoadedFailed);
+                Loaded::Failed(run.failure(failing, Point::KeptLoad))
+            }
+            (_, None) => {
+                hit(Point::LoadedMissing);
+                Loaded::Missing
+            }
+        };
+        let mut loaded: Vec<Loaded<V>> = keys.iter().map(answer).collect();
+        if run.miscounts() {
+            // One result too many or too few: the whole call fails.
+            hit(Point::LoaderMiscounts);
+            if keys.len().is_multiple_of(2) {
+                loaded.push(Loaded::Missing)
+            } else {
+                drop(loaded.pop())
+            }
+            run.fail_load(desk, asks, format!("loader `{name}` returned {} results for {} keys", loaded.len(), keys.len()));
+        } else {
+            run.answers(desk, keys, &asks);
         }
+        loaded
     }
 }
 
@@ -599,7 +649,7 @@ fn key_for(spec: &Spec, run: &Run, obj: &Obj, outcome: &Outcome) -> Key {
 /// A load as data.
 fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a, ById<SHARED, COST>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ById<SHARED, COST>> {
     hit(Point::TypedLoad);
-    let run = &run.0;
+    let (run, desk) = (&run.0, Desk { shared: SHARED, many: false });
     let obj = spec.sees(run, obj);
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
@@ -618,28 +668,91 @@ fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a,
         outcome => {
             hit(Point::LoadsOne);
             let key = key_for(spec, run, obj, outcome);
-            run.asks(SHARED, &key, spec.field, obj, true);
+            run.asks(desk, &key, spec.field, obj, true);
             loads.load(key)
         }
     };
-    run.asked(spec.field, obj);
+    run.asked(desk, spec.field, obj);
     load
 }
 
-/// Awaits what the loader has for `outcome`.
-async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, obj: &Obj, loads: Lookup<'a, ById<SHARED, COST>>, outcome: &Outcome) -> Result<Option<&'a Obj>, Failure> {
+/// The load of a list, as data.
+fn load_list<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a, ManyById<SHARED, COST>>, Args(spec): Args<'a, Given>, run: &'a Shared) -> Load<ManyById<SHARED, COST>> {
+    hit(Point::TypedLoadList);
+    let (run, desk) = (&run.0, Desk { shared: SHARED, many: true });
+    let obj = spec.sees(run, obj);
+    run.started_row(spec.position, spec.field, obj);
+    spec.runs_for(run, obj);
+    let form = spec.way.form(obj);
+    let objects = spec.objects(obj);
+    let number = |item: &Outcome| match item {
+        Outcome::Object(index) => objects[*index].node.id,
+        _ => unreachable!("a list that is loaded is one of objects"),
+    };
+    let key = match &*spec.outcome(obj) {
+        Outcome::List(items) if items.is_empty() && form & 1 == 1 => None,
+        // What finds nothing and what finds a list of nothing come to the same.
+        Outcome::List(items) if items.is_empty() && form & 2 == 2 => Some(Key::Missing(obj.node.id % 3)),
+        Outcome::List(items) => Some(Key::Objects(items.iter().map(number).collect())),
+        Outcome::Error(failing) => Some(Key::Failed(failing.clone())),
+        _ => unreachable!("the field yields a list of objects"),
+    };
+    let load = match key {
+        None => {
+            hit(Point::LoadsNone);
+            spec.hands(run, obj, |_| false);
+            loads.none()
+        }
+        Some(key) => {
+            hit(Point::LoadsOne);
+            run.asks(desk, &key, spec.field, obj, true);
+            loads.load(key)
+        }
+    };
+    run.asked(desk, spec.field, obj);
+    load
+}
+
+/// What a resolver is told that awaits a load which will not be made.
+pub const LOST: &str = "the request had not enough points left";
+
+/// What came of a key that a resolver awaited.
+enum Awaited<'a> {
+    Answered(Result<Option<&'a Obj>, Failure>),
+    /// It will not be loaded, and the resolver fails with this.
+    Lost(Failure),
+}
+
+/// Awaits what the loader has for `outcome`. Where it will not be asked, the resolver may take the object
+/// from elsewhere, and then nothing of that shows.
+async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, obj: &'a Obj, loads: Lookup<'a, ById<SHARED, COST>>, outcome: &Outcome) -> Awaited<'a> {
     hit(Point::LoadsGet);
     let key = key_for(spec, run, obj, outcome);
-    run.asks(SHARED, &key, spec.field, obj, false);
+    let desk = Desk { shared: SHARED, many: false };
+    run.asks(desk, &key, spec.field, obj, false);
     let awaits = run.awaits();
-    let found = loads.get(key).await;
+    let found = loads.get(key.clone()).await;
     awaits.is_there();
-    let found = found?;
     run.is_in_effect(spec.position, spec.field);
-    if let Some(child) = found {
-        spec.arrives(run, spec.lands(run, child));
+    let lost = match found {
+        Err(failure) if failure.message() == LOST => failure,
+        found => return Awaited::Answered(found),
+    };
+    if lost != Failure::from(LOST).kind(ErrorKind::Cut) {
+        run.fault(Class::Told, format!("{} was told that a load was not made with {lost:?}", spec.name()));
     }
-    Ok(found)
+    run.loses(desk, &key, spec.field, obj);
+    if !run.does_without(spec.position, spec.field) {
+        hit(Point::GetPassedOn);
+        return Awaited::Lost(lost);
+    }
+    hit(Point::GetHandled);
+    Awaited::Answered(match outcome {
+        Outcome::Null => Ok(None),
+        Outcome::Error(failing) => Err(run.failure(failing, Point::KeptTyped)),
+        Outcome::Object(index) => Ok(Some(&spec.objects(obj)[*index])),
+        _ => unreachable!("a field of objects yields objects"),
+    })
 }
 
 /// A resolver that awaits one load.
@@ -662,7 +775,16 @@ async fn get<'a, const SHARED: bool, const COST: u32>(
     } else {
         loads
     };
-    let found = find(spec, run, obj, loads, &spec.outcome(obj)).await;
+    let found = match find(spec, run, obj, loads, &spec.outcome(obj)).await {
+        Awaited::Answered(found) => found,
+        Awaited::Lost(lost) => {
+            run.fails_unstarted(spec.field, obj, LOST);
+            return Err(lost);
+        }
+    };
+    if let Ok(Some(child)) = found {
+        spec.arrives(run, spec.lands(run, child));
+    }
     run.reported(spec.field, obj);
     spec.hands(run, obj, |_| true);
     found
@@ -680,22 +802,23 @@ async fn get_list<'a, const SHARED: bool, const COST: u32>(
     let obj = spec.sees(run, obj);
     run.started_row(spec.position, spec.field, obj);
     spec.runs_for(run, obj);
-    let found = match &*spec.outcome(obj) {
-        Outcome::List(items) => {
-            let mut found = Vec::with_capacity(items.len());
-            for item in items {
-                let key = key_for(spec, run, obj, item);
-                hit(Point::LoadsGet);
-                run.asks(SHARED, &key, spec.field, obj, false);
-                let awaits = run.awaits();
-                found.push(loads.get(key).await);
-                awaits.is_there();
-            }
-            found.into_iter().collect::<Result<Vec<_>, _>>().map(Some)
-        }
-        // A key that is not there, or whose lookup fails, stands for the whole list.
-        outcome => find(spec, run, obj, loads, outcome).await.map(|_| None),
+    let outcome = spec.outcome(obj);
+    // A key that is not there, or whose lookup fails, stands for the whole list.
+    let (items, is_list) = match &*outcome {
+        Outcome::List(items) => (&items[..], true),
+        whole => (std::slice::from_ref(whole), false),
     };
+    let mut found = Vec::with_capacity(items.len());
+    for item in items {
+        match find(spec, run, obj, loads, item).await {
+            Awaited::Answered(answer) => found.push(answer),
+            Awaited::Lost(lost) => {
+                run.fails_unstarted(spec.field, obj, LOST);
+                return Err(lost);
+            }
+        }
+    }
+    let found = found.into_iter().collect::<Result<Vec<_>, _>>().map(|found| is_list.then_some(found));
     if let Ok(Some(found)) = &found {
         // The objects arrive when the resolver returns them.
         found.iter().flatten().for_each(|child| spec.arrives(run, spec.lands(run, child)));
@@ -728,9 +851,9 @@ pub fn with_loaders(context: Context, run: &Arc<Run>, waits: [Wait; 2], costs: [
             hit(Point::LoaderCost);
         }
         match cost {
-            0 => context.with(ById::<SHARED, 0> { run, wait }),
-            1 => context.with(ById::<SHARED, 1> { run, wait }),
-            3 => context.with(ById::<SHARED, 3> { run, wait }),
+            0 => context.with(ById::<SHARED, 0> { run: run.clone(), wait }).with(ManyById::<SHARED, 0> { run, wait }),
+            1 => context.with(ById::<SHARED, 1> { run: run.clone(), wait }).with(ManyById::<SHARED, 1> { run, wait }),
+            3 => context.with(ById::<SHARED, 3> { run: run.clone(), wait }).with(ManyById::<SHARED, 3> { run, wait }),
             _ => unreachable!("no loader costs {cost}"),
         }
     }
@@ -756,7 +879,10 @@ macro_rules! add_list_loads {
     ($add:ident, $kind:ty) => {
         fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
             fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
-                builder.field(at, &spec.key, ty, get_list::<SHARED, COST>)
+                match spec.way.mode {
+                    Mode::TypedLoad => builder.field(at, &spec.key, ty, load_list::<SHARED, COST>),
+                    _ => builder.field(at, &spec.key, ty, get_list::<SHARED, COST>),
+                }
             }
             with_loader!(spec, go(builder, at, spec, ty))
         }

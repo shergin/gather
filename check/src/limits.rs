@@ -8,8 +8,8 @@ use manifold_engine::{Budget, Cut, ErrorKind, PathStep, Response};
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::model::{Model, Node};
-use crate::reference::Progress;
-use crate::render::Rendering;
+use crate::reference::{Fate, Progress};
+use crate::render::{Mode, Rendering};
 use crate::rig::Run;
 
 /// A part of what the same request takes without limits.
@@ -141,11 +141,29 @@ pub enum Shape {
 #[derive(Clone, Copy, Default)]
 struct Marks {
     resolved: usize,
+    /// There was no room for an object of it.
     refused: usize,
+    /// It failed because something that it waited for was not started.
+    failed: usize,
+}
+
+/// What became of a field that fails for want of arguments, at the rows of one object: no kernel is
+/// called that could tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmade {
+    /// The request got to it, and it failed.
+    Reached,
+    /// The request had run out of points when it got there.
+    Passed,
+    /// One or the other.
+    Unknown,
+    /// The frame with this number was opened. Once all its fields were gone through, the request has got
+    /// to it, if it was not over before that.
+    Opened(usize),
 }
 
 /// Where a request was cut short.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct End {
     /// The root field of a serial operation that it was in.
     root: Option<usize>,
@@ -172,19 +190,26 @@ pub struct Meter {
     pub bound: u64,
     rest: u64,
     pub spent: u64,
-    /// Set when objects or points were refused, whichever came first. No object is taken after
-    /// that and nothing is charged, whatever is left.
-    refused: Option<(Cut, End)>,
+    /// Set when points were refused. Nothing starts after that, and nothing is charged, whatever is left.
+    /// What has started goes on.
+    closed: Option<End>,
+    /// Set when the request ended where it was, for a reason that the rig sees: an object was refused, or a
+    /// batcher held on to what the points were refused for. No object is taken after that, and nothing
+    /// goes on.
+    over: Option<(Cut, End)>,
     /// Whether points may have been refused where nobody saw it: work is left that the points do not
     /// cover, and something else may have ended the request before its turn.
     unsure: bool,
     /// Set when the request was stopped on its own thread.
     stopped: Option<End>,
+    /// Whether a future was dropped that was not ready.
+    pub interrupted: bool,
     /// By root field, object and field.
     marks: HashMap<(Option<usize>, usize, usize), Marks>,
-    /// Where the rows are whose field fails for want of arguments, by root field, object and field: the
-    /// number of the frame, or 0 if it is known that the field was resolved there. No kernel is called.
-    unmade: HashMap<(Option<usize>, usize, usize), usize>,
+    /// The fields that fail for want of arguments, by root field, object and field.
+    unmade: HashMap<(Option<usize>, usize, usize), Unmade>,
+    /// What fields failed with because something that they waited for was not started.
+    failures: HashMap<(Option<usize>, usize, usize), String>,
     /// How many frames were opened.
     frames: usize,
     /// By root field and object: how many rows it is.
@@ -204,14 +229,24 @@ impl Meter {
         Meter { on, budget: budget.objects, bytes: budget.bytes, room: budget.objects, bound: budget.points, rest: budget.points, ..Meter::default() }
     }
 
-    /// Whether something was refused, which cuts the request short.
-    pub fn is_full(&self) -> bool {
-        self.refused.is_some()
+    /// Whether points were refused, whatever came after that.
+    pub fn has_run_out(&self) -> bool {
+        self.closed.is_some()
     }
 
-    /// What was refused first.
+    /// Whether nothing starts any more: points were refused, or the request is over.
+    pub fn is_closed(&self) -> bool {
+        self.closed.is_some() || self.is_over()
+    }
+
+    /// Whether the request ended where it was, for something that the rig has seen.
+    pub fn is_over(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// Why the request was cut short, as far as the rig has seen.
     pub fn refusal(&self) -> Option<Cut> {
-        self.refused.map(|(cut, _)| cut)
+        self.over.map(|(cut, _)| cut).or(self.closed.map(|_| Cut::Points))
     }
 
     /// Whether `points` are there.
@@ -222,7 +257,7 @@ impl Meter {
     /// The engine started work that costs `points`, so it has charged them. Returns whether they
     /// were there.
     pub fn pays(&mut self, points: u64) -> bool {
-        let covered = self.refused.is_none() && self.covers(points);
+        let covered = !self.is_closed() && self.covers(points);
         self.rest = self.rest.saturating_sub(points);
         self.spent += points;
         covered
@@ -230,19 +265,26 @@ impl Meter {
 
     /// A kernel or a batcher asks for `points`. Returns what it should be told.
     pub fn charges(&mut self, root: Option<usize>, points: u64) -> bool {
-        if self.is_full() {
+        if self.is_closed() {
             return false;
         }
         if self.covers(points) {
             return self.pays(points);
         }
-        self.refuses_points(root);
+        self.closes(root);
         false
     }
 
-    /// Work was not started for want of points.
-    pub fn refuses_points(&mut self, root: Option<usize>) {
-        self.refuses(Cut::Points, root);
+    /// Work was not started for want of points, and no other is from here on.
+    pub fn closes(&mut self, root: Option<usize>) {
+        if !self.is_over() {
+            self.closed.get_or_insert(End { root, writing: false });
+        }
+    }
+
+    /// A batcher was told that what it holds will not be started, and holds it still.
+    pub fn holds(&mut self, root: Option<usize>) {
+        self.ends(Cut::Points, root);
     }
 
     /// Whether something may have ended the request before it got to work that was left.
@@ -257,7 +299,7 @@ impl Meter {
 
     /// Whether `count` more objects are taken.
     fn fits(&self, count: usize) -> bool {
-        !self.is_full() && count <= self.room
+        !self.is_over() && count <= self.room
     }
 
     /// The root fields of a serial operation that were run.
@@ -284,11 +326,14 @@ impl Meter {
         self.stopped.get_or_insert(End { root, writing });
     }
 
-    fn refuses(&mut self, cut: Cut, root: Option<usize>) {
-        self.refused.get_or_insert((cut, End { root, writing: false }));
+    fn ends(&mut self, cut: Cut, root: Option<usize>) {
+        self.over.get_or_insert((cut, End { root, writing: false }));
     }
 
     fn takes(&mut self, root: Option<usize>, objects: &[usize]) {
+        if self.closed.is_some() && !objects.is_empty() {
+            hit(Point::ClosedTakes);
+        }
         self.gathered += objects.len();
         self.room = self.room.saturating_sub(objects.len());
         if self.on {
@@ -301,12 +346,12 @@ impl Meter {
     /// Something is handed over for `field` of `object`: `fresh` are its objects that are no rows
     /// yet, and `bytes` tells how much of it is encoded.
     pub fn hands(&mut self, root: Option<usize>, (object, field): (usize, usize), shape: Shape, fresh: &[usize], bytes: impl FnOnce() -> usize) {
-        let (count, full) = (fresh.len(), self.is_full());
+        let (count, full) = (fresh.len(), self.is_over());
         self.left = None;
         if !self.on {
             return self.takes(root, fresh);
         }
-        // No list is stored after a refusal, not even an empty one. What holds no object is.
+        // No list is stored once the request is over, not even an empty one. What holds no object is.
         let taken = match shape {
             Shape::Plain => true,
             Shape::One | Shape::List => self.fits(count),
@@ -325,7 +370,20 @@ impl Meter {
             _ if !full => self.left = Some(self.room),
             _ => {}
         }
-        self.refuses(Cut::Objects, root);
+        self.ends(Cut::Objects, root);
+    }
+
+    /// `field` fails for `object` with `message`, because something that it waited for was not started.
+    pub fn fails(&mut self, root: Option<usize>, object: usize, field: usize, message: &str) {
+        if self.on {
+            self.marks.entry((root, object, field)).or_default().failed += 1;
+            self.failures.insert((root, object, field), message.to_owned());
+        }
+    }
+
+    /// Whether `field` of `object` has a result, or has failed.
+    pub fn is_answered(&self, root: Option<usize>, object: usize, field: usize) -> bool {
+        self.marks.get(&(root, object, field)).is_some_and(|marks| marks.resolved + marks.refused + marks.failed > 0)
     }
 
     /// `object` was given to be filed, and it was or not. Returns whether that is wrong.
@@ -333,9 +391,9 @@ impl Meter {
         let wrong = filed != self.fits(1);
         if filed {
             self.takes(root, &[object]);
-        } else if self.on && !self.is_full() {
+        } else if self.on && !self.is_over() {
             hit(Point::ObjectsFile);
-            self.refuses(Cut::Objects, root);
+            self.ends(Cut::Objects, root);
         }
         wrong
     }
@@ -346,29 +404,40 @@ impl Meter {
     }
 
     /// `field` fails for `object` for want of arguments, if the request gets to that field of the
-    /// frame that was just opened. `resolved` says that it has.
-    pub fn fails(&mut self, root: Option<usize>, object: usize, field: usize, resolved: bool) {
-        self.unmade.insert((root, object, field), if resolved { 0 } else { self.frames });
-    }
-
-    /// Whether the request did not get to `field` of `object`, which fails for want of arguments.
-    /// `None` if it had opened the frame and work was refused after that.
-    fn lacks_unmade(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
-        match self.unmade.get(&(root, object, field)) {
-            None => Some(true),
-            // Nothing but a refusal keeps a field from being resolved once its frame is open, and
-            // then no other frame is opened.
-            Some(frame) if *frame < self.frames || !(self.is_full() || self.unsure) => Some(false),
-            Some(_) => None,
+    /// frame that was just opened.
+    pub fn is_unmade(&mut self, root: Option<usize>, object: usize, field: usize, unmade: Unmade) {
+        let known = self.unmade.entry((root, object, field)).or_insert(unmade);
+        // What is known for sure stays.
+        if *known != Unmade::Reached || matches!(unmade, Unmade::Passed) {
+            *known = unmade;
         }
     }
 
-    fn lacks(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
+    /// How many frames were opened.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Whether the request did not get to `field` of `object`, which fails for want of arguments. `None`
+    /// if it had opened the frame, and was over at some time after that.
+    fn lacks_unmade(&self, root: Option<usize>, object: usize, field: usize) -> Option<bool> {
+        match self.unmade.get(&(root, object, field)) {
+            None | Some(Unmade::Passed) => Some(true),
+            Some(Unmade::Reached) => Some(false),
+            Some(Unmade::Unknown) => None,
+            // No other frame is opened once the request is over.
+            Some(Unmade::Opened(frame)) => (*frame < self.frames || !self.is_over()).then_some(false),
+        }
+    }
+
+    /// What became of `field` of `object`. `None` if that is not the same at all of its rows.
+    fn fate(&self, root: Option<usize>, object: usize, field: usize) -> Option<Fate> {
         let marks = self.marks.get(&(root, object, field)).copied().unwrap_or_default();
         let rows = self.rows.get(&(root, object)).copied().unwrap_or(1);
         match marks {
-            Marks { resolved: 0, .. } => Some(true),
-            Marks { resolved, refused: 0 } if resolved >= rows => Some(false),
+            Marks { resolved: 0, failed: 0, .. } => Some(Fate::Lacking),
+            Marks { resolved, refused: 0, failed: 0 } if resolved >= rows => Some(Fate::Resolved),
+            Marks { resolved: 0, refused: 0, failed } if failed >= rows => self.failures.get(&(root, object, field)).cloned().map(Fate::Failed),
             _ => None,
         }
     }
@@ -376,27 +445,53 @@ impl Meter {
 
 // ---- What may have happened ---------------------------------------------------------------
 
-/// One account of a request that has limits: why its work ended, and where. On one thread there is
+/// One account of a request that has limits: why it was cut short, and where. On one thread there is
 /// one that is right. When it was stopped from another thread nobody saw where it was then.
-#[derive(Clone, Copy)]
-pub struct Account(Option<(Cut, End)>);
+#[derive(Clone, Copy, Debug)]
+pub struct Account(Option<CutShort>);
+
+#[derive(Clone, Copy, Debug)]
+struct CutShort {
+    cut: Cut,
+    end: End,
+    /// Whether it was over there. If not, nothing more started, and what had started went on to its end.
+    over: bool,
+}
 
 /// The accounts that `meter` leaves open. `elsewhere` says that the request was stopped from
 /// another thread.
 pub fn accounts(meter: &Meter, elsewhere: bool) -> Vec<Account> {
-    let last = meter.last;
-    let mut open = match (meter.refused, meter.stopped) {
-        (Some(refused), _) => return vec![Account(Some(refused))],
-        (_, Some(end)) => vec![Account(Some((Cut::Stop, end)))],
-        _ if elsewhere => {
-            let end = |writing| Account(Some((Cut::Stop, End { root: last, writing })));
-            vec![end(false), end(true), Account(None)]
+    let account = |cut, end, over| Account(Some(CutShort { cut, end, over }));
+    let at = |writing| End { root: meter.last, writing };
+    if let Some((cut, end)) = meter.over {
+        return vec![account(cut, end, true)];
+    }
+    // A stop of a request that has run out of points is the reason if it took something away: what was
+    // in flight then was dropped, or objects that were in no frame yet were not looked at.
+    let lost = meter.interrupted || meter.framed != meter.gathered;
+    let after_points = |end, stopped: bool| match (stopped, lost) {
+        (false, _) => vec![account(Cut::Points, end, false)],
+        (true, true) => vec![account(Cut::Stop, end, true)],
+        (true, false) => vec![account(Cut::Points, end, true)],
+    };
+    let stopped = meter.stopped.filter(|end| !end.writing);
+    if let Some(end) = meter.closed {
+        let mut open = after_points(end, stopped.is_some() || (elsewhere && lost));
+        if elsewhere && !lost {
+            // It may have come before the request looked at how much it has stored.
+            open.push(account(Cut::Points, end, true));
         }
-        _ => vec![Account(None)],
+        return open;
+    }
+    let mut open = match meter.stopped {
+        Some(end) => vec![account(Cut::Stop, end, true)],
+        None if elsewhere => vec![account(Cut::Stop, at(false), true), account(Cut::Stop, at(true), true), Account(None)],
+        None => vec![Account(None)],
     };
     if meter.unsure {
         hit(Point::PointsUnsure);
-        open.push(Account(Some((Cut::Points, End { root: last, writing: false }))));
+        open.extend(after_points(at(false), stopped.is_some() || elsewhere));
+        open.extend(after_points(at(false), false));
     }
     open
 }
@@ -419,36 +514,48 @@ pub struct Seen<'a> {
 
 impl Progress for Seen<'_> {
     fn reason(&self) -> Option<Cut> {
-        let (cut, end) = self.account.0?;
+        let CutShort { cut, end, .. } = self.account.0?;
         // Only a serial operation looks again once it writes.
         (self.serial || !end.writing).then_some(cut)
     }
 
-    fn lacks(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> bool {
-        let Some((_, end)) = self.account.0 else { return false };
+    fn fate(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> Fate {
+        let Some(CutShort { end, over, .. }) = self.account.0 else { return Fate::Resolved };
         if self.serial && path.len() == 1 && !self.meter.entered.contains(&field) {
             hit(Point::CutSerial);
             if !self.stored[node.position][field] {
                 hit(Point::CutSerialPure);
             }
-            return true;
+            return Fate::Lacking;
         }
         if end.root != root || end.writing || !self.stored[node.position][field] {
-            return false;
+            return Fate::Resolved;
         }
-        let lacks = match self.model.refusing(node.position, field) {
-            Some(refusing) => self.lacks_unmade(root, node, field, refusing),
-            None => self.meter.lacks(root, node.id, field),
+        let leader = self.model.positions[node.position].leader(field);
+        let is_pure = self.rendering.ways[node.position][leader].mode == Mode::Pure;
+        let fate = match self.model.refusing(node.position, field) {
+            // A pure field is no work: it is computed for whatever the work that goes on brings.
+            _ if is_pure && !over => {
+                hit(Point::ClosedPure);
+                Some(Fate::Resolved)
+            }
+            Some(refusing) => self.lacks_unmade(root, node, field, refusing).map(|lacks| if lacks { Fate::Lacking } else { Fate::Resolved }),
+            None => self.meter.fate(root, node.id, field),
         };
-        lacks.unwrap_or_else(|| {
+        fate.unwrap_or_else(|| {
             hit(Point::CutTaken);
-            self.response.errors.iter().any(|error| error.kind == ErrorKind::Cut && error.path == path)
+            let failed = self.meter.failures.get(&(root, node.id, field));
+            match self.response.errors.iter().find(|error| error.kind == ErrorKind::Cut && error.path == path) {
+                None => Fate::Resolved,
+                Some(error) if failed == Some(&error.message) => Fate::Failed(error.message.clone()),
+                Some(_) => Fate::Lacking,
+            }
         })
     }
 
     fn too_long(&self, root: Option<usize>) -> bool {
-        // Where something else ended the work, nobody looked after that.
-        let looked = self.account.0.is_none_or(|(_, end)| end.root != root || end.writing);
+        // Nobody looks once the request is over for something else.
+        let looked = self.account.0.is_none_or(|CutShort { end, over, .. }| !over || end.root != root || end.writing);
         looked && self.meter.stored.get(&root).is_some_and(|stored| *stored > self.meter.bytes)
     }
 

@@ -63,6 +63,13 @@
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
 //! recorded at each of them. An object that no result refers to is not written.
 //!
+//! Loads. What a loader finds is one object, or a list of them. Nothing found is a null, and where a list is
+//! declared a list without items. Under one key of a loader that is shared there is one result for all
+//! fields that are alike: declared as the same type, but for whether the whole may be null, with objects
+//! that go to the same positions. Its objects are rows once, are taken once from the budget, and the work
+//! below them is done once, however many objects and fields have the result. Fields that are not alike have
+//! the same found for them again, with rows of their own.
+//!
 //! Fields of abstract types: an object is written at the position for its object type. One of a
 //! type that the field was not planned for is an error at the object's place, which names the type
 //! and the field. So is an object where one is declared and the field has no position at all, and a row that was
@@ -170,12 +177,14 @@
 //!   it was cut short, is an error of kind `Cut` that names the field and the reason, and is then
 //!   null or a violation like any other error. A field that its effect did not report is such a
 //!   field too. All other fields are what they are without limits.
-//! * What ends the work is the first of these. Work that costs more points than are left, see below: it
-//!   does not start. An object more than the budget allows: the field
+//! * Work that costs more points than are left does not start, see below. The request is *closed* then: no
+//!   effect starts from there on, and no batch, whatever it costs. What has started goes on to its end.
+//! * What makes the request *over* is the first of these. An object more than the budget allows: the field
 //!   that it was handed over for has no result, and none has a field that is given an object or a
 //!   list after that. A stop, which counts from the next time the request looks, and it looks between any two
-//!   units of its work. More bytes encoded for stored values than the response may have.
-//! * After it no object is taken, whatever room is left: one that is filed gets no row. No kernel is
+//!   units of its work. More bytes encoded for stored values than the response may have. And a batcher that
+//!   holds on to what the points were not there for.
+//! * After that no object is taken, whatever room is left: one that is filed gets no row. No kernel is
 //!   called for a stored field, no future is polled, and what was in flight is dropped. A future
 //!   that is given to `once` then is dropped unpolled, and its callback does not run.
 //! * Bytes. The response is refused, and `data` is null, if what is written is longer than the
@@ -188,15 +197,37 @@
 //! * Errors. The first errors are listed, as many as the budget says, in document order. The others
 //!   are counted. Nothing else changes.
 //! * `cut` says why the response lacks something. It is `Bytes` if and only if the response was
-//!   refused. Otherwise it is `Stop`, `Points` or `Objects`, whichever ended the work, if and only if there
+//!   refused. Otherwise it is `Stop`, `Points` or `Objects`, if and only if there
 //!   is an error of kind `Cut`, listed or not. Otherwise it is `None`, and the response is the one
-//!   without limits, but for the errors that are not listed.
+//!   without limits, but for the errors that are not listed. Of a request that was closed and then over it
+//!   is what made it over, and so is the reason that every missing field names. But a stop that took
+//!   nothing away leaves the points as the reason: one that found nothing in flight, and no object that is in
+//!   no frame yet.
 //! * A serial operation has one budget of points and one of objects. After a cut no root field runs, a pure one
 //!   neither, and each is an error of kind `Cut`. Nor does one after a root field that made the
 //!   response too long, or whose violation reached the root. A stop between two of them, or while
 //!   one is written, is seen before the next.
 //!
-//! * A request that is cut short is ready in the poll in which that happened, whatever is in flight.
+//! * A request that is over is ready in the poll in which that happened, whatever is in flight. One that is
+//!   closed is ready when nothing is in flight any more.
+//!
+//! Closed requests. What is in flight is not dropped, and what it brings is taken like anything else: its
+//! objects, within the budget, are rows of frames, and the pure fields that are stored are computed for
+//! them. The effects of these frames do not start, and neither do those that waited for a field they need.
+//! Each of these is a field that the request did not get to, and so is one of an effect whose arguments
+//! cannot be made.
+//!
+//! * When nothing can run, each batcher that holds something is told that it will not start, in the place of
+//!   being released: once, and again if it is asked for something again. One that holds nothing is told
+//!   nothing. What becomes of the rows is the batcher's to say. It may leave them, and then their fields are
+//!   ones that the request did not get to. It may fail them, with an error of kind `Cut`, or answer them.
+//! * If it still holds some of them, the request is over, with the points as the reason.
+//! * A loader lets go of its keys. A field that is a load as data is one that the request did not get to. A
+//!   resolver that awaits the answer is told so, with a failure of kind `Cut`, and so is one that asks for a
+//!   key after that. It goes on: it may fail with what it was told, which is then the error of its field, or
+//!   do without and have its result like any other. A key that was sent before the request was closed has its
+//!   answer.
+//! * So nothing hangs, and a request that is closed and not over ends with nothing in flight.
 //!
 //! Points. Work is charged for before it starts, and nothing else is:
 //!
@@ -211,15 +242,19 @@
 //! With a budget:
 //!
 //! * A charge that the points left do not cover is refused. Nothing is charged for it, the work does not
-//!   start, and the request is cut short. So is every charge after a cut, whatever cut the request short
-//!   and however little is asked for: the reason stays the first one.
+//!   start, and the request is closed. So is every charge after that, or after the request was over,
+//!   however little is asked for.
 //! * No request spends more than its budget, nor more than it spends without limits. One whose budget
 //!   covers that is not cut short for points.
 //! * The effects that need nothing start in the order of their fields when their frame is opened, and a
 //!   stop is not looked at in between. The refused one is the first of them that did not start, on any
 //!   frame, and the points did not cover it. The others start when nothing else can run, as do the calls
-//!   of loaders. If one is left at the end that the points did not cover, it was refused; which of several
-//!   it was makes no difference to the response.
+//!   of loaders.
+//! * Nobody is told of an effect that was refused its points. The rig finds it out when the engine has gone
+//!   past it: when something else starts that waited, when the request returns to its executor, or when it
+//!   ends. Where it does not know which rows a frame has, it does not know either whether an effect
+//!   has what it needs. Then it takes the engine's word, if there is an effect that may have been refused:
+//!   when a charge is refused that the points cover, or when a batcher is told that it will not start.
 //! * If the request was stopped as well, or had stored too much, before it got to such work, it is not
 //!   known which came first. Either may be the reason then, and the response is held to the one or the
 //!   other, whole.
@@ -228,6 +263,10 @@
 //! result for a field and some have none, and the rig does not know which row is where. Such a field
 //! is taken from the response: it has a result unless there is a `Cut` error at its path.
 //! Everything else in the response is held to that.
+//!
+//! Where events happen on other threads, and a stop may come at any time, all of this holds as well, but for
+//! one thing. Nobody knows when a stop was seen, or whether it was: of a request that was closed it is the
+//! reason if it took something away, and of another one it may be or not.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -289,14 +328,25 @@ impl Expected {
     }
 }
 
+/// What became of a field of an object in a request that has limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// It has the result that it has without limits.
+    Resolved,
+    /// The request was cut short before it had one, or before it was run.
+    Lacking,
+    /// It failed with this, because something that it waited for was not started.
+    Failed(String),
+}
+
 /// What is known of a request that has limits. `root` is a root field of a serial operation, and
 /// `None` for any other.
 pub trait Progress {
-    /// Why the work ended early, if it did.
+    /// Why the request was cut short, if it was.
     fn reason(&self) -> Option<Cut>;
 
-    /// Whether it ended before `field` of `node` had its result, or before it was run.
-    fn lacks(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> bool;
+    /// What became of `field` of `node`, which is at `path`.
+    fn fate(&self, root: Option<usize>, node: &Node, field: usize, path: &[PathStep]) -> Fate;
 
     /// Whether more was encoded for stored values than the response may have.
     fn too_long(&self, root: Option<usize>) -> bool;
@@ -474,7 +524,7 @@ fn fails(model: &Model, node: &Node, field: usize) -> bool {
 }
 
 /// What an error says of the reason.
-fn reads(cut: Cut) -> &'static str {
+pub fn reads(cut: Cut) -> &'static str {
     match cut {
         Cut::Stop => "the request was stopped",
         Cut::Points => "the request had not enough points left",
@@ -649,9 +699,14 @@ impl<'m> Walk<'m> {
             if self.serial && self.path.len() == 1 && progress.too_long(self.root) {
                 return self.overflow();
             }
-            if let Some(cut) = progress.reason().filter(|_| progress.lacks(self.root, node, field, &self.path)) {
+            let missing = progress.reason().and_then(|cut| match progress.fate(self.root, node, field, &self.path) {
+                Fate::Resolved => None,
+                Fate::Lacking => Some(format!("field `{}` was not resolved: {}", declared.key, reads(cut))),
+                Fate::Failed(message) => Some(message),
+            });
+            if let Some(message) = missing {
                 self.short = true;
-                self.record(format!("field `{}` was not resolved: {}", declared.key, reads(cut)), ErrorKind::Cut, None);
+                self.record(message, ErrorKind::Cut, None);
                 return self.level(start, !declared.ty.non_null[0], Err(Violation));
             }
         }

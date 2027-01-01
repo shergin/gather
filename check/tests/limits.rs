@@ -6,7 +6,7 @@ use common::*;
 use manifold_check::choices::Choices;
 use manifold_check::limits::{Halt, Limits, Meter};
 use manifold_check::model::{Kind, Model, Node, Outcome};
-use manifold_check::reference::{Expected, Progress, execute, execute_within, stored_size};
+use manifold_check::reference::{Expected, Fate, Progress, execute, execute_within, stored_size};
 use manifold_engine::{Budget, Cut, ErrorKind, PathStep};
 
 /// A request of which nothing is known but what is said here.
@@ -15,6 +15,8 @@ struct Known {
     reason: Option<Cut>,
     /// The fields that have no result, by object and field.
     lacking: Vec<(usize, usize)>,
+    /// Those that failed for what they waited for, with the message.
+    failed: Vec<(usize, usize, &'static str)>,
     /// The root field, or `None` for the request, for which too much is stored.
     too_long: Option<Option<usize>>,
 }
@@ -24,8 +26,12 @@ impl Progress for Known {
         self.reason
     }
 
-    fn lacks(&self, _: Option<usize>, node: &Node, field: usize, _: &[PathStep]) -> bool {
-        self.lacking.contains(&(node.id, field))
+    fn fate(&self, _: Option<usize>, node: &Node, field: usize, _: &[PathStep]) -> Fate {
+        match self.failed.iter().find(|(id, failed, _)| (*id, *failed) == (node.id, field)) {
+            Some((.., message)) => Fate::Failed((*message).to_owned()),
+            None if self.lacking.contains(&(node.id, field)) => Fate::Lacking,
+            None => Fate::Resolved,
+        }
     }
 
     fn too_long(&self, root: Option<usize>) -> bool {
@@ -63,7 +69,7 @@ const WHOLE: &str = r#"{"f0":7,"f1":{"f0":"a\u000Ab"}}"#;
 
 #[test]
 fn a_field_without_a_result_is_an_error_that_bubbles() {
-    let known = |lacking| Known { reason: Some(Cut::Stop), lacking, too_long: None };
+    let known = |lacking| Known { reason: Some(Cut::Stop), lacking, ..Known::default() };
     let run = |mark, lacking| summary(&execute_within(&nested(mark), &known(lacking), false, usize::MAX));
     let stop = Some(Cut::Stop);
     assert_eq!(run("?", vec![(1, 0)]), (r#"{"f0":7,"f1":null}"#.to_owned(), stop, vec![(ErrorKind::Cut, "f1.f0".to_owned())]));
@@ -71,6 +77,18 @@ fn a_field_without_a_result_is_an_error_that_bubbles() {
     assert_eq!(run("?", vec![(0, 1)]), (r#"{"f0":7,"f1":null}"#.to_owned(), stop, vec![(ErrorKind::Cut, "f1".to_owned())]));
     // Nothing is missing, so nothing was cut.
     assert_eq!(run("?", vec![]), (WHOLE.to_owned(), None, vec![]));
+}
+
+#[test]
+fn a_field_that_failed_for_what_it_waited_for_is_an_error_of_its_own() {
+    let run = |reason, lacking| execute_within(&nested("?"), &Known { reason: Some(reason), lacking, failed: vec![(1, 0, "lost")], too_long: None }, false, usize::MAX);
+    let found = |expected: Expected| (expected.data.to_json(0), expected.cut, expected.errors.into_iter().map(|error| (error.kind, error.message)).collect::<Vec<_>>());
+    let error = |message: &str| vec![(ErrorKind::Cut, message.to_owned())];
+    assert_eq!(found(run(Cut::Points, vec![])), (r#"{"f0":7,"f1":null}"#.to_owned(), Some(Cut::Points), error("lost")));
+    // The reason of the response is another one than the field's own, if something came after the points.
+    assert_eq!(found(run(Cut::Stop, vec![])), (r#"{"f0":7,"f1":null}"#.to_owned(), Some(Cut::Stop), error("lost")));
+    // `f0` may not be null, so nothing after it is looked at.
+    assert_eq!(found(run(Cut::Points, vec![(0, 0)])), ("null".to_owned(), Some(Cut::Points), error("field `f0` was not resolved: the request had not enough points left")));
 }
 
 #[test]
@@ -102,7 +120,7 @@ fn what_is_stored_is_the_text_of_leaves() {
 
 #[test]
 fn errors_beyond_the_budget_are_counted() {
-    let expected = || execute_within(&nested("?"), &Known { reason: Some(Cut::Objects), lacking: vec![(1, 0)], too_long: None }, false, usize::MAX);
+    let expected = || execute_within(&nested("?"), &Known { reason: Some(Cut::Objects), lacking: vec![(1, 0)], ..Known::default() }, false, usize::MAX);
     for (budget, listed, unlisted) in [(0, 0, 1), (1, 1, 0), (9, 1, 0)] {
         let expected = expected().listing(budget);
         assert_eq!((expected.errors.len(), expected.unlisted, expected.cut), (listed, unlisted, Some(Cut::Objects)));
@@ -120,6 +138,12 @@ fn charges_are_taken_in_order_until_one_is_refused() {
     // Not even nothing is charged after that.
     assert!(!meter.charges(None, 0));
     assert_eq!((meter.spent, meter.refusal()), (5, Some(Cut::Points)));
+    // What goes on brings objects, until there is no room for one.
+    assert!(meter.is_closed() && !meter.is_over());
+    assert!(!meter.files(None, 0, true));
+    meter.holds(None);
+    assert!(meter.is_over());
+    assert!(!meter.files(None, 1, false), "an object that is not taken then is none too few");
     assert!(!Meter::new(true, Budget { points: 5, ..Budget::UNLIMITED }).pays(6));
 }
 
