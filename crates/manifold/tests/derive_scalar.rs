@@ -433,7 +433,7 @@ fn two_scalars_of_one_name() {
         cents: Cents,
         coins: Coins,
     }
-    assert_eq!(mistake::<Root>(), "type `Cents` is defined twice");
+    assert_eq!(mistake::<Root>(), two_rust_types::<Cents, Coins>("Cents"));
 }
 
 /// The scalar is added once, whatever refers to it.

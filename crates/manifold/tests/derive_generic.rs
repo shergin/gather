@@ -7,11 +7,10 @@
 
 mod derive_kit;
 
-use std::any::type_name;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use derive_kit::{check, check_schema, mistake, schema};
+use derive_kit::{check, check_schema, mistake, schema, two_rust_types};
 use futures::executor::block_on;
 use manifold::*;
 
@@ -66,12 +65,6 @@ fn printed(schema: &Schema, name: &str) -> String {
     let text = format!("\n{}", schema.definition());
     let start = text.find(&format!("\ntype {name} ")).unwrap_or_else(|| panic!("there is no type `{name}` in{text}"));
     text[start + 1..].split("\n}").next().unwrap().to_owned() + "\n}"
-}
-
-/// What is wrong with a schema that has the Rust types `A` and `B`, in that order, as its
-/// object type `name`.
-fn two_rust_types<A, B>(name: &str) -> String {
-    format!("object type `{name}` is two Rust types, `{}` and `{}`: one of them has to have another name", type_name::<A>(), type_name::<B>())
 }
 
 /// The reply to one request on `root`, with everything in `context` that its methods take.
@@ -721,8 +714,8 @@ fn two_types_of_one_name() {
 }
 
 /// Types of one name are registered and asked for like any other, each as often as it is met,
-/// and every one that comes after another is said once. A constant that tells two apart is
-/// in what is said.
+/// and every one that comes after the first is said once. A constant that tells two apart is in
+/// what is said.
 #[test]
 fn types_of_one_name_are_said_when_the_schema_is_built() {
     #[derive(Object)]
@@ -756,7 +749,7 @@ fn types_of_one_name_are_said_when_the_schema_is_built() {
     b.describe(two, "Said of it all the same.");
     assert_eq!(
         b.build().unwrap_err().to_string(),
-        "object type `ReviewSome` is two Rust types, \
+        "type `ReviewSome` is two Rust types, \
         `derive_generic::types_of_one_name_are_said_when_the_schema_is_built::Some<derive_generic::Review, 1>` and \
         `derive_generic::types_of_one_name_are_said_when_the_schema_is_built::Some<derive_generic::Review, 2>`: one of them has to have another name"
     );
@@ -767,7 +760,7 @@ fn types_of_one_name_are_said_when_the_schema_is_built() {
     b.register::<Some<Review, 2>>();
     b.register::<Some<Review, 3>>();
     b.register::<Query>();
-    let (second, third) = (two_rust_types::<Some<Review, 1>, Some<Review, 2>>("ReviewSome"), two_rust_types::<Some<Review, 2>, Some<Review, 3>>("ReviewSome"));
+    let (second, third) = (two_rust_types::<Some<Review, 1>, Some<Review, 2>>("ReviewSome"), two_rust_types::<Some<Review, 1>, Some<Review, 3>>("ReviewSome"));
     assert_eq!(b.build().unwrap_err().to_string(), format!("{second}\n{third}"));
 }
 

@@ -368,7 +368,7 @@ const PAGE: &str = "#[derive(/*^*/Object)] struct Page<T: ObjectType> { items: V
 /// What is wrong with the parameters of an object type, with its name, and with its block.
 fn refused_parameters() -> Vec<Refused> {
     const IN_BRACES: &str = "and a name has one of those in braces";
-    const OTHER_PAGES: &str = "a batch is given the objects of its block, which are for every parameter: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`";
+    const OTHER_PAGES: &str = "a batch takes the objects of its own block, whatever their parameters are: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`";
     let page = PAGE.replace(HERE, "");
     // What a block leaves out is said at the derive, which looks for the block.
     let of_block = |name, block: &str, says| by_the_compiler(item(name, &format!("{PAGE}#[resolvers] {block}"), says));
@@ -551,7 +551,7 @@ fn refused_directives() -> Vec<Refused> {
         list(
             "directives_of_a_scalar",
             "#[derive(Scalar)] #[graphql(/*^*/directives = [key()])] struct Own(i32);",
-            "`directives` is not an option here: `Scalar` takes `description`, and the scalar's name is its `ScalarType`'s to say",
+            "`directives` is not an option here: `Scalar` takes `description`, and directives are applied to a scalar with `SchemaBuilder::apply`",
         ),
         list("directives_of_arguments", "#[derive(Arguments)] #[graphql(/*^*/directives = [key()])] struct Page { x: i32 }", "`directives` is not an option here: there is none"),
         list(
@@ -565,12 +565,9 @@ fn refused_directives() -> Vec<Refused> {
             "`directives` is not an option here: what a value of an interface holds takes none",
         ),
         // What is no list of directives.
-        by_the_compiler(list("one_directive_and_no_list", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/key())] x: i32 }", "`manifold::Directive` is not an iterator")),
+        by_the_compiler(list("a_name_and_no_directive", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/\"key\")] x: i32 }", "`&str` is not an iterator")),
         by_the_compiler(list("a_list_of_names", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/[\"key\"])] x: i32 }", "expected `Directive`, found `&str`")),
         by_the_compiler(list("directives_by_reference", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/&[key()])] x: i32 }", "expected `Directive`, found `&Directive`")),
-        by_the_compiler(list("one_directive_of_a_value", "#[derive(Enum)] enum Color { #[graphql(directives = /*^*/key())] Red }", "`manifold::Directive` is not an iterator")),
-        by_the_compiler(of_block("one_directive_of_a_method", "#[graphql(directives = /*^*/key())] fn a(&self) -> i32 { 1 }", "`manifold::Directive` is not an iterator")),
-        by_the_compiler(of_block("one_directive_of_a_parameter", "fn a(&self, #[graphql(directives = /*^*/key())] n: i32) -> i32 { 1 }", "`manifold::Directive` is not an iterator")),
         by_the_compiler(list("a_directive_of_no_function", "#[derive(Object)] struct Query { #[graphql(directives = [/*^*/lock()])] x: i32 }", "cannot find function `lock` in this scope")),
         by_the_compiler(of_block(
             "a_value_of_no_kind",

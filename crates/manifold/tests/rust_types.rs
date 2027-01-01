@@ -177,7 +177,7 @@ fn a_name_is_registered_for_one_rust_type() {
     let mut b = Schema::builder();
     b.register::<Library>();
     b.register::<Impostor>();
-    let two = "object type `Author` is two Rust types, `rust_types::Author` and `rust_types::a_name_is_registered_for_one_rust_type::Impostor`: one of them has to have another name";
+    let two = "type `Author` is two Rust types, `rust_types::Author` and `rust_types::a_name_is_registered_for_one_rust_type::Impostor`: one of them has to have another name";
     assert_eq!(schema_errors(b), [two]);
 
     let mut b = Schema::builder();

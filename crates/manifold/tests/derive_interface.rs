@@ -741,10 +741,10 @@ fn two_enums_of_one_name() {
         _Post(&'a Post),
     }
     let mut b = Schema::builder();
+    b.register::<Root>();
     b.register_interface::<Node>();
     b.register_union::<Other>();
-    let error = b.build().unwrap_err().to_string();
-    assert!(error.contains("type `Node` is defined twice"), "{error}");
+    assert_eq!(b.build().unwrap_err().to_string(), two_rust_types::<Node, Other>("Node"));
 
     mod other {
         use super::*;
@@ -756,10 +756,10 @@ fn two_enums_of_one_name() {
         }
     }
     let mut b = Schema::builder();
+    b.register::<Root>();
     b.register_interface::<Node>();
     b.register_interface::<other::Node>();
-    let error = b.build().unwrap_err().to_string();
-    assert!(error.contains("type `Node` is defined twice"), "{error}");
+    assert_eq!(b.build().unwrap_err().to_string(), two_rust_types::<Node, other::Node>("Node"));
 }
 
 // ---- The builder ------------------------------------------------------------------------

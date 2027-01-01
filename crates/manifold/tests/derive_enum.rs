@@ -168,7 +168,7 @@ fn two_enums_of_one_name() {
         color: Color,
         paint: Paint,
     }
-    assert_eq!(mistake::<Root>(), "type `Color` is defined twice\nenum value `Color.RED` is defined twice");
+    assert_eq!(mistake::<Root>(), "type `Color` is two Rust types, `derive_enum::Color` and `derive_enum::two_enums_of_one_name::Paint`: one of them has to have another name");
 }
 
 #[test]

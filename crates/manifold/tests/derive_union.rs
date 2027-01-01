@@ -514,8 +514,7 @@ fn two_enums_of_one_name() {
         fn b(&self) -> Option<other::Found<'_>> { None }
     }
     let _ = Query { rows: rows() }.rows;
-    let mistake = mistake::<Query>();
-    assert!(mistake.contains("type `Found` is defined twice"), "{mistake}");
+    assert_eq!(mistake::<Query>(), two_rust_types::<Found, other::Found>("Found"));
 }
 
 // ---- Enums that a macro writes ----------------------------------------------------------
