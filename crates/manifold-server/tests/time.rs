@@ -59,7 +59,7 @@ async fn the_time_counts_from_the_head() {
 #[tokio::test(start_paused = true)]
 async fn a_time_without_an_end_is_none() {
     let kit = Kit::built(|handler| handler.time(Duration::MAX));
-    kit.ask(post("{ slow(millis: 2000000000) }")).await.is(200, r#"{"data":{"slow":2000000000}}"#);
+    Whole::of(kit.handler.handle(post("{ slow(millis: 2000000000) }")).await).await.is(200, r#"{"data":{"slow":2000000000}}"#);
 }
 
 #[tokio::test(start_paused = true)]

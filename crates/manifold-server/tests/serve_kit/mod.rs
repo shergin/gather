@@ -16,7 +16,7 @@ use http::request::Parts;
 use http::{HeaderMap, Request, Response};
 use http_body::{Frame, SizeHint};
 use http_body_util::{BodyExt, Full};
-use manifold::{Context, EventStream, Object, Reply, Resource, Schema, resolvers};
+use manifold::{Context, EventStream, Failure, Loaded, Loader, Lookup, Object, Reply, Resource, Schema, resolvers};
 use manifold_server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, Panic};
 use tokio::sync::Notify;
 use tokio::time::{Sleep, sleep, timeout};
@@ -158,6 +158,20 @@ pub struct Viewer(pub String);
 
 impl Resource for Viewer {}
 
+/// Loads the square of a number, and records the keys of each call.
+#[derive(Clone, Default)]
+pub struct Squares(pub Arc<Mutex<Vec<Vec<i32>>>>);
+
+impl Loader for Squares {
+    type Key = i32;
+    type Value = i32;
+
+    async fn load<'a>(&'a self, keys: &'a [i32]) -> Vec<Loaded<i32>> {
+        self.0.lock().unwrap().push(keys.to_vec());
+        keys.iter().map(|key| Loaded::Found(key * key)).collect()
+    }
+}
+
 #[derive(Object)]
 struct Query {
     #[graphql(skip)]
@@ -187,6 +201,18 @@ impl Query {
 
     fn fail(&self, with: String) -> Result<Option<String>, String> {
         Err(with)
+    }
+
+    /// The square of the next number of a channel, which is loaded.
+    async fn square(&self, on: String, squares: Lookup<'_, Squares>) -> Result<Option<i32>, Failure> {
+        let Some(number) = self.hub.listen(on).next().await else { return Ok(None) };
+        Ok(squares.get(number).await?.copied())
+    }
+
+    /// The square of a number, after something of tokio's that is ready.
+    async fn squared(&self, of: i32, squares: Lookup<'_, Squares>) -> Result<Option<i32>, Failure> {
+        tokio::task::consume_budget().await;
+        Ok(squares.get(of).await?.copied())
     }
 
     async fn panics(&self) -> Option<i32> {
@@ -379,12 +405,12 @@ impl Kit {
         B: http_body::Body + Send + 'static,
         B::Data: Send,
     {
-        Whole::of(self.handler.handle(request).await).await
+        Whole::of(timeout(PATIENCE, self.handler.handle(request)).await.expect("there is no answer")).await
     }
 
     /// The stream that answers a document.
     pub async fn stream(&self, document: &str) -> Pieces {
-        Pieces::of(self.handler.handle(events(document)).await)
+        Pieces::of(timeout(PATIENCE, self.handler.handle(events(document))).await.expect("there is no answer"))
     }
 }
 
