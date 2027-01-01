@@ -551,8 +551,10 @@ impl<'s> Driver<'s> {
             batcher.refuse(&mut Scope { core: &mut self.core });
             // One that holds it still has told nobody. Which of the tasks in flight wait for
             // it is not known, and they would for ever: the request ends where it is.
-            if batcher.waiting() > 0 {
-                self.core.over = true;
+            self.core.over |= batcher.waiting() > 0;
+            // So it does where one that was told has answered with more objects than there is
+            // room for. Nobody is left then to tell the others for.
+            if self.core.over {
                 break;
             }
         }

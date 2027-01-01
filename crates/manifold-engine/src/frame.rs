@@ -399,7 +399,10 @@ impl<'s> Frame<'_, 's> {
         }
         let (own, other) = (self.field(), &self.core.plan.pos(pos).fields[usize::from(field)]);
         let same_type = own.ty == other.ty || (own.ty.is_object() && own.ty.non_null() == other.ty.non_null());
-        same_type && own.children == other.children
+        // Each has one position for an object type at most. The planner gives them in one order,
+        // and a plan that is made by hand in any.
+        let same_positions = || own.children.len() == other.children.len() && own.children.iter().all(|child| other.children.contains(child));
+        same_type && (own.children == other.children || same_positions())
     }
 
     /// The position this field's objects go to: the one for object type `object`, or the
