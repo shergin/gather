@@ -368,6 +368,7 @@ const PAGE: &str = "#[derive(/*^*/Object)] struct Page<T: ObjectType> { items: V
 /// What is wrong with the parameters of an object type, with its name, and with its block.
 fn refused_parameters() -> Vec<Refused> {
     const IN_BRACES: &str = "and a name has one of those in braces";
+    const OTHER_PAGES: &str = "a batch is given the objects of its block, which are for every parameter: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`";
     let page = PAGE.replace(HERE, "");
     // What a block leaves out is said at the derive, which looks for the block.
     let of_block = |name, block: &str, says| by_the_compiler(item(name, &format!("{PAGE}#[resolvers] {block}"), says));
@@ -439,6 +440,27 @@ fn refused_parameters() -> Vec<Refused> {
             &format!("{page}/*^*/#[resolvers] impl<T: ObjectType> Page<T> {{ async fn a(&self) -> i32 {{ let rc = std::rc::Rc::new(1); std::future::ready(()).await; *rc }} }}"),
             "future returned by `a` is not `Send`",
         )),
+        // A batch is lent the objects of its block, and no others.
+        item(
+            "a_batch_of_pages_of_one_type",
+            &format!("{page}#[resolvers] impl<T: ObjectType> Page<T> {{ async fn /*^*/a(all: Vec<&Page<Post>>) -> Vec<i32> {{ vec![1; all.len()] }} }}"),
+            OTHER_PAGES,
+        ),
+        item(
+            "a_batch_of_pages_of_pages",
+            &format!("{page}#[resolvers] impl<T: ObjectType> crate::Page<T> {{ async fn /*^*/a(all: std::vec::Vec<&Page<Page<T>>>, n: i32) -> Vec<i32> {{ vec![n; all.len()] }} }}"),
+            OTHER_PAGES,
+        ),
+        item(
+            "a_batch_of_pages_of_another_length",
+            "#[derive(Object)] struct Page<T: ObjectType, const N: usize> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType, const N: usize> Page<T, N> { #[graphql(name = \"b\")] async fn /*^*/a(all: Vec<&Page<T, 1>>) -> Vec<i32> { vec![1; all.len()] } }",
+            OTHER_PAGES,
+        ),
+        item(
+            "an_option_of_what_is_no_batch",
+            &format!("{page}#[resolvers] impl<T: ObjectType> Page<T> {{ #[graphql(/*^*/name = \"b\")] fn a(all: Vec<&Page<Post>>) -> Vec<i32> {{ vec![1; all.len()] }} }}"),
+            "`name` is said of a field, and a function that takes `Vec<&Self>` is one only if it is `async`",
+        ),
         // Types that a parameter cannot be.
         by_the_compiler(item("a_page_of_numbers", &format!("{page}#[derive(Object)] struct Query {{ x: /*^*/Page<i32> }}"), "`i32` is not the rows of an object type")),
         by_the_compiler(item(
@@ -447,6 +469,13 @@ fn refused_parameters() -> Vec<Refused> {
             "`Found` is not the rows of an object type",
         )),
         item("a_parameter_without_a_bound", "#[derive(Object)] struct Page</*^*/T> { items: Vec<T> }", NO_BOUND),
+        item(
+            "a_parameter_without_a_bound_among_others",
+            "#[derive(Object)] struct Page<T: ObjectType, /*^*/U = Post, const N: usize = 1> where T: Clone, [(); N]: Sized { a: T, b: U }",
+            "`U: ObjectType`, `U: UnionType` or `U: InterfaceType`",
+        ),
+        item("a_skipped_parameter_without_a_bound", "#[derive(Object)] #[graphql(name = \"Page\")] struct Page</*^*/T> { #[graphql(skip)] of: T, x: i32 }", NO_BOUND),
+        item("a_parameter_without_a_bound_from_a_macro", "macro_rules! object { ($t:ident) => { #[derive(Object)] struct Page<$t> { items: Vec<$t> } } }\nobject!(/*^*/T);", NO_BOUND),
         by_the_compiler(item(
             "a_parameter_that_is_not_sent",
             "trait Store {}\n#[derive(/*^*/Object)] #[graphql(name = \"Query\")] struct Root<S: Store> { #[graphql(skip)] store: S, x: i32 }",
@@ -850,6 +879,27 @@ where F: Clone, for<'a> &'a T: Send, [T; N]: Send, fn(T) -> Vec<T>: Copy, <T as 
 { fn a(&self, n: i32) -> i32 { n } async fn b(all: Vec<&Page<T, F, N, C>>, n: i32) -> Vec<i32> { vec![n; all.len()] } }",
         ),
         item("a_type_that_two_structs_have_as_a_parameter", "#[derive(Object)] struct A<T: ObjectType> { b: Option<Box<B<T>>> }\n#[derive(Object)] struct B<T: ObjectType> { a: Option<Box<A<T>>>, t: T }\n#[derive(Object)] struct Query { a: A<Post> }"),
+        // A parameter of which something is said after `where` alone, or only through a type that
+        // it is in.
+        denied(
+            "bounds_after_where_alone",
+            "trait Kept: Send + Sync + 'static {} impl<T: ObjectType> Kept for Vec<T> {}
+#[derive(Object)] struct Page<T> where T: ObjectType { items: Vec<T> }
+#[derive(Object)] #[graphql(name = \"Shelf\")] struct Shelf<T> where Vec<T>: Kept { #[graphql(skip)] items: Vec<T>, x: i32 }
+#[resolvers] impl<T: 'static> Shelf<T> where Vec<T>: Kept { fn a(&self, n: i32) -> i32 { n } }
+#[derive(Object)] struct Query { x: Page<Post>, y: Shelf<Post> }",
+        ),
+        // A batch is one with a comma after the last parameter too. What takes other objects may
+        // be there as no field: marked so if it is `async`.
+        denied(
+            "functions_of_other_pages",
+            &format!("{}#[resolvers] impl<T: ObjectType> Page<T> {{
+    async fn a(all: Vec<&Page<T,>>) -> Vec<i32> {{ vec![1; all.len()] }}
+    #[graphql(skip)] async fn b(all: Vec<&Page<Post>>) -> i32 {{ 1 }}
+    fn c(all: Vec<&Page<Post>>) -> i32 {{ 1 }}
+    async fn d(all: Vec<Page<Post>>, page: &Page<Post>) -> i32 {{ 1 }}
+}}", PAGE.replace(HERE, "")),
+        ),
         item("a_bound_of_a_trait_that_asks_for_an_object", "trait Entity: ObjectType + Clone {}\n#[derive(Object)] struct Page<T: Entity> { items: Vec<T> }\n#[resolvers] impl<T: Entity> Page<T> { fn a(&self) -> Option<T> { self.items.first().cloned() } }"),
     ]
 }

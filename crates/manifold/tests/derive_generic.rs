@@ -1349,12 +1349,33 @@ fn a_block_is_found_however_it_is_written() {
             #[resolvers]
             impl<T: ObjectType,> Page<T,> { fn found(&self) -> i32 { 1 } }
         }
+        with_a_batch_and_a_comma_at_the_end: Page<Review> {
+            #[derive(Object)]
+            pub struct Page<T: ObjectType> { items: Vec<T> }
+            #[resolvers]
+            impl<T: ObjectType> Page<T> { async fn found(all: Vec<&Page<T,>>) -> Vec<i32> { vec![1; all.len()] } }
+        }
+        with_a_batch_and_no_comma_at_the_end: Page<Review> {
+            #[derive(Object)]
+            pub struct Page<T: ObjectType> { items: Vec<T> }
+            #[resolvers]
+            impl<T: ObjectType> Page<T,> { async fn found(all: Vec<&Page<T>>) -> Vec<i32> { vec![1; all.len()] } }
+        }
         of_a_function: Page<fn(i32) -> Vec<i32>> {
             #[derive(Object)]
             #[graphql(name = "Called")]
             pub struct Page<F: Fn(i32) -> Vec<i32> + Send + Sync + 'static = fn(i32) -> Vec<i32>> { #[graphql(skip)] f: F, x: i32 }
             #[resolvers]
             impl<F> Page<F> where F: Fn(i32) -> Vec<i32> + Send + Sync + 'static { fn found(&self) -> i32 { (self.f)(1)[0] } }
+        }
+        of_a_list_that_is_bounded_and_not_what_is_in_it: Page<i32> {
+            pub trait Kept: Send + Sync + 'static {}
+            impl Kept for Vec<i32> {}
+            #[derive(Object)]
+            #[graphql(name = "Kept")]
+            pub struct Page<T> where Vec<T>: Kept { #[graphql(skip)] items: Vec<T>, x: i32 }
+            #[resolvers]
+            impl<T: 'static> Page<T> where Vec<T>: Kept { async fn found(all: Vec<&Self>) -> Vec<i32> { all.iter().map(|page| page.items.len() as i32).collect() } }
         }
     }
 }
