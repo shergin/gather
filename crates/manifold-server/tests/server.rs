@@ -3,12 +3,13 @@
 mod serve_kit;
 mod wire_kit;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use http::Request;
 use http::request::Parts;
-use manifold_server::Peer;
-use serve_kit::{COMPLETE, Door, Kit, Pieces, RESPONSE, by, events, listen, post, tick, viewer};
+use manifold_server::{Handler, Peer};
+use serve_kit::{COMPLETE, Door, Kit, Pieces, RESPONSE, asking, by, endpoint, events, listen, post, tick, viewer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use wire_kit::{connect, one, serve_with, soon, two};
@@ -29,6 +30,40 @@ async fn both_versions_of_http_are_answered_alike() {
     assert_eq!((answer.header("content-type"), answer.header("content-length")), (Some(RESPONSE), Some("33")));
 }
 
+/// The first line of the response to a request for this document.
+async fn status_line(address: SocketAddr, document: &str) -> String {
+    let (mut stream, body) = (TcpStream::connect(address).await.unwrap(), asking(document));
+    let head = format!("POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    stream.write_all((head + &body).as_bytes()).await.unwrap();
+    let mut response = String::new();
+    soon(stream.read_to_string(&mut response)).await.unwrap();
+    response.lines().next().unwrap().to_owned()
+}
+
+/// Of those of an endpoint, 294 is the one that HTTP has no name for.
+#[tokio::test]
+async fn a_status_has_its_reason() {
+    let served = Kit::new().serve().await;
+    for (document, line) in [
+        ("{ hello }", "HTTP/1.1 200 OK"),
+        (r#"{ hello fail(with: "no") }"#, "HTTP/1.1 294 Partial Success"),
+        ("{", "HTTP/1.1 400 Bad Request"),
+        ("{ nothing }", "HTTP/1.1 422 Unprocessable Entity"),
+        ("{ panics }", "HTTP/1.1 500 Internal Server Error"),
+    ] {
+        assert_eq!(status_line(served.address, document).await, line, "{document}");
+    }
+    // Another status in its place has the name that it has anywhere.
+    for (status, line) in [(200, "HTTP/1.1 200 OK"), (202, "HTTP/1.1 202 Accepted")] {
+        let handler = Handler::builder(endpoint().0.partial_status(status)).build();
+        let served = serve_with(&handler, |server| server).await;
+        assert_eq!(status_line(served.address, r#"{ hello fail(with: "no") }"#).await, line);
+    }
+    // HTTP/2 has no reasons, and answers all the same.
+    let two = two(served.address).await;
+    assert_eq!(two.ask(post(r#"{ hello fail(with: "no") }"#)).await.status, 294);
+}
+
 #[tokio::test]
 async fn a_connection_is_kept_for_the_next_request() {
     let served = Kit::new().serve().await;
@@ -44,13 +79,13 @@ async fn another_path_is_not_found() {
     let served = Kit::new().serve().await;
     let (mut one, two) = (one(served.address).await, two(served.address).await);
     for path in ["/", "/graphql/", "/graphq", "/graphql/more", "/Graphql", "/?path=/graphql"] {
-        let asking = || {
+        let request = || {
             let mut request = post("{ hello }");
             *request.uri_mut() = path.parse().unwrap();
             request
         };
-        one.ask(asking()).await.says(404, "there is nothing at this path");
-        two.ask(asking()).await.says(404, "there is nothing at this path");
+        one.ask(request()).await.says(404, "there is nothing at this path");
+        two.ask(request()).await.says(404, "there is nothing at this path");
     }
     one.ask(post("{ hello }")).await.is(200, HELLO);
 }
