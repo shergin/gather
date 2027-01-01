@@ -17,7 +17,7 @@ use hub_kit::Kit;
 use manifold_engine::Request;
 use manifold_http::{Answer, Endpoint, EventBody, Frame, HttpRequest, HttpResponse, Socket};
 use manifold_plan::{Reply, Service};
-use socket_kit::{HELLO, HOUR, PONG, complete, data, error, later, line, not_opened, number, of, said, subscribe_with, too_many, wait_stopped};
+use socket_kit::{AWAY, HELLO, HOUR, PONG, complete, data, error, later, line, number, of, said, subscribe_with, too_many, wait_stopped};
 
 // ---- Ways to carry a request ------------------------------------------------------------
 
@@ -56,6 +56,15 @@ impl Carrier {
             each.chain([Served(method, Some(EVENTS))])
         });
         http.chain([Carrier::Socket]).collect()
+    }
+
+    /// The one that is like this and carries the parameters as JSON.
+    fn with_json(self) -> Carrier {
+        match self {
+            Answered(_, accept) => Answered("POST", accept),
+            Served(_, accept) => Served("POST", accept),
+            Carrier::Socket => Carrier::Socket,
+        }
     }
 
     /// Those that carry the parameters as JSON.
@@ -97,21 +106,19 @@ impl Carrier {
         }
     }
 
-    /// What a client is told that neither brings a document nor names one.
+    /// What a client is told that neither brings a document nor names one: what the endpoint takes,
+    /// whatever carries the request.
     fn neither(self, ad_hoc: bool) -> Told {
-        let wrong = if ad_hoc { NO_QUERY } else { NO_ID };
+        let wants = if ad_hoc { "`query`, which is the document it asks for" } else { "`documentId`, which names the document it asks for" };
         match self {
-            Carrier::Socket => Told { head: None, said: vec![(format!("4400: {NO_QUERY_IN_PAYLOAD}"), None)], goes_on: false },
-            _ => self.refusal(422, wrong, None),
+            Carrier::Socket => Told { head: None, said: vec![(format!("4400: the `payload` of a `subscribe` has no {wants}"), None)], goes_on: false },
+            _ => self.refusal(422, &format!("the request has no {wants}"), None),
         }
     }
 }
 
 const NOT_FOUND: &str = "PERSISTED_QUERY_NOT_FOUND";
 const NOT_SUPPORTED: &str = "PERSISTED_QUERY_NOT_SUPPORTED";
-const NO_QUERY: &str = "the request has no `query`, which is the document it asks for";
-const NO_QUERY_IN_PAYLOAD: &str = "the `payload` of a `subscribe` has no `query`, which is the document it asks for";
-const NO_ID: &str = "the request has no `documentId`, which names the document it asks for";
 const BROUGHT: &str = "this endpoint answers the documents that it knows by an id, and the request brings one of its own";
 const ID_NOT_FOUND: &str = "this endpoint knows no document by the `documentId` of the request";
 const ID_NOT_SUPPORTED: &str = "this endpoint knows no documents by an id, and the request has a `documentId` and no `query`";
@@ -309,7 +316,7 @@ fn what_a_request_has_and_what_becomes_of_it() {
     let plain = Kit::new();
     for (has_documents, ad_hoc) in [(true, true), (true, false), (false, true), (false, false)] {
         // What is refused is refused in the endpoint's words, and nothing that runs here fails.
-        let more = |endpoint: Endpoint| endpoint.ad_hoc(ad_hoc).extensions(|_| panic!("no field failed"));
+        let more = |endpoint: Endpoint| endpoint.ad_hoc(ad_hoc).error_extensions(|_| panic!("no field failed"));
         let (kit, log) = if has_documents { kit_knowing(KNOWN, more) } else { (Kit::with(more), Log::default()) };
         for query in [None, Some(OF_ITS_OWN)] {
             for id in [None, Some("version-1"), Some("version-2"), Some(ID_OF_HASH)] {
@@ -454,7 +461,9 @@ fn a_document_that_is_named_and_the_same_one_brought() {
             for _ in 0..2 {
                 for (at, (document, operation, variables)) in OPERATIONS.into_iter().enumerate() {
                     let (place, with) = (at.to_string(), Asked { operation, variables, ..Asked::default() });
-                    let expected = ask(&brought, carrier, &Asked { query: Some(document), ..with });
+                    // A URL brings no empty document, and JSON does.
+                    let brings = if document.is_empty() { carrier.with_json() } else { carrier };
+                    let expected = ask(&brought, brings, &Asked { query: Some(document), ..with });
                     for (kit, asked) in named.iter().zip([Asked { id: Some(&place), ..with }, Asked { hash: Some(&place), ..with }]) {
                         assert_eq!(ask(kit, carrier, &asked), expected, "{carrier:?} {asked:?}, which is {document}");
                         assert_eq!(kit.sum(), brought.sum(), "{carrier:?} {document}");
@@ -545,7 +554,9 @@ fn nothing_is_prepared_for_a_request_that_is_refused() {
     for (document, operation, variables) in OPERATIONS {
         for carrier in Carrier::all() {
             let asked = Asked { query: Some(document), operation, variables, ..Asked::default() };
-            assert_eq!(ask(&kit, carrier, &asked), carrier.refusal(422, BROUGHT, None), "{carrier:?} {asked:?}");
+            let brings = !(document.is_empty() && carrier.is_get());
+            let refused = if brings { carrier.refusal(422, BROUGHT, None) } else { carrier.neither(false) };
+            assert_eq!(ask(&kit, carrier, &asked), refused, "{carrier:?} {asked:?}");
         }
     }
     assert_eq!(kit.sum(), 0);
@@ -757,8 +768,13 @@ fn nested(depth: usize) -> [String; 2] {
     ]
 }
 
-/// A value nests 256 levels deep at most, and the payload of a message is one. What nests deeper is
-/// refused, and nothing is looked for.
+/// How many levels deep extensions may nest. A value of a request nests 256 levels at most, and over
+/// a WebSocket the payload is one, which has the extensions in it.
+fn deepest(carrier: Carrier) -> usize {
+    if carrier == Carrier::Socket { 255 } else { 256 }
+}
+
+/// What nests deeper than a value may is refused, and nothing is looked for.
 #[test]
 fn extensions_that_nest_deep() {
     let (kit, log) = kit_knowing(KNOWN, |endpoint| endpoint);
@@ -772,41 +788,107 @@ fn extensions_that_nest_deep() {
                 assert_eq!(log.take(), [ID_OF_HASH], "{carrier:?} {depth}");
             }
         }
-        // None of this is the end of a reader. What is found between the two depths is for the next
-        // test.
-        for depth in [129, 130, 200, 254, 255, 256, 257, 258, 1_000, 10_000] {
+        // None of this is the end of a reader.
+        for depth in [deepest(carrier) + 1, 257, 258, 1_000, 10_000] {
             for extensions in nested(depth) {
                 let (body, url) = extended(&extensions, Asked::default());
                 let told = tell(&kit, carrier, &body, &url);
-                if depth > 256 {
-                    let refused = match carrier {
-                        Carrier::Socket => told.texts() == ["4400: the message nests deeper than 256 levels"],
-                        Answered("GET", _) | Served("GET", _) => told == carrier.not_a_request("`extensions` is not the JSON of an object"),
-                        Served(_, Some(EVENTS)) => told.said.len() == 2 && told.said[0].0.contains("nests deeper than 256 levels"),
-                        Answered(..) | Served(..) => told.head.is_some_and(|(status, ..)| status == 400) && told.said[0].0.contains("nests deeper than 256 levels"),
-                    };
-                    assert!(refused, "{carrier:?} {depth}: {told:?}");
-                    assert_eq!(log.take(), [""; 0], "{carrier:?} {depth}");
-                }
-                log.take();
+                let refused = match carrier {
+                    Carrier::Socket => told.texts() == ["4400: the message nests deeper than 256 levels"],
+                    Answered("GET", _) | Served("GET", _) => told == carrier.not_a_request("`extensions` is not the JSON of an object"),
+                    Served(_, Some(EVENTS)) => told.said.len() == 2 && told.said[0].0.contains("nests deeper than 256 levels"),
+                    Answered(..) | Served(..) => told.head.is_some_and(|(status, ..)| status == 400) && told.said[0].0.contains("nests deeper than 256 levels"),
+                };
+                assert!(refused, "{carrier:?} {depth}: {told:?}");
+                assert_eq!(log.take(), [""; 0], "{carrier:?} {depth}");
             }
         }
     }
 }
 
-/// A hash counts as long as the extensions are read that it is in.
+/// A hash counts as long as the extensions are read that it is in, which is deeper than a value of
+/// the schema's language nests.
 #[test]
-#[ignore = "past 128 levels the hash is not found: `Params::hash` reads all of the extensions as a `Value`, which nests no deeper, and goes on as if there were no hash"]
 fn a_hash_in_extensions_that_nest_deeper_than_a_value() {
     let (kit, _) = kit_knowing(KNOWN, |endpoint| endpoint);
     for carrier in Carrier::all() {
         let named = ask(&kit, carrier, &Asked::hash(HASH));
-        for depth in [129, 130, 200, 255] {
+        for depth in [129, 130, 200, 254, deepest(carrier)] {
             for extensions in nested(depth) {
                 let (body, url) = extended(&extensions, Asked::default());
                 assert_eq!(tell(&kit, carrier, &body, &url), named, "{carrier:?} {depth}");
             }
         }
+    }
+}
+
+/// The members are found by their names, wherever they are and however they are written, and of two
+/// with one name the last counts, as it does in the languages that clients are written in.
+#[test]
+fn a_hash_is_found_by_its_name() {
+    let (kit, log) = kit_knowing(KNOWN, |endpoint| endpoint);
+    let (hash, whole) = (quoted(HASH), persisted(HASH));
+    let member = &whole[1..whole.len() - 1];
+    let escaped = format!("\"\\u{:04x}{}\"", u32::from(HASH.chars().next().unwrap()), &HASH[1..]);
+    let other = r#"{"sha256Hash":"another","persistedQuery":{"sha256Hash":"another"}}"#;
+    let found = [
+        format!(r#"{{"persistedQuery":{{"sha256Hash":{hash}}}}}"#),
+        format!(" {{\n\"persistedQuery\"\t: {{ \"version\" : 1 ,\r\n\"sha256Hash\" :  {hash}  }} }} "),
+        format!(r#"{{"persisted\u0051uery":{{"version":1,"\u0073ha256Hash":{escaped}}}}}"#),
+        // What has the same name further in is another thing, before it and behind it.
+        format!(r#"{{"a":{other},"persistedQuery":{{"a":{other},"sha256Hash":{hash},"b":{other}}},"b":{other}}}"#),
+        // The last of several, whatever the others are.
+        format!(r#"{{"persistedQuery":null,"persistedQuery":1,"persistedQuery":{other},{member}}}"#),
+        format!(r#"{{"persistedQuery":{{"sha256Hash":"another","sha256Hash":[],"sha256Hash":{hash}}}}}"#),
+    ];
+    let lost = [
+        format!(r#"{{{member},"persistedQuery":null}}"#),
+        format!(r#"{{"persistedQuery":{{"sha256Hash":{hash},"sha256Hash":null}}}}"#),
+        format!(r#"{{"persistedQuery ":{{"sha256Hash":{hash}}},"persistedQuery":{{"sha256Hash ":{hash},"sha256hash":{hash}}}}}"#),
+    ];
+    for carrier in Carrier::all() {
+        let named = ask(&kit, carrier, &Asked::hash(HASH));
+        log.take();
+        for extensions in &found {
+            let (body, url) = extended(extensions, Asked::default());
+            assert_eq!(tell(&kit, carrier, &body, &url), named, "{carrier:?} {extensions}");
+            assert_eq!(log.take(), [ID_OF_HASH], "{carrier:?} {extensions}");
+        }
+        for extensions in &lost {
+            let (body, url) = extended(extensions, Asked::default());
+            assert_eq!(tell(&kit, carrier, &body, &url), carrier.neither(true), "{carrier:?} {extensions}");
+            assert_eq!(log.take(), [""; 0], "{carrier:?} {extensions}");
+        }
+    }
+}
+
+/// A parameter with an empty value in a URL is one that is left out, the document among them: it is
+/// in the way of no name beside it, and brings nothing to an endpoint that takes no documents.
+#[test]
+fn a_parameter_that_is_empty_in_a_url() {
+    let (kit, log) = kit_knowing(KNOWN, |endpoint| endpoint);
+    let (strict, strict_log) = kit_knowing(KNOWN, |endpoint| endpoint.ad_hoc(false));
+    for carrier in Carrier::of_urls() {
+        for named in [Asked::id("version-1"), Asked::hash(HASH)] {
+            let (expected, url) = (ask(&kit, carrier, &named), named.url());
+            let found = log.take();
+            assert_eq!(found.len(), 1);
+            for url in [format!("query=&{url}"), format!("{url}&query="), format!("query&operationName=&{url}&variables"), format!("qu%65ry=&{url}")] {
+                for (kit, log) in [(&kit, &log), (&strict, &strict_log)] {
+                    assert_eq!(tell(kit, carrier, "", &url), expected, "{carrier:?} {url}");
+                    assert_eq!(log.take(), found, "{carrier:?} {url}");
+                }
+            }
+        }
+        for url in ["query=", "query", "query=&documentId=", "query=&documentId=&extensions=&variables="] {
+            assert_eq!([&kit, &strict].map(|kit| tell(kit, carrier, "", url)), [true, false].map(|ad_hoc| carrier.neither(ad_hoc)), "{carrier:?} {url}");
+        }
+    }
+    // In a body it is a text, and a document that cannot be read.
+    for carrier in Carrier::of_json() {
+        let told = tell(&kit, carrier, r#"{"query":"","documentId":"version-1"}"#, "");
+        assert!(told.said[0].0.contains("expected a definition, found the end of the document"), "{carrier:?} {told:?}");
+        assert_eq!(log.take(), [""; 0]);
     }
 }
 
@@ -933,12 +1015,17 @@ fn a_connection_bounds_an_operation_that_is_named() {
         assert!(socket.deadline().is_some());
         socket.expire(later());
         assert_eq!(said(&mut socket), wait_stopped("2"));
+        // A query that runs keeps the connection open for what is asked for afterwards.
+        socket.receive(&start("2", "wait"));
+        assert_eq!(said(&mut socket), [""; 0]);
         socket.wind_down();
-        assert_eq!(said(&mut socket), [complete("1")]);
+        assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 1));
         socket.receive(&start("4", "listen"));
-        assert_eq!(said(&mut socket), [not_opened("4")]);
+        assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 1));
         socket.receive(&start("5", "hello"));
         assert_eq!(said(&mut socket), [data("5", HELLO), complete("5")]);
+        kit.hub.send("b", 8);
+        assert_eq!(said(&mut socket), [data("2", r#"{"wait":8}"#), complete("2"), AWAY.to_owned()]);
     }
 }
 

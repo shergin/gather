@@ -33,6 +33,8 @@ impl Kit {
 
 pub const ACK: &str = r#"{"type":"connection_ack"}"#;
 pub const PONG: &str = r#"{"type":"pong"}"#;
+/// The close of a connection that wound down, as a [`line`].
+pub const AWAY: &str = "1001: Going away";
 
 /// The client asks for an operation.
 pub fn subscribe(id: &str, document: &str) -> String {

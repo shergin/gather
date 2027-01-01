@@ -6,7 +6,7 @@ mod http_kit;
 use std::fmt;
 
 use http_kit::{JSON, Kit, RESPONSE, TEXT, asking, block_on, encoded, get, post};
-use manifold::{Failure, Object, Schema, resolvers};
+use manifold::{Object, Schema, resolvers};
 use manifold_engine::{Budget, Cut, Error, ErrorKind, Request, Response, Stop};
 use manifold_http::{Answer, Endpoint, HttpRequest, HttpResponse};
 use manifold_plan::{Refusal, Reply, Step, Value};
@@ -89,8 +89,8 @@ impl Query {
         Some(n)
     }
 
-    fn secret(&self) -> Result<Option<i32>, Failure> {
-        Err(Failure::of(Denied { code: "FORBIDDEN" }))
+    fn secret(&self) -> Result<Option<i32>, Denied> {
+        Err(Denied { code: "FORBIDDEN" })
     }
 
     fn plain(&self) -> Result<Option<i32>, String> {

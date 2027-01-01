@@ -274,7 +274,7 @@ fn kernels(root: &Root) -> KernelMap {
         pure(&mut map, calls, path, |root: &Root, _, out| out.leaf(|sink| sink.int(root.count.load(Ordering::Relaxed))));
     }
     for path in ["Query.fail", "Query.must", "Mutation.fail", "Mutation.must"] {
-        pure(&mut map, calls, path, |_: &Root, arguments, out| out.fail(text(arguments, "with")));
+        pure(&mut map, calls, path, |_: &Root, arguments, out| out.fail(text(arguments, "with").to_owned()));
     }
     pure(&mut map, calls, "Query.hello", |_: &Root, arguments, out| out.leaf(|sink| sink.str(&format!("hello, {}", text(arguments, "name")))));
     pure(&mut map, calls, "Query.echo", |_: &Root, arguments, out| match arguments.get("value") {

@@ -525,13 +525,20 @@ fn an_empty_value_is_the_same_as_none() {
     }
     assert_eq!(kit.data(get(&format!("query={two}&operationName=B&variables="))), r#"{"echo":"nothing"}"#);
 
-    // The document may not be left out. An empty one cannot be read.
+    // The document may not be left out, and an empty one is none either.
     let missing = (422, "the request has no `query`, which is the document it asks for".to_owned());
-    for query in ["", "&", "&&", "=", "operationName=A&variables=%7B%7D", "=%7Bhello%7D", "Query=%7Bhello%7D", "?query=%7Bhello%7D"] {
+    for query in
+        ["", "&", "&&", "=", "operationName=A&variables=%7B%7D", "=%7Bhello%7D", "Query=%7Bhello%7D", "?query=%7Bhello%7D", "query", "query=", "query&variables", "query=&operationName=A"]
+    {
         assert_eq!(kit.refusal(get(query)), missing, "{query}");
     }
-    for query in ["query", "query=", "query&variables", "query=+"] {
+    // One that has a space is there, and cannot be read.
+    for query in ["query=+", "query=%20", "query=%0A&variables="] {
         assert_eq!(kit.refused(get(query)).0, 400, "{query}");
+    }
+    // It is given all the same, as any parameter is, and may not be given twice.
+    for query in ["query=&query=%7Bhello%7D", "query=%7Bhello%7D&query", "query&query="] {
+        assert_eq!(kit.refusal(get(query)), (422, "`query` is given twice".to_owned()), "{query}");
     }
 }
 

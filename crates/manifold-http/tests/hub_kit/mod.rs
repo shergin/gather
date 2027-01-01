@@ -165,8 +165,8 @@ impl Query {
         Err(with)
     }
 
-    fn deny(&self, code: String) -> Result<Option<i32>, Failure> {
-        Err(Failure::of(Denied { code }))
+    fn deny(&self, code: String) -> Result<Option<i32>, Denied> {
+        Err(Denied { code })
     }
 
     /// The number it is given, for 5 points.
@@ -282,7 +282,7 @@ impl Subscription {
         if let Some(name) = after {
             self.hub.listen(name).next().await;
         }
-        Err(Failure::of(Denied { code }))
+        Err(Failure::from(Denied { code }))
     }
 
     /// Each of these, as it is written.
