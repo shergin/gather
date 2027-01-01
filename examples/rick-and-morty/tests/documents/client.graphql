@@ -2,7 +2,7 @@
 query Client($id: ID! = 1, $ids: [ID!]! = [1, 2], $page: Int = 2, $filter: FilterCharacter = { name: "morty" }, $no: Boolean = false) {
   __typename
   character(id: $id) { __typename ...name ... on Character { status } species @include(if: $no) gender @skip(if: $no) }
-  charactersByIds(ids: $ids) { __typename ...name origin { __typename name } }
+  charactersByIds(ids: $ids) { __typename ...name origin { __typename id } }
   characters(page: $page, filter: $filter) { __typename info { __typename prev } results { ...name } }
 }
 

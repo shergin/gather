@@ -12,11 +12,12 @@ fn table(json: &str) -> (Vec<Value>, BTreeSet<u64>) {
     (rows, numbers.into_iter().collect())
 }
 
-/// Checks what `rows` have as `field`: numbers of `others`, in order and each once.
+/// Checks what `rows` have as `field`: numbers of `others`, in order and each once, or null.
 fn refer(rows: &[Value], field: &str, others: &BTreeSet<u64>) {
     for row in rows {
         let numbers: Vec<u64> = match &row[field] {
             Value::Array(numbers) => numbers.iter().map(|number| number.as_u64().unwrap()).collect(),
+            Value::Null => continue,
             number => vec![number.as_u64().unwrap()],
         };
         assert!(numbers.is_sorted_by(|a, b| a < b), "`{field}` of {row}");

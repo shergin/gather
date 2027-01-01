@@ -1,6 +1,7 @@
 The data in this directory is from The Rick and Morty API, https://rickandmortyapi.com, whose source
 is at https://github.com/afuh/rick-and-morty-api. It was taken on 2027-01-01 by `fetch.sh`, which
-replaces URLs by numbers and changes nothing else. This is the license of the original:
+writes the URLs of other rows as their numbers, and leaves out the URL of each row itself. This is
+the license of the original:
 
 Copyright (c) 2018, Axel Fuhrmann 
 

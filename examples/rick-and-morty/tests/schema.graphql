@@ -31,9 +31,9 @@ type Character {
   created: String!
   id: ID!
   """Where it is from."""
-  origin: Location
+  origin: Location!
   """Where it was seen last."""
-  location: Location
+  location: Location!
   """The episodes that it is in."""
   episode: [Episode!]!
 }
@@ -51,14 +51,17 @@ enum Gender {
   unknown
 }
 
-"""A place of the show. Number 0 is the one that is not known."""
+"""
+A place of the show. Where a character is from, or was last, may not be known: that is a location
+with a name, `unknown`, and nothing else.
+"""
 type Location {
   name: String!
   type: String
   dimension: String
   """When the original wrote it down."""
-  created: String!
-  id: ID!
+  created: String
+  id: ID
   """Who was seen there last."""
   residents: [Character!]!
 }

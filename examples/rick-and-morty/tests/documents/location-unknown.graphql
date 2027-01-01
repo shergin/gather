@@ -1,9 +1,11 @@
-# Number 0 is found by its number, and is in no list. Character 2 is from there.
+# Location 0 is found by its id, and is in no list. Where character 2 is from is another: it has a
+# name and no id. So is where character 19 was last.
 {
   location(id: 0) { ...all }
   locationsByIds(ids: [1, 0]) { id name }
   locations(filter: { name: "unknown" }) { info { count } results { id name } }
-  morty: character(id: 2) { origin { name type dimension residents { id } } }
+  morty: character(id: 2) { origin { ...all } }
+  antenna: character(id: 19) { location { ...all } }
 }
 
 fragment all on Location {

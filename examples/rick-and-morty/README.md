@@ -67,7 +67,8 @@ jq -n --rawfile query tests/documents/characters-filter.graphql '{ $query }' \
 A document that the original takes is taken here, and `data` in the answer is the same. That goes
 for what one would not guess, too. A page past the last one has an `info` of nulls. A filter that
 begins with `male` is looked for where the text begins, or it would find `Female`. Episode 10 has
-character 663, who does not have episode 10.
+character 663, who does not have episode 10. A character whose origin is not known has one with the
+name `unknown` and no id, though location 0 has that name as well.
 
 `tests/documents` has 35 documents, which ask what the original's own tests ask and more, and
 `tests/answers` has what the original answered to each. A test compares that with the answers of
@@ -78,7 +79,6 @@ the last, which has a test of its own:
 
 | Asked | The original | This example | Why |
 |---|---|---|---|
-| `origin { id created }` of a character whose origin is not known, and the same of its `location` | null for both | `"0"` and a date | It is location 0, which has both when it is asked for by its id. `Location.id` is never null here |
 | `charactersByIds(ids: [])` | one character with nothing in it | none | There is none to give |
 | `charactersByIds(ids: ["abc", 1])` | null, and an error | character 1 | What is not there is left out, as for a number that is not there |
 | `charactersByIds(ids: ["1,2", 3])` | characters 1, 2 and 3 | character 3 | `1,2` is no id |
@@ -95,8 +95,8 @@ original lets it be asked for. The longest of these is 2.1 MB.
 ## The data
 
 `data/` has a JSON file for each table, with a row on each line. It is a snapshot of the original,
-taken on 2027-01-01. Where the original has the URL of another row, a file has its number. Location
-0 is the place that is not known: it is found by its number, and is not listed or counted.
+taken on 2027-01-01. Where the original has the URL of another row, a file has its number, or null
+if the URL is empty. Location 0 is found by its number, and is not listed or counted.
 
 This fetches the data again, in four requests, and then asks the original for the answers that the
 tests compare with, one document a second. Both scripts need curl and jq:

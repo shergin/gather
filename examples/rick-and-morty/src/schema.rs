@@ -23,9 +23,9 @@ pub struct Character {
     pub r#type: String,
     pub gender: Gender,
     #[graphql(skip)]
-    pub origin: u32,
+    pub origin: Option<u32>,
     #[graphql(skip)]
-    pub location: u32,
+    pub location: Option<u32>,
     /// The URL of a portrait, 300 pixels wide and high.
     pub image: String,
     #[graphql(skip)]
@@ -41,13 +41,13 @@ impl Character {
     }
 
     /// Where it is from.
-    fn origin<'a>(&self, archive: &'a Archive) -> Option<&'a Location> {
-        archive.locations.get(self.origin)
+    fn origin<'a>(&self, archive: &'a Archive) -> &'a Location {
+        archive.place(self.origin)
     }
 
     /// Where it was seen last.
-    fn location<'a>(&self, archive: &'a Archive) -> Option<&'a Location> {
-        archive.locations.get(self.location)
+    fn location<'a>(&self, archive: &'a Archive) -> &'a Location {
+        archive.place(self.location)
     }
 
     /// The episodes that it is in.
@@ -80,24 +80,25 @@ pub enum Gender {
     Unknown,
 }
 
-/// A place of the show. Number 0 is the one that is not known.
-#[derive(Object, Deserialize)]
+/// A place of the show. Where a character is from, or was last, may not be known: that is a location
+/// with a name, `unknown`, and nothing else.
+#[derive(Object, Deserialize, Default)]
 pub struct Location {
     #[graphql(skip)]
-    pub id: u32,
+    pub id: Option<u32>,
     pub name: String,
     pub r#type: Option<String>,
     pub dimension: Option<String>,
     #[graphql(skip)]
     pub residents: Vec<u32>,
     /// When the original wrote it down.
-    pub created: String,
+    pub created: Option<String>,
 }
 
 #[resolvers]
 impl Location {
-    fn id(&self) -> Id {
-        Id(self.id.to_string())
+    fn id(&self) -> Option<Id> {
+        self.id.map(|id| Id(id.to_string()))
     }
 
     /// Who was seen there last.

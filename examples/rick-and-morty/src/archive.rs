@@ -13,6 +13,8 @@ pub struct Archive {
     pub characters: Table<Character>,
     pub locations: Table<Location>,
     pub episodes: Table<Episode>,
+    /// Where a character is from whose origin is not known.
+    nowhere: Location,
 }
 
 impl Resource for Archive {}
@@ -21,9 +23,15 @@ impl Archive {
     pub fn open() -> serde_json::Result<Archive> {
         Ok(Archive {
             characters: Table::read(include_str!("../data/characters.json"), |character: &Character| character.id)?,
-            locations: Table::read(include_str!("../data/locations.json"), |location: &Location| location.id)?,
+            locations: Table::read(include_str!("../data/locations.json"), |location: &Location| location.id.unwrap_or_default())?,
             episodes: Table::read(include_str!("../data/episodes.json"), |episode: &Episode| episode.id)?,
+            nowhere: Location { name: "unknown".to_owned(), ..Location::default() },
         })
+    }
+
+    /// The location with this number, or the one that stands for none.
+    pub fn place(&self, number: Option<u32>) -> &Location {
+        number.and_then(|number| self.locations.get(number)).unwrap_or(&self.nowhere)
     }
 }
 
@@ -65,7 +73,8 @@ impl<T> Table<T> {
     /// first one. A page that has no rows has nothing in its `Info` either.
     pub fn page(&self, number: Option<i32>, takes: impl Fn(&T) -> bool) -> (Info, Vec<Arc<T>>) {
         let number = number.unwrap_or(1).max(1) as u32;
-        // Number 0 stands for what is not known. It is there to be found, and not listed.
+        // Location 0 is a row with nothing in it. It is there to be found, and the original does not
+        // list it.
         let rows: Vec<&Arc<T>> = self.0.range(1..).map(|(_, row)| row).filter(|row| takes(row)).collect();
         let Some(page) = rows.chunks(Self::PAGE).nth(number as usize - 1) else { return Default::default() };
         let (count, pages) = (rows.len() as u32, rows.len().div_ceil(Self::PAGE) as u32);

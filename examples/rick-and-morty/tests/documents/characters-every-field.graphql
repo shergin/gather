@@ -7,8 +7,8 @@ fragment all on Character {
   species
   type
   gender
-  origin { name type dimension }
-  location { name type dimension }
+  origin { id }
+  location { id }
   image
   episode { id }
   created
