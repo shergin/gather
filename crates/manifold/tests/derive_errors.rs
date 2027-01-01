@@ -353,6 +353,115 @@ impl OutputType for Hand { type Kind = manifold::Object<Self>; fn ty(schema: &mu
     ]
 }
 
+/// A type with a parameter, which most blocks here are for.
+const PAGE: &str = "#[derive(/*^*/Object)] struct Page<T: ObjectType> { items: Vec<T> }\n";
+
+/// What is wrong with the parameters of an object type, with its name, and with its block.
+fn refused_parameters() -> Vec<Refused> {
+    const IN_BRACES: &str = "and a name has one of those in braces";
+    let page = PAGE.replace(HERE, "");
+    // What a block leaves out is said at the derive, which looks for the block.
+    let of_block = |name, block: &str, says| by_the_compiler(item(name, &format!("{PAGE}#[resolvers] {block}"), says));
+    let named = |name, said: &str, says| item(name, &format!("#[derive(Object)] #[graphql(/*^*/name = {said:?})] struct Page<T: ObjectType, const N: usize> {{ items: Vec<T> }}"), says);
+    vec![
+        // Lifetimes, wherever they are.
+        item("a_lifetime_and_a_type", "#[derive(Object)] struct Page</*^*/'a, T: ObjectType> { #[graphql(skip)] of: &'a T, x: i32 }", NO_LIFETIME),
+        item(
+            "a_lifetime_of_a_macro",
+            "macro_rules! object { ($life:lifetime) => { #[derive(Object)] struct Page<$life, T: ObjectType> { #[graphql(skip)] of: &$life T, x: i32 } } }\nobject!(/*^*/'a);",
+            NO_LIFETIME,
+        ),
+        item("a_lifetime_and_a_type_of_a_block", &format!("{page}#[resolvers] impl</*^*/'a, T: ObjectType> Page<T> {{ fn a(&self, mark: &'a Mark) -> i32 {{ 1 }} }}"), NO_LIFETIME),
+        // Names.
+        named("a_name_of_no_parameter", "PageOf{U}", "`U` is no type parameter of `Page`, and a name has one of those in braces"),
+        named("a_name_of_a_constant", "{T}Page{N}", "`N` is no type parameter of `Page`, and a name has one of those in braces"),
+        named("a_name_of_nothing", "Page{}", IN_BRACES),
+        named("a_name_with_a_blank", "PageOf{ T }", IN_BRACES),
+        named("a_name_with_an_open_brace", "PageOf{T", "a name has the name of a type parameter in braces: `name = \"PageOf{T}\"`"),
+        named("a_name_with_a_second_open_brace", "{T}Page{", "a name has the name of a type parameter in braces"),
+        item("a_name_of_a_type_without_parameters", "#[derive(Object)] #[graphql(/*^*/name = \"PageOf{T}\")] struct Page { x: i32 }", "`T` is no type parameter of `Page`"),
+        // The compiler puts the name together where a constant needs it, as one does here, and
+        // otherwise once the program is built. It says which type's the name is.
+        by_the_compiler(item(
+            "a_name_that_is_too_long",
+            &format!("{PAGE}#[derive(Object)] #[graphql(name = \"{}\")] struct Long {{ x: i32 }}\nconst NAME: &str = Page::<Long>::NAME;", "L".repeat(253)),
+            "the name of this object type, with those of its parameters, is longer than 256 bytes",
+        )),
+        // A block that is not for every type that the struct is for.
+        of_block("a_block_with_a_narrower_bound", "impl<T: ObjectType + Clone> Page<T> { fn a(&self) -> i32 { 1 } }", "the trait bound `T: Clone` is not satisfied"),
+        of_block("a_block_with_a_narrower_bound_after_where", "impl<T: ObjectType> Page<T> where T: Clone { fn a(&self) -> i32 { 1 } }", "the trait bound `T: Clone` is not satisfied"),
+        of_block("a_block_with_a_bound_of_no_type", "impl<T: ObjectType + Never> Page<T> { fn a(&self) -> i32 { 1 } }\ntrait Never {}", "the trait bound `T: Never` is not satisfied"),
+        of_block("a_block_with_a_narrower_bound_of_a_list", "impl<T: ObjectType> Page<T> where Vec<T>: Clone { fn a(&self) -> i32 { 1 } }", "the trait bound `T: Clone` is not satisfied"),
+        by_the_compiler(item(
+            "a_block_with_a_narrower_bound_of_the_type",
+            "#[derive(/*^*/Object, Clone)] struct Page<T: ObjectType> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType> Page<T> where Self: Clone { fn a(&self) -> i32 { 1 } }",
+            "the trait bound `T: Clone` is not satisfied",
+        )),
+        of_block("a_block_for_one_type", "impl Page<Post> { fn a(&self) -> i32 { 1 } }", "expected `Type<Object<Page<Post>>>`, found `Type<Object<Page<T>>>`"),
+        of_block("a_block_for_pages_of_pages", "impl<T: ObjectType> Page<Page<T>> { fn a(&self) -> i32 { 1 } }", "expected `Type<Object<Page<Page<_>>>>`, found `Type<Object<Page<T>>>`"),
+        of_block(
+            "two_blocks_for_one_type_each",
+            "impl Page<Post> { fn a(&self) -> i32 { 1 } }\n#[derive(Object)] struct User { x: i32 }\n#[resolvers] impl Page<User> { fn b(&self) -> i32 { 1 } }",
+            "the trait bound `Page<T>: Resolvers` is not satisfied",
+        ),
+        by_the_compiler(item(
+            "a_block_for_one_constant",
+            "#[derive(/*^*/Object)] struct Page<T: ObjectType, const N: usize = 3> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType> Page<T> { fn a(&self) -> i32 { 1 } }",
+            "expected `3`, found `N`",
+        )),
+        by_the_compiler(item(
+            "two_blocks_for_every_type",
+            &format!("{page}#[resolvers] impl<T: ObjectType> Page<T> {{ fn a(&self) -> i32 {{ 1 }} }}\n/*^*/#[resolvers] impl<T: ObjectType> Page<T> {{ fn b(&self) -> i32 {{ 1 }} }}"),
+            "conflicting implementations of trait `Resolvers` for type `Page<_>`",
+        )),
+        by_the_compiler(item(
+            "a_block_with_a_wider_bound",
+            "#[derive(Object)] struct Page<T: ObjectType + Clone> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType> /*^*/Page<T> { fn a(&self) -> i32 { 1 } }",
+            "the trait bound `T: Clone` is not satisfied",
+        )),
+        // What a method asks for its parameter alone, its field cannot have.
+        by_the_compiler(item(
+            "a_method_with_a_narrower_bound",
+            &format!("{page}/*^*/#[resolvers] impl<T: ObjectType> Page<T> {{ fn a(&self, n: i32) -> Option<T> where T: Clone {{ None }} }}"),
+            "the trait bound `T: Clone` is not satisfied",
+        )),
+        by_the_compiler(item(
+            "a_method_that_is_not_send",
+            &format!("{page}/*^*/#[resolvers] impl<T: ObjectType> Page<T> {{ async fn a(&self) -> i32 {{ let rc = std::rc::Rc::new(1); std::future::ready(()).await; *rc }} }}"),
+            "future returned by `a` is not `Send`",
+        )),
+        // Types that a parameter cannot be.
+        by_the_compiler(item("a_page_of_numbers", &format!("{page}#[derive(Object)] struct Query {{ x: /*^*/Page<i32> }}"), "`i32` is not the rows of an object type")),
+        by_the_compiler(item(
+            "a_page_of_a_union",
+            &format!("{page}#[derive(Union)] enum Found {{ Post(Post) }}\n#[derive(Object)] struct Query {{ x: /*^*/Page<Found> }}"),
+            "`Found` is not the rows of an object type",
+        )),
+        by_the_compiler(item("a_parameter_without_a_bound", "#[derive(/*^*/Object)] struct Page<T> { items: Vec<T> }", "`T` has no GraphQL type as the result of a field")),
+        by_the_compiler(item(
+            "a_parameter_that_is_not_sent",
+            "trait Store {}\n#[derive(/*^*/Object)] #[graphql(name = \"Query\")] struct Root<S: Store> { #[graphql(skip)] store: S, x: i32 }",
+            "`S` cannot be sent between threads safely",
+        )),
+        // One mistake in one method is one error, and the types that the struct is used with
+        // have none. The rest of the program still has the block.
+        item(
+            "a_mistake_in_a_block_with_parameters",
+            &format!(
+                "{page}#[resolvers] impl<T> Page<T> where T: ObjectType, Self: Sized {{
+    fn a(&self, n: i32) -> Option<&T> {{ self.items.get(n as usize) }}
+    #[graphql(/*^*/costs = 1)] async fn b(&self, #[graphql(default = Self::ONE)] n: i32) -> i32 {{ n }}
+    const ONE: i32 = 1;
+}}
+#[derive(Object)] struct Query {{ x: Page<Post>, y: Vec<Page<Page<Post>>> }}
+fn rest(page: &Page<Post>) -> Option<&Post> {{ let _ = page.b(Page::<Post>::ONE); page.a(1) }}
+fn schema() {{ Schema::builder().register::<Query>(); }}"
+            ),
+            "`costs` is not an option here",
+        ),
+    ]
+}
+
 /// What makes `$name` a scalar, for a type that derives it.
 const SCALAR: &str = "macro_rules! scalar { ($name:ident $value:expr) => { impl ScalarType for $name {
     const NAME: &'static str = \"Own\"; fn read(_: &Value) -> Result<Self, String> { Ok($value) } fn write(&self, sink: &mut Sink) -> Flow { sink.int(1) }
@@ -688,6 +797,50 @@ object!(dyn Shown + Send);"
     ]
 }
 
+/// Types with parameters that are Rust, and cannot be tried in a file with other tests.
+fn accepted_parameters() -> Vec<(&'static str, String)> {
+    let item = |name, source: &str| (name, source.to_owned());
+    vec![
+        // Names of the user's own that what the macros write could take for its own.
+        denied(
+            "parameters_named_as_types_of_the_language",
+            "#[derive(Object)] struct Page<String: ObjectType, Option: ObjectType, Vec: ObjectType, Result: ObjectType> { a: String, b: std::option::Option<Option>, c: std::vec::Vec<Vec>, d: Result }
+#[resolvers] impl<String: ObjectType, Option: ObjectType, Vec: ObjectType, Result: ObjectType> Page<String, Option, Vec, Result> {
+    fn e(&self, text: &str, numbers: &[i32]) -> &String { &self.a }
+    async fn f(&self, n: i32) -> std::option::Option<&Vec> { self.c.first() }
+}
+#[derive(Object)] struct Query { x: Page<Post, Post, Post, Post> }",
+        ),
+        item(
+            "parameters_named_as_the_traits",
+            "#[derive(manifold::Object)] struct Page<Object: manifold::ObjectType, OutputType: manifold::ObjectType> { a: Object, b: OutputType }
+#[resolvers] impl<Object: manifold::ObjectType, OutputType: manifold::ObjectType> Page<Object, OutputType> { fn c(&self, n: i32) -> &Object { &self.a } }",
+        ),
+        // Lints of what a macro writes are not the user's.
+        denied(
+            "a_deprecated_type_with_parameters",
+            "#[deprecated] #[derive(Object)] struct Page<T: ObjectType> { #[deprecated] items: Vec<T> }
+#[resolvers] #[allow(deprecated)] impl<T: ObjectType> Page<T> { #[deprecated] fn a(&self, n: i32) -> Option<&T> { self.items.first() } async fn b(all: Vec<&Self>) -> Vec<i32> { vec![] } }",
+        ),
+        // Everything that can stand in angle brackets and after `where`.
+        denied(
+            "bounds_of_every_form",
+            "use std::{fmt::Debug, marker::PhantomData};
+trait Of<A, const N: usize> { type It; }
+#[derive(Object)] #[graphql(name = \"{T}Page\")]
+struct Page<T: ObjectType + ?Sized + for<'a> Of<&'a [i32; 2], { 1 + 1 }, It = Vec<Option<i32>>>, F: 'static + Send + Sync + Fn(&T) -> Vec<Vec<i32>> = fn(&T) -> Vec<Vec<i32>>, const N: usize = { 1 + 1 }, const C: char = '>'>
+where F: Clone, for<'a> &'a T: Send, [T; N]: Send, fn(T) -> Vec<T>: Copy, <T as Of<&'static [i32; 2], 2>>::It: Debug,
+{ #[graphql(skip)] of: PhantomData<(T, F)>, x: i32 }
+#[resolvers]
+impl<T: ObjectType + ?Sized + for<'a> Of<&'a [i32; 2], { 1 + 1 }, It = Vec<Option<i32>>>, F: 'static + Send + Sync + Fn(&T) -> Vec<Vec<i32>>, const N: usize, const C: char> Page<T, F, N, C>
+where F: Clone, for<'a> &'a T: Send, [T; N]: Send, fn(T) -> Vec<T>: Copy, <T as Of<&'static [i32; 2], 2>>::It: Debug,
+{ fn a(&self, n: i32) -> i32 { n } async fn b(all: Vec<&Page<T, F, N, C>>, n: i32) -> Vec<i32> { vec![n; all.len()] } }",
+        ),
+        item("a_type_that_two_structs_have_as_a_parameter", "#[derive(Object)] struct A<T: ObjectType> { b: Option<Box<B<T>>> }\n#[derive(Object)] struct B<T: ObjectType> { a: Option<Box<A<T>>>, t: T }\n#[derive(Object)] struct Query { a: A<Post> }"),
+        item("a_bound_of_a_trait_that_asks_for_an_object", "trait Entity: ObjectType + Clone {}\n#[derive(Object)] struct Page<T: Entity> { items: Vec<T> }\n#[resolvers] impl<T: Entity> Page<T> { fn a(&self) -> Option<T> { self.items.first().cloned() } }"),
+    ]
+}
+
 /// A block that a `macro_rules!` writes with the type `$t`.
 fn passed_on(name: &'static str, body: &str, given: &str) -> (&'static str, String) {
     (name, format!("{QUERY}trait Shown {{}}\nmacro_rules! block {{ ($t:ty) => {{ #[resolvers] impl Query {{ {body} }} }} }}\nblock!({given});"))
@@ -806,6 +959,66 @@ fn every_mistake_of_a_block_is_said_and_nothing_else() {
 #[test]
 fn what_opens_no_subscription_says_so_and_where() {
     check_refused("refused_subscriptions", refused_subscriptions());
+}
+
+#[test]
+fn what_is_wrong_with_parameters_says_so_and_where() {
+    check_refused("refused_parameters", refused_parameters());
+}
+
+/// A block that no type can have, for a bound that is wrong whatever the parameter is, is an
+/// error as well, and not fields that are missing from the schema.
+#[test]
+#[ignore = "such a block is left out of the schema without a word"]
+fn a_block_that_no_type_has_is_an_error() {
+    let of_block = |name, block: &str, says| by_the_compiler(item(name, &format!("trait Is {{}} struct Of<T>(T);\n{PAGE}#[resolvers] {block}"), says));
+    check_refused(
+        "refused_blocks_of_no_type",
+        vec![
+            of_block("a_bound_of_the_type", "impl<T: ObjectType> Page<T> where Self: Clone { fn a(&self) -> i32 { 1 } }", "the trait bound `Page<T>: Clone` is not satisfied"),
+            of_block("a_bound_of_the_type_by_its_name", "impl<T: ObjectType> Page<T> where Page<T>: Is { fn a(&self) -> i32 { 1 } }", "the trait bound `Page<T>: Is` is not satisfied"),
+            of_block("a_bound_of_another_type", "impl<T: ObjectType> Page<T> where Of<T>: Is { fn a(&self) -> i32 { 1 } }", "the trait bound `Of<T>: Is` is not satisfied"),
+        ],
+    );
+}
+
+#[test]
+fn parameters_that_are_rust_compile() {
+    check_accepted("accepted_parameters", accepted_parameters());
+}
+
+/// `Self` in a bound in the angle brackets, which is a bound like any other.
+#[test]
+#[ignore = "`Self` in a bound in angle brackets is taken for the type of an item that it is not in"]
+fn self_in_a_bound_compiles() {
+    let item = |name, source: &str| (name, format!("trait Of<P> {{}}\n{source}"));
+    check_accepted(
+        "accepted_self_in_bounds",
+        vec![
+            item("self_in_a_bound_of_a_struct", "#[derive(Object)] struct Page<T: ObjectType + Of<Self>> { items: Vec<T> }"),
+            item(
+                "self_in_a_bound_of_a_block",
+                "#[derive(Object)] struct Page<T: ObjectType + Of<Page<T>>> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType + Of<Self>> Page<T> { fn a(&self, n: i32) -> i32 { n } }",
+            ),
+        ],
+    );
+}
+
+/// Braces after `where` that are an expression in angle brackets, and not the item's.
+#[test]
+#[ignore = "braces in a `where` are taken for the body of the item"]
+fn braces_in_a_where_compile() {
+    let item = |name, source: &str| (name, format!("trait Is {{}} struct Of<const N: usize>; impl<const N: usize> Is for Of<N> {{}}\n{source}"));
+    check_accepted(
+        "accepted_braces_in_bounds",
+        vec![
+            item("braces_in_a_bound_of_a_struct", "#[derive(Object)] struct Page<T: ObjectType, const N: usize> where Of<{ N }>: Is { items: Vec<T> }"),
+            item(
+                "braces_in_a_bound_of_a_block",
+                "#[derive(Object)] struct Page<T: ObjectType, const N: usize> { items: Vec<T> }\n#[resolvers] impl<T: ObjectType, const N: usize> Page<T, N> where Of<{ N }>: Is { fn a(&self) -> i32 { 1 } }",
+            ),
+        ],
+    );
 }
 
 #[test]

@@ -108,7 +108,7 @@ const HELD: [&str; 4] = [
 ];
 
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 41] = [
+const WRONG: [(&str, &str, &[&str]); 43] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -177,6 +177,18 @@ const WRONG: [(&str, &str, &[&str]); 41] = [
         "a_lock_held_by_a_batch_with_an_argument",
         r#"#[derive(Object)] struct Page { id: i32 }
 #[resolvers] impl Page { async fn name(pages: Vec<&Self>, count: &Count, n: i32) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held + n; pages.len()] } }"#,
+        &HELD,
+    ),
+    (
+        "a_lock_held_by_a_method_of_a_type_with_a_parameter",
+        r#"#[derive(Object)] struct Page<T: ObjectType> { items: Vec<T> }
+#[resolvers] impl<T: ObjectType> Page<T> { async fn name(&self, n: i32, count: &Count) -> i32 { let held = count.0.lock().unwrap(); later().await; *held + n } }"#,
+        &HELD,
+    ),
+    (
+        "a_lock_held_by_a_batch_of_a_type_with_a_parameter",
+        r#"#[derive(Object)] struct Page<T: ObjectType> { items: Vec<T> }
+#[resolvers] impl<T: ObjectType> Page<T> { async fn name(pages: Vec<&Self>, count: &Count) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held; pages.len()] } }"#,
         &HELD,
     ),
     (
