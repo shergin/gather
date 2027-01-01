@@ -197,16 +197,19 @@ async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, v
 /// let Ok(Hello::Init(payload)) = Socket::hello(r#"{ "type": "connection_init" }"#) else { unreachable!() };
 /// assert!(payload.is_null());
 /// let mut socket = Socket::new(&endpoint, Request::default());
-/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"type":"connection_ack"}"#.into()));
+/// assert_eq!(pollster(socket.next()).0, Frame::Text(r#"{"type":"connection_ack"}"#.into()));
 ///
-/// // In a server: this for each message that comes, and a message sent for each `next`.
+/// // In a server: this for each message that comes, and a frame sent for each `next`. Beside
+/// // the frame is the reply that it was written from, for a log.
 /// socket.receive(r#"{ "id": "1", "type": "subscribe", "payload": { "query": "subscription { ticks(to: 2) }" } }"#);
-/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":1}}}"#.into()));
-/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":2}}}"#.into()));
-/// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"id":"1","type":"complete"}"#.into()));
+/// let (frame, reply) = pollster(socket.next());
+/// assert_eq!(frame, Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":1}}}"#.into()));
+/// assert!(reply.is_some());
+/// assert_eq!(pollster(socket.next()).0, Frame::Text(r#"{"id":"1","type":"next","payload":{"data":{"ticks":2}}}"#.into()));
+/// assert_eq!(pollster(socket.next()).0, Frame::Text(r#"{"id":"1","type":"complete"}"#.into()));
 ///
 /// socket.receive("what is this?");
-/// let Frame::Close(close) = pollster(socket.next()) else { unreachable!() };
+/// let (Frame::Close(close), _) = pollster(socket.next()) else { unreachable!() };
 /// assert_eq!(close.code, 4400);
 /// # Ok(())
 /// # }
@@ -469,16 +472,13 @@ impl<'a> Socket<'a> {
 
     /// What is to be sent next: waits until there is something. After it says that the
     /// connection is to be closed, it says nothing else.
-    pub async fn next(&mut self) -> Frame {
-        self.next_with_reply().await.0
-    }
-
-    /// [`next`](Self::next), with the reply that the message was written from, if it was
-    /// written from one: what a server logs and bills by. A `next` has the reply that it
-    /// carries, and an `error` the refusal of the service. The `error` that turns an
-    /// operation away because the connection runs as many as it may ([`limit`](Socket::limit))
-    /// has none: the service was not asked.
-    pub async fn next_with_reply(&mut self) -> (Frame, Option<Reply>) {
+    ///
+    /// Beside the frame is the reply that its message was written from, if it was written from
+    /// one: what a server logs and bills by. A `next` has the reply that it carries, and an
+    /// `error` the refusal of the service. The `error` that turns an operation away because
+    /// the connection runs as many as it may ([`limit`](Socket::limit)) has none: the service
+    /// was not asked.
+    pub async fn next(&mut self) -> (Frame, Option<Reply>) {
         std::future::poll_fn(|cx| self.poll_next(cx)).await
     }
 

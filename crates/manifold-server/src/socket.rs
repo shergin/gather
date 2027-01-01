@@ -218,7 +218,7 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
         // thing is read before the next goes out. So a client that sends without a pause is
         // answered as it goes, and what it is owed does not pile up here; and one that is sent
         // a great deal is still heard when it says that it has had enough.
-        match unconstrained(socket.next_with_reply()).now_or_never() {
+        match unconstrained(socket.next()).now_or_never() {
             Some(said) => {
                 deliver(shared, &context, wire, said).await?;
                 // That may have been the end of the last operation. Then there is nothing to
@@ -265,7 +265,7 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
                 unanswered = true;
                 beat.set(sleep(shared.keep_alive));
             }
-            said = unconstrained(socket.next_with_reply()) => deliver(shared, &context, wire, said).await?,
+            said = unconstrained(socket.next()) => deliver(shared, &context, wire, said).await?,
             () = at(deadline) => socket.expire(Instant::now()),
         }
     }

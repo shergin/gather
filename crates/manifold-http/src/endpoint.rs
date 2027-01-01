@@ -94,8 +94,8 @@ enum Unplanned {
 
 /// What an endpoint answers a request with ([`Endpoint::serve`]).
 pub enum Answer<'a> {
-    /// One response, whole, and the reply that it was written from, as
-    /// [`Endpoint::answer_with_reply`] gives it.
+    /// One response, whole, and the reply that it was written from, as [`Endpoint::answer`]
+    /// gives them.
     Whole(HttpResponse, Option<Reply>),
     /// A response whose body is a stream of server-sent events: its status is 200, its
     /// `Content-Type` is [`EventBody::CONTENT_TYPE`], and its body is what
@@ -198,18 +198,15 @@ impl<'a> EventBody<'a> {
         self.stream
     }
 
-    /// The next piece of the body: the bytes of one event, `next` with an answer or
-    /// `complete`, and `None` when the body has ended. It waits for as long as a
-    /// subscription's source has no event. A caller that stops waiting, to send a
-    /// [`KEEP_ALIVE`](Self::KEEP_ALIVE) say, loses nothing: the next call waits for the
-    /// same answer.
-    pub async fn next(&mut self) -> Option<Vec<u8>> {
-        self.next_with_reply().await.map(|(bytes, _)| bytes)
-    }
-
-    /// [`next`](Self::next), with the reply that the event was written from, if it was
-    /// written from one: what a server logs and bills by, for each answer.
-    pub async fn next_with_reply(&mut self) -> Option<(Vec<u8>, Option<Reply>)> {
+    /// The next piece of the body, and `None` when the body has ended: the bytes of one
+    /// event, `next` with an answer or `complete`, and the reply that the event was written
+    /// from, if it was written from one. The reply is what a server logs and bills by, for
+    /// each answer.
+    ///
+    /// It waits for as long as a subscription's source has no event. A caller that stops
+    /// waiting, to send a [`KEEP_ALIVE`](Self::KEEP_ALIVE) say, loses nothing: the next call
+    /// waits for the same answer.
+    pub async fn next(&mut self) -> Option<(Vec<u8>, Option<Reply>)> {
         let ready = match &mut self.state {
             Events::Said(..) => {
                 let Events::Said(bytes, reply) = std::mem::replace(&mut self.state, Events::Answered) else { unreachable!("it was just seen") };
@@ -303,23 +300,20 @@ impl Endpoint {
         self
     }
 
-    /// Answers one HTTP request. `request` says what the engine is told of it: its context,
-    /// and what it may use.
+    /// Answers one HTTP request with one response, for a server that sends no streams: one
+    /// that does calls [`serve`](Endpoint::serve). `request` says what the engine is told of
+    /// it: its context, and what it may use.
+    ///
+    /// Beside the response is the reply that it was written from: what a server logs and bills
+    /// by. A request that ran has its response there ([`Reply::Answered`]): what it was
+    /// charged, whether it was cut short, and its errors with what they kept. One that the
+    /// service refused has the refusal. One that never got that far has none: for its method,
+    /// its headers or its body, or because it asks for a subscription, which one response
+    /// cannot answer.
     ///
     /// Everything that can be wrong with the request is found before this returns; the
     /// future runs the operation, if there is one to run, and holds on to nothing of `http`.
-    pub fn answer<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = HttpResponse> + Send + use<'a> {
-        let answering = self.answer_with_reply(http, request);
-        async move { answering.await.0 }
-    }
-
-    /// [`answer`](Endpoint::answer), with the reply that the response was written from: what
-    /// a server logs and bills by. A request that ran has its response there
-    /// ([`Reply::Answered`]): what it was charged, whether it was cut short, and its errors
-    /// with what they kept. One that the service refused has the refusal. One that never
-    /// got that far has none: for its method, its headers or its body, or because it asks
-    /// for a subscription, which one response cannot answer ([`serve`](Endpoint::serve)).
-    pub fn answer_with_reply<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
+    pub fn answer<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
         let asked = media::accepted(http.accept).map(|media| (media, self.asked(&http)));
         self.whole(asked, request)
     }
@@ -463,7 +457,7 @@ impl Endpoint {
     /// let Answer::Events(mut body) = pollster(endpoint.serve(http, Request::default())) else { unreachable!() };
     /// assert_eq!(EventBody::CONTENT_TYPE, "text/event-stream");
     /// let mut sent = Vec::new();
-    /// while let Some(piece) = pollster(body.next()) {
+    /// while let Some((piece, _)) = pollster(body.next()) {
     ///     sent.extend(piece);
     /// }
     /// assert_eq!(

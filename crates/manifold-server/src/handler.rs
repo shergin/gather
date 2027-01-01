@@ -382,7 +382,7 @@ async fn stream<G: Gate>(shared: &Shared<G>, mut events: EventBody<'_>, context:
                 timed = false;
                 stop.now();
             }
-            piece = unconstrained(events.next_with_reply()) => {
+            piece = unconstrained(events.next()) => {
                 let Some((bytes, reply)) = piece else { return };
                 if let Some(reply) = &reply {
                     shared.gate.replied(context, reply);
