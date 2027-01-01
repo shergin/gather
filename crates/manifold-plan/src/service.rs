@@ -89,6 +89,9 @@ impl Service {
     /// them all. A request that selects a field whose resolver takes what its context has
     /// not panics before anything runs. This says so when a server starts, for the context
     /// that it means to give its requests.
+    ///
+    /// It goes by what the resolvers say they take. A value that one reads through its
+    /// `FieldCx` instead is not known before the field runs, and is not listed here.
     pub fn lacking(&self, context: &manifold_engine::Context) -> Vec<String> {
         self.kernels.kernels().lacking(context)
     }
@@ -544,11 +547,10 @@ impl Reply {
     ///
     /// An error says its place in the document, as `locations`: an error of a request where
     /// what is wrong is written, an error of a field where the field is selected. A field
-    /// that is selected more than once is said to be at the first of its selections that is
-    /// met when the fields of its object are collected, as the specification collects
-    /// them: one in a fragment that is spread before another counts before it, wherever the
-    /// fragment is written. That is so also where a condition leaves that selection out for
-    /// the request. An error of a field also says its `path` in the response.
+    /// that is selected more than once is said to be at the first of its selections that the
+    /// request includes, in the order in which the specification collects the fields of an
+    /// object: one in a fragment that is spread before another counts before it, wherever the
+    /// fragment is written. An error of a field also says its `path` in the response.
     pub fn to_json(&self) -> Vec<u8> {
         self.to_json_with(&|_| None, None)
     }

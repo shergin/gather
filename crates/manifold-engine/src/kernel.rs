@@ -190,7 +190,8 @@ impl KernelSet {
     /// when a host starts, for the context it means to give its requests.
     ///
     /// What a plan's recipes for arguments need is not here: that is the plan's
-    /// ([`Plan::lacking`](crate::Plan::lacking)).
+    /// ([`Plan::lacking`](crate::Plan::lacking)). Nor is what a kernel reads and does not
+    /// say in its manifest ([`Manifest::context`]).
     pub fn lacking(&self, context: &Context) -> Vec<String> {
         let (mut needed, mut seen) = (Vec::new(), std::collections::HashSet::new());
         // A manifest for each: two kernels may read their arguments as two types.
@@ -356,7 +357,9 @@ impl<'r> FieldCx<'r> {
         self.env.context.get()
     }
 
-    /// A context value, by type. Panics if the request has none.
+    /// A context value, by type. Panics if the request has none: when the field runs, and not
+    /// before anything does, unless the kernel says in its manifest that it needs the value
+    /// ([`Manifest::context`]). A resolver of the typed layers says so by taking `&T`.
     #[track_caller]
     pub fn context<T: Any>(&self) -> &'r T {
         self.env.context.get().unwrap_or_else(|| panic!("no context value of type `{}`", type_name::<T>()))

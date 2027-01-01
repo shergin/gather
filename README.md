@@ -683,9 +683,8 @@ has one that writes a log, and one for `tracing`.
   for a key that failed.
 - **An error says where its field is.** `Reply::to_json` writes the message, the line and the column
   of the field in the document as `locations`, and the `path` in the response. A field that is
-  selected several times is where its first selection is, also in a request that leaves that one out
-  with `@skip` or `@include`. The `extensions` of an error are the host's to give
-  ([Extensions](#extensions)).
+  selected several times is where the first selection is that the request includes. The `extensions`
+  of an error are the host's to give ([Extensions](#extensions)).
 
 ### Extensions
 

@@ -179,10 +179,8 @@ is then refused when it is planned. `__typename` is answered either way.
 
 **Executing** a plan answers with the engine's `Response`: the JSON text of `data`, and the errors,
 each with its path in the response and the line and the column of its field in the document. A field
-that is selected several times is where its first selection is, in the order in which fields are
-collected. The place is found when the plan is made, so it is the same for every request, also for
-one that leaves that selection out with `@skip` or `@include`. The fields of a mutation's root run
-one after another. `Request` has the context, the budget, the stop and the observer of a request, as
+that is selected several times is where the first selection is that the request includes, in the
+order in which fields are collected. The fields of a mutation's root run one after another. `Request` has the context, the budget, the stop and the observer of a request, as
 `manifold-engine` documents them.
 
 **An observer** is told of the work of a request by names that the plan has from the document and

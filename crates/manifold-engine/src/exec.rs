@@ -236,7 +236,7 @@ pub struct Error {
     pub source: Option<Source>,
     /// Where the field that the error is at was written, if its plan was told
     /// ([`PlanBuilder::place`](crate::PlanBuilder::place)): the field of the plan that is
-    /// innermost in the path. An error with no path is at no field: a response that is
+    /// innermost in the path, at the first of its occurrences that the request includes. An error with no path is at no field: a response that is
     /// found to be too large only when it is whole. (Found at an object on the way, that
     /// error has the path and the place of where it was found.)
     pub place: Option<Place>,
@@ -320,7 +320,7 @@ fn sink_for(plan: &Plan, request: &Request<'_>) -> Sink {
     sink
 }
 
-fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>, spent: u64) -> Response {
+fn respond(plan: &Plan, mut sink: Sink, bits: u64, cut: Option<Cut>, spent: u64) -> Response {
     // Also a response that got too long in its last object, after the writer last looked.
     if cut == Some(Cut::Bytes) || sink.over || sink.out.len() > sink.room {
         sink.refuse();
@@ -336,7 +336,7 @@ fn respond(plan: &Plan, mut sink: Sink, cut: Option<Cut>, spent: u64) -> Respons
         source: error.raised.source,
         // The path has its innermost step first: the first that is a key of the plan is
         // the field the error is at.
-        place: error.path.iter().find_map(|seg| if let Step::Key(key) = seg.get() { Some(key) } else { None }).and_then(|key| plan.place_of(key)),
+        place: error.path.iter().find_map(|seg| if let Step::Key(key) = seg.get() { Some(key) } else { None }).and_then(|key| plan.place_of(key, bits)),
         path: error
             .path
             .into_iter()
@@ -422,7 +422,7 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, None);
         Walk { plan, kernels, env: &env, store: None, bits, cut: None }.root(&mut sink, at, root, None);
-        return respond(plan, sink, None, 0);
+        return respond(plan, sink, bits, None, 0);
     }
     let (cut, spent) = {
         // The owners come first and are dropped last: everything below borrows from them.
@@ -444,7 +444,7 @@ async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>,
         // destructor panics, the sink is dropped with the other locals. As a response on
         // its way out it would be leaked.
     };
-    respond(plan, sink, cut, spent)
+    respond(plan, sink, bits, cut, spent)
 }
 
 /// Executes `plan` against `root` as a mutation does: each field of the root is resolved
@@ -529,5 +529,5 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
         }
     }
     object.close_root(&mut sink, flow);
-    respond(plan, sink, cut, spent)
+    respond(plan, sink, bits, cut, spent)
 }

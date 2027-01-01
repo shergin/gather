@@ -320,9 +320,9 @@ impl KernelMap {
         let Planner { mut builder, conjunctions, conditions, work, mut written, .. } = planner;
         // An error at a field says where the field is written, which is found now, while the
         // text is there: one walk through it for every field.
-        locate_places(written.iter_mut().map(|(_, place)| place).collect(), operation.set.source());
-        for (field, (_, location)) in written {
-            builder.place(field, Place { line: location.line, column: location.column });
+        locate_places(written.iter_mut().map(|(.., place)| place).collect(), operation.set.source());
+        for (field, when, (_, location)) in written {
+            builder.place(field, when, Place { line: location.line, column: location.column });
         }
         builder.name(called(operation));
         Ok(OperationPlan {
@@ -395,11 +395,11 @@ struct Planner<'a> {
     /// and the first of its selections, for the plan that opens the subscription.
     root_field: Option<(&'a str, &'a FieldRecord)>,
     subscribes: bool,
-    /// Where each field of the plan is written: the first of its selections that was met
-    /// when the fields of its position were collected, whether or not a condition leaves
-    /// that one out for a request. Its line and column are found for all of them together,
-    /// when the plan is made.
-    written: Vec<(PlanField, (Span, Location))>,
+    /// Where each field of the plan is written: every selection of it that can be the first
+    /// that a request includes, in the order they were met when the fields of its position
+    /// were collected, each with the condition it is under. Its line and column are found
+    /// for all of them together, when the plan is made.
+    written: Vec<(PlanField, When, (Span, Location))>,
 }
 
 /// About how many bytes a unit of work leaves in a plan: what a field of a position takes,
@@ -638,6 +638,7 @@ impl<'a> Planner<'a> {
                     emitted.push(under);
                     let when = self.when(under, span)?;
                     self.builder.also(*field, when);
+                    self.written.push((*field, when, (span, Location { line: 1, column: 1 })));
                 }
                 none => {
                     let (field, below) = self.field(pos, object, &groups[group], under, depth)?;
@@ -740,7 +741,7 @@ impl<'a> Planner<'a> {
             field = field.when(when);
         }
         let field = field.id();
-        self.written.push((field, (at, Location { line: 1, column: 1 })));
+        self.written.push((field, when, (at, Location { line: 1, column: 1 })));
         Ok((field, below))
     }
 
@@ -773,7 +774,7 @@ impl<'a> Planner<'a> {
         }
         .id();
         let location = Location::of(operation.set.source(), at.start);
-        builder.place(field, Place { line: location.line, column: location.column });
+        builder.place(field, When::ALWAYS, Place { line: location.line, column: location.column });
         Ok((builder.build(), pos, (at, location)))
     }
 

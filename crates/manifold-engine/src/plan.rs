@@ -288,9 +288,10 @@ pub struct Plan {
     /// The enums that fields are declared as, if there are any: a type says which of them
     /// it is of by its place here.
     pub(crate) enumerations: Option<Arc<[Arc<Enumeration>]>>,
-    /// Where each field was written, by the number of its key, for the fields that were
-    /// said to be written anywhere: as long as the highest such number asks.
-    places: Vec<Option<Place>>,
+    /// Where each field was written, for the fields that were said to be written anywhere:
+    /// by the number of a field's key, and then in the order of its occurrences, each with
+    /// the condition it is under.
+    places: Vec<(u32, When, Place)>,
     /// What an observer is told that the plan is called.
     name: Box<str>,
 }
@@ -436,9 +437,11 @@ impl Plan {
         assert!(field.pos.plan == self.id, "this field belongs to another plan");
     }
 
-    /// Where the field whose key has number `key` was written, if its plan was told.
-    pub(crate) fn place_of(&self, key: u32) -> Option<Place> {
-        self.places.get(key as usize).copied().flatten()
+    /// Where the field whose key has number `key` was written, if its plan was told: the
+    /// first of its occurrences that a request includes whose true conditions are `bits`.
+    pub(crate) fn place_of(&self, key: u32, bits: u64) -> Option<Place> {
+        let first = self.places.partition_point(|(of, ..)| *of < key);
+        self.places[first..].iter().take_while(|(of, ..)| *of == key).find(|(_, when, _)| when.on(bits)).map(|(.., place)| *place)
     }
 
     /// What the plan is called ([`PlanBuilder::name`]): nothing, if it was not said.
@@ -652,18 +655,17 @@ impl PlanBuilder {
         self.plan.positions[field.pos.index()].occurrences.push((field.index, when));
     }
 
-    /// Says where `field` was written in the text that the plan is made from. An error at
-    /// the field then says so too ([`Error::place`](crate::Error)): at the field itself, at
-    /// an item of its list, or inside a value that its kernel delivered whole.
+    /// Says where an occurrence of `field` was written in the text that the plan is made
+    /// from, and under which condition: once for each of its occurrences, in their order
+    /// ([`also`](Self::also)). An error at the field then says so too
+    /// ([`Error::place`](crate::Error)): at the field itself, at an item of its list, or
+    /// inside a value that its kernel delivered whole. Of several places it is at the first
+    /// that the request includes.
     #[track_caller]
-    pub fn place(&mut self, field: FieldId, place: Place) {
+    pub fn place(&mut self, field: FieldId, when: When, place: Place) {
         self.plan.own_field(field);
         let Step::Key(key) = self.field_mut(field).seg.get() else { unreachable!("a field's step is its key") };
-        let places = &mut self.plan.places;
-        if places.len() <= key as usize {
-            places.resize(key as usize + 1, None);
-        }
-        places[key as usize] = Some(place);
+        self.plan.places.push((key, when, place));
     }
 
     /// Declares that effect `effect` reads the stored result of `needed`, a field of the
@@ -683,6 +685,8 @@ impl PlanBuilder {
     /// emission lists.
     #[track_caller]
     pub fn build(mut self) -> Plan {
+        // The occurrences of a field stay in their order.
+        self.plan.places.sort_by_key(|(key, ..)| *key);
         let positions = &mut self.plan.positions;
         for position in positions.iter() {
             for field in &position.fields {
