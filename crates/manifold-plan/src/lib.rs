@@ -36,7 +36,7 @@
 //! | `service` | a request in, a response out: the steps together, with a cache of plans |
 //! | `variables` | the variables of a request, made into values of their types |
 //! | `arguments` | the arguments of a field, and how a plan makes them for a request |
-//! | `json` | the JSON that a request gives its variables in |
+//! | [`json`] | the JSON that a request gives its variables in, and JSON read as a value |
 //! | `error` | what is wrong, and what binding and planning may use |
 
 /// The readme's example, so that it is compiled and run with the documentation tests.
@@ -48,7 +48,7 @@ mod arguments;
 mod bind;
 mod error;
 mod introspection;
-mod json;
+pub mod json;
 mod kernels;
 mod merge;
 mod operation;

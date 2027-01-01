@@ -1,4 +1,5 @@
-//! JSON text, read as a value: what a request gives for its variables.
+//! JSON text, read as a value: what a request gives for its variables, and whatever else a
+//! client sends as JSON that is to be looked into ([`parse`]).
 //!
 //! The text is lexed by `hifijson`, which this module drives a token at a time. A number is
 //! kept as its text, so that none is rounded before the type it is given for is known.
@@ -18,6 +19,33 @@ pub(crate) struct Wrong {
     pub(crate) problem: Option<&'static str>,
     /// Where the reading stopped: at what is wrong, or just past it.
     pub(crate) location: Location,
+}
+
+/// Reads `text` as one JSON value, for whoever has JSON of a client's that is no variable of
+/// an operation: the payload that a WebSocket starts with, what a request carries beside its
+/// document. A member of an object is then found by its name ([`Value::get`]), and a string
+/// read as one ([`Value::as_str`]).
+///
+/// ```
+/// use manifold_plan::json;
+///
+/// let payload = json::parse(r#"{ "authorization": "Bearer ada", "retries": 3 }"#)?;
+/// assert_eq!(payload.get("authorization").and_then(|token| token.as_str()), Some("Bearer ada"));
+/// assert_eq!(payload.get("retries").and_then(|retries| retries.as_i32()), Some(3));
+/// assert_eq!(json::parse("{ \"a\": }").unwrap_err(), "the text is not JSON: a value is expected, at line 1, column 8");
+/// # Ok::<(), String>(())
+/// ```
+///
+/// The value nests at most [`Value::MAX_DEPTH`] deep, and how long the text may be is for
+/// whoever has it to bound. An object keeps every member it is given, in order, also one
+/// whose name comes twice. A number without a fraction is an integer, however it is written,
+/// and any number keeps its digits. What is wrong with a text that is not read comes back in
+/// words, with where it is.
+pub fn parse(text: &str) -> Result<Value, String> {
+    read(text, Value::MAX_DEPTH).map_err(|Wrong { problem, location }| match problem {
+        Some(problem) => format!("the text is not JSON: {problem}, at line {}, column {}", location.line, location.column),
+        None => format!("the text nests deeper than {} levels, at line {}, column {}", Value::MAX_DEPTH, location.line, location.column),
+    })
 }
 
 /// Reads `text` as one JSON value. `depth` is how deep its arrays and objects may nest: one
