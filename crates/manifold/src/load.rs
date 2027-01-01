@@ -421,7 +421,7 @@ impl<L: Loader> State<L> {
             Entry::Open | Entry::Sent => None,
             Entry::Got { call, at, .. } => Some(Ok((call, at))),
             Entry::Mistake(failure) => Some(Err(self.failures[failure as usize].clone())),
-            Entry::Refused => Some(Err(Failure::from(Cut::Points.to_string()).kind(ErrorKind::Cut))),
+            Entry::Refused => Some(Err(Failure::from(Cut::Points.to_string()).of_kind(ErrorKind::Cut))),
         }
     }
 
@@ -510,7 +510,7 @@ impl<L: Loader> Queue<L> {
             // The loader's mistake, and not a failure of any key: nobody can be told which
             // result was theirs.
             let mistake = format!("loader `{}` returned {} results for {sent} keys", type_name::<L>(), loaded.len());
-            state.failures.push(Failure::from(mistake).kind(ErrorKind::Mistake));
+            state.failures.push(Failure::from(mistake).of_kind(ErrorKind::Mistake));
             let failure = Entry::Mistake(state.failures.len() as u32 - 1);
             state.entries[first..first + sent].fill(failure);
         }

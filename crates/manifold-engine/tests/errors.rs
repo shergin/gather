@@ -104,7 +104,7 @@ const KINDS: [ErrorKind; 4] = [ErrorKind::Failed, ErrorKind::Null, ErrorKind::Un
 fn a_kernel_says_of_what_kind_its_failure_is() {
     /// The failures of the four kinds, which keep their numbers.
     fn failures() -> [Failure; 4] {
-        std::array::from_fn(|index| Failure::from(index).kind(KINDS[index]))
+        std::array::from_fn(|index| Failure::from(index).of_kind(KINDS[index]))
     }
     let by_yield: Give = |_, out| out.list(|items| failures().into_iter().try_for_each(|failure| items.item().fail(failure)));
     let by_sink: Give = |_, out| out.leaf(|s| s.list(failures(), |s, failure| s.error(failure)));
@@ -125,9 +125,9 @@ fn a_kernel_says_of_what_kind_its_failure_is() {
     }
     // The whole field, and without a kept value.
     let whole: [Give; 3] = [
-        |_, out| out.fail(Failure::from("x").kind(ErrorKind::Null)),
-        |_, out| out.leaf(|s| s.error(Failure::from("x").kind(ErrorKind::Null))),
-        |_, out| out.raw(Raw::new("null").error(Failure::from("x").kind(ErrorKind::Null), vec![])),
+        |_, out| out.fail(Failure::from("x").of_kind(ErrorKind::Null)),
+        |_, out| out.leaf(|s| s.error(Failure::from("x").of_kind(ErrorKind::Null))),
+        |_, out| out.raw(Raw::new("null").error(Failure::from("x").of_kind(ErrorKind::Null), vec![])),
     ];
     for give in whole {
         check_kinds(Ty::INT, &[], give, &[(ErrorKind::Null, "x")]);
@@ -515,9 +515,9 @@ fn failures_are_compared_with_what_they_kept() {
     // A `char` is kept, and a text is not.
     let failure = Failure::from('x');
     assert_eq!(failure, failure.clone());
-    assert_eq!(failure, failure.clone().kind(ErrorKind::Failed));
+    assert_eq!(failure, failure.clone().of_kind(ErrorKind::Failed));
     assert_eq!(Failure::from("x"), Failure::from("x"));
-    assert_ne!(failure, failure.clone().kind(ErrorKind::Null));
+    assert_ne!(failure, failure.clone().of_kind(ErrorKind::Null));
     assert_ne!(failure, Failure::from('x'));
     assert_ne!(failure, Failure::from("x"));
     assert_ne!(Failure::from("x"), failure);
@@ -535,5 +535,5 @@ fn errors_and_failures_are_printed() {
     error.place = Some(Place { line: 3, column: 14 });
     assert_eq!(format!("{error:?}"), r#"Error { message: "x", path: [Index(0)], kind: Null, source: true, place: Place { line: 3, column: 14 } }"#);
     assert_eq!(format!("{:?}", Failure::from("x")), r#"Failure { message: "x", kind: Failed, source: false }"#);
-    assert_eq!(format!("{:?}", Failure::from('x').kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
+    assert_eq!(format!("{:?}", Failure::from('x').of_kind(ErrorKind::Mistake)), r#"Failure { message: "x", kind: Mistake, source: true }"#);
 }

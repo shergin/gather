@@ -300,7 +300,7 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
         type Value = User;
 
         async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
-            keys.iter().map(|_| Loaded::Failed(Failure::from("down").kind(ErrorKind::Unrepresentable))).collect()
+            keys.iter().map(|_| Loaded::Failed(Failure::from("down").of_kind(ErrorKind::Unrepresentable))).collect()
         }
     }
     async fn wait(user: &User, loads: Lookup<'_, Broken>) -> Result<i64, Failure> {
@@ -311,7 +311,7 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     b.field(query, "one", found.object(), |user: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.load(user.id) });
     b.field(query, "get", Ty::INT, wait);
     b.field(query, "no_key", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail("no key") });
-    b.field(query, "denied", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail(denied(3).kind(ErrorKind::Mistake)) });
+    b.field(query, "denied", found.object(), |_: &User, loads: Lookup<Broken>| -> Load<Broken> { loads.fail(denied(3).of_kind(ErrorKind::Mistake)) });
     b.field(found, "id", Ty::INT, |user: &User| user.id);
     let context = Context::new().with(Broken);
     let response = block_on(b.build().execute(query, &User { id: 1 }, Request::new(&context)));

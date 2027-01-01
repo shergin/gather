@@ -74,7 +74,7 @@ async fn handled<L: Loader<Key = i64, Value = User>>(post: &Post, users: Lookup<
     match users.get(post.author).await {
         Ok(user) => user.map_or(0, |user| user.id),
         Err(failure) => {
-            assert_eq!(failure, Failure::from(SPENT).kind(ErrorKind::Cut));
+            assert_eq!(failure, Failure::from(SPENT).of_kind(ErrorKind::Cut));
             -1
         }
     }

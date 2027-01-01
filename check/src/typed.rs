@@ -738,7 +738,7 @@ async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, 
         Err(failure) if failure.message() == LOST => failure,
         found => return Awaited::Answered(found),
     };
-    if lost != Failure::from(LOST).kind(ErrorKind::Cut) {
+    if lost != Failure::from(LOST).of_kind(ErrorKind::Cut) {
         run.fault(Class::Told, format!("{} was told that a load was not made with {lost:?}", spec.name()));
     }
     run.loses(desk, &key, spec.field, obj);

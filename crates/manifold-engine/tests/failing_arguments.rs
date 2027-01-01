@@ -640,7 +640,7 @@ impl Recipe for Mistaken {
     type Args = Times;
 
     fn make(&self, _: &Context) -> Result<Times, Failure> {
-        Err(Failure::from("no such argument").kind(ErrorKind::Mistake))
+        Err(Failure::from("no such argument").of_kind(ErrorKind::Mistake))
     }
 }
 

@@ -270,7 +270,9 @@ for each key, in order. A lookup that fails for a key is `Loaded::Failed`, with
 loader that returns another number of results than it was given keys fails every object that asked,
 as a batch does. Inside an `async` resolver, `users.get(key).await` joins the same queue, and gives
 what was found by reference: this is for a field that makes something else of it, and a loader that
-is only asked this way may find anything.
+is only asked this way may find anything. If the load failed, the resolver is handed the `Failure`. It
+can fail with it, or look at it and go on: `failure.source::<E>()` is the value that the loader failed
+with, and `failure.kind()` is `ErrorKind::Cut` for a load that was never made.
 
 **Context values** and loaders are given to the request. A type that is a context value says so with
 `Resource`. An `Arc` of one is one too, taken as `&Arc<Store>`. If an operation selects a field
@@ -679,7 +681,7 @@ has one that writes a log, and one for `tracing`.
 - **An error says what kind of thing it is, and has the value it came from.** `Error::kind` tells a
   failure of a resolver from a null where none may be, from a number that its type cannot represent,
   and from a mistake of a resolver or a plan. A resolver can say otherwise of its own failure, with
-  `Failure::kind`. A resolver fails with any value that implements `Display`, `Send` and `Sync` and
+  `Failure::of_kind`. A resolver fails with any value that implements `Display`, `Send` and `Sync` and
   borrows nothing: as the `E` of its `Result`, or of a `Result` in a list, or made a `Failure` by
   `?`, where it may fail with several. What the value displays is the message, and the value itself
   is kept, for the code that writes the response to make [extensions](#extensions) of, or to log:

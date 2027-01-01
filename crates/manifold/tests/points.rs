@@ -266,7 +266,7 @@ fn what_waits_for_a_refused_call_goes_on_without_it() {
     async fn waiting(post: &Post, users: Lookup<'_, Priced<4>>, turn: &Turn, answered: &Answered) -> i64 {
         let _token = turn.1.token("future");
         let failure = users.get(post.author).await.unwrap_err();
-        assert_eq!(failure, Failure::from(SPENT).kind(ErrorKind::Cut));
+        assert_eq!(failure, Failure::from(SPENT).of_kind(ErrorKind::Cut));
         answered.0.record(&[post.id]);
         post.id
     }

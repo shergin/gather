@@ -2110,7 +2110,7 @@ impl<const N: usize> Batcher for Queue<N> {
                 if own.runs {
                     run.fails_unstarted(own.field, obj, NOT_ANSWERED);
                 }
-                let _ = frame.at(row).fail(Failure::from(NOT_ANSWERED).kind(ErrorKind::Cut));
+                let _ = frame.at(row).fail(Failure::from(NOT_ANSWERED).of_kind(ErrorKind::Cut));
             };
             fail(&mut frame);
             for index in 0..spec.provides {

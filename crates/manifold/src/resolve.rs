@@ -877,7 +877,7 @@ impl<K, How, R: Yielded<K, How>> Batched<K, how::Rows<How>> for Vec<R> {
             // The resolver's mistake, and not a failure of any parent: nobody can be told
             // which result was theirs.
             let mistake = format!("a batch resolver returned {} results for {} parents", self.len(), frame.len());
-            let failure = Failure::from(mistake).kind(ErrorKind::Mistake);
+            let failure = Failure::from(mistake).of_kind(ErrorKind::Mistake);
             for row in 0..frame.len() {
                 let _ = frame.at(row).fail(failure.clone());
             }

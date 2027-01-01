@@ -758,7 +758,7 @@ fn a_source_that_fails() {
     for way in WAYS {
         let service = service(way, |_, cx, out| match cx.key() {
             "kept" => out.fail(Private(7)),
-            "kind" => out.fail(Failure::from("this one is a mistake").kind(ErrorKind::Mistake)),
+            "kind" => out.fail(Failure::from("this one is a mistake").of_kind(ErrorKind::Mistake)),
             "opened" => {
                 cx.context::<Opening>().open(events([Int(1)]));
                 out.fail("it was opened, and yet")
@@ -1335,7 +1335,7 @@ fn a_stop_of_an_opening_that_fails() {
                     if stops {
                         stop.now();
                     }
-                    out.fail(Failure::from(OWN).kind(kind))
+                    out.fail(Failure::from(OWN).of_kind(kind))
                 }
             });
             assert_eq!(refused(&service, "subscription { number }", None, Request::default().stop(&stop)), at_source(message, 16), "{way:?}, {kind:?}");

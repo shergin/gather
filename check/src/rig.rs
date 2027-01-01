@@ -876,9 +876,9 @@ impl Run {
         if kind != ErrorKind::Failed {
             hit(if point == Point::KeptRaw { Point::RawKind } else { Point::FailureKind });
         }
-        let Some(number) = self.model.keeps(failing) else { return Failure::from(failing.message.clone()).kind(kind) };
+        let Some(number) = self.model.keeps(failing) else { return Failure::from(failing.message.clone()).of_kind(kind) };
         hit(point);
-        let new = || Failure::from(Kept { number, message: failing.message.clone(), token: self.token_with(true) }).kind(kind);
+        let new = || Failure::from(Kept { number, message: failing.message.clone(), token: self.token_with(true) }).of_kind(kind);
         if !self.model.repeats {
             return new();
         }

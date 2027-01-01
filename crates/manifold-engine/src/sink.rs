@@ -68,8 +68,13 @@ pub type Source = Arc<dyn Any + Send + Sync>;
 /// nothing else: there is no more to say.
 ///
 /// A failure is of kind [`ErrorKind::Failed`] unless its kernel says otherwise
-/// ([`Failure::kind`]): a kernel that finds a mistake of its own, or that delivers a subtree
+/// ([`Failure::of_kind`]): a kernel that finds a mistake of its own, or that delivers a subtree
 /// itself and so applies the engine's rules inside it, says what kind of error it found.
+///
+/// A resolver that is handed a failure, as one is that waits for a load, may look at what it
+/// is and go on: [`kind`](Failure::kind) says whether the load failed or was never made
+/// ([`ErrorKind::Cut`]), and [`source`](Failure::source) gives back the value that the loader
+/// failed with.
 ///
 /// A failure is not itself an error type: if it could be displayed, it could not also be
 /// made from everything that can. Code that is handed one and fails with something else
@@ -104,12 +109,22 @@ pub struct Failure {
 
 impl Failure {
     /// The same failure, of kind `kind`.
-    pub fn kind(self, kind: ErrorKind) -> Self {
+    pub fn of_kind(self, kind: ErrorKind) -> Self {
         Failure { kind, ..self }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// What kind of error this is where it fails a field.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The value that the failure came from, if it is an `E`.
+    pub fn source<E: Any>(&self) -> Option<&E> {
+        self.source.as_deref().and_then(|source| source.downcast_ref())
     }
 }
 

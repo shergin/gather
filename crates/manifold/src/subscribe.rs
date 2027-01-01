@@ -267,7 +267,7 @@ fn hand_over<'a, T: Any + Send + Sync>(opened: Result<EventStream<T>, Failure>, 
             opening.open(move |cx: &mut TaskContext<'_>| stream.poll_next(cx).map(|event| event.map(Event::new)));
             out.null()
         }
-        (Ok(_), None) => out.fail(Failure::from("a subscription is opened where one is started, and nothing is starting one").kind(ErrorKind::Mistake)),
+        (Ok(_), None) => out.fail(Failure::from("a subscription is opened where one is started, and nothing is starting one").of_kind(ErrorKind::Mistake)),
         (Err(failure), _) => out.fail(failure),
     }
 }
@@ -346,7 +346,7 @@ where
     fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
         match cx.find::<Event>().and_then(Event::get::<T>) {
             Some(event) => event.yielded(out),
-            None => out.fail(Failure::from("a subscription's field is resolved for an event, and this run has none of its type").kind(ErrorKind::Mistake)),
+            None => out.fail(Failure::from("a subscription's field is resolved for an event, and this run has none of its type").of_kind(ErrorKind::Mistake)),
         }
     }
 }
