@@ -62,3 +62,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo run --release -p manifold-check -- --cases 2000000 --seed ${{ github.run_number }}
       - run: cargo run --release -p manifold-check -- --cases 400000 --mode threaded --seed ${{ github.run_number }}
+
+  # The image of the example, run as anyone would run it, and what the original API answers. It has
+  # to end by itself when it is told to: the status is 137 if Docker had to kill it.
+  rick-and-morty:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f examples/rick-and-morty/Dockerfile -t manifold-rick-and-morty .
+      - run: docker run --detach --name api --publish 127.0.0.1:8080:8080 manifold-rick-and-morty
+      - run: examples/rick-and-morty/smoke.sh http://127.0.0.1:8080/graphql
+      - run: |
+          docker stop api
+          test "$(docker inspect --format '{{.State.ExitCode}}' api)" -eq 0
+      - if: failure()
+        run: docker logs api
