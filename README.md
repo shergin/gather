@@ -299,11 +299,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A stream is made in one of three ways:
+A stream is made in one of four ways:
 
 - `EventStream::of(events)`, from events that are there already: anything that can be iterated over.
 - `EventStream::from_fn(next)`, from a function that returns the future of the next event, or of
   `None` when there are no more. It is called again when an event was handed over.
+- `EventStream::unfold(state, next)`, from something that is waited on for each event, such as the
+  receiving end of a channel. `next` takes the state and returns the future of the next event with
+  the state to go on from, or of `None`. The future may borrow from the state while it waits, so
+  whatever else an event needs, such as an argument of the field, goes into the state as well: an
+  `async` closure cannot lend what it captured.
 - `EventStream::poll_fn(poll)`, from a function that is polled: a channel's `poll_recv`, or the
   `poll_next` of a stream of another library.
 
@@ -317,26 +322,47 @@ through a type alias. Without the macro, `SchemaBuilder::subscribe` adds such a 
 a time, in order. Each is a run of its own: loaders are called again, the whole budget of the
 `Request` is there again, and a field that fails for one event says nothing of the next. Dropping
 the `Subscription` drops the stream. So does a stop of the request ([Limits](#limits)): `next` then
-returns `None`, at once if it was waiting for an event.
+returns `None`, at once if it was waiting for an event. A request that is stopped before its
+subscription has opened is refused, as `Step::Source`.
 
 `subscribe` takes a query or a mutation too, which has one reply. `execute` refuses a subscription.
 
 ## Over HTTP
 
-`manifold-http` answers GraphQL requests over HTTP and is not a server. An `Endpoint` holds a
-`Service`. It takes the method, the query of the URL, two headers and the body, and gives the
-status, the content type and the body to send back. It can be told what an error has as its
-`extensions`. The server is yours. A subscription is answered with server-sent events, or over a
-WebSocket in the protocol `graphql-transport-ws`, for which a `Socket` says what to send for the
-messages that come. The [README of
+`manifold-server` is a server on tokio and hyper. It serves queries, mutations and subscriptions
+over HTTP/1.1 and HTTP/2, with server-sent events and WebSockets:
+
+```rust,ignore
+use manifold_server::{Endpoint, Handler, Server};
+
+let handler = Handler::builder(Endpoint::new(service)).gate(context).build();
+let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+let shutdown = async { tokio::signal::ctrl_c().await.expect("the process can be told to end") };
+Server::new(handler).serve(listener, shutdown).await;
+```
+
+It answers at `/graphql`, and stops a request that takes longer than 30 seconds. A `Context` as the
+gate lets everyone in. An application that asks who its callers are implements `Gate`, and gives
+each of them a context, and a budget and a time if theirs differ. Layers of tower go around the
+handler with `Server::wrap`: CORS, compression, a log of requests. A `Handler` is also a service of
+tower and of hyper, and can be mounted in a server that is there already, such as a router of axum.
+The [README of
+`manifold-server`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-server/README.md)
+has the settings, and says what the server does not do.
+
+`manifold-http` is what it is built on, for whoever has another stack. It answers GraphQL requests
+over HTTP and is not a server. An `Endpoint` holds a `Service`. It takes the method, the query of
+the URL, two headers and the body, and gives the status, the content type and the body to send back.
+It can be told what an error has as its `extensions`. A subscription is answered with server-sent
+events, or over a WebSocket in the protocol `graphql-transport-ws`, for which a `Socket` says what
+to send for the messages that come. The [README of
 `manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) has
 examples, and says what it does and does not do.
 
 [`examples/server`](https://github.com/shergin/manifold/tree/HEAD/examples/server) is a small
-lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
-uses every part of the typed front end: each derive, each form of a resolver, loaders, context
-values, limits and codes of errors. `cargo run -p manifold-example` starts it, and its README has
-requests to send.
+lending library, served with `manifold-server`. It uses every part of the typed front end: each
+derive, each form of a resolver, loaders, context values, a subscription, limits and codes of
+errors. `cargo run -p manifold-example` starts it, and its README has requests to send.
 
 ## The model
 
@@ -385,6 +411,8 @@ Tokio limits what one task does with Tokio's channels and timers per poll. Beyon
 not ready, even when they are. If a frame has more than about a hundred objects that each wait for
 one, the limit splits their loads into several calls, patient or not. Wrap the request in
 `tokio::task::unconstrained` then, which lifts it.
+
+`manifold-server` runs every request patient and unconstrained.
 
 ## Limits
 
@@ -491,7 +519,7 @@ goes deeper before it runs.
 
 ## What holds today
 
-- **No `unsafe` in the library crates.** The workspace forbids it, and all seven inherit that. The
+- **No `unsafe` in the library crates.** The workspace forbids it, and all eight inherit that. The
   benchmark package has `unsafe` of its own.
 - **The request future is `Send`.** An `async` resolver whose future is not `Send` does not compile.
 - **A document is valid before anything runs.** It is checked by every validation rule of the
@@ -591,6 +619,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Manifold catches no panic. A panic in a resolver unwinds through the request's future, and
 everything the request kept is dropped on the way. To isolate it is the host's choice.
+`manifold-server` contains one: the request is answered with 500, or its stream or its WebSocket is
+ended, and the server goes on.
 
 What is wrong with a schema is returned by `build`. The libraries panic for these mistakes of the
 program: a request that lacks a context value or a loader that the operation needs; a type that is
@@ -651,12 +681,13 @@ for each request from its context, when the field is first resolved; the documen
 ```text
 crates/manifold/          the typed side: a schema as Rust types, resolvers, typed parameters, loads
 crates/manifold-macros/   the derives and #[resolvers]
+crates/manifold-server/   a server on tokio and hyper, around an endpoint of manifold-http
 crates/manifold-http/     GraphQL over HTTP, without a server
 crates/manifold-plan/     validation, planning, introspection, variables, and the service
 crates/manifold-schema/   a schema as data, built in code or read from SDL, and checked
 crates/manifold-syntax/   the lexer, the parser and the printer of GraphQL documents and SDL
 crates/manifold-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
-examples/server/          a server on the standard library, with the typed side and manifold-http
+examples/server/          a lending library on manifold-server, with every part of the typed side
 benches/                  a benchmark against hand-written executors; not part of the library
 check/                    a reference executor and a fuzzer that compares the engine with it
 probes/compile-time/      measures what a schema costs to compile
@@ -664,8 +695,9 @@ probes/compile-time/      measures what a schema costs to compile
 
 `manifold` uses only the public interfaces of the crates below it. It re-exports `manifold-engine`
 as `manifold::engine`, `manifold-plan` as `manifold::plan`, `manifold-schema` as `manifold::data`,
-and the macros. `manifold-http` is a dependency of its own. Each crate but `manifold` has a README
-in its directory, and the crate documentation of `manifold-engine` lists its modules.
+and the macros. `manifold-http` and `manifold-server` are dependencies of their own. Each crate but
+`manifold` has a README in its directory, and the crate documentation of `manifold-engine` lists its
+modules.
 
 ## Building and testing
 
@@ -710,8 +742,9 @@ say nothing about any published library's speed.
 - Loads for a field of an interface or a union whose object types are different Rust types.
 - Object types with type parameters or lifetimes, in the derive.
 - An estimate of what a request will cost, made before it runs.
-- An adapter for any HTTP server. `examples/server/` has a server on the standard library to read.
-- A panic policy. A panic in a resolver unwinds through the request.
+- A server on anything but tokio and hyper. `manifold-http` is what one is made with.
+- TLS in `manifold-server`, and WebSockets over HTTP/2. A proxy before it ends TLS.
+- A panic policy in the engine. A panic in a resolver unwinds through the request.
 - The writer as an explicit stack. It is recursive now, and how deep it goes is bounded when a plan
   is built.
 
