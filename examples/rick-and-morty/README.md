@@ -28,6 +28,8 @@ original has.
 | `src/main.rs` | the address, CORS, and the server until Ctrl-C |
 | `data/` | the data, its license, and the script that fetches it |
 | `tests/schema.graphql` | the schema that all this makes, held to by a test |
+| `Dockerfile` | the program as an image, with nothing around it |
+| `smoke.sh` | asks a server that runs, and compares |
 
 A row of a data file is read as a `Character`, and the same `Character` is the object of the schema.
 A resolver lends it: `origin` is a number in the row and a method that finds the location in the
@@ -60,6 +62,26 @@ There are more in `tests/documents`, to be sent from this directory as they are:
 ```sh
 jq -n --rawfile query tests/documents/characters-filter.graphql '{ $query }' \
   | curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -d @-
+```
+
+## With Docker
+
+From the root of the repository, since the example takes `manifold` by its path:
+
+```sh
+docker build -f examples/rick-and-morty/Dockerfile -t manifold-rick-and-morty .
+docker run --rm -p 8080:8080 manifold-rick-and-morty
+```
+
+The image holds the program and nothing else. The data is in the program, so there is no database to
+start first. `docker stop` ends it as Ctrl-C does.
+
+`smoke.sh` sends each of `tests/documents` to a server and compares what comes back. CI does that
+with the image, and it works with any server that is there already, such as the one that `cargo run`
+starts. It needs curl and jq:
+
+```sh
+examples/rick-and-morty/smoke.sh http://127.0.0.1:8080/graphql
 ```
 
 ## The same answers

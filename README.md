@@ -471,6 +471,8 @@ crate that `manifold::http` is, has examples, and says what it does and does not
 lending library, served with `manifold::server`. It uses every part of the typed front end: each
 derive, each form of a resolver, loaders, context values, a subscription, limits and codes of
 errors. `cargo run -p manifold-example` starts it, and its README has requests to send.
+[`examples/rick-and-morty`](https://github.com/shergin/manifold/tree/HEAD/examples/rick-and-morty)
+is a public API that exists, rewritten: its real data, the answers that it gives, and a Dockerfile.
 
 ## The model
 
