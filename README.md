@@ -827,6 +827,7 @@ crates/manifold-schema/   a schema as data, built in code or read from SDL, and 
 crates/manifold-syntax/   the lexer, the parser and the printer of GraphQL documents and SDL
 crates/manifold-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
 examples/server/          a lending library on manifold::server, with every part of the typed side
+examples/rick-and-morty/  the Rick and Morty API, rewritten: a public API on its real data
 benches/                  a benchmark against hand-written executors; not part of the library
 check/                    a reference executor and a fuzzer that compares the engine with it
 ```
