@@ -816,10 +816,10 @@ fn deprecations() {
             (&none, &reason, &[&format!("safe {coordinate}: {called} is deprecated now, for this reason: it is old")]),
             (&none, &default, &[&format!("safe {coordinate}: {called} is deprecated now, for this reason: No longer supported")]),
             (&reason, &none, &[&format!("safe {coordinate}: {called} is not deprecated any more")]),
-            (&default, &reason, &[&format!("safe {coordinate}: {called} was deprecated before, and is for this reason: it is old")]),
+            (&default, &reason, &[&format!("safe {coordinate}: {called} is deprecated for another reason now: it is old")]),
             (&none, &empty, &[&format!("safe {coordinate}: {called} is deprecated now, with no reason")]),
-            (&reason, &empty, &[&format!("safe {coordinate}: {called} was deprecated before, and is with no reason")]),
-            (&empty, &reason, &[&format!("safe {coordinate}: {called} was deprecated before, and is for this reason: it is old")]),
+            (&reason, &empty, &[&format!("safe {coordinate}: {called} is deprecated with no reason now")]),
+            (&empty, &reason, &[&format!("safe {coordinate}: {called} is deprecated for another reason now: it is old")]),
             (&empty, &none, &[&format!("safe {coordinate}: {called} is not deprecated any more")]),
             (&default, &with(coordinate, "@deprecated(reason: \"No longer supported\")"), &[]),
         ]);

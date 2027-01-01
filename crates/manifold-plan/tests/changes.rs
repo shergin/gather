@@ -39,8 +39,8 @@ const SAID: [&str; 9] = [
     "has other directives applied to it",
     "is deprecated now, for this reason",
     "is deprecated now, with no reason",
-    "was deprecated before, and is for this reason",
-    "was deprecated before, and is with no reason",
+    "is deprecated for another reason now",
+    "is deprecated with no reason now",
     "is not deprecated any more",
 ];
 

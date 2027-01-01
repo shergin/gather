@@ -122,7 +122,7 @@ impl Schema {
     /// hardly ever break anything:
     ///
     /// - A field becomes non-null, which is safe, and an operation selects it beside a nullable
-    ///   field of the same name of its interface, or of another object type, under one name.
+    ///   field of another type under one name: of its interface, say, or of another object type.
     /// - A value is gone from an enum that is only read, which is safe, and an operation gives it
     ///   all the same: as a variable inside a value of a custom scalar, which takes any.
     /// - The type that subscriptions start at is of an interface or a union that it was not of,
@@ -465,11 +465,12 @@ impl<'a> Comparison<'a> {
 
     /// What is said of a thing and changes nothing for an operation.
     fn said(&mut self, at: &str, what: &str, was: Said<'a>, is: Said<'a>) {
-        let because = |reason: &str| if reason.is_empty() { "with no reason".to_owned() } else { format!("for this reason: {reason}") };
         match (was.deprecation, is.deprecation) {
-            (None, Some(reason)) => self.change(Impact::Safe, at, format!("{what} is deprecated now, {}", because(reason))),
+            (None, Some("")) => self.change(Impact::Safe, at, format!("{what} is deprecated now, with no reason")),
+            (None, Some(reason)) => self.change(Impact::Safe, at, format!("{what} is deprecated now, for this reason: {reason}")),
             (Some(_), None) => self.change(Impact::Safe, at, format!("{what} is not deprecated any more")),
-            (Some(was), Some(is)) if was != is => self.change(Impact::Safe, at, format!("{what} was deprecated before, and is {}", because(is))),
+            (Some(was), Some("")) if !was.is_empty() => self.change(Impact::Safe, at, format!("{what} is deprecated with no reason now")),
+            (Some(was), Some(is)) if was != is => self.change(Impact::Safe, at, format!("{what} is deprecated for another reason now: {is}")),
             _ => {}
         }
         if let Some(message) = described(what, was.description, is.description) {
