@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -55,6 +56,8 @@ pub struct Service {
     text: manifold_syntax::Budget,
     binding: Budget,
     planning: Budget,
+    /// Makes the keys of the cache. A document is hashed with it before the cache is locked.
+    keys: RandomState,
     cache: Mutex<Cache>,
 }
 
@@ -65,8 +68,8 @@ impl Service {
             kernels,
             roots: [None, None, None],
             text: manifold_syntax::Budget { bytes: 1 << 20, tokens: 100_000 },
-            binding: Budget { work: 1_000_000, errors: 100 },
-            planning: Budget { work: 1_000_000, errors: 100 },
+            binding: Budget { work: 100_000, errors: 100 },
+            planning: Budget { work: 50_000, errors: 100 },
             plans: 1_000,
             weight: 64 << 20,
         }
@@ -224,7 +227,8 @@ impl Service {
     /// the schema and planned; after that its plan is found again by its text, for as long
     /// as the cache keeps it.
     pub fn prepare(&self, document: &str, operation: Option<&str>) -> Result<Arc<OperationPlan>, Refusal> {
-        if let Some(plan) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).find(document, operation) {
+        let key = self.keys.hash_one(document);
+        if let Some(plan) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).find(key, document, operation) {
             return Ok(plan);
         }
         let at = |step: Step| move |error: Error| Refusal { step, errors: ErrorList::new(vec![error]) };
@@ -232,7 +236,7 @@ impl Service {
         let set = OperationSet::bind(self.schema(), &read, self.binding).map_err(|errors| Refusal { step: Step::Validation, errors })?;
         let operation_of = set.operation(operation).map_err(at(Step::Operation))?;
         let plan = Arc::new(self.kernels.plan(operation_of, self.planning).map_err(at(Step::Planning))?);
-        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keep(document, operation, plan.clone());
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keep(key, document, operation, plan.clone());
         Ok(plan)
     }
 
@@ -399,14 +403,17 @@ impl ServiceBuilder {
     }
 
     /// What checking a document against the schema may use. Unless this says otherwise,
-    /// 1,000,000 units of work and 100 errors.
+    /// 100,000 units of work and 100 errors.
     pub fn binding(mut self, budget: Budget) -> Self {
         self.binding = budget;
         self
     }
 
-    /// What planning an operation may use. Unless this says otherwise, 1,000,000 units of
-    /// work.
+    /// What planning an operation may use. Unless this says otherwise, 50,000 units of work: a
+    /// plan of about as many fields, which takes up to 50 MiB. A document need not be long to
+    /// ask for a large plan: a fragment that is spread in many places is planned in each, and
+    /// what is selected through an interface is planned for every object type that has it. A
+    /// schema with very many of those may need more.
     pub fn planning(mut self, budget: Budget) -> Self {
         self.planning = budget;
         self
@@ -450,8 +457,8 @@ impl ServiceBuilder {
         if !errors.is_empty() {
             return Err(ErrorList::new(errors));
         }
-        let cache = Mutex::new(Cache { documents: HashMap::new(), plans: 0, weight: 0, most_plans: self.plans, most_weight: self.weight, clock: 0 });
-        Ok(Service { kernels: self.kernels, roots: self.roots, text: self.text, binding: self.binding, planning: self.planning, cache })
+        let cache = Mutex::new(Cache { kept: HashMap::new(), plans: 0, weight: 0, most_plans: self.plans, most_weight: self.weight, clock: 0 });
+        Ok(Service { kernels: self.kernels, roots: self.roots, text: self.text, binding: self.binding, planning: self.planning, keys: RandomState::new(), cache })
     }
 }
 
@@ -543,9 +550,7 @@ impl Reply {
     /// fragment is written. That is so also where a condition leaves that selection out for
     /// the request. An error of a field also says its `path` in the response.
     pub fn to_json(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.write_json(&mut out);
-        out
+        self.to_json_with(&|_| None, None)
     }
 
     /// Writes [`to_json`](Reply::to_json) to the end of `out`.
@@ -579,7 +584,13 @@ impl Reply {
     /// object of the schema's language ([`Value::Object`]), written as JSON. Anything else is
     /// not written.
     pub fn to_json_with(&self, errors: &dyn Fn(&ExecutionError) -> Option<Value>, extensions: Option<&Value>) -> Vec<u8> {
-        let mut out = Vec::new();
+        // Room for the data, which is most of a long response, and for what goes around it. An
+        // error takes about what is counted for it here.
+        let room = match self {
+            Reply::Answered(response) => response.data.len() + 32 + 128 * response.errors.len(),
+            Reply::Refused(refusal) => 32 + 128 * refusal.errors.len(),
+        };
+        let mut out = Vec::with_capacity(room);
         self.write_json_with(&mut out, errors, extensions);
         out
     }
@@ -640,7 +651,8 @@ impl std::fmt::Debug for Reply {
 
 /// The plans that are kept, by the text of their documents.
 struct Cache {
-    documents: HashMap<Box<str>, Vec<Kept>>,
+    /// By the hash of the document, which more than one may have.
+    kept: HashMap<u64, Vec<Kept>>,
     /// How many plans are kept, and what they weigh together.
     plans: usize,
     weight: usize,
@@ -652,6 +664,7 @@ struct Cache {
 
 /// One plan of a document.
 struct Kept {
+    document: Box<str>,
     /// The name the operation was asked for by.
     operation: Option<Box<str>>,
     plan: Arc<OperationPlan>,
@@ -659,15 +672,21 @@ struct Kept {
     used: u64,
 }
 
+impl Kept {
+    fn is_of(&self, document: &str, operation: Option<&str>) -> bool {
+        self.operation.as_deref() == operation && *self.document == *document
+    }
+}
+
 impl Cache {
-    fn find(&mut self, document: &str, operation: Option<&str>) -> Option<Arc<OperationPlan>> {
+    fn find(&mut self, key: u64, document: &str, operation: Option<&str>) -> Option<Arc<OperationPlan>> {
         self.clock += 1;
-        let kept = self.documents.get_mut(document)?.iter_mut().find(|kept| kept.operation.as_deref() == operation)?;
+        let kept = self.kept.get_mut(&key)?.iter_mut().find(|kept| kept.is_of(document, operation))?;
         kept.used = self.clock;
         Some(kept.plan.clone())
     }
 
-    fn keep(&mut self, document: &str, operation: Option<&str>, plan: Arc<OperationPlan>) {
+    fn keep(&mut self, key: u64, document: &str, operation: Option<&str>, plan: Arc<OperationPlan>) {
         // The text is kept once for each plan of it, which is once for all but a document
         // with several operations.
         let weight = document.len().saturating_add(plan.weight());
@@ -677,7 +696,7 @@ impl Cache {
             return;
         }
         // Another request may have planned the same in the meantime.
-        if self.documents.get(document).is_some_and(|plans| plans.iter().any(|kept| kept.operation.as_deref() == operation)) {
+        if self.kept.get(&key).is_some_and(|plans| plans.iter().any(|kept| kept.is_of(document, operation))) {
             return;
         }
         while self.plans >= self.most_plans || self.weight.saturating_add(weight) > self.most_weight {
@@ -686,21 +705,21 @@ impl Cache {
             }
         }
         self.clock += 1;
-        let kept = Kept { operation: operation.map(Into::into), plan, weight, used: self.clock };
-        self.documents.entry(document.into()).or_default().push(kept);
+        let kept = Kept { document: document.into(), operation: operation.map(Into::into), plan, weight, used: self.clock };
+        self.kept.entry(key).or_default().push(kept);
         self.plans += 1;
         self.weight += weight;
     }
 
     /// Lets go of the plan that was used longest ago. Returns whether there was one.
     fn drop_oldest(&mut self) -> bool {
-        let oldest = self.documents.iter().flat_map(|(text, plans)| plans.iter().map(move |kept| (kept.used, text))).min_by_key(|(used, _)| *used);
-        let Some((used, text)) = oldest.map(|(used, text)| (used, text.clone())) else { return false };
-        let plans = self.documents.get_mut(&text).expect("the document was just found");
+        let oldest = self.kept.iter().flat_map(|(key, plans)| plans.iter().map(|kept| (kept.used, *key))).min_by_key(|(used, _)| *used);
+        let Some((used, key)) = oldest else { return false };
+        let plans = self.kept.get_mut(&key).expect("the document was just found");
         let at = plans.iter().position(|kept| kept.used == used).expect("the plan was just found");
         let kept = plans.swap_remove(at);
         if plans.is_empty() {
-            self.documents.remove(&text);
+            self.kept.remove(&key);
         }
         self.plans -= 1;
         self.weight -= kept.weight;
