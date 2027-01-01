@@ -256,6 +256,11 @@ impl OperationBuilder {
         self.plan.needs(effect, needed);
     }
 
+    /// Says what the operation is called, for an observer of a request that runs it.
+    pub fn name(&mut self, name: &str) {
+        self.plan.name(name);
+    }
+
     /// Completes the plan.
     #[track_caller]
     pub fn build(self) -> Operation {
