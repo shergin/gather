@@ -25,6 +25,13 @@ pub const TEXT: &str = "text/plain; charset=utf-8";
 /// The media type of a stream of events, as a request and a response say it.
 pub const EVENTS: &str = "text/event-stream";
 
+/// The bodies of the one refusal that has status 200: of a request that names its document by a hash
+/// for which the endpoint has none, or that it does not look for.
+pub const HASH_REFUSED: [&str; 2] = [
+    r#"{"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}"#,
+    r#"{"errors":[{"message":"PersistedQueryNotSupported","extensions":{"code":"PERSISTED_QUERY_NOT_SUPPORTED"}}]}"#,
+];
+
 /// Runs a future that never waits for anything outside.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut cx = TaskContext::from_waker(Waker::noop());
@@ -383,7 +390,7 @@ impl Kit {
         let before = self.calls();
         let answer = Answer::from(block_on(self.endpoint.answer(http, request)).0);
         answer.check();
-        if answer.status >= 400 {
+        if answer.is_refusal() {
             assert_eq!(self.calls(), before, "something ran for {http:?}, which is refused: {answer:?}");
         }
         self.check_served(http, request, &answer, self.calls() - before);
@@ -442,7 +449,7 @@ impl Kit {
     #[track_caller]
     pub fn refused(&self, http: HttpRequest<'_>) -> (u16, Vec<String>) {
         let answer = self.ask(http);
-        assert!(answer.status >= 400, "{http:?}\nis answered with {answer:?}");
+        assert!(answer.is_refusal(), "{http:?}\nis answered with {answer:?}");
         (answer.status, answer.messages())
     }
 
@@ -463,16 +470,25 @@ impl From<HttpResponse> for Answer {
 }
 
 impl Answer {
+    /// Whether the request was refused, so that nothing ran for it.
+    pub fn is_refusal(&self) -> bool {
+        self.status >= 400 || HASH_REFUSED.contains(&&*self.body)
+    }
+
     /// What holds for every response: its status is one that this crate has, its content
     /// type and its `Allow` go with the status, and its body is a GraphQL response, of a
     /// request that was refused or of one that ran as the status says. The one of status
-    /// 406 is a line of text.
+    /// 406 is a line of text, and a hash is refused as the protocol that it is from has it.
     #[track_caller]
     fn check(&self) {
         assert_eq!(self.allow.is_some(), self.status == 405, "`Allow` goes with status 405: {self:?}");
         if self.status == 406 {
             assert_eq!(self.content_type, TEXT, "{self:?}");
             assert!(!self.body.is_empty(), "{self:?}");
+            return;
+        }
+        if HASH_REFUSED.contains(&&*self.body) {
+            assert_eq!((self.status, self.content_type), (200, JSON), "{self:?}");
             return;
         }
         let ran = match self.status {
