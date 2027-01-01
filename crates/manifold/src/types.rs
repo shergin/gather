@@ -406,6 +406,7 @@ pub mod __private {
     use manifold_engine::{Flow, Yield};
 
     use super::{Object, ObjectType, Resolvers, SchemaBuilder, Type};
+    use crate::directive::{Directive, Known};
     use crate::resolve::how;
 
     /// The name of an object type that has parameters, put together from its parts while the
@@ -442,6 +443,12 @@ pub mod __private {
                 Err(_) => panic!("the parts of a name are text, and so is the name"),
             }
         }
+    }
+
+    /// The directives that a derive is given for a value of an enum or a field of an input
+    /// object, which it adds to the schema as data.
+    pub fn known(schema: &mut SchemaBuilder, directives: impl IntoIterator<Item = Directive>) -> Vec<Known> {
+        Known::all(schema.data(), directives)
     }
 
     /// What a value of a union or an interface may hold: a row of an object type, by

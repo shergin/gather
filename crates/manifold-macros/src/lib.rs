@@ -39,6 +39,8 @@ mod resolvers;
 ///   `#[graphql(deprecated)]` for none that is said.
 /// - What is written as documentation of the struct and of a field is its description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
+/// - `#[graphql(directives = [..])]` on the struct or on a field applies directives of the schema's own, each a
+///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
 ///
 /// If an `impl` block of the type is marked `#[resolvers]`, its methods are fields of the
 /// type too, after the struct's own. Nothing on the struct has to say so.
@@ -75,6 +77,8 @@ pub fn object(input: TokenStream) -> TokenStream {
 ///   `#[graphql(deprecated)]` for none that is said.
 /// - What is written as documentation of the enum and of a value is its description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
+/// - `#[graphql(directives = [..])]` on the enum or on a value applies directives of the schema's own, each a
+///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
 ///
 /// What it writes is `manifold::EnumType` for the type, with `OutputType`, `InputType`,
 /// `Output` and `OutputRef`, and `From` of the type for `manifold::Value`.
@@ -88,6 +92,7 @@ pub fn enumeration(input: TokenStream) -> TokenStream {
 /// `OutputType`, `InputType`, `Output` and `OutputRef`, each answered by what the type's
 /// `ScalarType` says. What is written as documentation of the type is the description of
 /// the scalar, unless `#[graphql(description = "..")]` says another, or says none with `""`.
+/// Directives of the schema's own are applied to it with `SchemaBuilder::apply`.
 #[proc_macro_derive(Scalar, attributes(graphql))]
 pub fn scalar(input: TokenStream) -> TokenStream {
     leaf::scalar(input).unwrap_or_else(parse::Error::into_tokens)
@@ -105,6 +110,8 @@ pub fn scalar(input: TokenStream) -> TokenStream {
 /// - `#[graphql(name = "..")]` on the enum gives the union another name.
 /// - What is written as documentation of the enum is the union's description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
+/// - `#[graphql(directives = [..])]` on the enum applies directives of the schema's own, each a
+///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
 ///
 /// An enum that borrows its rows has lifetimes, and no other parameters.
 #[proc_macro_derive(Union, attributes(graphql))]
@@ -123,6 +130,8 @@ pub fn union(input: TokenStream) -> TokenStream {
 /// - `#[graphql(name = "..")]` on the enum gives the interface another name.
 /// - What is written as documentation of the enum is the interface's description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
+/// - `#[graphql(directives = [..])]` on the enum applies directives of the schema's own, each a
+///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
 #[proc_macro_derive(Interface, attributes(graphql))]
 pub fn interface(input: TokenStream) -> TokenStream {
     member::interface(input).unwrap_or_else(parse::Error::into_tokens)
@@ -143,6 +152,8 @@ pub fn interface(input: TokenStream) -> TokenStream {
 ///   `#[graphql(deprecated)]` for none that is said.
 /// - What is written as documentation of the struct and of a field is its description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
+/// - `#[graphql(directives = [..])]` on the struct or on a field applies directives of the schema's own, each a
+///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
 ///
 /// A field of the struct's own type goes in a `Box`, in an `Option` or a `Vec`.
 #[proc_macro_derive(InputObject, attributes(graphql))]
@@ -156,8 +167,8 @@ pub fn input_object(input: TokenStream) -> TokenStream {
 /// `Args<A>`.
 ///
 /// The options of a field are those of an input object's but `deprecated`: `name`,
-/// `default`, `skip`, and `description`, which says the argument's description where its
-/// documentation is not to. A struct of arguments is no type of the schema, and has no name
+/// `default`, `directives`, `skip`, and `description`, which says the argument's description
+/// where its documentation is not to. A struct of arguments is no type of the schema, and has no name
 /// or description there.
 #[proc_macro_derive(Arguments, attributes(graphql))]
 pub fn arguments(input: TokenStream) -> TokenStream {
@@ -191,7 +202,9 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 /// On a method, `#[graphql(name = "..")]`, `#[graphql(deprecated = "..")]` and
 /// `#[graphql(cost = ..)]` say what they say, its documentation is the field's description
 /// unless `#[graphql(description = "..")]` says another, or none with `""`, and
-/// `#[graphql(skip)]` keeps it out of the schema. A method that names lifetimes of its
+/// `#[graphql(skip)]` keeps it out of the schema. `#[graphql(directives = [..])]` on a method
+/// or on a parameter applies directives of the schema's own to the field or the argument,
+/// each a `manifold::Directive`. A method that names lifetimes of its
 /// own, for a result that is borrowed from a context value or a loader and not from
 /// `self`, takes arguments by name like any other; one with a type or a constant as a
 /// parameter takes them as `Args<A>`. A method under a `#[cfg(..)]` is a field under the

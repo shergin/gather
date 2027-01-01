@@ -18,6 +18,7 @@ use manifold_engine::{self as engine, AnyRow, Flow, Kernel, Yield};
 use manifold_plan::{ArgumentSet, KernelMap, KernelMapBuilder, OperationType, ServiceBuilder, object_id};
 use manifold_schema::{self as data, TypeId, TypeKind, TypeRef, Value};
 
+use crate::directive::{Directive, Known};
 use crate::resolve::{Leaf, List, Member, Object, OneOf, Resolver, Typed};
 use crate::types::OutputType;
 
@@ -738,7 +739,7 @@ pub struct ArgumentList {
 impl ArgumentList {
     /// An argument that has no default.
     pub fn argument<K: InputKind>(&mut self, name: &str, ty: Type<K>) -> &mut Self {
-        self.arguments.push(Given { name: name.into(), ty: ty.ty, builder: ty.builder, default: None, description: None });
+        self.arguments.push(Given { name: name.into(), ty: ty.ty, builder: ty.builder, default: None, description: None, directives: Vec::new() });
         self
     }
 
@@ -753,17 +754,25 @@ impl ArgumentList {
     /// such argument was added.
     #[track_caller]
     pub fn describe(&mut self, name: &str, text: &str) -> &mut Self {
-        describe(&mut self.arguments, name, text);
+        named(&mut self.arguments, name).description = Some(text.into());
+        self
+    }
+
+    /// Applies `directives` to the argument named `name`. Panics if no such argument was
+    /// added.
+    #[track_caller]
+    pub fn apply(&mut self, name: &str, directives: impl IntoIterator<Item = Directive>) -> &mut Self {
+        named(&mut self.arguments, name).directives.extend(directives);
         self
     }
 }
 
-/// Gives the argument named `name` its description.
+/// The argument named `name`, to say more of it.
 #[track_caller]
-fn describe(arguments: &mut [Given], name: &str, text: &str) {
+fn named<'a>(arguments: &'a mut [Given], name: &str) -> &'a mut Given {
     match arguments.iter_mut().rev().find(|argument| &*argument.name == name) {
-        Some(argument) => argument.description = Some(text.into()),
-        None => panic!("no argument named `{name}` was added before it is described"),
+        Some(argument) => argument,
+        None => panic!("no argument named `{name}` was added before something is said of it"),
     }
 }
 
@@ -775,6 +784,7 @@ struct Given {
     builder: u32,
     default: Option<Value>,
     description: Option<Box<str>>,
+    directives: Vec<Directive>,
 }
 
 /// What gives a kernel map the rows of one object type.
@@ -791,6 +801,7 @@ struct Declared {
     ty: TypeRef,
     description: Option<Box<str>>,
     deprecation: Option<Box<str>>,
+    directives: Vec<Directive>,
     arguments: Vec<Given>,
     /// What resolves it. An interface's field has none.
     kernel: Option<Kernel>,
@@ -1078,6 +1089,16 @@ impl SchemaBuilder {
         self
     }
 
+    /// Applies `directives` to the type, after those that it has.
+    #[track_caller]
+    pub fn apply<K>(&mut self, ty: Type<K>, directives: impl IntoIterator<Item = Directive>) -> &mut Self {
+        self.own(ty.builder);
+        for known in Known::all(&mut self.data, directives) {
+            known.give(self.data.ty(ty.id()).apply(known.id()));
+        }
+        self
+    }
+
     /// Adds a field to the object type `on`, of type `ty`, answered by `resolver`.
     ///
     /// The resolver is taken as it is written: a function of the parent that is pure or
@@ -1143,7 +1164,19 @@ impl SchemaBuilder {
     fn declared<K>(&mut self, builder: u32, on: TypeId, name: &str, ty: Type<K>, kernel: Option<Kernel>) -> FieldBuilder<'_> {
         self.own(builder);
         self.own(ty.builder);
-        self.fields.push(Declared { on, name: name.into(), ty: ty.ty, description: None, deprecation: None, arguments: Vec::new(), kernel, source: None, reads: None, cost: 0 });
+        self.fields.push(Declared {
+            on,
+            name: name.into(),
+            ty: ty.ty,
+            description: None,
+            deprecation: None,
+            directives: Vec::new(),
+            arguments: Vec::new(),
+            kernel,
+            source: None,
+            reads: None,
+            cost: 0,
+        });
         let field = self.fields.len() - 1;
         FieldBuilder { schema: self, field }
     }
@@ -1204,9 +1237,13 @@ impl SchemaBuilder {
             match self.fields.iter().find(|field| field.on == like && field.name == name) {
                 Some(field) => {
                     // What is said of the field goes with it, its deprecation too: an object
-                    // type may not deprecate a field that its interface does not.
-                    let (ty, description, deprecation, arguments) = (field.ty, field.description.clone(), field.deprecation.clone(), field.arguments.clone());
-                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, arguments, kernel: None, source: None, reads: None, cost: 0 });
+                    // type may not deprecate a field that its interface does not. Its
+                    // directives do not: what one means is known of the field it is applied to.
+                    let (ty, description, deprecation, mut arguments) = (field.ty, field.description.clone(), field.deprecation.clone(), field.arguments.clone());
+                    for argument in &mut arguments {
+                        argument.directives.clear();
+                    }
+                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, directives: Vec::new(), arguments, kernel: None, source: None, reads: None, cost: 0 });
                 }
                 None => {
                     let message =
@@ -1216,10 +1253,18 @@ impl SchemaBuilder {
             }
         }
         for field in &mut self.fields {
+            let directives = Known::all(&mut self.data, field.directives.drain(..));
+            let of_arguments: Vec<_> = field.arguments.iter_mut().map(|argument| Known::all(&mut self.data, argument.directives.drain(..))).collect();
             let mut on = self.data.ty(field.on);
             let mut draft = on.field(&field.name, field.ty);
-            for argument in &field.arguments {
+            for known in directives {
+                known.give(draft.apply(known.id()));
+            }
+            for (argument, directives) in field.arguments.iter().zip(of_arguments) {
                 let mut given = draft.argument(&argument.name, argument.ty);
+                for known in directives {
+                    known.give(given.apply(known.id()));
+                }
                 if let Some(default) = &argument.default {
                     given = given.default_value(default.clone());
                 }
@@ -1284,11 +1329,25 @@ impl FieldBuilder<'_> {
         self
     }
 
+    /// Applies `directives` to the field, after those that it has.
+    pub fn apply(mut self, directives: impl IntoIterator<Item = Directive>) -> Self {
+        self.declared().directives.extend(directives);
+        self
+    }
+
     /// Says what the argument named `name` is, for those who read the schema. Panics if the
     /// field has no such argument yet.
     #[track_caller]
     pub fn describe_argument(mut self, name: &str, text: &str) -> Self {
-        describe(&mut self.declared().arguments, name, text);
+        named(&mut self.declared().arguments, name).description = Some(text.into());
+        self
+    }
+
+    /// Applies `directives` to the argument named `name`. Panics if the field has no such
+    /// argument yet.
+    #[track_caller]
+    pub fn apply_to_argument(mut self, name: &str, directives: impl IntoIterator<Item = Directive>) -> Self {
+        named(&mut self.declared().arguments, name).directives.extend(directives);
         self
     }
 
@@ -1297,7 +1356,7 @@ impl FieldBuilder<'_> {
     #[track_caller]
     pub fn argument<K: InputKind>(mut self, name: &str, ty: Type<K>) -> Self {
         self.schema.own(ty.builder);
-        self.declared().arguments.push(Given { name: name.into(), ty: ty.ty, builder: ty.builder, default: None, description: None });
+        self.declared().arguments.push(Given { name: name.into(), ty: ty.ty, builder: ty.builder, default: None, description: None, directives: Vec::new() });
         self
     }
 

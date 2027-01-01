@@ -321,6 +321,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 is no type of the schema, such as the store in `struct Query<S: Store>`, is left out of a name that
 is given without braces.
 
+**A directive** of the schema's own is applied with `#[graphql(directives = [..])]`, to a type, a field,
+an argument or a value of an enum. Each is a `Directive`, which is a value that a function can make:
+`fn key(fields: &str) -> Directive { Directive::new("key").argument("fields", fields) }`. What the
+directive is, and where it may stand, is said once, with `SchemaBuilder::data`.
+
 **A cost** is what a field takes from a request's budget for each object. Only a field that is not
 pure can have one. See [Limits](#limits).
 

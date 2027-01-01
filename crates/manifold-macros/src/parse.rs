@@ -423,6 +423,18 @@ impl Attributes {
         unquote(&option.literal().ok_or_else(wrong)?).map(Some).ok_or_else(wrong)
     }
 
+    /// The directives that the option `directives` gives, as an expression that is a list of
+    /// them: put into `parts` under the name that is returned, for the text to say it.
+    pub(crate) fn directives(&self, of: &str, row: &TokenStream, parts: &mut Vec<(String, TokenStream)>) -> Result<Option<String>, Error> {
+        let Some(option) = self.option("directives") else { return Ok(None) };
+        let Some(value) = &option.value else {
+            return Err(Error::new(option.name.span(), "`directives` is given a list of them: `directives = [Directive::new(\"key\").argument(\"fields\", \"id\")]`"));
+        };
+        let name = format!("__Directives{of}");
+        parts.push((name.clone(), without_self(closed(value.clone(), true).into_iter().collect(), row)));
+        Ok(Some(name))
+    }
+
     /// The number that the option `name` is given, if it is given one.
     pub(crate) fn number(&self, name: &str) -> Result<Option<u32>, Error> {
         let Some(option) = self.option(name) else { return Ok(None) };

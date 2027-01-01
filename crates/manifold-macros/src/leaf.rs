@@ -76,11 +76,29 @@ fn plain(name: &proc_macro::Ident) -> String {
     name.to_string().trim_start_matches("r#").to_owned()
 }
 
+/// The statements that add to the type `__this` what `draft` says, a value of an enum or a
+/// field of an input object, with the directives that are in the part named `directives`.
+pub(crate) fn drafted(draft: &str, directives: Option<String>) -> String {
+    match directives {
+        None => format!("let _ = __schema.data().ty(__this.id()).{draft};\n"),
+        Some(directives) => format!(
+            "{{
+                let __directives = ::manifold::__private::known(__schema, {directives});
+                let mut __on = __schema.data().ty(__this.id());
+                let mut __draft = __on.{draft};
+                for __directive in __directives {{
+                    __directive.give(__draft.apply(__directive.id()));
+                }}
+            }}\n"
+        ),
+    }
+}
+
 pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
     let mut cursor = Cursor::new(peel(input), Span::call_site());
     let mut attributes = cursor.attributes();
     attributes.check()?;
-    attributes.only(&["name", "description"])?;
+    attributes.only(&["name", "description", "directives"])?;
     let (name, body) = item(&mut cursor, "Enum", &["enum"])?;
     let Some(body) = body else {
         return Err(Error::new(cursor.span(), "`Enum` is derived for an `enum`"));
@@ -91,12 +109,16 @@ pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
     if let Some(description) = attributes.description() {
         values.push_str(&format!("__schema.describe(__this, {description:?});\n"));
     }
+    let leaf = TokenStream::from(TokenTree::Ident(name.clone()));
+    if let Some(directives) = attributes.directives("", &leaf, &mut parts)? {
+        values.push_str(&format!("__schema.apply(__this, {directives});\n"));
+    }
     let mut variants = Cursor::new(body.stream(), body.span());
     let mut number = 0;
     while !variants.is_empty() {
         let mut attributes = variants.attributes();
         attributes.check()?;
-        attributes.only(&["name", "description", "deprecated"])?;
+        attributes.only(&["name", "description", "directives", "deprecated"])?;
         let variant = variants.ident("the name of a value")?;
         if variants.is_group(Delimiter::Parenthesis) || variants.is_group(Delimiter::Brace) {
             return Err(Error::new(variants.span(), "a value of an enum is a name and holds nothing"));
@@ -115,7 +137,8 @@ pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
         }
         // (A value under a `cfg` that does not hold is gone before a derive is handed the enum.)
         parts.push((format!("__Value{number}"), TokenStream::from(TokenTree::Ident(variant))));
-        values.push_str(&format!("let _ = __schema.data().ty(__this.id()).value({value:?}){said};\n"));
+        let directives = attributes.directives(&number.to_string(), &leaf, &mut parts)?;
+        values.push_str(&drafted(&format!("value({value:?}){said}"), directives));
         names.push_str(&format!("Self::__Value{number} => {value:?},\n"));
         named.push_str(&format!("{value:?} => ::core::option::Option::Some(Self::__Value{number}),\n"));
         number += 1;

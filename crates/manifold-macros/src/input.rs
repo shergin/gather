@@ -3,6 +3,7 @@
 
 use proc_macro::{Delimiter, Ident, Span, TokenStream, TokenTree};
 
+use crate::leaf::drafted;
 use crate::parse::{Cursor, Error, camel, closed, peel, splice, without_self};
 
 /// One field of the struct, as far as it is read from a request.
@@ -21,6 +22,8 @@ struct Input {
     name: Ident,
     description: Option<String>,
     renamed: Option<String>,
+    /// The name of the part that has the directives applied to it, if any are.
+    directives: Option<String>,
     members: Vec<Member>,
     parts: Vec<(String, TokenStream)>,
 }
@@ -29,7 +32,7 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(if named { &["name", "description"] } else { &[] })?;
+    attributes.only(if named { &["name", "description", "directives"] } else { &[] })?;
     let renamed = attributes.text("name")?;
     item.visibility();
     let no_struct = format!("`{derive}` is derived for a struct with named fields");
@@ -59,7 +62,7 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
         attributes.check()?;
         // An argument of a field is not said to be deprecated here: a list of arguments has
         // no way to say it.
-        attributes.only(if named { &["name", "description", "default", "skip", "deprecated"] } else { &["name", "description", "default", "skip"] })?;
+        attributes.only(if named { &["name", "description", "directives", "default", "skip", "deprecated"] } else { &["name", "description", "directives", "default", "skip"] })?;
         fields.visibility();
         let member = fields.ident("the name of a field")?;
         if !fields.eat_punct(':') {
@@ -88,7 +91,8 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
             },
             None => None,
         };
-        let said = Said { description: attributes.description(), deprecation: attributes.deprecation()? };
+        let directives = attributes.directives(&number.to_string(), &row, &mut parts)?;
+        let said = Said { description: attributes.description(), deprecation: attributes.deprecation()?, directives };
         members.push(Member {
             declared: format!("{{ let __ty = <__Ty{number} as ::manifold::InputType>::ty(__schema); {} }}\n", declare(&field, default.as_deref(), &said)),
             read: format!(
@@ -99,18 +103,21 @@ fn input(input: TokenStream, derive: &str, named: bool, declare: impl Fn(&str, O
         });
         number += 1;
     }
-    Ok(Input { name, description: attributes.description(), renamed, members, parts })
+    let directives = attributes.directives("", &row, &mut parts)?;
+    Ok(Input { name, description: attributes.description(), renamed, directives, members, parts })
 }
 
 /// What is said of a field besides its name, its type and its default.
 struct Said {
     description: Option<String>,
     deprecation: Option<String>,
+    /// The name of the part that has the directives applied to it, if any are.
+    directives: Option<String>,
 }
 
 pub(crate) fn object(tokens: TokenStream) -> Result<TokenStream, Error> {
     let declare = |field: &str, default: Option<&str>, said: &Said| {
-        let mut draft = format!("let _ = __schema.data().ty(__this.id()).input_field({field:?}, __ty.written())");
+        let mut draft = format!("input_field({field:?}, __ty.written())");
         if let Some(default) = default {
             draft.push_str(&format!(".default_value({default})"));
         }
@@ -120,10 +127,11 @@ pub(crate) fn object(tokens: TokenStream) -> Result<TokenStream, Error> {
         if let Some(reason) = &said.deprecation {
             draft.push_str(&format!(".deprecated({reason:?})"));
         }
-        draft + ";"
+        drafted(&draft, said.directives.clone())
     };
-    let Input { name, description, renamed, members, parts } = input(tokens, "InputObject", true, declare, |field| format!("__object.get({field:?})"))?;
+    let Input { name, description, renamed, directives, members, parts } = input(tokens, "InputObject", true, declare, |field| format!("__object.get({field:?})"))?;
     let described = description.map(|description| format!("__schema.describe(__this, {description:?});")).unwrap_or_default();
+    let applied = directives.map(|directives| format!("__schema.apply(__this, {directives});")).unwrap_or_default();
     let declared: String = members.iter().map(|member| &*member.declared).collect();
     let read: String = members.iter().map(|member| &*member.read).collect();
     let object = renamed.unwrap_or_else(|| name.to_string().trim_start_matches("r#").to_owned());
@@ -135,6 +143,7 @@ pub(crate) fn object(tokens: TokenStream) -> Result<TokenStream, Error> {
 
             fn fields(__schema: &mut ::manifold::SchemaBuilder, __this: ::manifold::Type<::manifold::InputObject>) {{
                 {described}
+                {applied}
                 {declared}
             }}
         }}
@@ -165,6 +174,9 @@ pub(crate) fn arguments(tokens: TokenStream) -> Result<TokenStream, Error> {
         };
         if let Some(description) = &said.description {
             list.push_str(&format!(" __list.describe({field:?}, {description:?});"));
+        }
+        if let Some(directives) = &said.directives {
+            list.push_str(&format!(" __list.apply({field:?}, {directives});"));
         }
         list
     };

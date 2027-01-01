@@ -283,7 +283,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     let before = errors.len();
     errors.append(&mut method.attributes.wrong);
     let not_known = |attributes: &Attributes, known| attributes.only(known).err();
-    errors.extend(not_known(&method.attributes, &["name", "description", "skip", "deprecated", "cost"]));
+    errors.extend(not_known(&method.attributes, &["name", "description", "directives", "skip", "deprecated", "cost"]));
     errors.extend(method.attributes.text("description").err());
     // A method that takes arguments by name is called from a function written for it, with
     // every parameter it has: one that is there under a condition would not fit. Nor can
@@ -305,7 +305,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
             }
         }
         if named(parameter) {
-            errors.extend(not_known(&parameter.attributes, &["name", "description", "default"]));
+            errors.extend(not_known(&parameter.attributes, &["name", "description", "directives", "default"]));
             errors.extend(parameter.attributes.text("description").err());
         }
     }
@@ -446,7 +446,11 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
                 None => String::new(),
             };
             members_of.push_str(&format!("a{at}: {argument}, "));
-            declared.push_str(&format!("let __ty = <{argument} as ::manifold::InputType>::ty(__schema); {declare} {described}\n"));
+            let applied = match parameter.attributes.directives(&format!("{number}_{at}"), row, parts)? {
+                Some(directives) => format!("__list.apply({argument_name:?}, {directives});"),
+                None => String::new(),
+            };
+            declared.push_str(&format!("let __ty = <{argument} as ::manifold::InputType>::ty(__schema); {declare} {described} {applied}\n"));
             read.push_str(&format!(
                 "a{at}: <{argument} as ::manifold::InputType>::read(__set.get({argument_name:?})).map_err(|__wrong| ::std::format!(\"argument `{{}}`: {{}}\", {argument_name:?}, __wrong))?, "
             ));
@@ -499,6 +503,9 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     }
     if let Some(reason) = attributes.deprecation()? {
         said.push_str(&format!(".deprecated({reason:?})"));
+    }
+    if let Some(directives) = attributes.directives(&number.to_string(), row, parts)? {
+        said.push_str(&format!(".apply({directives})"));
     }
     if let Some(cost) = attributes.number("cost")? {
         said.push_str(&format!(".cost({cost})"));

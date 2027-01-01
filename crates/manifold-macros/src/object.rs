@@ -9,7 +9,7 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(&["name", "description"])?;
+    attributes.only(&["name", "description", "directives"])?;
     item.visibility();
     let no_struct = "`Object` is derived for a struct with named fields, or with nothing in it";
     if !item.eat_ident("struct") {
@@ -32,12 +32,15 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     if let Some(description) = attributes.description() {
         fields.push_str(&format!("__schema.describe(__this, {description:?});\n"));
     }
+    if let Some(directives) = attributes.directives("", &row, &mut parts)? {
+        fields.push_str(&format!("__schema.apply(__this, {directives});\n"));
+    }
     let mut members = Cursor::new(body.stream(), body.span());
     let mut number = 0;
     while !members.is_empty() {
         let mut attributes = members.attributes();
         attributes.check()?;
-        attributes.only(&["name", "description", "skip", "deprecated"])?;
+        attributes.only(&["name", "description", "directives", "skip", "deprecated"])?;
         members.visibility();
         let member = members.ident("the name of a field")?;
         if !members.eat_punct(':') {
@@ -61,6 +64,9 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         }
         if let Some(reason) = attributes.deprecation()? {
             said.push_str(&format!(".deprecated({reason:?})"));
+        }
+        if let Some(directives) = attributes.directives(&number.to_string(), &row, &mut parts)? {
+            said.push_str(&format!(".apply({directives})"));
         }
         fields.push_str(&format!(
             "{{

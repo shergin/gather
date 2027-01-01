@@ -112,6 +112,7 @@ extern crate self as manifold;
 struct Readme;
 
 mod build;
+mod directive;
 mod load;
 mod output;
 pub mod param;
@@ -121,6 +122,7 @@ pub mod subscribe;
 mod types;
 
 pub use build::{AnyTy, At, Declared, ListTy, ObjectTy, Operation, OperationBuilder, any_of};
+pub use directive::Directive;
 pub use load::{Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
