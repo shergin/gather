@@ -299,6 +299,103 @@ fn introspection_says_what_the_builder_was_told() {
     data(&service, r#"{ old more: old(first: 1, after: "abc") }"#, r#"{"old":10,"more":4}"#);
 }
 
+// ---- A schema that does not answer for itself -------------------------------------------
+
+/// A service with a field for each kind of operation, after `say` has said more of its schema, and
+/// how many times a resolver was called.
+fn counted(say: impl FnOnce(&mut SchemaBuilder)) -> (Service, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let called = || {
+        let calls = calls.clone();
+        move || calls.fetch_add(1, SeqCst)
+    };
+    let (mut b, query, user) = with_users();
+    let (mutation, subscription) = (b.object::<()>("Mutation"), b.object::<()>("Subscription"));
+    let (asked, changed, opened) = (called(), called(), called());
+    b.field(query, "a", INT, move |_: &Query| {
+        asked();
+        1
+    });
+    b.field(mutation, "b", INT, move |(): &()| {
+        changed();
+        2
+    });
+    b.subscribe(subscription, "joined", user, move |(): &()| {
+        opened();
+        EventStream::of([self::user(7, "eve", &[])])
+    });
+    say(&mut b);
+    (serve(built(b).serve().query(blog()).mutation(()).subscription(())), calls)
+}
+
+/// Every answer to `document`, or why it is refused: at which step, and every error.
+#[track_caller]
+fn answers_to(service: &Service, document: &str) -> Result<Vec<String>, (Step, Vec<String>)> {
+    match block_on(service.subscribe(document, None, None, Request::default())) {
+        Ok(mut subscription) => Ok(std::iter::from_fn(|| block_on(subscription.next())).map(|reply| String::from_utf8(reply.to_json()).unwrap()).collect()),
+        Err(refusal) => Err((refusal.step, refusal.errors.iter().map(|error| error.to_string()).collect())),
+    }
+}
+
+const ITS_TYPES: &str = "{ a __schema { queryType { name } } }";
+const A_TYPE: &str = r#"{ a more: __type(name: "User") { name } }"#;
+
+/// The two fields that ask a schema about itself are refused, at their place, before anything runs:
+/// wherever they are in the operation, and beside whatever else it asks for.
+#[test]
+fn introspection_that_is_turned_off() {
+    let (service, calls) = counted(|b| _ = b.introspection(false));
+    for (document, field, column) in [
+        (ITS_TYPES, "__schema", 5),
+        (A_TYPE, "__type", 5),
+        ("{ ...F } fragment F on Query { a __schema { types { name } } }", "__schema", 34),
+        ("query ($more: Boolean = false) { a __schema @include(if: $more) { __typename } }", "__schema", 36),
+    ] {
+        let expected = (Step::Planning, vec![format!("field `{field}` is not answered: this schema does not answer for itself, at line 1, column {column}")]);
+        assert_eq!(answers_to(&service, document), Err(expected), "{document}");
+        let reply = block_on(service.execute(document, None, None, Request::default()));
+        assert!(reply.is_refused(), "{document}");
+    }
+    assert_eq!(calls.load(SeqCst), 0, "a resolver ran for a request that is refused");
+
+    // What is asked beside them is answered where they are not.
+    data(&service, "{ a }", r#"{"a":1}"#);
+    assert_eq!(calls.load(SeqCst), 1);
+    // The schema is the same: whoever has it in hand can read it.
+    let (on, _) = counted(|_| ());
+    assert_eq!(service.schema().to_string(), on.schema().to_string());
+    assert!(service.schema().type_named("__Schema").is_some());
+}
+
+/// The name of an object's type is no question about the schema, and clients ask for it everywhere.
+#[test]
+fn the_name_of_a_type_is_answered_either_way() {
+    for on in [false, true] {
+        let (service, _) = counted(|b| _ = b.introspection(on));
+        data(
+            &service,
+            "{ __typename users { __typename id } }",
+            r#"{"__typename":"Query","users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"},{"__typename":"User","id":"3"}]}"#,
+        );
+        data(&service, "mutation { __typename b }", r#"{"__typename":"Mutation","b":2}"#);
+        let joined = r#"{"data":{"joined":{"__typename":"User","id":"7"}}}"#;
+        assert_eq!(answers_to(&service, "subscription { joined { __typename id } }"), Ok(vec![joined.to_owned()]));
+    }
+}
+
+/// A schema answers for itself unless it is told not to, and what it is told last counts.
+#[test]
+fn introspection_is_on_unless_it_is_turned_off() {
+    let told: [(&[bool], bool); 6] = [(&[], true), (&[true], true), (&[false], false), (&[false, true], true), (&[true, false], false), (&[false, false], false)];
+    for (said, on) in told {
+        let (service, calls) = counted(|b| _ = said.iter().fold(b, |b, answered| b.introspection(*answered)));
+        let found = [ITS_TYPES, A_TYPE].map(|document| answers_to(&service, document));
+        let expected = [r#"{"data":{"a":1,"__schema":{"queryType":{"name":"Query"}}}}"#, r#"{"data":{"a":1,"more":{"name":"User"}}}"#];
+        assert!(found.iter().zip(expected).all(|(found, expected)| if on { *found == Ok(vec![expected.to_owned()]) } else { found.is_err() }), "{said:?}: {found:?}");
+        assert_eq!(calls.load(SeqCst), if on { 2 } else { 0 }, "{said:?}");
+    }
+}
+
 // ---- Resolvers --------------------------------------------------------------------------
 
 /// A context value.
