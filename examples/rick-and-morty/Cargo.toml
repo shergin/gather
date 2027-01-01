@@ -1,0 +1,16 @@
+[package]
+name = "manifold-rick-and-morty"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The Rick and Morty API with Manifold: a public GraphQL API, served from data that is compiled in."
+
+[dependencies]
+manifold = { path = "../../crates/manifold", features = ["server"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+[lints]
+workspace = true

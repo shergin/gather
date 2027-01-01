@@ -45,7 +45,7 @@ jobs:
       # version that is not on crates.io yet.
       - run: >-
           cargo package --workspace --no-verify
-          --exclude manifold-benches --exclude manifold-check --exclude manifold-example
+          --exclude manifold-benches --exclude manifold-check --exclude manifold-example --exclude manifold-rick-and-morty
 
   miri:
     runs-on: ubuntu-latest
