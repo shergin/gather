@@ -592,11 +592,15 @@ fn what_is_refused_says_why_and_where() {
     let mut cases = no_such_enum("Union", "a union", "");
     cases.extend(no_such_use("#[derive(Union)] enum Found<'a> { User(&'a User) }"));
     cases.extend([
-        by_the_macro("an_unknown_option", "#[derive(Union)] #[graphql(/*^*/names = \"A\")] enum Found { User(User) }", "`names` is not an option here: there is `name`, `description`"),
+        by_the_macro(
+            "an_unknown_option",
+            "#[derive(Union)] #[graphql(/*^*/names = \"A\")] enum Found { User(User) }",
+            "`names` is not an option here: there is `name`, `description`, `directives`",
+        ),
         by_the_macro(
             "the_fields_of_an_interface",
             "#[derive(Union)] #[graphql(/*^*/fields = [\"id\"])] enum Found { User(User) }",
-            "`fields` is not an option here: there is `name`, `description`",
+            "`fields` is not an option here: there is `name`, `description`, `directives`",
         ),
         // Rows and values of a union at once, by hand: a type is of one kind, and says which.
         by_the_compiler(

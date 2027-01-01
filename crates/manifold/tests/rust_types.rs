@@ -154,8 +154,8 @@ fn registered_types_answer() {
     assert_eq!(ask_with(&service, document, None, Request::new(&context)), expected);
 }
 
-/// Two Rust types that take one name are two types of that name, and an object type that was
-/// defined by hand is not the registered one.
+/// Two Rust types that take one name are an error that names both, and says nothing of their
+/// fields. An object type that was defined by hand is not the registered one.
 #[test]
 fn a_name_is_registered_for_one_rust_type() {
     struct Impostor;
@@ -177,7 +177,8 @@ fn a_name_is_registered_for_one_rust_type() {
     let mut b = Schema::builder();
     b.register::<Library>();
     b.register::<Impostor>();
-    assert_eq!(schema_errors(b), ["type `Author` is defined twice"]);
+    let two = "object type `Author` is two Rust types, `rust_types::Author` and `rust_types::a_name_is_registered_for_one_rust_type::Impostor`: one of them has to have another name";
+    assert_eq!(schema_errors(b), [two]);
 
     let mut b = Schema::builder();
     b.object::<Author>("Author");

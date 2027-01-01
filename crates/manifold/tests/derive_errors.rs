@@ -59,6 +59,7 @@ const NO_STRUCT: &str = "`Object` is derived for a struct with named fields, or 
 const NO_TYPES: &str = "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`";
 const DESCRIPTION: &str = "`description` is given a string: `description = \"...\"`";
 const NO_LIFETIME: &str = "an object type has no lifetime: its objects are kept as long as a request needs them, and borrow nothing; what is borrowed is what a resolver returns";
+const NO_BOUND: &str = "a parameter says what it is to the schema: `T: ObjectType`, `T: UnionType` or `T: InterfaceType`, or a trait of your own that has `Send + Sync + 'static`";
 const NO_BLOCK: &str = "`resolvers` is for an `impl` block of a type: `impl User { .. }`";
 
 fn refused() -> Vec<Refused> {
@@ -73,10 +74,14 @@ fn refused() -> Vec<Refused> {
         item(
             "an_unknown_option",
             "#[derive(Object)] struct Query { #[graphql(/*^*/skipped)] x: i32 }",
-            "`skipped` is not an option here: there is `name`, `description`, `skip`, `deprecated`",
+            "`skipped` is not an option here: there is `name`, `description`, `directives`, `skip`, `deprecated`",
         ),
-        item("an_unknown_option_of_a_type", "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }", "`skip` is not an option here: there is `name`, `description`"),
-        item("the_option_that_a_block_needed", "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }", "`resolvers` is not an option here: there is `name`, `description`"),
+        item("an_unknown_option_of_a_type", "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }", "`skip` is not an option here: there is `name`, `description`, `directives`"),
+        item(
+            "the_option_that_a_block_needed",
+            "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }",
+            "`resolvers` is not an option here: there is `name`, `description`, `directives`",
+        ),
         item("a_name_said_twice", "#[derive(Object)] struct Query { #[graphql(name = \"a\")] #[graphql(/*^*/name = \"b\")] x: i32 }", "`name` is said twice"),
         item("a_skip_with_a_value", "#[derive(Object)] struct Query { #[graphql(/*^*/skip = \"no\")] x: i32 }", "`skip` is given nothing: `#[graphql(skip)]`"),
         item(
@@ -143,7 +148,7 @@ fn refused() -> Vec<Refused> {
         block(
             "an_unknown_option_of_a_method",
             "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }",
-            "`costs` is not an option here: there is `name`, `description`, `skip`, `deprecated`, `cost`",
+            "`costs` is not an option here: there is `name`, `description`, `directives`, `skip`, `deprecated`, `cost`",
         ),
         block("a_cost_without_a_value", "#[graphql(/*^*/cost)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_that_is_a_string", "#[graphql(/*^*/cost = \"1\")] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
@@ -163,7 +168,11 @@ fn refused() -> Vec<Refused> {
             "`Duration` is not a context value",
         )),
         block("a_parameter_that_is_a_pattern", "fn a(&self, /*^*/(n, m): (i32, i32)) -> i32 { 1 }", "an argument is a parameter with a name"),
-        block("an_unknown_option_of_a_parameter", "fn a(&self, #[graphql(/*^*/skip)] n: i32) -> i32 { 1 }", "`skip` is not an option here: there is `name`, `description`, `default`"),
+        block(
+            "an_unknown_option_of_a_parameter",
+            "fn a(&self, #[graphql(/*^*/skip)] n: i32) -> i32 { 1 }",
+            "`skip` is not an option here: there is `name`, `description`, `directives`, `default`",
+        ),
         block("a_default_of_no_value", "fn a(&self, #[graphql(/*^*/default = )] n: i32) -> i32 { 1 }", "`default` is given nothing after its `=`"),
         block(
             "a_default_that_says_nothing",
@@ -402,7 +411,7 @@ fn refused_parameters() -> Vec<Refused> {
         of_block(
             "two_blocks_for_one_type_each",
             "impl Page<Post> { fn a(&self) -> i32 { 1 } }\n#[derive(Object)] struct User { x: i32 }\n#[resolvers] impl Page<User> { fn b(&self) -> i32 { 1 } }",
-            "the trait bound `Page<T>: Resolvers` is not satisfied",
+            "`Page<T>` has no `#[resolvers]` block that is for every type it is derived for: a block for some of them is not enough",
         ),
         by_the_compiler(item(
             "a_block_for_one_constant",
@@ -437,7 +446,7 @@ fn refused_parameters() -> Vec<Refused> {
             &format!("{page}#[derive(Union)] enum Found {{ Post(Post) }}\n#[derive(Object)] struct Query {{ x: /*^*/Page<Found> }}"),
             "`Found` is not the rows of an object type",
         )),
-        by_the_compiler(item("a_parameter_without_a_bound", "#[derive(/*^*/Object)] struct Page<T> { items: Vec<T> }", "`T` has no GraphQL type as the result of a field")),
+        item("a_parameter_without_a_bound", "#[derive(Object)] struct Page</*^*/T> { items: Vec<T> }", NO_BOUND),
         by_the_compiler(item(
             "a_parameter_that_is_not_sent",
             "trait Store {}\n#[derive(/*^*/Object)] #[graphql(name = \"Query\")] struct Root<S: Store> { #[graphql(skip)] store: S, x: i32 }",
@@ -474,7 +483,7 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
     const NO_ARGUMENTS: &str = "`Arguments` is derived for a struct with named fields";
     const HOLDS: &str = "a value of an enum is a name and holds nothing";
     const NAME: &str = "`name` is given a string: `name = \"...\"`";
-    const OF_A_FIELD: &str = "is not an option here: there is `name`, `description`, `default`, `skip`, `deprecated`";
+    const OF_A_FIELD: &str = "is not an option here: there is `name`, `description`, `directives`, `default`, `skip`, `deprecated`";
     let method = |name, items: &str, method: &str, says| item(name, &format!("{items}\n{QUERY}/*^*/#[resolvers] impl Query {{ {method} }}"), says);
     vec![
         // The item that each is derived for.
@@ -500,8 +509,12 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item("arguments_that_are_a_unit", "#[derive(Arguments)] struct Page/*^*/;", NO_ARGUMENTS),
         item("arguments_with_a_lifetime", "#[derive(Arguments)] struct Page/*^*/<'a> { x: &'a str }", "`Arguments` is not derived for a struct with parameters"),
         // Options.
-        item("an_unknown_option_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/skip)] enum Color { Red }", "`skip` is not an option here: there is `name`, `description`"),
-        item("an_unknown_option_of_a_value", "#[derive(Enum)] enum Color { Red, #[graphql(/*^*/skip)] Blue }", "`skip` is not an option here: there is `name`, `description`, `deprecated`"),
+        item("an_unknown_option_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/skip)] enum Color { Red }", "`skip` is not an option here: there is `name`, `description`, `directives`"),
+        item(
+            "an_unknown_option_of_a_value",
+            "#[derive(Enum)] enum Color { Red, #[graphql(/*^*/skip)] Blue }",
+            "`skip` is not an option here: there is `name`, `description`, `directives`, `deprecated`",
+        ),
         item("a_name_of_an_enum_that_is_a_number", "#[derive(Enum)] #[graphql(/*^*/name = 1)] enum Color { Red }", NAME),
         item("a_name_of_a_value_that_is_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/name = 1)] Red }", NAME),
         item("a_name_of_a_value_without_a_value", "#[derive(Enum)] enum Color { #[graphql(/*^*/name)] Red }", NAME),
@@ -515,7 +528,7 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item(
             "an_unknown_option_of_an_input",
             "#[derive(InputObject)] #[graphql(/*^*/default = 1)] struct Filter { x: i32 }",
-            "`default` is not an option here: there is `name`, `description`",
+            "`default` is not an option here: there is `name`, `description`, `directives`",
         ),
         item("an_unknown_option_of_an_input_field", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/cost = 1)] x: i32 }", OF_A_FIELD),
         item("a_name_of_an_input_field_that_is_a_number", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/name = 1)] x: i32 }", NAME),
@@ -533,7 +546,7 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item(
             "a_deprecated_argument",
             "#[derive(Arguments)] struct Page { #[graphql(/*^*/deprecated)] x: Option<i32> }",
-            "`deprecated` is not an option here: there is `name`, `description`, `default`, `skip`",
+            "`deprecated` is not an option here: there is `name`, `description`, `directives`, `default`, `skip`",
         ),
         item("a_description_of_an_enum_that_is_a_number", "#[derive(Enum)] #[graphql(/*^*/description = 1)] enum Color { Red }", DESCRIPTION),
         item("a_description_of_a_value_that_is_a_number", "#[derive(Enum)] enum Color { #[graphql(/*^*/description = 1)] Red }", DESCRIPTION),
@@ -562,7 +575,7 @@ fn refused_leaves_and_inputs() -> Vec<Refused> {
         item(
             "an_unknown_option_of_an_argument",
             "#[derive(Arguments)] struct Page { #[graphql(/*^*/cost = 1)] x: i32 }",
-            "`cost` is not an option here: there is `name`, `description`, `default`, `skip`",
+            "`cost` is not an option here: there is `name`, `description`, `directives`, `default`, `skip`",
         ),
         item(
             "a_default_of_an_argument_that_says_nothing",

@@ -974,7 +974,7 @@ fn an_argument_is_described_by_its_name() {
     assert_eq!(described, [("a", Some("After.")), ("b", Some("B."))]);
     assert_eq!(field.description(), None);
 
-    let missing = Some("no argument named `b` was added before it is described".to_owned());
+    let missing = Some("no argument named `b` was added before something is said of it".to_owned());
     let (mut b, query, _) = with_users();
     assert_eq!(panic_of(|| _ = b.field(query, "g", INT, |_: &Query| 1).argument("a", INT).describe_argument("b", "B.").argument("b", INT)), missing);
     assert_eq!(panic_of(|| _ = b.field(query, "h", INT, |_: &Query| 1).describe_argument("b", "B.")), missing);

@@ -7,6 +7,7 @@
 
 mod derive_kit;
 
+use std::any::type_name;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -65,6 +66,12 @@ fn printed(schema: &Schema, name: &str) -> String {
     let text = format!("\n{}", schema.definition());
     let start = text.find(&format!("\ntype {name} ")).unwrap_or_else(|| panic!("there is no type `{name}` in{text}"));
     text[start + 1..].split("\n}").next().unwrap().to_owned() + "\n}"
+}
+
+/// What is wrong with a schema that has the Rust types `A` and `B`, in that order, as its
+/// object type `name`.
+fn two_rust_types<A, B>(name: &str) -> String {
+    format!("object type `{name}` is two Rust types, `{}` and `{}`: one of them has to have another name", type_name::<A>(), type_name::<B>())
 }
 
 /// The reply to one request on `root`, with everything in `context` that its methods take.
@@ -467,7 +474,7 @@ fn constants_and_defaults() {
         two: Few<User, 2>,
         three: Few<User, 3>,
     }
-    assert!(mistake::<Both>().starts_with("type `UserFew` is defined twice\n"));
+    assert_eq!(mistake::<Both>(), two_rust_types::<Few<User, 2>, Few<User, 3>>("UserFew"));
 }
 
 /// A union and an interface as a parameter. What such a bound does not say of the type, the
@@ -696,7 +703,7 @@ fn two_types_of_one_name() {
         reviews: Same<Review>,
         users: Same<User>,
     }
-    assert_eq!(mistake::<Two>(), "type `Page` is defined twice\nfield `Page.items` is defined twice");
+    assert_eq!(mistake::<Two>(), two_rust_types::<Same<Review>, Same<User>>("Page"));
 
     #[derive(Object)]
     #[allow(dead_code)]
@@ -710,7 +717,7 @@ fn two_types_of_one_name() {
         reviews: Page<Review>,
         other: ReviewPage,
     }
-    assert_eq!(mistake::<Three>(), "type `ReviewPage` is defined twice");
+    assert_eq!(mistake::<Three>(), two_rust_types::<Page<Review>, ReviewPage>("ReviewPage"));
 }
 
 // ---- Types in one another ---------------------------------------------------------------
