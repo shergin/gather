@@ -28,7 +28,8 @@ use crate::variables::VariableSet;
 /// [`execute`] takes what a client sends and returns what it is to be sent back
 /// ([`Reply`]). The steps can be taken one at a time: [`prepare`] finds the plan of an
 /// operation, without running anything, for a caller that has to know what kind of
-/// operation it is before it lets it run, and [`run`] runs a plan.
+/// operation it is before it lets it run, and [`run`] runs a plan, or [`subscribe_to`] starts
+/// one as [`subscribe`] does, to be answered more than once.
 ///
 /// A service is shared by every request, from any thread.
 ///
@@ -45,6 +46,8 @@ use crate::variables::VariableSet;
 /// [`execute`]: Service::execute
 /// [`prepare`]: Service::prepare
 /// [`run`]: Service::run
+/// [`subscribe`]: Service::subscribe
+/// [`subscribe_to`]: Service::subscribe_to
 pub struct Service {
     kernels: KernelMap,
     /// The object each kind of operation starts at: a query, a mutation, a subscription.
@@ -148,29 +151,43 @@ impl Service {
             let variables = self.variables(&plan, variables)?;
             Ok((plan, variables))
         });
-        async move {
-            let (plan, variables) = prepared?;
-            let rest = match plan.operation_type() {
-                OperationType::Subscription => {
-                    let root = self.root(OperationType::Subscription);
-                    plan.check_event(&variables, request.context);
-                    match plan.open(&self.kernels, Row::from(root), variables.clone(), request).await {
-                        Ok(source) => Rest::Events(source),
-                        Err(errors) => {
-                            // Whatever went wrong, it went wrong at the subscription's field.
-                            let at = plan.opens_at();
-                            let placed = |error: ExecutionError| match at {
-                                Some((span, location)) => Error::new(error.message).placed(span, location),
-                                None => Error::new(error.message),
-                            };
-                            return Err(Refusal { step: Step::Source, errors: ErrorList::new(errors.into_iter().map(placed).collect()) });
-                        }
+        self.started(prepared, request)
+    }
+
+    /// Starts a plan that this service prepared, as [`subscribe`](Service::subscribe) starts a
+    /// document. `variables` is the text of a JSON object or of `null`, or nothing at all, and
+    /// is read before this returns.
+    ///
+    /// # Panics
+    ///
+    /// As [`subscribe`](Service::subscribe) does.
+    pub fn subscribe_to<'a>(&'a self, plan: Arc<OperationPlan>, variables: Option<&str>, request: Request<'a>) -> impl Future<Output = Result<Subscription<'a>, Refusal>> + Send + use<'a> {
+        let prepared = self.variables(&plan, variables).map(|variables| (plan, variables));
+        self.started(prepared, request)
+    }
+
+    async fn started<'a>(&'a self, prepared: Result<(Arc<OperationPlan>, VariableSet), Refusal>, request: Request<'a>) -> Result<Subscription<'a>, Refusal> {
+        let (plan, variables) = prepared?;
+        let rest = match plan.operation_type() {
+            OperationType::Subscription => {
+                let root = self.root(OperationType::Subscription);
+                plan.check_event(&variables, request.context);
+                match plan.open(&self.kernels, Row::from(root), variables.clone(), request).await {
+                    Ok(source) => Rest::Events(source),
+                    Err(errors) => {
+                        // Whatever went wrong, it went wrong at the subscription's field.
+                        let at = plan.opens_at();
+                        let placed = |error: ExecutionError| match at {
+                            Some((span, location)) => Error::new(error.message).placed(span, location),
+                            None => Error::new(error.message),
+                        };
+                        return Err(Refusal { step: Step::Source, errors: ErrorList::new(errors.into_iter().map(placed).collect()) });
                     }
                 }
-                _ => Rest::Once,
-            };
-            Ok(Subscription { service: self, plan, variables, request, rest })
-        }
+            }
+            _ => Rest::Once,
+        };
+        Ok(Subscription { service: self, plan, variables, request, rest })
     }
 
     /// The object that operations of one kind start at. A service is built with the object

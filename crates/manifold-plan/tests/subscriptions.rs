@@ -1177,6 +1177,34 @@ fn a_query_and_a_mutation_have_one_reply() {
     assert!(subscribed(&service, "subscription { number }", None, Request::default()).is_stream());
 }
 
+/// A plan that was prepared is started as its document is: with the variables of each start, as
+/// often as it is asked for, and refused at the same steps.
+#[test]
+fn a_plan_that_is_subscribed_to() {
+    let (service, heard) = noting(Way::Effect);
+    let start = |document: &str, variables: Option<&str>| {
+        let by_plan = block_on(service.subscribe_to(service.prepare(document, None).unwrap(), variables, Request::default()));
+        let by_text = block_on(service.subscribe(document, None, variables, Request::default()));
+        [by_plan, by_text].map(|started| match started {
+            Ok(mut subscription) => (subscription.is_stream(), rest(&mut subscription)),
+            Err(refusal) => (false, vec![format!("{:?}: {}", refusal.step, refusal.errors)]),
+        })
+    };
+    for (document, variables) in [
+        ("subscription ($from: Int!) { number(from: $from) }", Some(r#"{"from": 2}"#)),
+        ("subscription ($from: Int!) { number(from: $from) }", Some(r#"{"from": 3}"#)),
+        ("subscription ($from: Int!) { number(from: $from) }", Some(r#"{"from": "3"}"#)),
+        ("subscription ($from: Int!) { number(from: $from) }", None),
+        ("{ seat }", None),
+        ("mutation { count }", None),
+    ] {
+        let [by_plan, by_text] = start(document, variables);
+        assert_eq!(by_plan, by_text, "{document} with {variables:?}");
+    }
+    let heard = heard.lock().unwrap();
+    assert!(!heard.is_empty() && heard.len().is_multiple_of(2), "{heard:?}");
+}
+
 /// Neither `execute` nor `run` starts one, and nothing is opened.
 #[test]
 fn a_subscription_that_is_executed() {
