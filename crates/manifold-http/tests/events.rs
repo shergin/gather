@@ -3,12 +3,11 @@
 
 mod http_kit;
 
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::task::{Context as TaskContext, Poll, Wake, Waker};
-use std::{future::Future, pin::pin};
+use std::task::Poll;
 
-use http_kit::block_on;
+use http_kit::{Woken, block_on};
 use manifold::{EventStream, Object, Schema, resolvers};
 use manifold_engine::{Request, Stop};
 use manifold_http::{Answer, Endpoint, HttpRequest};
@@ -30,15 +29,6 @@ impl Subscription {
     }
 }
 
-#[derive(Default)]
-struct Woken(AtomicBool);
-
-impl Wake for Woken {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, SeqCst);
-    }
-}
-
 /// The stream is ended as it is when the events are, and not left open: the client is told.
 #[test]
 fn a_stop_completes_the_stream() {
@@ -53,13 +43,12 @@ fn a_stop_completes_the_stream() {
     assert_eq!(block_on(events.next()).unwrap(), b"event: next\ndata: {\"data\":{\"number\":1}}\n\n");
 
     let woken = Arc::new(Woken::default());
-    let waker = Waker::from(woken.clone());
     {
         let mut next = pin!(events.next());
-        assert!(next.as_mut().poll(&mut TaskContext::from_waker(&waker)).is_pending());
+        assert!(woken.poll(next.as_mut()).is_pending());
         stop.now();
-        assert!(woken.0.load(SeqCst), "the stop wakes who waits for the next piece");
-        assert_eq!(next.as_mut().poll(&mut TaskContext::from_waker(&waker)), Poll::Ready(Some(b"event: complete\ndata: \n\n".to_vec())));
+        assert!(woken.is_woken(), "the stop wakes who waits for the next piece");
+        assert_eq!(woken.poll(next.as_mut()), Poll::Ready(Some(b"event: complete\ndata: \n\n".to_vec())));
     }
     assert_eq!(block_on(events.next()), None);
 }

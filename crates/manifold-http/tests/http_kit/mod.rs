@@ -8,8 +8,8 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::task::{Context as TaskContext, Poll, Waker};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
 use manifold_engine::{EffectKernel, FieldCx, Flow, Frame, Kernel, PureKernel, Request, Row, RowType, Yield};
 use manifold_http::{Endpoint, HttpRequest, HttpResponse};
@@ -33,6 +33,94 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
     panic!("the future waits for something that never comes");
+}
+
+/// Remembers that it was woken.
+#[derive(Default)]
+pub struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Woken {
+    pub fn is_woken(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Polls `future` once.
+    pub fn poll_once<F: Future>(self: &Arc<Self>, future: Pin<&mut F>) -> Poll<F::Output> {
+        self.0.store(false, Ordering::SeqCst);
+        future.poll(&mut TaskContext::from_waker(&Waker::from(self.clone())))
+    }
+
+    /// Polls `future`, and then for as long as it wakes itself.
+    pub fn poll<F: Future>(self: &Arc<Self>, mut future: Pin<&mut F>) -> Poll<F::Output> {
+        loop {
+            match self.poll_once(future.as_mut()) {
+                Poll::Pending if self.is_woken() => {}
+                polled => return polled,
+            }
+        }
+    }
+}
+
+/// A generator of numbers that are the same in every run (SplitMix64).
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `bound`.
+    pub fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+
+    pub fn pick<'a, T: ?Sized>(&mut self, from: &[&'a T]) -> &'a T {
+        from[self.below(from.len())]
+    }
+
+    /// Up to `most` bytes: any at all, or those that mean something to a reader of requests.
+    pub fn bytes(&mut self, most: usize) -> Vec<u8> {
+        const TELLING: &[u8] = b"{}[]\",:\\u0dDn%+&=;/*q.-1e \n\xc3\xa9\xff\0";
+        let any = self.below(2) == 0;
+        (0..self.below(most + 1)).map(|_| if any { self.next() as u8 } else { TELLING[self.below(TELLING.len())] }).collect()
+    }
+
+    pub fn text(&mut self, most: usize) -> String {
+        String::from_utf8_lossy(&self.bytes(most)).into_owned()
+    }
+
+    /// `bytes` with up to three of them dropped, doubled, swapped with another or changed.
+    pub fn damaged(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        for _ in 0..=self.below(3) {
+            if bytes.is_empty() {
+                break;
+            }
+            let (at, other) = (self.below(bytes.len()), self.below(bytes.len()));
+            match self.below(5) {
+                0 => drop(bytes.remove(at)),
+                1 => bytes.insert(at, bytes[at]),
+                2 => bytes.swap(at, other),
+                3 => bytes[at] = self.next() as u8,
+                _ => bytes.truncate(at),
+            }
+        }
+        bytes
+    }
+
+    pub fn damaged_text(&mut self, text: &str) -> String {
+        String::from_utf8_lossy(&self.damaged(text.as_bytes())).into_owned()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -103,7 +191,7 @@ where
 }
 
 /// Is ready after it was polled this many times, and wakes itself until then.
-struct Turns(usize);
+pub struct Turns(pub usize);
 
 impl Future for Turns {
     type Output = ();
@@ -399,6 +487,7 @@ impl Json {
         members.iter().find(|(key, _)| key == name).map(|(_, value)| value)
     }
 
+    /// Reads one value from the start of `rest`, and leaves what follows it.
     fn value(rest: &mut &str) -> Option<Json> {
         for (word, value) in [("null", Json::Null), ("true", Json::Boolean(true)), ("false", Json::Boolean(false))] {
             if takes(rest, word) {
@@ -435,7 +524,7 @@ impl Json {
         let end = rest.find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')).unwrap_or(rest.len());
         let (number, after) = rest.split_at(end);
         *rest = after;
-        number.parse::<f64>().ok().map(|_| Json::Number(number.to_owned()))
+        is_number(number).then(|| Json::Number(number.to_owned()))
     }
 
     fn string(rest: &mut &str) -> Option<String> {
@@ -450,7 +539,7 @@ impl Json {
                 '\0'..='\x1f' => return None,
                 '\\' => match chars.next()? {
                     'u' => {
-                        let digits = chars.as_str().get(..4)?;
+                        let digits = chars.as_str().get(..4).filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()))?;
                         units.push(u16::from_str_radix(digits, 16).ok()?);
                         chars = chars.as_str()[4..].chars();
                         continue;
@@ -470,6 +559,31 @@ impl Json {
         *rest = chars.as_str();
         String::from_utf16(&units).ok()
     }
+}
+
+/// As JSON that reads back as the same value.
+impl std::fmt::Display for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let joined = |items: Vec<String>| items.join(",");
+        match self {
+            Json::Null => f.write_str("null"),
+            Json::Boolean(value) => write!(f, "{value}"),
+            Json::Number(number) => f.write_str(number),
+            Json::String(text) => f.write_str(&quoted(text)),
+            Json::List(items) => write!(f, "[{}]", joined(items.iter().map(Json::to_string).collect())),
+            Json::Object(members) => write!(f, "{{{}}}", joined(members.iter().map(|(key, value)| format!("{}:{value}", quoted(key))).collect())),
+        }
+    }
+}
+
+/// Whether `text` is a number as JSON writes it.
+fn is_number(text: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let (number, exponent) = text.split_once(['e', 'E']).map_or((text, None), |(number, exponent)| (number, Some(exponent)));
+    let (whole, fraction) = number.split_once('.').map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
+    let whole = whole.strip_prefix('-').unwrap_or(whole);
+    let exponent = exponent.map(|exponent| exponent.strip_prefix(['+', '-']).unwrap_or(exponent));
+    digits(whole) && (whole == "0" || !whole.starts_with('0')) && fraction.is_none_or(digits) && exponent.is_none_or(digits)
 }
 
 const SPACE: [char; 4] = [' ', '\n', '\r', '\t'];

@@ -7,65 +7,9 @@ mod http_kit;
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use http_kit::{Kit, asking, block_on, encoded, post, quoted};
+use http_kit::{Kit, Random, asking, block_on, encoded, post, quoted};
 use manifold_engine::Request;
 use manifold_http::{Endpoint, HttpRequest, HttpResponse};
-
-/// A generator of numbers that are the same in every run (SplitMix64).
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// A number below `bound`.
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn pick<'a, T: ?Sized>(&mut self, from: &[&'a T]) -> &'a T {
-        from[self.below(from.len())]
-    }
-
-    /// Up to `most` bytes: any at all, or those that mean something to a reader of requests.
-    fn bytes(&mut self, most: usize) -> Vec<u8> {
-        const TELLING: &[u8] = b"{}[]\",:\\u0dDn%+&=;/*q.-1e \n\xc3\xa9\xff\0";
-        let any = self.below(2) == 0;
-        (0..self.below(most + 1)).map(|_| if any { self.next() as u8 } else { TELLING[self.below(TELLING.len())] }).collect()
-    }
-
-    fn text(&mut self, most: usize) -> String {
-        String::from_utf8_lossy(&self.bytes(most)).into_owned()
-    }
-
-    /// `bytes` with up to three of them dropped, doubled, swapped with another or changed.
-    fn damaged(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut bytes = bytes.to_vec();
-        for _ in 0..=self.below(3) {
-            if bytes.is_empty() {
-                break;
-            }
-            let (at, other) = (self.below(bytes.len()), self.below(bytes.len()));
-            match self.below(5) {
-                0 => drop(bytes.remove(at)),
-                1 => bytes.insert(at, bytes[at]),
-                2 => bytes.swap(at, other),
-                3 => bytes[at] = self.next() as u8,
-                _ => bytes.truncate(at),
-            }
-        }
-        bytes
-    }
-
-    fn damaged_text(&mut self, text: &str) -> String {
-        String::from_utf8_lossy(&self.damaged(text.as_bytes())).into_owned()
-    }
-}
 
 /// How many requests were answered with each status.
 type Statuses = BTreeMap<u16, usize>;
