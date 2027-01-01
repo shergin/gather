@@ -115,6 +115,63 @@ pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
     }
 }
 
+/// A message of the WebSocket protocol, as far as it is read here: its type, its id if it
+/// has one, and its payload as the JSON it is given in, if it has one that is not null.
+pub(crate) struct Message<'a> {
+    pub(crate) ty: Cow<'a, str>,
+    pub(crate) id: Option<Cow<'a, str>>,
+    pub(crate) payload: Option<&'a str>,
+}
+
+/// Reads a message of the WebSocket protocol: an object with `type`, a string, and maybe
+/// with `id`, a string, and `payload`. A member of another name is passed over. What is
+/// wrong with a text that is no such message comes back in words.
+pub(crate) fn message(text: &str) -> Result<Message<'_>, String> {
+    let mut lexer = SliceLexer::new(text.as_bytes());
+    let offset = |lexer: &SliceLexer<'_>| text.len() - lexer.as_slice().len();
+    let (mut ty, mut id, mut payload) = (None, None, None);
+    let mut shape: Option<String> = None;
+    let read = lexer.exactly_one(SliceLexer::ws_peek, |next, lexer| {
+        if next != b'{' {
+            skip(next, lexer, MAX_DEPTH)?;
+            shape.get_or_insert_with(|| "the message is not a JSON object".to_owned());
+            return Ok::<_, hifijson::Error>(());
+        }
+        lexer.discarded().seq(b'}', SliceLexer::ws_peek, |next, lexer| {
+            lexer.expect(|_| Some(next), b'"').ok_or(Expect::String)?;
+            let name = lexer.str_string()?;
+            lexer.expect(SliceLexer::ws_peek, b':').ok_or(Expect::Colon)?;
+            let next = lexer.ws_peek().ok_or(Expect::Value)?;
+            let start = offset(lexer);
+            match (&*name, next) {
+                ("type", b'"') => ty = Some(lexer.discarded().str_string()?),
+                ("id", b'"') => id = Some(lexer.discarded().str_string()?),
+                ("type" | "id", _) => {
+                    skip(next, lexer, MAX_DEPTH)?;
+                    shape.get_or_insert_with(|| format!("the `{name}` of the message is not a string"));
+                }
+                ("payload", _) => {
+                    skip(next, lexer, MAX_DEPTH)?;
+                    payload = (next != b'n').then(|| &text[start..offset(lexer)]);
+                }
+                _ => skip(next, lexer, MAX_DEPTH)?,
+            }
+            Ok(())
+        })
+    });
+    if let Err(error) = read {
+        return Err(match problem(&error) {
+            Some(problem) => format!("the message is not JSON: {problem}"),
+            None => format!("the message nests deeper than {MAX_DEPTH} levels"),
+        });
+    }
+    match (shape, ty) {
+        (Some(wrong), _) => Err(wrong),
+        (None, None) => Err("the message has no `type`, which is a string".to_owned()),
+        (None, Some(ty)) => Ok(Message { ty, id, payload }),
+    }
+}
+
 /// What is wrong with a text that is not JSON, in words of this crate's own: the lexer's
 /// name bytes of the text, which may be halves of characters. `None` if the text nests too
 /// deep.

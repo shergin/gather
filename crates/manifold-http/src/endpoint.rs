@@ -475,6 +475,14 @@ impl Endpoint {
         }
     }
 
+    /// A reply as JSON, with what this endpoint gives its errors as their extensions.
+    pub(crate) fn written(&self, reply: &Reply) -> Vec<u8> {
+        match &self.extensions {
+            Some(extensions) => reply.to_json_with(&**extensions),
+            None => reply.to_json(),
+        }
+    }
+
     /// The HTTP response that carries `reply`.
     fn respond(&self, media: Media, reply: &Reply) -> HttpResponse {
         let status = match reply {

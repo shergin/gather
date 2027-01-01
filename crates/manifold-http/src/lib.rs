@@ -25,5 +25,7 @@ struct Readme;
 mod endpoint;
 mod media;
 mod params;
+mod socket;
 
 pub use endpoint::{Answer, Endpoint, EventBody, HttpRequest, HttpResponse};
+pub use socket::{Close, Frame, Hello, Socket};
