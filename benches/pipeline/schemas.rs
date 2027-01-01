@@ -103,7 +103,7 @@ fn posts() -> Schema {
     built(|b| {
         let (query, post, author) = (b.object::<Root>("Query"), post(b), author(b));
         b.field(query, "posts", post.list(), |r: &Root| r.posts);
-        b.field(post, "author", author, |p: &Post, authors: Lookup<AuthorById>| authors.one(p.author));
+        b.field(post, "author", author, |p: &Post, authors: Lookup<AuthorById>| authors.load(p.author));
     })
 }
 
@@ -192,13 +192,13 @@ fn entries() -> Schema {
         b.field(query, "feed", entry.list(), feed);
         b.field(post, "id", INT, |e: &PostEntry| e.id);
         b.field(post, "label", STRING, by_ref(|e: &PostEntry| &e.title));
-        b.field(post, "owner", author, |e: &PostEntry, a: Lookup<AuthorById>| a.one(e.owner));
+        b.field(post, "owner", author, |e: &PostEntry, a: Lookup<AuthorById>| a.load(e.owner));
         b.field(photo, "id", INT, |e: &PhotoEntry| e.id);
         b.field(photo, "label", STRING, by_ref(|e: &PhotoEntry| &e.caption));
-        b.field(photo, "owner", author, |e: &PhotoEntry, a: Lookup<AuthorById>| a.one(e.owner));
+        b.field(photo, "owner", author, |e: &PhotoEntry, a: Lookup<AuthorById>| a.load(e.owner));
         b.field(event, "id", INT, |e: &EventEntry| e.id);
         b.field(event, "label", STRING, by_ref(|e: &EventEntry| &e.venue));
-        b.field(event, "owner", author, |e: &EventEntry, a: Lookup<AuthorById>| a.one(e.owner));
+        b.field(event, "owner", author, |e: &EventEntry, a: Lookup<AuthorById>| a.load(e.owner));
     })
 }
 
@@ -214,9 +214,9 @@ fn posts_and_comments() -> Schema {
         let (query, post, comment, author) = (b.object::<TwoRoot>("Query"), post(b), b.object::<Comment>("Comment"), author(b));
         b.field(query, "posts", post.list(), |r: &TwoRoot| r.posts);
         b.field(query, "comments", comment.list(), |r: &TwoRoot| r.comments);
-        b.field(post, "author", author, |p: &Post, a: Lookup<AuthorById>| a.one(p.author));
+        b.field(post, "author", author, |p: &Post, a: Lookup<AuthorById>| a.load(p.author));
         b.field(comment, "id", INT, |c: &Comment| c.id);
-        b.field(comment, "author", author, |c: &Comment, a: Lookup<AuthorById>| a.one(c.author));
+        b.field(comment, "author", author, |c: &Comment, a: Lookup<AuthorById>| a.load(c.author));
     })
 }
 
