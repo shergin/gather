@@ -455,7 +455,7 @@ impl<'a> Socket<'a> {
                 }
                 let asked = match message.payload.map(params::from_json) {
                     Some(Ok(params)) if params.asks() => params,
-                    Some(Ok(_)) => return self.close(4400, "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
+                    Some(Ok(_)) => return self.close(4400, format!("the `payload` of a `subscribe` has no {}", self.endpoint.wants())),
                     Some(Err(Unread::Syntax(wrong))) => return self.close(4400, format!("the `payload` {wrong}")),
                     Some(Err(Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
                     None => return self.close(4400, "a `subscribe` has no `payload`"),

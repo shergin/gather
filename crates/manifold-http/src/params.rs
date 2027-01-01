@@ -29,9 +29,9 @@ impl Params<'_> {
     /// The hash that names a document in the other form there is for it: the member
     /// `sha256Hash` of the member `persistedQuery` of `extensions`.
     pub(crate) fn hash(&self) -> Option<String> {
-        // What is anything else there has nothing to say to this endpoint.
-        let extensions = json::parse(self.extensions.as_deref()?).ok()?;
-        Some(extensions.get("persistedQuery")?.get("sha256Hash")?.as_str()?.to_owned())
+        // What is anything else there has nothing to say to this endpoint, and is passed over.
+        let hash = member(member(self.extensions.as_deref()?, "persistedQuery")?, "sha256Hash")?;
+        json::parse(hash).ok()?.as_str().map(str::to_owned)
     }
 
     /// Whether it says which document it asks for, in any way.
@@ -239,6 +239,33 @@ fn is_object_or_null(text: &str) -> bool {
     read.unwrap_or(false)
 }
 
+/// The value of the member called `name` of a JSON object, as the JSON it is given in: of the
+/// last one of that name, as the languages that clients are written in have it. `None` if
+/// `text` is no object, or has no such member.
+fn member<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let mut lexer = SliceLexer::new(text.as_bytes());
+    let offset = |lexer: &SliceLexer<'_>| text.len() - lexer.as_slice().len();
+    let mut found = None;
+    let read = lexer.exactly_one(SliceLexer::ws_peek, |next, lexer| {
+        if next != b'{' {
+            return skip(next, lexer, MAX_DEPTH);
+        }
+        lexer.discarded().seq(b'}', SliceLexer::ws_peek, |next, lexer| {
+            lexer.expect(|_| Some(next), b'"').ok_or(Expect::String)?;
+            let is_it = lexer.str_string()? == name;
+            lexer.expect(SliceLexer::ws_peek, b':').ok_or(Expect::Colon)?;
+            let next = lexer.ws_peek().ok_or(Expect::Value)?;
+            let start = offset(lexer);
+            skip(next, lexer, MAX_DEPTH)?;
+            if is_it {
+                found = Some(&text[start..offset(lexer)]);
+            }
+            Ok::<_, hifijson::Error>(())
+        })
+    });
+    read.ok().and(found)
+}
+
 /// Reads past one JSON value, which starts with `next`. `depth` is how deep its arrays and
 /// objects may still nest.
 fn skip(next: u8, lexer: &mut SliceLexer<'_>, depth: usize) -> Result<(), hifijson::Error> {
@@ -269,7 +296,7 @@ fn skip(next: u8, lexer: &mut SliceLexer<'_>, depth: usize) -> Result<(), hifijs
 
 /// Reads the parameters from the query of a URL, without its `?`: pairs of a name and a
 /// value in the form that an HTML form is sent in. A pair of another name is passed over,
-/// and an empty value for a parameter that may be left out is the same as leaving it out.
+/// and an empty value is the same as leaving the parameter out.
 pub(crate) fn from_query(query: &str) -> Result<Params<'_>, Unread> {
     let mut params = Params::default();
     let mut seen = [false; 5];
@@ -278,7 +305,7 @@ pub(crate) fn from_query(query: &str) -> Result<Params<'_>, Unread> {
         let name = decode(name);
         let given = |value: Cow<'_, str>| (!value.is_empty()).then(|| Cow::Owned(value.into_owned()));
         match &*name {
-            "query" => set(&mut params.document, "query", Some(Cow::Owned(decode(value).into_owned())), &mut seen[0])?,
+            "query" => set(&mut params.document, "query", given(decode(value)), &mut seen[0])?,
             "operationName" => set(&mut params.operation, "operationName", given(decode(value)), &mut seen[1])?,
             "documentId" => set(&mut params.id, "documentId", given(decode(value)), &mut seen[2])?,
             "variables" => set(&mut params.variables, "variables", given(decode(value)), &mut seen[3])?,

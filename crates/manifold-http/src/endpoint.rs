@@ -523,13 +523,12 @@ impl Endpoint {
             let Some(find) = &self.documents else { return Err(Wrong::new(200, "PersistedQueryNotSupported").code(NOT_SUPPORTED)) };
             return find(&format!("sha256:{hash}")).ok_or_else(|| Wrong::new(200, "PersistedQueryNotFound").code(NOT_FOUND));
         }
-        Err(Wrong::new(
-            422,
-            match self.ad_hoc {
-                true => "the request has no `query`, which is the document it asks for",
-                false => "the request has no `documentId`, which names the document it asks for",
-            },
-        ))
+        Err(Wrong::new(422, format!("the request has no {}", self.wants())))
+    }
+
+    /// What a request says which document it asks for with, as far as this endpoint takes it.
+    pub(crate) fn wants(&self) -> &'static str {
+        if self.ad_hoc { "`query`, which is the document it asks for" } else { "`documentId`, which names the document it asks for" }
     }
 
     /// Reads what a request asks for and finds the plan of its operation, or says why there
