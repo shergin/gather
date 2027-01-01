@@ -527,7 +527,7 @@ impl<'a> Socket<'a> {
             let reply = match (left, ended) {
                 (Some(reply), _) => {
                     text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
-                    text.extend_from_slice(&self.endpoint.written(&reply));
+                    text.extend_from_slice(&self.endpoint.written(self.request.context, &reply));
                     // It has answered, or has opened: its time bounds nothing more.
                     operation.deadline = None;
                     self.turn = at + 1;
@@ -535,7 +535,7 @@ impl<'a> Socket<'a> {
                 }
                 (None, Poll::Ready(Some(refusal))) => {
                     text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
-                    text.extend_from_slice(&refusal.errors_json());
+                    text.extend_from_slice(&refusal.errors_json_with(&|error| self.endpoint.of_error(error)));
                     self.operations.remove(at);
                     self.turn = at;
                     Some(Reply::Refused(refusal))

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use manifold_engine::json::write_json_str;
-use manifold_engine::{Error, Request};
+use manifold_engine::{Context, Error, Request};
 use manifold_plan::{OperationPlan, OperationType, Refusal, Reply, Service, Step, Subscription, Value};
 
 use crate::media::{self, Media, Stream};
@@ -64,7 +64,8 @@ pub struct Endpoint {
     service: Service,
     get: bool,
     partial: u16,
-    extensions: Option<Extensions>,
+    error_extensions: Option<Box<ErrorExtensions>>,
+    reply_extensions: Option<Box<ReplyExtensions>>,
     documents: Option<Box<Documents>>,
     ad_hoc: bool,
 }
@@ -72,11 +73,11 @@ pub struct Endpoint {
 /// The function that finds a document by its id.
 type Documents = dyn Fn(&str) -> Option<Arc<str>> + Send + Sync;
 
-/// What an error of a field is given as its `extensions`.
-type Extensions = Box<Extends>;
-
 /// The function that says what an error has as its `extensions`.
-type Extends = dyn Fn(&Error) -> Option<Value> + Send + Sync;
+type ErrorExtensions = dyn Fn(&Error) -> Option<Value> + Send + Sync;
+
+/// The function that says what a response has as its `extensions`.
+type ReplyExtensions = dyn Fn(&Context, &Reply) -> Option<Value> + Send + Sync;
 
 /// What is wrong with a request before the service is asked: the status that says so in
 /// one response, and the words.
@@ -153,7 +154,9 @@ pub enum Answer<'a> {
 /// request ([`Stop`](manifold_engine::Stop)), and the body ends with `complete`.
 pub struct EventBody<'a> {
     state: Events<'a>,
-    extensions: Option<&'a Extends>,
+    /// What the answers are written by, and the context of the request.
+    endpoint: &'a Endpoint,
+    context: &'a Context,
     /// Whether the answers are those of a subscription.
     stream: bool,
 }
@@ -184,18 +187,18 @@ impl<'a> EventBody<'a> {
     /// `EventSource` is not told of an event without any.
     const COMPLETE: &'static [u8] = b"event: complete\ndata: \n\n";
 
-    fn said(wrong: &Wrong) -> Self {
-        EventBody { state: Events::Said(Self::event(&wrong.to_json()), None), extensions: None, stream: false }
+    fn said(endpoint: &'a Endpoint, context: &'a Context, wrong: &Wrong) -> Self {
+        EventBody { state: Events::Said(Self::event(&wrong.to_json()), None), endpoint, context, stream: false }
     }
 
-    fn refused(refusal: Refusal) -> Self {
+    fn refused(endpoint: &'a Endpoint, context: &'a Context, refusal: Refusal) -> Self {
         let reply = Reply::Refused(refusal);
-        EventBody { state: Events::Said(Self::event(&reply.to_json()), Some(reply)), extensions: None, stream: false }
+        EventBody { state: Events::Said(Self::event(&endpoint.written(context, &reply)), Some(reply)), endpoint, context, stream: false }
     }
 
-    fn live(subscription: Subscription<'a>, extensions: Option<&'a Extends>) -> Self {
+    fn live(endpoint: &'a Endpoint, context: &'a Context, subscription: Subscription<'a>) -> Self {
         let stream = subscription.is_stream();
-        EventBody { state: Events::Live(Self::waiting(subscription)), extensions, stream }
+        EventBody { state: Events::Live(Self::waiting(subscription)), endpoint, context, stream }
     }
 
     fn waiting(mut subscription: Subscription<'a>) -> Waiting<'a> {
@@ -264,10 +267,7 @@ impl<'a> EventBody<'a> {
     fn answered(&mut self, (subscription, reply): (Subscription<'a>, Option<Reply>)) -> Option<(Vec<u8>, Option<Reply>)> {
         match reply {
             Some(reply) => {
-                let json = match self.extensions {
-                    Some(extensions) => reply.to_json_with(extensions),
-                    None => reply.to_json(),
-                };
+                let json = self.endpoint.written(self.context, &reply);
                 self.state = Events::Live(Self::waiting(subscription));
                 Some((Self::event(&json), Some(reply)))
             }
@@ -293,7 +293,7 @@ impl std::fmt::Debug for EventBody<'_> {
 
 impl Endpoint {
     pub fn new(service: Service) -> Endpoint {
-        Endpoint { service, get: true, partial: 294, extensions: None, documents: None, ad_hoc: true }
+        Endpoint { service, get: true, partial: 294, error_extensions: None, reply_extensions: None, documents: None, ad_hoc: true }
     }
 
     pub fn service(&self) -> &Service {
@@ -327,14 +327,27 @@ impl Endpoint {
         self
     }
 
-    /// Says what an error of an operation that ran has as its `extensions` in the response:
+    /// Says what an error that a resolver failed with has as its `extensions` in the response:
     /// an object of the schema's language, or nothing ([`Reply::to_json_with`]). It is asked
-    /// about each error that is listed. An error has the value
-    /// that its failure kept (`manifold_engine::Failure::of`), for this to read a code or
-    /// whatever else a client is to be told from. Without this, no error of an operation has
-    /// extensions.
-    pub fn extensions(mut self, extensions: impl Fn(&Error) -> Option<Value> + Send + Sync + 'static) -> Self {
-        self.extensions = Some(Box::new(extensions));
+    /// about each error that is listed for an operation that ran, and about the one that a
+    /// subscription could not be opened for. An error has the value that its failure kept
+    /// (`manifold_engine::Failure::of`), for this to read a code or whatever else a client is
+    /// to be told from. Without this, no such error has extensions.
+    pub fn error_extensions(mut self, extensions: impl Fn(&Error) -> Option<Value> + Send + Sync + 'static) -> Self {
+        self.error_extensions = Some(Box::new(extensions));
+        self
+    }
+
+    /// Says what a response has as its `extensions`, beside its `errors` and its `data`: an
+    /// object of the schema's language, or nothing. It is given the context of the request and
+    /// the reply that the response is written from: what the request was charged, say, or the
+    /// name that its trace goes by. Without this, no response has extensions.
+    ///
+    /// It is asked about each reply, that to each event of a subscription and that to a request
+    /// that the service refused too. A response that is not written from a reply has none, and
+    /// nor has a refusal over a WebSocket, whose message has room for errors and nothing else.
+    pub fn reply_extensions(mut self, extensions: impl Fn(&Context, &Reply) -> Option<Value> + Send + Sync + 'static) -> Self {
+        self.reply_extensions = Some(Box::new(extensions));
         self
     }
 
@@ -409,6 +422,7 @@ impl Endpoint {
     /// Answers with one response what was asked for, in the media type that it is to be in, or
     /// says that the client takes none.
     fn whole<'a>(&'a self, asked: Option<(Media, Result<Asked<'_>, Unplanned>)>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
+        let context = request.context;
         let started = match asked {
             // Said here, in the words of whoever sends requests: the service would say it in
             // those of whoever calls it.
@@ -419,7 +433,7 @@ impl Endpoint {
             Some((media, Ok(Asked { params, plan }))) => Ok((media, self.service.run(plan, params.variables.as_deref(), request))),
             Some((media, Err(Unplanned::Refused(refusal)))) => {
                 let reply = Reply::Refused(refusal);
-                Err((self.respond(media, &reply), Some(reply)))
+                Err((self.respond(media, context, &reply), Some(reply)))
             }
             Some((media, Err(Unplanned::Wrong(wrong)))) => Err((self.said(media, &wrong), None)),
             None => {
@@ -431,7 +445,7 @@ impl Endpoint {
             match started {
                 Ok((media, running)) => {
                     let reply = running.await;
-                    (self.respond(media, &reply), Some(reply))
+                    (self.respond(media, context, &reply), Some(reply))
                 }
                 Err(answered) => answered,
             }
@@ -613,6 +627,7 @@ impl Endpoint {
             Events(S),
             Said(Answer<'a>),
         }
+        let context = request.context;
         let asked = self.asked(&http);
         let streams = match media::stream(http.accept) {
             Stream::Untaken => false,
@@ -622,11 +637,11 @@ impl Endpoint {
         let started = match asked {
             asked if !streams => Started::Whole(self.whole(media::accepted(http.accept).map(|media| (media, asked)), request)),
             Ok(Asked { params, plan }) => Started::Events(self.service.subscribe_to(plan, params.variables.as_deref(), request)),
-            Err(Unplanned::Refused(refusal)) => Started::Said(Answer::Events(EventBody::refused(refusal))),
+            Err(Unplanned::Refused(refusal)) => Started::Said(Answer::Events(EventBody::refused(self, context, refusal))),
             Err(Unplanned::Wrong(wrong)) => Started::Said(match wrong.status {
                 // In the specification's media type, if the client takes no such response.
                 405 | 415 => Answer::Whole(self.said(media::accepted(http.accept).unwrap_or(Media::Response), &wrong), None),
-                _ => Answer::Events(EventBody::said(&wrong)),
+                _ => Answer::Events(EventBody::said(self, context, &wrong)),
             }),
         };
         async move {
@@ -637,23 +652,26 @@ impl Endpoint {
                 }
                 Started::Said(answer) => answer,
                 Started::Events(subscribing) => Answer::Events(match subscribing.await {
-                    Ok(subscription) => EventBody::live(subscription, self.extensions.as_deref()),
-                    Err(refusal) => EventBody::refused(refusal),
+                    Ok(subscription) => EventBody::live(self, context, subscription),
+                    Err(refusal) => EventBody::refused(self, context, refusal),
                 }),
             }
         }
     }
 
-    /// A reply as JSON, with what this endpoint gives its errors as their extensions.
-    pub(crate) fn written(&self, reply: &Reply) -> Vec<u8> {
-        match &self.extensions {
-            Some(extensions) => reply.to_json_with(&**extensions),
-            None => reply.to_json(),
-        }
+    /// What this endpoint gives an error as its extensions.
+    pub(crate) fn of_error(&self, error: &Error) -> Option<Value> {
+        self.error_extensions.as_ref().and_then(|extensions| extensions(error))
+    }
+
+    /// A reply as JSON, with what this endpoint gives it and its errors as their extensions.
+    pub(crate) fn written(&self, context: &Context, reply: &Reply) -> Vec<u8> {
+        let extensions = self.reply_extensions.as_ref().and_then(|extensions| extensions(context, reply));
+        reply.to_json_with(&|error| self.of_error(error), extensions.as_ref())
     }
 
     /// The HTTP response that carries `reply`.
-    fn respond(&self, media: Media, reply: &Reply) -> HttpResponse {
+    fn respond(&self, media: Media, context: &Context, reply: &Reply) -> HttpResponse {
         let status = match reply {
             // What could not be read is one thing, and what was read and is not right
             // another.
@@ -665,7 +683,7 @@ impl Endpoint {
             Reply::Answered(_) if media == Media::Response => self.partial,
             Reply::Answered(_) => 200,
         };
-        HttpResponse { status, content_type: media.content_type(status), allow: None, body: self.written(reply) }
+        HttpResponse { status, content_type: media.content_type(status), allow: None, body: self.written(context, reply) }
     }
 }
 

@@ -2,7 +2,9 @@
 
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 
+use manifold_engine::Error as Failed;
 use manifold_syntax::{Location, Span};
 
 /// One thing that is wrong with a document for the schema it was bound to, with a request
@@ -11,11 +13,23 @@ use manifold_syntax::{Location, Span};
 /// An error of a document says where in its text it is, and so does an error of a request's
 /// variables: where the variable is defined. An error that is not about the text, such as an
 /// operation that the document does not have, says nothing of a place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two errors are equal if they say the same of the same place.
+#[derive(Clone, Debug)]
 pub struct Error {
     message: String,
     place: Option<(Span, Location)>,
+    failure: Option<Arc<Failed>>,
 }
+
+impl PartialEq for Error {
+    fn eq(&self, other: &Error) -> bool {
+        // A failure may have kept a value of any type, which cannot be compared.
+        (&self.message, &self.place) == (&other.message, &other.place)
+    }
+}
+
+impl Eq for Error {}
 
 impl Error {
     /// A message quotes names and values of the document, which can be as long as the
@@ -30,7 +44,7 @@ impl Error {
             // A new text, so that what the long one took is given back.
             message = format!("{}...{}", &message[..head], &message[tail..]);
         }
-        Error { message, place: None }
+        Error { message, place: None, failure: None }
     }
 
     /// Says which part of the text the error is about. Its line and column are found later,
@@ -45,6 +59,20 @@ impl Error {
     pub(crate) fn placed(mut self, span: Span, location: Location) -> Error {
         self.place = Some((span, location));
         self
+    }
+
+    /// Keeps the engine's error that this one says.
+    pub(crate) fn of(mut self, failure: Failed) -> Error {
+        self.failure = Some(Arc::new(failure));
+        self
+    }
+
+    /// The error of the engine's that this one was made of, if a resolver ran and failed:
+    /// the one that opens a subscription ([`Step::Source`](crate::Step::Source)). It has the
+    /// value that the failure kept ([`Error::source`](manifold_engine::Error::source)). Nothing
+    /// else that a request is refused for is a failure of a resolver.
+    pub fn failure(&self) -> Option<&Failed> {
+        self.failure.as_deref()
     }
 
     /// What is wrong, without where.

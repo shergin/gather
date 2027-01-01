@@ -194,7 +194,7 @@ impl Service {
                     Ok(source) => Rest::Events(source),
                     // An opening that failed by itself says why, stopped or not.
                     Err(errors) => {
-                        let said = |error: ExecutionError| if error.kind == ErrorKind::Cut && stopped() { placed(STOPPED) } else { placed(&error.message) };
+                        let said = |error: ExecutionError| if error.kind == ErrorKind::Cut && stopped() { placed(STOPPED) } else { placed(&error.message).of(error) };
                         return Err(refused(errors.into_iter().map(said).collect()));
                     }
                 }
@@ -475,6 +475,13 @@ impl Refusal {
     /// The errors as the JSON array that a response has as its `errors`: each with its
     /// message and, where it has a place in the document, its `locations`.
     pub fn errors_json(&self) -> Vec<u8> {
+        self.errors_json_with(&|_| None)
+    }
+
+    /// [`errors_json`](Refusal::errors_json), with what `extensions` says of an error that a
+    /// resolver failed with ([`Error::failure`]) as its `extensions`, as
+    /// [`Reply::to_json_with`] has it.
+    pub fn errors_json_with(&self, extensions: &dyn Fn(&ExecutionError) -> Option<Value>) -> Vec<u8> {
         let mut out = vec![b'['];
         for (number, error) in self.errors.iter().enumerate() {
             out.extend_from_slice(if number == 0 { b"{\"message\":" } else { b",{\"message\":" });
@@ -482,10 +489,20 @@ impl Refusal {
             if let Some(location) = error.location() {
                 out.extend_from_slice(format!(",\"locations\":[{{\"line\":{},\"column\":{}}}]", location.line, location.column).as_bytes());
             }
+            write_extensions(&mut out, error.failure().and_then(extensions).as_ref());
             out.push(b'}');
         }
         out.push(b']');
         out
+    }
+}
+
+/// Writes the member `extensions` of an error or of a response, if there is an object to
+/// write.
+fn write_extensions(out: &mut Vec<u8>, extensions: Option<&Value>) {
+    if let Some(object @ Value::Object(_)) = extensions {
+        out.extend_from_slice(b",\"extensions\":");
+        crate::json::write(out, object, Value::MAX_DEPTH);
     }
 }
 
@@ -521,36 +538,42 @@ impl Reply {
 
     /// Writes [`to_json`](Reply::to_json) to the end of `out`.
     pub fn write_json(&self, out: &mut Vec<u8>) {
-        self.write_json_with(out, &|_| None);
+        self.write_json_with(out, &|_| None, None);
     }
 
-    /// [`to_json`](Reply::to_json), with what `extensions` says of each error that is listed
-    /// for an operation that ran as the error's `extensions`: an object of the schema's
-    /// language ([`Value::Object`]), written as JSON. Anything else it gives is not written.
-    /// It is asked about the errors of fields, and about the one that says a response was
-    /// too large; not about the errors of a request that was refused. An error has the
-    /// value its failure kept ([`Error::source`](manifold_engine::Error::source)), for this to
-    /// read:
+    /// [`to_json`](Reply::to_json), with `extensions`: those of its errors and its own.
+    ///
+    /// What `errors` says of an error is that error's `extensions`. It is asked about each
+    /// error that is listed for an operation that ran, those of fields and the one that says
+    /// that a response was too large, and about the error that a subscription could not be
+    /// opened for. Any other error of a request that was refused is the library's own, and it
+    /// is not asked about those. An error has the value its failure kept
+    /// ([`Error::source`](manifold_engine::Error::source)), for this to read:
     ///
     /// ```
     /// # use manifold_plan::Reply;
     /// # use manifold_schema::Value;
     /// # #[derive(Debug)] struct Denied { code: &'static str }
     /// # fn written(reply: &Reply) -> Vec<u8> {
-    /// reply.to_json_with(&|error| {
+    /// let code = |error: &manifold_engine::Error| {
     ///     let denied = error.source::<Denied>()?;
     ///     Some(Value::Object(vec![("code".into(), denied.code.into())]))
-    /// })
+    /// };
+    /// reply.to_json_with(&code, None)
     /// # }
     /// ```
-    pub fn to_json_with(&self, extensions: &dyn Fn(&ExecutionError) -> Option<Value>) -> Vec<u8> {
+    ///
+    /// `extensions` is the response's own, beside its `errors` and its `data`. Both are an
+    /// object of the schema's language ([`Value::Object`]), written as JSON. Anything else is
+    /// not written.
+    pub fn to_json_with(&self, errors: &dyn Fn(&ExecutionError) -> Option<Value>, extensions: Option<&Value>) -> Vec<u8> {
         let mut out = Vec::new();
-        self.write_json_with(&mut out, extensions);
+        self.write_json_with(&mut out, errors, extensions);
         out
     }
 
     /// Writes [`to_json_with`](Reply::to_json_with) to the end of `out`.
-    pub fn write_json_with(&self, out: &mut Vec<u8>, extensions: &dyn Fn(&ExecutionError) -> Option<Value>) {
+    pub fn write_json_with(&self, out: &mut Vec<u8>, errors: &dyn Fn(&ExecutionError) -> Option<Value>, extensions: Option<&Value>) {
         let message = |out: &mut Vec<u8>, number: usize, message: &str| {
             out.extend_from_slice(if number == 0 { b"{\"message\":" } else { b",{\"message\":" });
             write_json_str(out, message);
@@ -559,8 +582,7 @@ impl Reply {
         match self {
             Reply::Refused(refusal) => {
                 out.extend_from_slice(b"{\"errors\":");
-                out.extend_from_slice(&refusal.errors_json());
-                out.push(b'}');
+                out.extend_from_slice(&refusal.errors_json_with(errors));
             }
             Reply::Answered(response) => {
                 out.push(b'{');
@@ -576,10 +598,7 @@ impl Reply {
                             out.extend_from_slice(b",\"path\":");
                             out.extend_from_slice(error.path_json().as_bytes());
                         }
-                        if let Some(Value::Object(fields)) = extensions(error) {
-                            out.extend_from_slice(b",\"extensions\":");
-                            crate::json::write(out, &Value::Object(fields), Value::MAX_DEPTH);
-                        }
+                        write_extensions(out, errors(error).as_ref());
                         out.push(b'}');
                     }
                     if response.unlisted > 0 {
@@ -594,9 +613,10 @@ impl Reply {
                 }
                 out.extend_from_slice(b"\"data\":");
                 out.extend_from_slice(&response.data);
-                out.push(b'}');
             }
         }
+        write_extensions(out, extensions);
+        out.push(b'}');
     }
 }
 
