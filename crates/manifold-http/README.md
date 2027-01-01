@@ -15,6 +15,10 @@ depends on no crate that does.
 is that server, on tokio and hyper. With another stack the server is yours, and so is everything
 that is about HTTP and not about GraphQL: authentication, limits, timeouts, compression, CORS.
 
+An application whose schema is written with the crate `manifold` has this crate as `manifold::http`,
+with the feature `http`, and needs no dependency on it: where the examples here say `manifold_http`,
+it says `manifold::http`.
+
 ## Example
 
 A schema that is derived from Rust types, with the crate `manifold`:
@@ -57,8 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         body: br#"{ "query": "{ hello(name: \"Ada\") }" }"#,
     };
 
-    // In a server this is `endpoint.answer_with_reply(request, Request::default()).await`.
-    let answer = pin!(endpoint.answer_with_reply(request, Request::default()));
+    // In a server this is `endpoint.answer(request, Request::default()).await`.
+    let answer = pin!(endpoint.answer(request, Request::default()));
     let Poll::Ready((response, reply)) = answer.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
 
     assert_eq!(response.status, 200);
@@ -123,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // In a server this is `endpoint.answer(request, Request::default()).await`.
     let answer = pin!(endpoint.answer(request, Request::default()));
-    let Poll::Ready(response) = answer.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+    let Poll::Ready((response, _)) = answer.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
 
     assert_eq!(response.status, 200);
     assert_eq!(response.content_type, "application/graphql-response+json; charset=utf-8");
@@ -132,11 +136,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`answer` gives one response for each request, and is for a server that sends no streams. A server
+that does calls `serve` in its place, which is described under [Subscriptions](#subscriptions).
+
 The second argument of `answer` is the engine's `Request`: the context that kernels read, and the
-budget and the deadline of this request. The future is `Send` and borrows nothing of the
+budget and the stop of this request. The future is `Send` and borrows nothing of the
 `HttpRequest`, so the body can go once `answer` has returned.
 
-`answer_with_reply` is the same, and gives the `Reply` that the response was written from beside it:
+Beside the response is the `Reply` that it was written from, for a server that logs or bills by it.
+The second example has no use for it. The reply says what became of the request:
 
 | Reply | When | What it has |
 |---|---|---|
@@ -164,7 +172,7 @@ With the request and response types of the `http` crate, once the body is collec
 ```rust,ignore
 async fn graphql(endpoint: &Endpoint, context: &Context, request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
     let header = |name| request.headers().get(name).and_then(|value| value.to_str().ok());
-    let answer = endpoint.answer(
+    let answering = endpoint.answer(
         HttpRequest {
             method: request.method().as_str(),
             query: request.uri().query().unwrap_or(""),
@@ -174,7 +182,7 @@ async fn graphql(endpoint: &Endpoint, context: &Context, request: http::Request<
         },
         Request::new(context),
     );
-    let answer = answer.await;
+    let (answer, _) = answering.await;
     let mut response = http::Response::builder().status(answer.status).header(http::header::CONTENT_TYPE, answer.content_type);
     if let Some(allow) = answer.allow {
         response = response.header(http::header::ALLOW, allow);
@@ -195,10 +203,11 @@ ways to ask for it. Either takes queries and mutations too.
 
 Call `Endpoint::serve` where the example above calls `answer`. It gives an `Answer`:
 
-- `Answer::Whole(response, reply)` is one response, with its reply as `answer_with_reply` gives it.
+- `Answer::Whole(response, reply)` is one response, with its reply, as `answer` gives them.
 - `Answer::Events(body)` is an `EventBody`: a body to send piece by piece, with an event `next` for
-  each answer and then an event `complete`. The response has status 200 and the content type
-  `EventBody::CONTENT_TYPE`.
+  each answer and then an event `complete`. `EventBody::next` gives each piece, with the `Reply`
+  that it was written from if it is an answer, and `None` when the body has ended. The response has
+  status 200 and the content type `EventBody::CONTENT_TYPE`.
 
 The stream is the distinct connections mode of the [GraphQL over
 SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Which of the two it
@@ -277,12 +286,13 @@ async fn connection(endpoint: &Endpoint, mut websocket: WebSocket, mut down: wat
                 // One thing is sent before the next is read, if there is one. A client that
                 // never stops sending is answered as it goes, and fills no memory.
                 match waited.take().or_else(|| socket.next().now_or_never()) {
-                    Some(Frame::Text(text)) => {
+                    // Beside the frame is the reply that it was written from, for a log.
+                    Some((Frame::Text(text), _)) => {
                         if websocket.send(Message::text(text)).await.is_err() {
                             return;
                         }
                     }
-                    Some(Frame::Close(close)) => break close,
+                    Some((Frame::Close(close), _)) => break close,
                     None if leaving && socket.operations() == 0 => {
                         break Close { code: 1001, reason: "Going away".to_owned() };
                     }
@@ -304,7 +314,7 @@ async fn connection(endpoint: &Endpoint, mut websocket: WebSocket, mut down: wat
                         // The client is gone. What it asked for ends with the `socket`.
                         _ => return,
                     },
-                    frame = socket.next() => waited = Some(frame),
+                    said = socket.next() => waited = Some(said),
                     // Round again: there may be a last thing to send, and then the close.
                     () = ready(()), if leaving && socket.operations() == 0 => {}
                     () = over(deadline) => {}
@@ -351,8 +361,8 @@ others go on. Without `Socket::time` no operation is bounded by a time.
   then cut short as well, and answer with what they have.
 - The example leaves out the pings that find out whether a client is still there, and a bound on how
   long a client may take to read what it is sent.
-- `Socket::next_with_reply` gives the `Reply` of a message as well, for a server that logs or bills
-  by it. `EventBody` has the same.
+- Beside the frame, `Socket::next` gives the `Reply` that its message was written from, for a server
+  that logs or bills by it. A message that was written from none, such as a `complete`, has `None`.
 
 ## Requests
 

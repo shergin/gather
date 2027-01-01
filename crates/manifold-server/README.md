@@ -4,6 +4,10 @@ A GraphQL server for [Manifold](https://github.com/shergin/manifold), a GraphQL 
 tokio and hyper: queries, mutations and subscriptions, over HTTP/1.1 and HTTP/2, server-sent events
 and WebSockets.
 
+An application whose schema is written with the crate `manifold` has this crate as
+`manifold::server`, with the feature `server`, and needs no dependency on it: where the examples
+here say `manifold_server`, it says `manifold::server`.
+
 The crates below this one leave time and I/O to whatever uses them. This one is where the sockets,
 the clock and the tasks are. A `Handler` takes an `Endpoint` of
 [`manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) and
