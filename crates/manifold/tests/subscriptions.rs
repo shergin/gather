@@ -95,6 +95,127 @@ fn a_stream_from_a_function_that_is_polled() {
     assert_eq!(poll(&mut stream), Poll::Ready(None));
 }
 
+/// A state that counts what becomes of it: how many there are, which is one at any time.
+struct State {
+    handed: usize,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, SeqCst);
+    }
+}
+
+fn state() -> (State, Arc<AtomicUsize>) {
+    let drops = Arc::<AtomicUsize>::default();
+    (State { handed: 0, drops: drops.clone() }, drops)
+}
+
+/// The state goes into the future of each event and comes back with it. The function is called
+/// when an event is asked for and the one before it was handed over, and no more once the stream
+/// has ended; the state that its last future kept is gone by then.
+#[test]
+fn a_stream_from_a_state() {
+    let (calls, (state, drops)) = (Arc::new(AtomicUsize::new(0)), state());
+    let mut stream = EventStream::unfold(state, {
+        let calls = calls.clone();
+        move |mut state: State| {
+            calls.fetch_add(1, SeqCst);
+            async move {
+                state.handed += 1;
+                (state.handed <= 3).then(|| (format!("event {}", state.handed), state))
+            }
+        }
+    });
+    assert_eq!(calls.load(SeqCst), 0, "nothing is done before an event is asked for");
+    for number in 1..=3 {
+        assert_eq!(poll(&mut stream), Poll::Ready(Some(format!("event {number}"))));
+        assert_eq!((calls.load(SeqCst), drops.load(SeqCst)), (number, 0));
+    }
+    for _ in 0..3 {
+        assert_eq!(poll(&mut stream), Poll::Ready(None));
+        assert_eq!((calls.load(SeqCst), drops.load(SeqCst)), (4, 1));
+    }
+    drop(stream);
+    assert_eq!(drops.load(SeqCst), 1);
+}
+
+/// One future is polled until its event is there, also where the wait for it is given up between,
+/// and the next is made for the event after it.
+#[test]
+fn a_stream_from_a_state_that_waits() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stream = EventStream::unfold(0, {
+        let calls = calls.clone();
+        move |number: usize| {
+            calls.fetch_add(1, SeqCst);
+            async move {
+                Pause(2).await;
+                (number < 2).then_some((number, number + 1))
+            }
+        }
+    });
+    for (made, event) in [(1, Some(0)), (2, Some(1)), (3, None)] {
+        for _ in 0..2 {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(next.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())).is_pending());
+            assert_eq!(calls.load(SeqCst), made);
+        }
+        assert_eq!((poll(&mut stream), calls.load(SeqCst)), (Poll::Ready(event), made));
+    }
+    assert_eq!((poll(&mut stream), calls.load(SeqCst)), (Poll::Ready(None), 3));
+}
+
+/// The receiving end of a channel, which the future borrows while it waits, and from which it may
+/// take more than one message for an event.
+#[test]
+fn a_stream_from_the_receiving_end_of_a_channel() {
+    let (send, receive) = mpsc::unbounded::<Result<i32, ()>>();
+    let stream = EventStream::unfold(receive, async |mut receive| {
+        loop {
+            match receive.next().await? {
+                Ok(number) => return Some((number, receive)),
+                Err(()) => continue,
+            }
+        }
+    });
+    let mut stream = stream;
+    let mut next = Task::new(stream.next());
+    assert!(next.settle().is_pending());
+    send.unbounded_send(Err(())).unwrap();
+    assert!(next.is_woken() && next.settle().is_pending());
+    send.unbounded_send(Ok(1)).unwrap();
+    assert!(next.is_woken(), "whoever waits for an event is woken by it");
+    assert_eq!(next.expect_done(), Some(1));
+    drop(next);
+    [Ok(2), Err(()), Err(()), Ok(3)].into_iter().for_each(|message| send.unbounded_send(message).unwrap());
+    drop(send);
+    assert_eq!(all(stream), [2, 3]);
+}
+
+/// The state is dropped once, wherever it is when the stream is: not handed over yet, with a
+/// future that waits for it, or between two events.
+#[test]
+fn a_stream_from_a_state_drops_it_once() {
+    for polls in 0..3 {
+        let (state, drops) = state();
+        let mut stream = EventStream::unfold(state, async |mut state: State| {
+            state.handed += 1;
+            if state.handed == 2 {
+                std::future::pending::<()>().await;
+            }
+            Some((state.handed, state))
+        });
+        for number in 1..=polls {
+            assert_eq!(poll(&mut stream), if number == 1 { Poll::Ready(Some(1)) } else { Poll::Pending });
+        }
+        assert_eq!(drops.load(SeqCst), 0);
+        drop(stream);
+        assert_eq!(drops.load(SeqCst), 1, "after {polls} polls");
+    }
+}
+
 /// What a stream does when it is dropped is up to what it holds: that is dropped with it.
 #[test]
 fn a_stream_drops_what_it_holds() {

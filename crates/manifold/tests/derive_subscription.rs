@@ -7,7 +7,9 @@ mod derive_kit;
 use std::sync::Arc;
 
 use derive_kit::*;
+use futures::channel::mpsc;
 use futures::executor::block_on;
+use futures::stream::StreamExt;
 use manifold::*;
 
 #[derive(Object)]
@@ -283,6 +285,62 @@ fn events_of_derived_types() {
     ] {
         check_events(&service, document, data);
     }
+}
+
+/// A resolver that hands over the receiving end of a channel: what is sent is heard in order by
+/// whoever subscribed, the end of the channel is the end of the subscription, and who leaves lets
+/// go of it.
+#[test]
+fn a_resolver_that_listens_to_a_channel() {
+    type Listeners = Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<i32>>>>;
+
+    #[derive(Object)]
+    struct Subscription {
+        #[graphql(skip)]
+        listeners: Listeners,
+    }
+
+    #[resolvers]
+    impl Subscription {
+        /// The even numbers that are sent from now on.
+        fn ticks(&self) -> EventStream<Tick> {
+            let (send, receive) = mpsc::unbounded();
+            self.listeners.lock().unwrap().push(send);
+            EventStream::unfold(receive, async |mut receive| {
+                loop {
+                    let number = receive.next().await?;
+                    if number % 2 == 0 {
+                        return Some((tick(number), receive));
+                    }
+                }
+            })
+        }
+    }
+
+    let listeners = Listeners::default();
+    let service = service(Subscription { listeners: listeners.clone() });
+    let context = Context::new().with(Mark("!"));
+    let subscribed = || block_on(service.subscribe("subscription { ticks { marked } }", None, None, Request::new(&context))).unwrap();
+    let send = |number: i32| listeners.lock().unwrap().iter().for_each(|listener| _ = listener.unbounded_send(number));
+    let heard = |subscription: &mut manifold::Subscription<'_>| block_on(subscription.next()).map(|reply| String::from_utf8(reply.to_json()).unwrap());
+    let answer = |number: i32| Some(format!(r#"{{"data":{{"ticks":{{"marked":"{number}!"}}}}}}"#));
+
+    let mut first = subscribed();
+    (1..=4).for_each(send);
+    let mut second = subscribed();
+    assert_eq!((heard(&mut first), heard(&mut first)), (answer(2), answer(4)));
+    {
+        let mut waiting = std::pin::pin!(second.next());
+        assert!(waiting.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+    }
+    send(6);
+    assert_eq!((heard(&mut second), heard(&mut first)), (answer(6), answer(6)));
+
+    drop(first);
+    assert_eq!(listeners.lock().unwrap().iter().map(|listener| listener.is_closed()).collect::<Vec<_>>(), [true, false]);
+    send(8);
+    listeners.lock().unwrap().clear();
+    assert_eq!((heard(&mut second), heard(&mut second), heard(&mut second)), (answer(8), None, None));
 }
 
 // ---- Which methods open a subscription --------------------------------------------------
