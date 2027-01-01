@@ -11,7 +11,7 @@ use manifold::{Observer, Span, Work};
 use manifold_server::Panic;
 use serve_kit::{Door, Kit, Pieces, Squares, listen, ms, next, post, soon, stopped, viewer};
 use tokio::time::sleep;
-use wire_kit::{GONE, complete, connect, data, heard, one, subscribe};
+use wire_kit::{complete, connect, data, heard, one, subscribe};
 
 // ---- An observer ------------------------------------------------------------------------
 
@@ -303,12 +303,15 @@ async fn work_has_ended_when_a_resolver_panicked() {
     kit.hub.send("c", 1);
     assert_eq!(client.hear().await, heard("1", 1));
     client.say(&subscribe("3", "{ panics }")).await;
-    assert_eq!(client.hear_all(2).await, ["1011: Internal error", GONE]);
-    // The other operations of the connection end with it.
-    assert_eq!(seen.take().last().unwrap(), "Effect Query.panics 1");
+    let error = client.hear().await;
+    assert!(error.starts_with(r#"{"id":"3","type":"error""#), "{error}");
+    // The other operations of the connection go on, and end with it.
+    assert_eq!(seen.open(), ["Operation query 1", "Effect Query.wait 1"]);
+    drop(client);
+    assert_eq!(seen.ended().await.last().unwrap(), "Effect Query.panics 1");
 }
 
-/// The server winds down, and ends the stream while an event is being answered.
+/// The server winds down while an event is being answered, which has its whole answer.
 #[tokio::test]
 async fn work_has_ended_when_the_server_has_wound_down() {
     let (kit, seen) = watched();
@@ -318,8 +321,7 @@ async fn work_has_ended_when_the_server_has_wound_down() {
     kit.hub.send("a", 1);
     seen.until(|open| open.len() == 2 && open[1] == "Effect Tick.held 1").await;
     kit.handler.shutdown();
-    let answer = client.hear().await;
-    assert!(answer.contains(r#""data":{"listen":{"number":1,"held":null}}"#), "{answer}");
-    assert_eq!(client.hear_all(2).await, [complete("1"), "1001: Going away".to_owned()]);
+    kit.hub.send("b", 2);
+    assert_eq!(client.hear_all(2).await, [&data("1", r#"{"listen":{"number":1,"held":2}}"#), "1001: Going away"]);
     seen.take();
 }
