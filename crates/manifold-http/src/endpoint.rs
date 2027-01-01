@@ -341,9 +341,9 @@ impl Endpoint {
     /// Says what an error that a resolver failed with has as its `extensions` in the response:
     /// an object of the schema's language, or nothing ([`Reply::to_json_with`]). It is asked
     /// about each error that is listed for an operation that ran, and about the one that a
-    /// subscription could not be opened for. An error has the value that its failure kept
-    /// (`manifold_engine::Failure::of`), for this to read a code or whatever else a client is
-    /// to be told from. Without this, no such error has extensions.
+    /// subscription could not be opened for. An error has the value that the resolver failed
+    /// with ([`Error::source`](manifold_engine::Error::source)), for this to read a code or
+    /// whatever else a client is to be told from. Without this, no such error has extensions.
     pub fn error_extensions(mut self, extensions: impl Fn(&Error) -> Option<Value> + Send + Sync + 'static) -> Self {
         self.error_extensions = Some(Box::new(extensions));
         self

@@ -421,7 +421,7 @@ impl<'s> Frame<'_, 's> {
             let failed = (0..effect.needs.len()).find(|index| matches!(self.need(*index, row), Needed::Failed));
             if let Some(index) = failed {
                 let needed = &position.fields[usize::from(effect.needs[index])].name;
-                let _ = self.at(row).fail(format_args!("`{}` could not be resolved because `{needed}` failed", field.name));
+                let _ = self.at(row).fail(format!("`{}` could not be resolved because `{needed}` failed", field.name));
             }
         }
     }
@@ -839,7 +839,7 @@ impl<'y, 'a> Yield<'y, 'a> {
     }
 
     /// The value failed: the error is reported at its place. Anything that can be displayed
-    /// is an error; [`Failure::of`] also keeps the value it came from.
+    /// is an error, and is kept with it ([`Failure`]).
     #[inline]
     pub fn fail(self, error: impl Into<Failure>) -> Flow {
         self.0.fail(error.into())

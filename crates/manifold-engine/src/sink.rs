@@ -5,7 +5,7 @@
 //! [`Sink::str`], [`Sink::int`] and so on; whatever it calls, the result respects the
 //! declared type or becomes an error with a path.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
@@ -52,16 +52,20 @@ pub enum ErrorKind {
     Cut,
 }
 
-/// The value a failure came from, as its kernel handed it over ([`Failure::of`]).
+/// The value a failure came from, as its kernel handed it over ([`Failure`]).
 pub type Source = Arc<dyn Any + Send + Sync>;
 
-/// What a kernel fails a value with: a message, and if the kernel wants it kept, the value
-/// the failure came from.
+/// What a kernel fails a value with: the value that says what went wrong, and its text as the
+/// message.
 ///
-/// Anything that can be displayed is a failure, with that text as its message.
-/// [`Failure::of`] also keeps the value itself, for the layer that writes the response to
-/// make extensions of, or to log. The engine does not look at it. One failure given to many
+/// Anything that can be displayed and owns what it has is a failure, by `into()` or `?`, and
+/// as the `E` of the `Result<T, E>` that a resolver returns. It is kept
+/// ([`Error::source`](crate::Error::source)), for the layer that writes the response to make
+/// extensions of, or to log. The engine does not look at it. One failure given to many
 /// values, as when a whole batch fails, keeps one value that they all share.
+///
+/// A failure made of a text, a `String` or a `&'static str`, has it as its message and keeps
+/// nothing else: there is no more to say.
 ///
 /// A failure is of kind [`ErrorKind::Failed`] unless its kernel says otherwise
 /// ([`Failure::kind`]): a kernel that finds a mistake of its own, or that delivers a subtree
@@ -98,17 +102,6 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure with the message `error` displays, which keeps `error` itself.
-    ///
-    /// Only this keeps the value. A failure made by `?` or by `into()` from something that
-    /// can be displayed has its message alone, and so has what a resolver fails with as the
-    /// `E` of a `Result<T, E>`, unless that `E` is a `Failure` made this way:
-    /// [`Error::source`](crate::Error::source) finds nothing there, and neither do
-    /// `extensions` that are made from it.
-    pub fn of<E: Display + Any + Send + Sync>(error: E) -> Self {
-        Failure { message: error.to_string(), kind: ErrorKind::Failed, source: Some(Arc::new(error)) }
-    }
-
     /// The same failure, of kind `kind`.
     pub fn kind(self, kind: ErrorKind) -> Self {
         Failure { kind, ..self }
@@ -119,9 +112,11 @@ impl Failure {
     }
 }
 
-impl<T: Display> From<T> for Failure {
-    fn from(message: T) -> Self {
-        Failure { message: message.to_string(), kind: ErrorKind::Failed, source: None }
+impl<E: Display + Any + Send + Sync> From<E> for Failure {
+    fn from(error: E) -> Self {
+        let message = error.to_string();
+        let is_text = [TypeId::of::<String>(), TypeId::of::<&'static str>()].contains(&TypeId::of::<E>());
+        Failure { message, kind: ErrorKind::Failed, source: (!is_text).then(|| Arc::new(error) as Source) }
     }
 }
 

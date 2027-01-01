@@ -228,10 +228,10 @@ pub struct Error {
     pub message: String,
     pub path: Vec<PathStep>,
     pub kind: ErrorKind,
-    /// The value the failure came from, if its kernel had it kept
-    /// ([`Failure::of`](crate::Failure::of)): for
-    /// the layer that writes the response to make extensions of, or to log. Errors that one
-    /// failure caused share one value.
+    /// The value the failure came from ([`Failure`](crate::Failure)), for the layer that
+    /// writes the response to make extensions of, or to log. Errors that one failure caused
+    /// share one value. An error that the engine found itself has none, and nor has one whose
+    /// failure was a text, which is its message.
     pub source: Option<Source>,
     /// Where the field that the error is at was written, if its plan was told
     /// ([`PlanBuilder::place`](crate::PlanBuilder::place)): the field of the plan that is
@@ -242,10 +242,9 @@ pub struct Error {
 }
 
 impl Error {
-    /// The value the failure came from, if it was kept and is an `E`. It was kept if the
-    /// resolver, or the kernel that was written by hand, failed with
-    /// [`Failure::of`](crate::Failure::of): what a layer that writes the response makes a
-    /// client's error code of.
+    /// The value the failure came from, if it is an `E`: what the resolver, or the kernel that
+    /// was written by hand, failed with. A layer that writes the response makes a client's
+    /// error code of it.
     pub fn source<E: Any>(&self) -> Option<&E> {
         self.source.as_deref().and_then(|source| source.downcast_ref())
     }
