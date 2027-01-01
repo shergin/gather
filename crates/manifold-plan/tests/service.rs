@@ -895,7 +895,7 @@ fn the_tokens_of_a_document_are_bound() {
 }
 
 /// A fragment of many fields that is merged with others in many places, each time anew: `n`
-/// places and `n` fields are `n * n` units of work to check.
+/// places and `n` fields are about `4 * n * n` units of work to check.
 fn much_to_check(n: usize) -> String {
     let places: String = (0..n).map(|at| format!("q{at}: deep {{ ...F x{at}: seat }} ")).collect();
     format!("{{ {places} }} fragment F on Query {{ {} }}", "seat ".repeat(n))
@@ -917,14 +917,14 @@ fn the_work_of_checking_is_bound() {
     let limit = |work| Budget { work, ..Budget::UNLIMITED };
     // Planning has no bound here, so what is refused is refused for the work of checking.
     let kit = Kit::with(|builder| builder.planning(Budget::UNLIMITED));
-    assert!(kit.service.prepare(&much_to_check(300), None).is_ok());
-    assert_eq!(kit.refused(&much_to_check(1_100), None, None), (Step::Validation, vec![CHECKING.to_owned()]));
+    assert!(kit.service.prepare(&much_to_check(150), None).is_ok());
+    assert_eq!(kit.refused(&much_to_check(170), None, None), (Step::Validation, vec![CHECKING.to_owned()]));
 
     let kit = Kit::with(|builder| builder.binding(limit(1_000)));
     assert_eq!(kit.json("{ seat }", None), SEAT);
     assert_eq!(kit.refused(&much_to_check(50), None, None), (Step::Validation, vec![CHECKING.to_owned()]));
-    let kit = Kit::with(|builder| builder.binding(limit(100_000_000)).planning(Budget::UNLIMITED));
-    assert!(kit.service.prepare(&much_to_check(1_100), None).is_ok());
+    let kit = Kit::with(|builder| builder.binding(limit(200_000)).planning(Budget::UNLIMITED));
+    assert!(kit.service.prepare(&much_to_check(170), None).is_ok());
 }
 
 #[test]
@@ -936,22 +936,22 @@ fn the_work_of_planning_is_bound() {
         assert!(errors[0].starts_with(PLANNING), "{errors:?}");
     };
     let kit = Kit::new();
-    assert_eq!(kit.json(&much_to_plan(1_000), None), SEAT);
-    refused(&kit, 1_500);
+    assert_eq!(kit.json(&much_to_plan(250), None), SEAT);
+    refused(&kit, 350);
 
     let kit = Kit::with(|builder| builder.planning(limit(1_000)));
     assert_eq!(kit.json("{ seat }", None), SEAT);
     refused(&kit, 60);
-    let kit = Kit::with(|builder| builder.planning(limit(2_000_000)));
-    assert_eq!(kit.json(&much_to_plan(1_500), None), SEAT);
+    let kit = Kit::with(|builder| builder.planning(limit(100_000)));
+    assert_eq!(kit.json(&much_to_plan(350), None), SEAT);
 }
 
-/// By default a million units each: at the size where a million is no longer enough, the
-/// default stops being enough as well.
+/// By default 100,000 units to check a document and 50,000 to plan it: at the size where that
+/// is no longer enough, the default stops being enough as well.
 #[test]
 fn the_default_bounds_on_work() {
-    let million = Budget { work: 1_000_000, ..Budget::UNLIMITED };
-    let given = Kit::with(|builder| builder.binding(million).planning(million).cache(0, 0));
+    let limit = |work| Budget { work, ..Budget::UNLIMITED };
+    let given = Kit::with(|builder| builder.binding(limit(100_000)).planning(limit(50_000)).cache(0, 0));
     let default = Kit::with(|builder| builder.cache(0, 0));
     for (much, step) in [(much_to_check as fn(usize) -> String, Step::Validation), (much_to_plan, Step::Planning)] {
         let refused = |kit: &Kit, n: usize| kit.service.prepare(&much(n), None).err().map(|refusal| refusal.step);
@@ -982,7 +982,9 @@ fn the_default_room_of_the_cache() {
     let plans: Vec<_> = (0..1_001).map(|number| plan(&kit, &format!("{{ a{number}: seat }}"))).collect();
     assert_eq!(kept(&plans).iter().position(|kept| *kept), Some(1));
 
-    let given = Kit::with(|builder| builder.cache(1_000, 64 << 20));
+    // Planning has no bound here, so what is not kept is not kept for its weight.
+    let kit = Kit::with(|builder| builder.planning(Budget::UNLIMITED));
+    let given = Kit::with(|builder| builder.planning(Budget::UNLIMITED).cache(1_000, 64 << 20));
     let keeps = |kit: &Kit, n: usize| kept(&[plan(kit, &much_to_plan(n))]) == [true];
     let (mut fits, mut does_not) = (10, 1_000);
     while does_not - fits > 1 {
