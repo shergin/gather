@@ -72,7 +72,9 @@ engine is told of this one request.
 
 The answer is a `Reply`. It is `Refused` if the request was wrong and nothing ran, or `Answered`.
 `to_json` writes either as a GraphQL response. The service keeps the plans of the documents it has
-seen, and answers introspection from the schema.
+seen, and answers introspection from the schema. `SchemaBuilder::introspection(false)` turns that
+off: a request that selects `__schema` or `__type` is then refused before anything runs, and
+`__typename` is answered either way.
 
 The examples take `block_on` from the `futures` crate, which the libraries do not depend on. The
 future of a request is not tied to a runtime.
@@ -350,21 +352,24 @@ Server::new(handler).serve(listener, shutdown).await;
 
 It answers at `/graphql`, and stops a request that takes longer than 30 seconds. A `Context` as the
 gate lets everyone in. An application that asks who its callers are implements `Gate`, and gives
-each of them a context, and a budget and a time if theirs differ. Layers of tower go around the
-handler with `Server::wrap`: CORS, compression, a log of requests. A `Handler` is also a service of
-tower and of hyper, and can be mounted in a server that is there already, such as a router of axum.
-What a `Gate` and a `Handler` take and give are the requests and responses of the crate `http`,
-which is there as `manifold::server::http`. The [README of
+each of them a context, a budget and a time if theirs differ, and an
+[observer](#observing-a-request) if one is to be told of their requests. Layers of tower go around
+the handler with `Server::wrap`: CORS, compression, a log of requests. A `Handler` is also a service
+of tower and of hyper, and can be mounted in a server that is there already, such as a router of
+axum. What a `Gate` and a `Handler` take and give are the requests and responses of the crate
+`http`, which is there as `manifold::server::http`. The [README of
 `manifold-server`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-server/README.md),
 the crate that `manifold::server` is, has the settings, and says what the server does not do.
 
 `manifold::http` is what it is built on, for whoever has another stack. With the feature `http` it
 comes alone, without tokio and hyper. It answers GraphQL requests over HTTP and is not a server. An
 `Endpoint` holds a `Service`. It takes the method, the query of the URL, two headers and the body,
-and gives the status, the content type and the body to send back. It can be told what an error has
-as its `extensions`. A subscription is answered with server-sent events, or over a WebSocket in the
-protocol `graphql-transport-ws`, for which a `Socket` says what to send for the messages that come.
-The [README of
+and gives the status, the content type and the body to send back. It can be told what an error and a
+response have as their `extensions`. A request may name its document and not bring it, if the
+endpoint is given `Endpoint::documents`, a function that finds one by its id, and
+`Endpoint::ad_hoc(false)` has no other documents answered. A subscription is answered with
+server-sent events, or over a WebSocket in the protocol `graphql-transport-ws`, for which a `Socket`
+says what to send for the messages that come. The [README of
 `manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md), the
 crate that `manifold::http` is, has examples, and says what it does and does not do.
 
@@ -526,6 +531,21 @@ only `bytes` bounds them.
 Objects and lists together nest at most `Plan::MAX_DEPTH` deep. A service refuses an operation that
 goes deeper before it runs.
 
+## Observing a request
+
+A `Request` may have an `Observer`, which is told of each piece of the request's work when it
+starts: the operation, by the name that the document gives it; each run of an effect, by the field's
+name in the schema, with the number of objects it is for; and each call of a loader, by the loader's
+type, with the number of keys. What `Observer::work` returns is a `Span`. It is dropped when that
+piece has ended, however it ends, so a span that remembers when it was made knows how long the work
+took. Every part of the work runs inside `Span::run`, where a library for traces puts its own span
+in place.
+
+Pure fields are not work of their own, and nothing is called for an object. `manifold::server` takes
+an observer from the gate. The [README of
+`manifold-server`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-server/README.md#observing-requests)
+has one that writes a log, and one for `tracing`.
+
 ## What holds today
 
 - **No `unsafe` in the library crates.** The workspace forbids it, and all eight inherit that. The
@@ -565,14 +585,16 @@ goes deeper before it runs.
   of the field in the document as `locations`, and the `path` in the response. A field that is
   selected several times is where its first selection is, also in a request that leaves that one out
   with `@skip` or `@include`. The `extensions` of an error are the host's to give
-  ([Extensions of an error](#extensions-of-an-error)).
+  ([Extensions](#extensions)).
 
-### Extensions of an error
+### Extensions
 
-`Reply::to_json_with` takes a function that is called for each listed error of a request that ran.
-If it returns an object, that is written as the error's `extensions`. An `Endpoint` of
-`manifold::http` is given the same function once, with `Endpoint::extensions`. The errors of a
-request that was refused have none.
+`Reply::to_json_with` takes a function that is called for each listed error of a request that ran,
+and for the error that a subscription could not be opened for. If it returns an object, that is
+written as the error's `extensions`. Every other error of a request that was refused is the
+library's own, and has none. The second argument is the `extensions` of the response itself, an
+object or `None`, which is written after the `data`. An `Endpoint` of `manifold::http` is given a
+function for each of the two, with `Endpoint::error_extensions` and `Endpoint::reply_extensions`.
 
 ```rust
 use std::fmt;
@@ -611,13 +633,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = b.build()?.serve().query(Query { version: 7 }).build()?;
 
     let reply = block_on(service.execute("{ version secret }", None, None, Request::default()));
+    let own = Value::Object(vec![("server".into(), "north".into())]);
     assert_eq!(
-        String::from_utf8(reply.to_json_with(&extensions))?,
+        String::from_utf8(reply.to_json_with(&extensions, Some(&own)))?,
         concat!(
             r#"{"errors":[{"message":"this is not yours to read","#,
             r#""locations":[{"line":1,"column":11}],"path":["secret"],"#,
             r#""extensions":{"code":"FORBIDDEN"}}],"#,
-            r#""data":{"version":7,"secret":null}}"#
+            r#""data":{"version":7,"secret":null},"#,
+            r#""extensions":{"server":"north"}}"#
         )
     );
     Ok(())

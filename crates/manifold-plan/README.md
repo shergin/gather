@@ -182,8 +182,14 @@ each with its path in the response and the line and the column of its field in t
 that is selected several times is where its first selection is, in the order in which fields are
 collected. The place is found when the plan is made, so it is the same for every request, also for
 one that leaves that selection out with `@skip` or `@include`. The fields of a mutation's root run
-one after another. `Request` has the context, the budget and the deadline of a request, as
+one after another. `Request` has the context, the budget, the stop and the observer of a request, as
 `manifold-engine` documents them.
+
+**An observer** is told of the work of a request by names that the plan has from the document and
+the schema. The operation is called by its kind and its name, `query Books`, or `query` if it has
+none. The effect of a field is called by the field's type and name in the schema, `Book.reviews`,
+whatever alias the document gives it. A field that is selected through an interface is called by the
+type of the object.
 
 ## Serving requests
 
@@ -265,20 +271,27 @@ finds in the context as an `Event`. The other is its source (`KernelMapBuilder::
 once, when a subscription starts, with the field's arguments, and hands an `EventSource` to the
 `Opening` that it finds in the context. If it fails instead, the subscription is refused, at
 `Step::Source`. So is one whose request was stopped before it had opened, with an error that says
-so. If the stop was there from the start, the source is not run. One that has opened ends when the
-request is stopped. `Subscription::next` then asks the source for an event, runs the operation for
-it, and gives the reply, until the source has ended. Each event is a run of its own, with the whole
-budget of the `Request`. A query or a mutation is taken by `subscribe` as well, and has one reply.
+so. If the stop was there from the start, the source is not run. The error of a source that failed
+has the engine's error, `Error::failure`, with the value that the kernel failed with, if that was
+kept. One that has opened ends when the request is stopped. `Subscription::next` then asks the
+source for an event, runs the operation for it, and gives the reply, until the source has ended.
+Each event is a run of its own, with the whole budget of the `Request`. For an observer the opening
+is an operation too, of the same name. A query or a mutation is taken by `subscribe` as well, and
+has one reply.
 
 A reply is `Refused`, with the step that refused the request and every error found there, or
 `Answered`, with the engine's `Response`. `Service::prepare` and `Service::run` are the two halves
 of `execute`, for a caller that has to know which kind of operation it is before it runs.
 
-`Reply::to_json` writes the reply as a GraphQL response. `Reply::to_json_with` also gives the errors
-of fields their `extensions`: it takes a function from the engine's `Error` to a `Value`, which is
-written if it is an object. The function can read the value that a kernel failed with, if the kernel
-had it kept (`manifold_engine::Failure::of`, `Error::source`). The errors of a request that was
-refused have no `extensions`.
+`Reply::to_json` writes the reply as a GraphQL response. `Reply::to_json_with` writes it with
+`extensions`, of two kinds. Either is an object, and a value that is none is not written.
+
+- Those of an error are what a function makes of the engine's `Error`. It is asked about each error
+  that is listed for an operation that ran, and about the one that a subscription could not be
+  opened for. It can read the value that a kernel failed with, if the kernel had it kept
+  (`manifold_engine::Failure::of`, `Error::source`). Every other error of a request that was refused
+  is this library's own, and has none.
+- Those of the response are a value, which is written after its `errors` and its `data`.
 
 ```rust
 use manifold_plan::{Reply, Value};
@@ -288,13 +301,19 @@ struct Denied {
     code: &'static str,
 }
 
-fn respond(reply: &Reply) -> Vec<u8> {
-    reply.to_json_with(&|error| {
+/// A response whose errors have codes, and which says how long it took.
+fn respond(reply: &Reply, milliseconds: u32) -> Vec<u8> {
+    let code = |error: &manifold_engine::Error| {
         let denied = error.source::<Denied>()?;
         Some(Value::Object(vec![("code".into(), denied.code.into())]))
-    })
+    };
+    let took = Value::Object(vec![("milliseconds".into(), milliseconds.into())]);
+    reply.to_json_with(&code, Some(&took))
 }
 ```
+
+`Refusal::errors_json_with` writes the errors of a refusal alone, as an array, for a protocol whose
+message has room for nothing else.
 
 `json::parse` reads any other JSON that a client sends, such as the payload that a WebSocket starts
 with, as a `Value`. `Value::get` finds a member of an object by its name, and `Value::as_str` reads

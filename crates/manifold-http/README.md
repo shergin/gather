@@ -150,7 +150,7 @@ The second example has no use for it. The reply says what became of the request:
 |---|---|---|
 | `Some(Reply::Answered(response))` | the operation ran | `spent`, the points it was charged; `cut`, why it was cut short, if it was; `errors`, with the values they kept |
 | `Some(Reply::Refused(refusal))` | the service refused the request | `step`, and the errors found there |
-| `None` | the endpoint refused it, for its method, its headers or its parameters, or because it asks for a subscription, which one response cannot answer | |
+| `None` | the endpoint refused it, for its method, its headers or its parameters, for a document that it does not answer, or because it asks for a subscription, which one response cannot answer | |
 
 ## In a server
 
@@ -366,27 +366,149 @@ others go on. Without `Socket::time` no operation is bounded by a time.
 
 ## Requests
 
-A `POST` carries a JSON object with `query`, and optionally `operationName`, `variables` and
-`extensions`. A `GET` carries the same four in the query of its URL, with the variables as JSON. A
-`GET` runs queries only.
+A `POST` carries a JSON object with `query`, the document, and optionally `operationName`,
+`variables` and `extensions`. In the place of `query` it may have `documentId`, which names a
+[persisted document](#persisted-documents). A `GET` carries the same in the query of its URL, with
+the variables and the extensions as JSON. A `GET` runs queries only.
 
 - `null` in a body, and an empty value in a URL, are the same as leaving an optional parameter out.
 - A parameter given twice is an error. Parameters of other names are passed over.
-- The `extensions` of a request have to be an object, and are not handed on.
+- The `extensions` of a request have to be an object. They are looked at for the hash of a persisted
+  document, and are not handed on.
 - A body is UTF-8, and one value in it nests at most 256 levels deep. Variables have a bound of
   their own in `manifold-plan`, 128 levels.
+
+## Persisted documents
+
+A request brings its document, or names one that the server knows. A client that is built with its
+documents registered sends a short name for a long text, and a server can answer those documents and
+no others. `Endpoint::documents` is given the function that finds a document by its id:
+
+```rust
+use std::collections::HashMap;
+use std::error::Error;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use manifold::{Object, Request, Schema, Service};
+use manifold_http::{Endpoint, HttpRequest};
+
+#[derive(Object)]
+struct Query {
+    version: i32,
+}
+
+/// What the client was built with: the id of each document, which here is the SHA-256 hash of its
+/// text, and the text.
+const DOCUMENTS: [(&str, &str); 1] =
+    [("sha256:16a9a2b617293fabfc83b21a32d1cb48d7bbbcb1888ade82705dbb5729f8b8a4", "query Version { version }")];
+
+/// An endpoint that answers these documents. Fails if the schema has outgrown one.
+fn endpoint(service: Service) -> Result<Endpoint, Box<dyn Error>> {
+    for (id, document) in DOCUMENTS {
+        service.prepare(document, None).map_err(|refusal| format!("{id}: {}", refusal.errors))?;
+    }
+    let documents: HashMap<&str, Arc<str>> = DOCUMENTS.into_iter().map(|(id, text)| (id, text.into())).collect();
+    Ok(Endpoint::new(service).documents(move |id| documents.get(id).cloned()).ad_hoc(false))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let endpoint = endpoint(b.build()?.serve().query(Query { version: 1 }).build()?)?;
+
+    for (body, status, answer) in [
+        // The two forms in which a request names its document.
+        (r#"{ "documentId": "sha256:16a9a2b617293fabfc83b21a32d1cb48d7bbbcb1888ade82705dbb5729f8b8a4" }"#, 200, r#"{"data":{"version":1}}"#),
+        (
+            r#"{ "extensions": { "persistedQuery": { "version": 1, "sha256Hash": "16a9a2b617293fabfc83b21a32d1cb48d7bbbcb1888ade82705dbb5729f8b8a4" } } }"#,
+            200,
+            r#"{"data":{"version":1}}"#,
+        ),
+        // One that brings its own.
+        (
+            r#"{ "query": "{ version }" }"#,
+            422,
+            r#"{"errors":[{"message":"this endpoint answers the documents that it knows by an id, and the request brings one of its own"}]}"#,
+        ),
+    ] {
+        let request = HttpRequest { method: "POST", query: "", content_type: Some("application/json"), accept: None, body: body.as_bytes() };
+        let answering = pin!(endpoint.answer(request, Request::default()));
+        let Poll::Ready((response, _)) = answering.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+        assert_eq!((response.status, std::str::from_utf8(&response.body)?), (status, answer));
+    }
+    Ok(())
+}
+```
+
+A request names its document in one of two forms, over HTTP and in the payload of a WebSocket's
+`subscribe`:
+
+- **`documentId`**, a parameter in the place of `query`. The function is given the id as the client
+  sent it. One that starts with `sha256:` has the SHA-256 hash of the document after it, in
+  lowercase hexadecimal digits, and one with no colon is whatever the client and the server have
+  agreed on.
+- **`{ "persistedQuery": { "version": 1, "sha256Hash": ".." } }`** as its `extensions`, which is how
+  Apollo's clients do it. The function is given that hash with `sha256:` before it, so a document
+  has one id for both forms.
+
+The hash is a name like any other. Nothing here computes one, or checks that a document has the hash
+that it is kept under.
+
+`Endpoint::ad_hoc(false)` has the endpoint answer no other documents: a request that brings one is
+refused, whatever it names beside it. Without that, a request that has a `query` is answered for its
+`query`, and the function is not asked.
+
+The text that the function gives is treated as one that the request had brought. It is checked
+against the schema, and its plan is kept in the service's cache, so that the next request for it
+costs a lookup of the document and one of the plan. `Endpoint::service` is the service, and
+`Service::prepare` does for a document what its first request would, and runs nothing. Prepare every
+document when the server starts, as the example does, and one that the schema has outgrown is found
+before a client sends its id. A plan is kept for a text together with the name of the operation, so
+give `prepare` the name that clients send as `operationName`, if they send one. A document with
+several operations is prepared once for each, by its name. The cache has room for 1,000 plans unless
+`ServiceBuilder::cache` says otherwise, and a plan that had to go is made again when it is asked
+for.
+
+What is answered for a document that is not known, where the code is the `code` in the `extensions`
+of the error:
+
+| The request has | The endpoint | Status | Message | Code |
+|---|---|---|---|---|
+| `documentId` | does not find it | 422 | ``this endpoint knows no document by the `documentId` of the request`` | `PERSISTED_QUERY_NOT_FOUND` |
+| `documentId` | has no `documents` | 422 | ``this endpoint knows no documents by an id, and the request has a `documentId` and no `query` `` | `PERSISTED_QUERY_NOT_SUPPORTED` |
+| a hash in `extensions` | does not find it | 200 | `PersistedQueryNotFound` | `PERSISTED_QUERY_NOT_FOUND` |
+| a hash in `extensions` | has no `documents` | 200 | `PersistedQueryNotSupported` | `PERSISTED_QUERY_NOT_SUPPORTED` |
+| `query` | `ad_hoc(false)` | 422 | `this endpoint answers the documents that it knows by an id, and the request brings one of its own` | |
+| none of these | `ad_hoc(false)` | 422 | ``the request has no `documentId`, which names the document it asks for`` | |
+
+The second form has the status and the messages that its protocol gives them, and its refusals are
+in `application/json` for every client. In a stream of events a refusal is the event `next`, and
+over a WebSocket it is an `error`, after which the connection goes on. There a `subscribe` that
+neither brings a document nor names one is no message of the protocol, and closes the connection
+with 4400.
+
+What is left out:
+
+- **Documents that clients register.** A request that has a `query` and its hash is answered for the
+  `query`, and the document is not kept under the hash: the next request that has the hash alone is
+  told that it is not known.
+- **A lookup that waits.** The function is not `async`: it is asked before `answer` returns its
+  future, for each request that names a document. Documents that are kept elsewhere are loaded
+  before they are asked for, and loaded again when they change.
 
 ## Statuses
 
 | Status | When |
 |---|---|
-| 200 | The operation ran and no field failed. For a client that is answered in `application/json`, also if one did. |
+| 200 | The operation ran and no field failed. For a client that is answered in `application/json`, also if one did. Also where a [document](#persisted-documents) that is named by its hash in `extensions` is not known, and nothing ran. |
 | 294 | The operation ran and some field failed, whether or not any data is left. |
 | 400 | The body is not JSON, or the document cannot be parsed. |
 | 405 | The method is not served, or a mutation was asked for with `GET`. `Allow` says which methods are. |
 | 406 | `Accept` takes neither media type. The body is plain text. |
 | 415 | The body of a `POST` is not said to be `application/json` in UTF-8. |
-| 422 | The request lacks `query` or has a parameter of the wrong type, the document is not valid for the schema, the operation cannot be determined, a variable is not a value of its type, or a subscription was asked for as one response. |
+| 422 | The request neither brings a document nor names one that is known, or has a parameter of the wrong type, the document is not valid for the schema or is not one that the endpoint answers, the operation cannot be determined, a variable is not a value of its type, or a subscription was asked for as one response. |
 
 Nothing runs for a request that is answered with a status of 400 or above. The body of every
 response but that of a 406 is a GraphQL response.
@@ -406,30 +528,110 @@ can tell the refusal from an error that something between the two made.
   is what the specification recommends, and it is not a registered status. Use 200 if something
   between the client and the server does not pass 294 on as it would a 200. A status outside 200 to
   299 panics. A client that is answered in `application/json` gets 200 whatever this says.
-- `Endpoint::extensions(f)` gives the errors of fields their `extensions`, in every answer. `f`
-  takes the engine's `Error` and returns the object to write, as a `manifold_plan::Value`, or
-  `None`. Without it no error has any. The errors of a request that was refused have none either
-  way.
+- `Endpoint::documents(f)` finds the documents that requests name, and `Endpoint::ad_hoc(false)`
+  refuses those that requests bring: [Persisted documents](#persisted-documents).
+- `Endpoint::error_extensions(f)` and `Endpoint::reply_extensions(f)` say what an error and a
+  response have as their `extensions`: [Extensions](#extensions).
+
+What a document may cost is set on the `Service`, and what a request may use while it runs on the
+engine's `Request`.
+
+## Extensions
+
+A response of GraphQL may have `extensions` in two places: in each of its errors, and beside
+`errors` and `data`. What they say is the application's to choose, and an endpoint is given a
+function for each. Either returns an object to write, a `Value::Object`, or `None`. Anything else
+that it returns is not written.
 
 ```rust
-use manifold_http::Endpoint;
-use manifold_plan::{Service, Value};
+use std::fmt;
+use std::pin::pin;
+use std::task::{Context as TaskContext, Poll, Waker};
 
-/// What a kernel fails with, by `manifold_engine::Failure::of`.
+use manifold::{Failure, Object, Reply, Request, Schema, Service, Value, resolvers};
+use manifold_http::{Endpoint, HttpRequest};
+
+/// What a resolver fails with, by `Failure::of`.
 struct Denied {
     code: &'static str,
 }
 
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this is not yours to read")
+    }
+}
+
+#[derive(Object)]
+struct Query {
+    version: i32,
+}
+
+#[resolvers]
+impl Query {
+    #[graphql(cost = 5)]
+    async fn report(&self) -> Option<i32> {
+        Some(7)
+    }
+
+    fn secret(&self) -> Result<Option<String>, Failure> {
+        Err(Failure::of(Denied { code: "FORBIDDEN" }))
+    }
+}
+
 fn endpoint(service: Service) -> Endpoint {
-    Endpoint::new(service).extensions(|error| {
-        let denied = error.source::<Denied>()?;
-        Some(Value::Object(vec![("code".into(), denied.code.into())]))
-    })
+    Endpoint::new(service)
+        .error_extensions(|error| {
+            let denied = error.source::<Denied>()?;
+            Some(Value::Object(vec![("code".into(), denied.code.into())]))
+        })
+        .reply_extensions(|_context, reply| {
+            let Reply::Answered(response) = reply else { return None };
+            let spent = i64::try_from(response.spent).ok()?;
+            Some(Value::Object(vec![("spent".into(), spent.into())]))
+        })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let endpoint = endpoint(b.build()?.serve().query(Query { version: 1 }).build()?);
+
+    let request = HttpRequest {
+        method: "POST",
+        query: "",
+        content_type: Some("application/json"),
+        accept: None,
+        body: br#"{ "query": "{ report secret }" }"#,
+    };
+    let answer = pin!(endpoint.answer(request, Request::default()));
+    let Poll::Ready((response, _)) = answer.poll(&mut TaskContext::from_waker(Waker::noop())) else { unreachable!() };
+    assert_eq!(
+        String::from_utf8(response.body)?,
+        concat!(
+            r#"{"errors":[{"message":"this is not yours to read","locations":[{"line":1,"column":10}],"path":["secret"],"#,
+            r#""extensions":{"code":"FORBIDDEN"}}],"#,
+            r#""data":{"report":7,"secret":null},"#,
+            r#""extensions":{"spent":5}}"#,
+        )
+    );
+    Ok(())
 }
 ```
 
-What a document may cost is set on the `Service`, and what a request may use while it runs on the
-engine's `Request`.
+**`error_extensions`** takes the engine's `Error`. It is asked about each error that is listed for
+an operation that ran, and about the one that a subscription could not be opened for. The error has
+the value that a resolver failed with, if it was kept with `Failure::of`. Every other error of a
+request that was refused is this library's own, and the function is not asked about it.
+
+**`reply_extensions`** takes the `Context` of the request and the `Reply`, so it can say what the
+request was charged, or the number of its trace, if the context has one. It is asked once about each
+reply: that of one response, of each event of a stream, and of each `next` of a WebSocket. A request
+that the service refused has a reply too, as one response or as an event. Two things have none:
+
+- what the endpoint refuses itself, for which there is no reply;
+- a refusal over a WebSocket. The payload of an `error` is a list of errors, and has no room for
+  anything beside them.
 
 ## What it does not do
 
@@ -437,8 +639,9 @@ engine's `Request`.
 - A payload for the message `connection_ack`.
 - Multipart requests, and with them file uploads.
 - Several requests in one body. A JSON array is refused with 422.
-- Persisted documents: a request has to bring its document.
-- `extensions` of a response as a whole, beside `data` and `errors`.
+- Documents that clients register, and a lookup of a document that waits: see [Persisted
+  documents](#persisted-documents).
+- Codes for the errors of this library, but for those of a document that is not known.
 - `HEAD` and `OPTIONS`, which are answered with 405. A server that needs them, for CORS as an
   example, answers them itself.
 - Any bound on the length of a body or a URL. The server has to set one before it collects the body.

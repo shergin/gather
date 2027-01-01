@@ -282,20 +282,22 @@ for as long as the connection lasts.
 A page of any site can open a WebSocket to your server, and a browser sends your cookies along. A
 gate that goes by cookies has to check the `Origin` header of the head in `admit_socket`.
 
-**An `Admission`** has the context that resolvers read, and may have a budget and a time. A budget
-or a time that the gate gives takes the place of the handler's for this caller, whether it is less
-or more.
+**An `Admission`** has the context that resolvers read, and may have a budget, a time and an
+[observer](#observing-requests). A budget or a time that the gate gives takes the place of the
+handler's for this caller, whether it is less or more.
 
 **`replied`** is told of each reply, when it is there to be sent: the answer to a request, to each
 event of a subscription and to each operation of a WebSocket, and each refusal by the service.
 `context` is the one that the gate gave, so what the gate put there can be read back. On a WebSocket
 that is one context for the whole connection, so the time in the example is there counted from when
-the connection was let in. The name of the operation and how long it took are not in the reply. The
-method is not `async`, and the reply waits for it. It is not told of:
+the connection was let in. The name of the operation and how long it took are not in the reply: an
+[observer](#observing-requests) is told of them. The method is not `async`, and the reply waits for
+it. It is not told of:
 
 - a request that got no reply: one that the gate refused, one whose body was too long or late, one
-  that panicked, one that the endpoint refused for its method, its headers or its parameters, a
-  subscription that was asked for as one response, and one operation too many on a WebSocket;
+  that panicked, one that the endpoint refused for its method, its headers, its parameters or a
+  document that it does not answer, a subscription that was asked for as one response, and one
+  operation too many on a WebSocket;
 - a request whose client went away before its answer was there. It is dropped where it is, and
   nobody is told what it had used by then.
 
@@ -306,6 +308,130 @@ mounted in leaves there what it leaves: axum has `ConnectInfo`.
 
 **`plain`** makes a response of a status and a sentence. What the handler says for itself has the
 same form: it is plain text, and not a GraphQL response.
+
+## Observing requests
+
+An admission may have an observer, which is told of the work of the caller's requests as it is done:
+each operation, each run of a resolver that is `async`, a batch or a load, and each call of a
+loader. It is where a server times what a request waits for, and makes spans of it for whatever
+draws its traces.
+
+```rust
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use manifold::{Context, Object, Observer, Schema, Span, Work, resolvers};
+use manifold_server::http::request::Parts;
+use manifold_server::http::{Request, Response, StatusCode};
+use manifold_server::{Admission, Body, Endpoint, Gate, Handler};
+
+/// Writes a line for each piece of work when it has ended.
+struct Log;
+
+impl Observer for Log {
+    fn work(&self, work: Work<'_>) -> Option<Arc<dyn Span + '_>> {
+        let what = format!("{:?} `{}` for {}", work.kind, work.name, work.size);
+        Some(Arc::new(Timed { what, start: Instant::now() }))
+    }
+}
+
+/// A piece of work that goes on.
+struct Timed {
+    what: String,
+    start: Instant,
+}
+
+impl Span for Timed {}
+
+/// It has ended.
+impl Drop for Timed {
+    fn drop(&mut self) {
+        eprintln!("{}: {:?}", self.what, self.start.elapsed());
+    }
+}
+
+struct App;
+
+impl Gate for App {
+    async fn admit(&self, _head: &Parts) -> Result<Admission, Response<Body>> {
+        Ok(Admission::new(Context::new()).observer(Arc::new(Log)))
+    }
+}
+
+#[derive(Object)]
+struct Query {
+    version: i32,
+}
+
+#[resolvers]
+impl Query {
+    async fn report(&self) -> i32 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        7
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let service = b.build()?.serve().query(Query { version: 1 }).build()?;
+    let handler = Handler::builder(Endpoint::new(service)).gate(App).build();
+
+    let request = Request::post("/graphql")
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{ "query": "query Report { version report }" }"#))?;
+    assert_eq!(handler.handle(request).await.status(), StatusCode::OK);
+    Ok(())
+}
+```
+
+```text
+Effect `Query.report` for 1: 21.393541ms
+Operation `query Report` for 1: 21.475292ms
+```
+
+`Observer::work` is called when a piece of work starts, and what it returns is dropped when that has
+ended: when it is done, and also when the request is stopped, when its client went away, and when a
+resolver panics. With `None` nothing more is heard of that piece. The README of `manifold-engine`
+has [the kinds of
+work](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-engine/README.md#what-an-observer-is-told),
+with the name and the size of each.
+
+Work goes on in parts: one when it starts, and one each time that what it waits for has come.
+`Span::run` is called for each, and runs it. That is where a library for traces puts a span in
+place, so that what a resolver does of its own, such as a query of its database, is seen as done
+inside it. With `tracing`, which is not a dependency of Manifold:
+
+```rust,ignore
+struct Traced;
+
+impl Observer for Traced {
+    fn work(&self, work: Work<'_>) -> Option<Arc<dyn Span + '_>> {
+        let span = tracing::info_span!("graphql", kind = ?work.kind, name = work.name, size = work.size);
+        Some(Arc::new(Entered(span)))
+    }
+}
+
+struct Entered(tracing::Span);
+
+impl Span for Entered {
+    fn run(&self, part: &mut dyn FnMut()) {
+        self.0.in_scope(part);
+    }
+}
+```
+
+The gate gives the observer because it has the head of the request: an observer that is made for one
+request can go on with a trace that the caller began. Over a WebSocket there is one for the
+connection, and each operation on it is a piece of work. A subscription is several, over a WebSocket
+and as a stream of events: its opening is one, and so is the answer to each of its events, all with
+the name of the operation.
+
+An observer is not told of a request that is refused before it runs, nor of the time that it takes
+to read, check and plan a document. Nor is it told of a resolver that waits for nothing, whose time
+is in that of the operation. `work` and `run` are not to wait for anything: the request waits for
+them.
 
 ## Time and the budget
 
@@ -363,7 +489,13 @@ Of a `Server`:
 
 What is asked of a document before it runs is set on the `Service`: how long its text may be, and
 the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
-lacks a part, and the `extensions` of errors are set on the `Endpoint`.
+lacks a part, and the `extensions` of errors and of responses are set on the `Endpoint`.
+
+A request may name its document and not bring it, over HTTP and over a WebSocket, where the
+`Endpoint` was given `Endpoint::documents`, and with `Endpoint::ad_hoc(false)` no other document is
+answered. The README of `manifold-http` says [how a request names a document, and what it is
+answered if that is not
+known](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md#persisted-documents).
 
 ## Streams of events and WebSockets
 
