@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-use gather::{Id, Resource};
+use manifold::{Id, Resource};
 
 use crate::schema::{Author, Book, Genre, Reader, Review};
 

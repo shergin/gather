@@ -8,8 +8,8 @@ scenarios="flat nested-pure async-leaf async-list async-list-yield load deep-sin
 staggered staggered-each mixed load-two"
 
 # Build both variants first, so that a compile error shows and leaves old samples alone.
-cargo bench --quiet -p gather-benches --no-run --bench exec || exit 1
-cargo bench --quiet -p gather-benches --no-run --bench exec --features mimalloc || exit 1
+cargo bench --quiet -p manifold-benches --no-run --bench exec || exit 1
+cargo bench --quiet -p manifold-benches --no-run --bench exec --features mimalloc || exit 1
 
 mkdir -p "$dir"
 status=0
@@ -21,7 +21,7 @@ for round in 1 2 3; do
         : > "$out"
         for scenario in $scenarios; do
             # shellcheck disable=SC2086
-            if ! cargo bench --quiet -p gather-benches --bench exec $features -- "$scenario" >> "$out" 2> "$out.err"; then
+            if ! cargo bench --quiet -p manifold-benches --bench exec $features -- "$scenario" >> "$out" 2> "$out.err"; then
                 echo "failed: $allocator round $round $scenario" >&2
                 tail -5 "$out.err" >&2
                 status=1

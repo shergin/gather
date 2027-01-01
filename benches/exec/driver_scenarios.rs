@@ -1,5 +1,5 @@
 //! Scenarios for what the store and the driver do. Each has the depth-first control,
-//! `tree-sync` and `gather`.
+//! `tree-sync` and `manifold`.
 //!
 //! * `staggered`, `staggered-each`: a per-row async field whose rows finish at different times.
 //! * `mixed`: one list of three concrete types, whose `owner` loads meet at one position.
@@ -7,12 +7,12 @@
 
 use std::hint::black_box;
 
-use gather_engine::json::write_int;
+use manifold_engine::json::write_int;
 
 use crate::clock;
 use crate::data::*;
 use crate::tree::{Value, owned, stored};
-use crate::{Case, case, direct, direct_case, gather, int, loader, text, tree, tree_case};
+use crate::{Case, case, direct, direct_case, int, loader, manifold, text, tree, tree_case};
 
 // ---- staggered, staggered-each ----------------------------------------------------------
 
@@ -67,7 +67,7 @@ fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
             clock::block_on(loader::drive(&ctx.loader, direct::object_async(d_root, &root, &ctx)));
             ctx.finish()
         }),
-        gather::staggered(root),
+        manifold::staggered(root),
     ]
 }
 
@@ -102,7 +102,7 @@ pub struct EventEntry {
 }
 
 /// The feed as the application stores it. The baselines have one selection over this enum;
-/// `gather` has a position per concrete type.
+/// `manifold` has a position per concrete type.
 pub enum Entry {
     Post(PostEntry),
     Photo(PhotoEntry),
@@ -180,7 +180,7 @@ pub fn mixed(n: usize) -> Vec<Case> {
         .leak();
     let d_root = direct::Sel::new().r#async("feed", move |r: &FeedRoot, ctx| Box::pin(direct::list_async(d_entry, r.feed, ctx))).leak();
 
-    vec![tree_case("tree-sync", root, t_root), direct_case(root, d_root), gather::mixed(root)]
+    vec![tree_case("tree-sync", root, t_root), direct_case(root, d_root), manifold::mixed(root)]
 }
 
 // ---- load-two ---------------------------------------------------------------------------
@@ -238,6 +238,6 @@ pub fn load_two(n: usize) -> Vec<Case> {
         .leak();
 
     let mut cases = vec![tree_case("tree-sync", root, t_root), direct_case(root, d_root)];
-    cases.extend(gather::load_two(root));
+    cases.extend(manifold::load_two(root));
     cases
 }

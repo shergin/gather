@@ -1,0 +1,26 @@
+[package]
+name = "manifold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Manifold, a GraphQL engine: resolvers as they are written, typed parameters, loads."
+readme = "../../README.md"
+
+[dependencies]
+# The typed layer is built on the engine's public interface, which still changes with every
+# release: the two are published together, at the same version.
+manifold-engine = { version = "=0.2.0", path = "../manifold-engine" }
+# A schema is built as data and planned by the crates above the engine.
+manifold-schema = { version = "=0.2.0", path = "../manifold-schema" }
+manifold-plan = { version = "=0.2.0", path = "../manifold-plan" }
+manifold-macros = { version = "=0.2.0", path = "../manifold-macros" }
+
+[dev-dependencies]
+futures = "0.3"
+
+[lints]
+workspace = true

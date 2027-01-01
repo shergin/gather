@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use gather::{Flow, Scalar, ScalarType, Sink, Value};
+use manifold::{Flow, Scalar, ScalarType, Sink, Value};
 
 /// A day of the calendar, written as `1843-09-05`.
 #[derive(Scalar, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

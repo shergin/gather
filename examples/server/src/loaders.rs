@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gather::{Id, Loaded, Loader};
+use manifold::{Id, Loaded, Loader};
 
 use crate::schema::{Author, Book, Reader, Review};
 use crate::store::{Store, Tables};

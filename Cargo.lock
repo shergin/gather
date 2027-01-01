@@ -136,85 +136,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gather"
-version = "0.0.1"
-dependencies = [
- "futures",
- "gather-engine",
- "gather-macros",
- "gather-plan",
- "gather-schema",
-]
-
-[[package]]
-name = "gather-benches"
-version = "0.0.1"
-dependencies = [
- "compact_str",
- "gather",
- "gather-engine",
- "mimalloc",
-]
-
-[[package]]
-name = "gather-check"
-version = "0.0.1"
-dependencies = [
- "gather",
- "gather-engine",
- "tokio",
-]
-
-[[package]]
-name = "gather-engine"
-version = "0.0.1"
-
-[[package]]
-name = "gather-example"
-version = "0.0.1"
-dependencies = [
- "gather",
- "gather-http",
-]
-
-[[package]]
-name = "gather-http"
-version = "0.0.1"
-dependencies = [
- "gather",
- "gather-engine",
- "gather-plan",
- "gather-schema",
- "gather-syntax",
- "hifijson",
-]
-
-[[package]]
-name = "gather-macros"
-version = "0.0.1"
-
-[[package]]
-name = "gather-plan"
-version = "0.0.1"
-dependencies = [
- "gather-engine",
- "gather-schema",
- "gather-syntax",
- "hifijson",
-]
-
-[[package]]
-name = "gather-schema"
-version = "0.0.1"
-dependencies = [
- "gather-syntax",
-]
-
-[[package]]
-name = "gather-syntax"
-version = "0.0.1"
-
-[[package]]
 name = "hifijson"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +155,85 @@ checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "manifold"
+version = "0.2.0"
+dependencies = [
+ "futures",
+ "manifold-engine",
+ "manifold-macros",
+ "manifold-plan",
+ "manifold-schema",
+]
+
+[[package]]
+name = "manifold-benches"
+version = "0.2.0"
+dependencies = [
+ "compact_str",
+ "manifold",
+ "manifold-engine",
+ "mimalloc",
+]
+
+[[package]]
+name = "manifold-check"
+version = "0.2.0"
+dependencies = [
+ "manifold",
+ "manifold-engine",
+ "tokio",
+]
+
+[[package]]
+name = "manifold-engine"
+version = "0.2.0"
+
+[[package]]
+name = "manifold-example"
+version = "0.2.0"
+dependencies = [
+ "manifold",
+ "manifold-http",
+]
+
+[[package]]
+name = "manifold-http"
+version = "0.2.0"
+dependencies = [
+ "hifijson",
+ "manifold",
+ "manifold-engine",
+ "manifold-plan",
+ "manifold-schema",
+ "manifold-syntax",
+]
+
+[[package]]
+name = "manifold-macros"
+version = "0.2.0"
+
+[[package]]
+name = "manifold-plan"
+version = "0.2.0"
+dependencies = [
+ "hifijson",
+ "manifold-engine",
+ "manifold-schema",
+ "manifold-syntax",
+]
+
+[[package]]
+name = "manifold-schema"
+version = "0.2.0"
+dependencies = [
+ "manifold-syntax",
+]
+
+[[package]]
+name = "manifold-syntax"
+version = "0.2.0"
 
 [[package]]
 name = "memchr"

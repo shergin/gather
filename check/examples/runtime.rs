@@ -1,7 +1,7 @@
 //! What a loader is asked on tokio, and what a turn of the runtime costs a request.
 //!
 //! ```sh
-//! cargo run --release -p gather-check --example runtime -- [--call MICROSECONDS] [calls|turn|load] [FILTER]
+//! cargo run --release -p manifold-check --example runtime -- [--call MICROSECONDS] [calls|turn|load] [FILTER]
 //! ```
 //!
 //! * `calls`, the default, counts the calls of a loader, where the ideal is one per level, or one

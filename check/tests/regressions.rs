@@ -1,11 +1,11 @@
 //! Cases worth keeping, as the bytes that make them. Each was found by the checker against an
 //! engine with a mistake in it, and shrunk. The bytes mean what the generator makes of them: a
 //! change to how a model or a rendering is read turns them into other cases, which are still
-//! valid ones. To see a case: `cargo run -p gather-check -- --bytes HEX`.
+//! valid ones. To see a case: `cargo run -p manifold-check -- --bytes HEX`.
 
-use gather_check::choices::from_hex;
-use gather_check::cover::{Point, counted};
-use gather_check::runner::{Case, check, describe};
+use manifold_check::choices::from_hex;
+use manifold_check::cover::{Point, counted};
+use manifold_check::runner::{Case, check, describe};
 
 /// The bytes, and the mistake that the case caught.
 const CASES: &[(&str, &str)] = &[

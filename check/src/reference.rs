@@ -232,7 +232,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use gather_engine::{Cut, ErrorKind, PathStep};
+use manifold_engine::{Cut, ErrorKind, PathStep};
 
 use crate::json::{self, Value};
 use crate::model::{Failing, Kind, Mistake, Model, Node, Obj, Outcome, Text, Type, Via};
@@ -753,7 +753,7 @@ impl<'m> Walk<'m> {
             _ if text.via != Via::Json && json.is_empty() => null(self.mistaken("the resolver wrote no value".to_owned())),
             Ok(Value::Null) if nullable || !text.errors.is_empty() => null(Err(Violation)),
             Ok(Value::Null) => self.value_is_null(is_item),
-            Ok(value) if text.via != Via::Json || value.depth() <= gather_engine::json::MAX_DEPTH => Ok(value),
+            Ok(value) if text.via != Via::Json || value.depth() <= manifold_engine::json::MAX_DEPTH => Ok(value),
             _ => null(self.mistaken("the resolver delivered text that is not JSON".to_owned())),
         };
         for (failing, below) in &text.errors {

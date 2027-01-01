@@ -1,18 +1,18 @@
 //! Events that happen on other threads while the request is polled. A failure depends on how the
 //! threads meet, so a run that passes proves little: under Miri these tests are meant for many
-//! seeds, `MIRIFLAGS=-Zmiri-many-seeds cargo +nightly miri test -p gather-check --test threads`.
+//! seeds, `MIRIFLAGS=-Zmiri-many-seeds cargo +nightly miri test -p manifold-check --test threads`.
 
 mod common;
 
 use std::sync::Arc;
 
 use common::*;
-use gather_check::choices::{bytes_for, to_hex};
-use gather_check::limits::{Halt, Limits};
-use gather_check::model::{Kind, Outcome};
-use gather_check::render::{self, Handing, Rendering, Way};
-use gather_check::rig::Wait;
-use gather_check::runner::{Case, Mode, check_case, check_in};
+use manifold_check::choices::{bytes_for, to_hex};
+use manifold_check::limits::{Halt, Limits};
+use manifold_check::model::{Kind, Outcome};
+use manifold_check::render::{self, Handing, Rendering, Way};
+use manifold_check::rig::Wait;
+use manifold_check::runner::{Case, Mode, check_case, check_in};
 
 /// `{ f0 { f0 } }`: a pure list of two objects, each with an effect that waits.
 fn waiting(mode: render::Mode) -> Case {

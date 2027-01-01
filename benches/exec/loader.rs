@@ -4,7 +4,7 @@
 //! Kept as light as the approach allows. A key's ticket is its index, so there is no hash
 //! map and no per-key channel; values are moved out, not cloned; one waker is kept rather
 //! than one per key, because every waiter lives in the same task. Real DataLoaders also
-//! deduplicate keys; this one does not, and `gather (unshared)` is `gather` without it.
+//! deduplicate keys; this one does not, and `manifold (unshared)` is `manifold` without it.
 //! The mutex stays, because a loader shared by `Send` futures needs synchronisation.
 
 use std::pin::Pin;

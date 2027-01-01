@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use gather_engine::{Budget, Cut, ErrorKind, PathStep, Response};
+use manifold_engine::{Budget, Cut, ErrorKind, PathStep, Response};
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};

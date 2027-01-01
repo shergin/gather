@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use gather_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, Stop};
+use manifold_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, Stop};
 
 use crate::cover::{Point, hit};
 use crate::limits::{Halt, Meter, Shape};
@@ -184,17 +184,17 @@ impl Blunder {
     /// What the panic says.
     pub fn message(self) -> &'static str {
         match self {
-            Blunder::File => "rows do not match the position's type: the position holds `gather_check::model::Obj`, the rows are `gather_check::render::Stranger`",
+            Blunder::File => "rows do not match the position's type: the position holds `manifold_check::model::Obj`, the rows are `manifold_check::render::Stranger`",
             Blunder::PastTheEnd => "row out of range",
-            Blunder::Read => "row type mismatch: the row is `gather_check::model::Obj`, read as `gather_check::render::Stranger`",
+            Blunder::Read => "row type mismatch: the row is `manifold_check::model::Obj`, read as `manifold_check::render::Stranger`",
             Blunder::Provided => "fields besides its own: there is no field",
-            Blunder::Kept => "no kept value of type `gather_check::render::Stranger` under that number",
-            Blunder::Args => "has no arguments of type `gather_check::render::Stranger`",
-            Blunder::Artifact => "has no artifact of type `gather_check::render::Stranger`",
-            Blunder::Context => "no context value of type `gather_check::render::Stranger`",
+            Blunder::Kept => "no kept value of type `manifold_check::render::Stranger` under that number",
+            Blunder::Args => "has no arguments of type `manifold_check::render::Stranger`",
+            Blunder::Artifact => "has no artifact of type `manifold_check::render::Stranger`",
+            Blunder::Context => "no context value of type `manifold_check::render::Stranger`",
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
-            Blunder::Variables => "the request has no context value of type `gather_check::rig::Variables`, which field",
-            Blunder::Recipe => "takes arguments of type `gather_check::render::Given` and was given `gather_check::render::Stranger`",
+            Blunder::Variables => "the request has no context value of type `manifold_check::rig::Variables`, which field",
+            Blunder::Recipe => "takes arguments of type `manifold_check::render::Given` and was given `manifold_check::render::Stranger`",
             Blunder::Unmade => "could not be made: no arguments from",
         }
     }

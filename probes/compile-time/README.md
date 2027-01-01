@@ -1,7 +1,7 @@
 # Compile-time probe
 
 What does a schema cost to compile when its resolvers go through the typed layer of
-`gather`? Every resolver is lowered to a kernel by a generic trait, so every field has
+`manifold`? Every resolver is lowered to a kernel by a generic trait, so every field has
 machine code of its own. This probe generates crates with many object types, in the form a
 derive macro would emit, and measures how long they take to compile and what they compile
 to.

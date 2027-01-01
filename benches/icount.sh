@@ -9,7 +9,7 @@ usage: icount.sh [-m] [-t <tree>] [-i <iters>] <scenario> <rows> [executor ...]
   -m          build with mimalloc (default: the system allocator)
   -t <tree>   the repository to build and run (default: the one this script is in)
   -i <iters>  iterations of the long run (default: 20,000,000 / rows, at most 2,000,000)
-  executors default to: direct-depth gather
+  executors default to: direct-depth manifold
 CARGO_TARGET_DIR and RUSTFLAGS are passed through.
 EOF
     exit 2
@@ -41,7 +41,7 @@ scenario="$1"
 rows="$2"
 shift 2
 positive "<rows>" "$rows"
-[ $# -gt 0 ] || set -- direct-depth gather
+[ $# -gt 0 ] || set -- direct-depth manifold
 if [ -z "$iters" ]; then
     iters=$((20000000 / rows))
     [ "$iters" -le 2000000 ] || iters=2000000
@@ -58,7 +58,7 @@ echo "$PWD: $(rustc --version)" >&2
 
 # json-render-diagnostics: compiler errors still go to stderr as text.
 # shellcheck disable=SC2086
-messages="$(cargo bench -p gather-benches --bench exec $features --no-run --message-format=json-render-diagnostics)" || exit 1
+messages="$(cargo bench -p manifold-benches --bench exec $features --no-run --message-format=json-render-diagnostics)" || exit 1
 binary="$(printf '%s\n' "$messages" | python3 -c '
 import json, sys
 found = None

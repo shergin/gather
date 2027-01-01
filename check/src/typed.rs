@@ -7,9 +7,9 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
-use gather::engine::{Context, FieldCx, FieldRef, Flow, ObjectId, Sink};
-use gather::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
-use gather::{List, Object, OneOf};
+use manifold::engine::{Context, FieldCx, FieldRef, Flow, ObjectId, Sink};
+use manifold::{Args, At, Declared, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
+use manifold::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
 use crate::model::{Field, Kind, Obj, Outcome, Via};
@@ -321,7 +321,7 @@ macro_rules! resolvers {
     };
 }
 
-resolvers!(leaf, gather::Leaf, Answer<'a>, |spec, run, obj| Answer { outcome: spec.outcome(obj), form: spec.way.form(obj), run });
+resolvers!(leaf, manifold::Leaf, Answer<'a>, |spec, run, obj| Answer { outcome: spec.outcome(obj), form: spec.way.form(obj), run });
 
 resolvers!(lent, Object<Obj>, &'a Obj, |spec, run, obj| one(spec, run, obj).ok().flatten().expect(PLAIN));
 resolvers!(lent_or_null, Object<Obj>, Option<&'a Obj>, |spec, run, obj| one(spec, run, obj).expect(PLAIN));

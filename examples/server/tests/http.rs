@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use gather::{Budget, Id};
-use gather_example::app::{App, Limits, Shelf};
-use gather_example::server::serve;
-use gather_example::store::{Store, Tables};
+use manifold::{Budget, Id};
+use manifold_example::app::{App, Limits, Shelf};
+use manifold_example::server::serve;
+use manifold_example::store::{Store, Tables};
 
 const BOB: &str = "Authorization: Bearer reader-2";
 const GRAPHQL: &str = "application/graphql-response+json; charset=utf-8";

@@ -1,13 +1,13 @@
 [package]
-name = "gather-check"
+name = "manifold-check"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "A reference executor and a differential checker for the Gather engine."
+description = "A reference executor and a differential checker for the Manifold engine."
 
 [dependencies]
-gather-engine = { path = "../crates/gather-engine" }
-gather = { path = "../crates/gather" }
+manifold-engine = { path = "../crates/manifold-engine" }
+manifold = { path = "../crates/manifold" }
 
 [dev-dependencies]
 # For the tests that run the engine on a real runtime. The libraries depend on nothing.

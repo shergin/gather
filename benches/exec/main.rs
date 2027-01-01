@@ -1,9 +1,9 @@
-//! Compares `gather` with depth-first baselines: a hand-written control (`direct-depth`) and
-//! two executors that build a value tree (`tree-sync`, `tree-boxed`). The plans of `gather`
-//! are in `gather.rs`; the scenarios for what its store and driver do, with their baselines,
+//! Compares `manifold` with depth-first baselines: a hand-written control (`direct-depth`) and
+//! two executors that build a value tree (`tree-sync`, `tree-boxed`). The plans of `manifold`
+//! are in `manifold.rs`; the scenarios for what its store and driver do, with their baselines,
 //! are in `driver_scenarios.rs`.
 //!
-//! `cargo bench -p gather-benches --bench exec [-- <scenario>]` prints one TSV row per
+//! `cargo bench -p manifold-benches --bench exec [-- <scenario>]` prints one TSV row per
 //! scenario, size and executor: allocator calls, bytes, output size, then every timing
 //! sample in nanoseconds per operation. `SAMPLES` and `SAMPLE_MS` set the effort.
 //! Run one scenario per process for numbers to keep: the heap left behind by a 10,000-row
@@ -24,8 +24,8 @@ mod data;
 mod direct;
 mod driver_scenarios;
 mod flow;
-mod gather;
 mod loader;
+mod manifold;
 mod tree;
 
 use std::hint::black_box;
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use data::*;
 use flow::{Bubble, Flow};
-use gather_engine::json::{write_int, write_json_str};
+use manifold_engine::json::{write_int, write_json_str};
 use tree::{Value, owned, stored};
 
 #[global_allocator]
@@ -425,23 +425,23 @@ type Scenario = (&'static str, fn(usize) -> Vec<Case>, &'static [usize]);
 
 const SIZES: &[usize] = &[1, 10, 100, 1000, 10_000];
 
-/// The baselines' cases followed by `gather`'s, on one data set.
-fn both(baselines: fn(Root) -> Vec<Case>, gather: fn(Root) -> Vec<Case>, n: usize) -> Vec<Case> {
+/// The baselines' cases followed by `manifold`'s, on one data set.
+fn both(baselines: fn(Root) -> Vec<Case>, manifold: fn(Root) -> Vec<Case>, n: usize) -> Vec<Case> {
     let root = build(n);
     let mut cases = baselines(root);
-    cases.extend(gather(root));
+    cases.extend(manifold(root));
     cases
 }
 
 const SCENARIOS: &[Scenario] = &[
-    ("flat", |n| both(flat, gather::flat, n), SIZES),
-    ("nested-pure", |n| both(nested_pure, gather::nested_pure, n), SIZES),
-    ("async-leaf", |n| both(async_leaf, gather::async_leaf, n), SIZES),
-    ("async-list", |n| both(async_list, gather::async_list, n), SIZES),
-    ("async-list-yield", |n| both(async_list_yield, gather::async_list_yield, n), SIZES),
-    ("load", |n| both(load, gather::load, n), SIZES),
-    ("deep-single-pure", |n| both(deep_pure, gather::deep_pure, n), &[1]),
-    ("deep-single-async", |n| both(deep_async, gather::deep_async, n), &[1]),
+    ("flat", |n| both(flat, manifold::flat, n), SIZES),
+    ("nested-pure", |n| both(nested_pure, manifold::nested_pure, n), SIZES),
+    ("async-leaf", |n| both(async_leaf, manifold::async_leaf, n), SIZES),
+    ("async-list", |n| both(async_list, manifold::async_list, n), SIZES),
+    ("async-list-yield", |n| both(async_list_yield, manifold::async_list_yield, n), SIZES),
+    ("load", |n| both(load, manifold::load, n), SIZES),
+    ("deep-single-pure", |n| both(deep_pure, manifold::deep_pure, n), &[1]),
+    ("deep-single-async", |n| both(deep_async, manifold::deep_async, n), &[1]),
     ("staggered", driver_scenarios::staggered, SIZES),
     // The depth-first control polls every unfinished row at every step: quadratic.
     ("staggered-each", driver_scenarios::staggered_each, &[1, 10, 100, 1000]),

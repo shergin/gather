@@ -6,13 +6,13 @@ mod common;
 use std::collections::HashMap;
 
 use common::*;
-use gather_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
-use gather_check::json::{Difference, Value, difference, parse};
-use gather_check::model::{Argument, Condition, ENUMS, Entry, Enum, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
-use gather_check::reference::{self, Failed, execute, execute_with};
-use gather_check::runner::{Case, check};
-use gather_check::shrink::shrink;
-use gather_engine::{ErrorKind, PathStep};
+use manifold_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
+use manifold_check::json::{Difference, Value, difference, parse};
+use manifold_check::model::{Argument, Condition, ENUMS, Entry, Enum, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
+use manifold_check::reference::{self, Failed, execute, execute_with};
+use manifold_check::runner::{Case, check};
+use manifold_check::shrink::shrink;
+use manifold_engine::{ErrorKind, PathStep};
 
 // ---- Bytes ------------------------------------------------------------------------------
 

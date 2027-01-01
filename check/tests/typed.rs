@@ -6,10 +6,10 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather::engine::{Context, Cut, ErrorKind};
-use gather::{Budget, Failure, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
-use gather_check::choices::Rng;
-use gather_check::json::{Value, parse};
+use manifold::engine::{Context, Cut, ErrorKind};
+use manifold::{Budget, Failure, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
+use manifold_check::choices::Rng;
+use manifold_check::json::{Value, parse};
 
 struct Item {
     id: usize,

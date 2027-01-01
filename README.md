@@ -1,16 +1,16 @@
-# Gather
+# Manifold
 
-Gather is a GraphQL engine for Rust, at an early stage. A schema is written as Rust types. A
+Manifold is a GraphQL engine for Rust, at an early stage. A schema is written as Rust types. A
 document is checked against the schema and made into a plan, and the plan is run so that loads and
 batches for many objects go out together. The API will change.
 
-**What is published is older than this page.** Version 0.0.1 of `gather` and `gather-engine` on
-crates.io has the execution core and the typed layer for resolvers, in an earlier form. It has no
-schema, no parser and no derives, and the examples below do not compile with it. The rest is on
-`main`. Until the next release, use the repository:
+**Nothing is published under this name yet.** Manifold was called Gather until now: an earlier form
+of the engine is on crates.io as `gather` and `gather-engine` 0.0.1, and the examples below do not
+compile with it. What crates.io has as `manifold` 0.1.0 is a geometry library, from before the name
+was given to this project. Until the first release, use the repository:
 
 ```sh
-cargo add gather --git https://github.com/shergin/gather
+cargo add manifold --git https://github.com/shergin/manifold
 ```
 
 ## Quick start
@@ -20,7 +20,7 @@ with resolvers.
 
 ```rust
 use futures::executor::block_on;
-use gather::{Object, Request, Schema, resolvers};
+use manifold::{Object, Request, Schema, resolvers};
 
 #[derive(Object)]
 struct Query { users: Vec<User> }
@@ -100,7 +100,7 @@ hand. This program has all four:
 use std::collections::HashMap;
 
 use futures::executor::block_on;
-use gather::{
+use manifold::{
     Args, Arguments, Context, Failure, Load, Loaded, Loader, Lookup, Object, Request, Resource,
     Schema, resolvers,
 };
@@ -235,11 +235,11 @@ the field are, so `first: -1` for a `u32` is an error of that field, and the req
 **A cost** is what a field takes from a request's budget for each object. Only a field that is not
 pure can have one. See [Limits](#limits).
 
-The module documentation of `gather::resolve` lists what a resolver may return: objects by reference
-or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
-`gather-macros`](https://github.com/shergin/gather/blob/main/crates/gather-macros/README.md) has the
-options of the macros. Interfaces, unions, enums, input objects and scalars are derived from Rust
-types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
+The module documentation of `manifold::resolve` lists what a resolver may return: objects by
+reference or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
+`manifold-macros`](https://github.com/shergin/manifold/blob/main/crates/manifold-macros/README.md)
+has the options of the macros. Interfaces, unions, enums, input objects and scalars are derived from
+Rust types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
 
 ## Subscriptions
@@ -249,7 +249,7 @@ event is the value of the field for one answer, so a stream of `Tick`s is a fiel
 
 ```rust
 use futures::executor::block_on;
-use gather::{EventStream, Object, Request, Schema, resolvers};
+use manifold::{EventStream, Object, Request, Schema, resolvers};
 
 #[derive(Object)]
 struct Query { version: i32 }
@@ -322,21 +322,22 @@ the `Subscription` drops the stream.
 
 ## Over HTTP
 
-`gather-http` answers GraphQL requests over HTTP and is not a server. An `Endpoint` holds a
+`manifold-http` answers GraphQL requests over HTTP and is not a server. An `Endpoint` holds a
 `Service`. It takes the method, the query of the URL, two headers and the body, and gives the
 status, the content type and the body to send back. It can be told what an error has as its
 `extensions`. The server is yours. The [README of
-`gather-http`](https://github.com/shergin/gather/blob/main/crates/gather-http/README.md) has an
-example, and says what it does and does not do. The crate is not published yet either.
+`manifold-http`](https://github.com/shergin/manifold/blob/main/crates/manifold-http/README.md) has
+an example, and says what it does and does not do. The crate is not published yet either.
 
-[`examples/server`](https://github.com/shergin/gather/tree/main/examples/server) is a small lending
-library served over HTTP, on `gather`, `gather-http` and the standard library alone. It uses every
-part of the typed front end: each derive, each form of a resolver, loaders, context values, limits
-and codes of errors. `cargo run -p gather-example` starts it, and its README has requests to send.
+[`examples/server`](https://github.com/shergin/manifold/tree/main/examples/server) is a small
+lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
+uses every part of the typed front end: each derive, each form of a resolver, loaders, context
+values, limits and codes of errors. `cargo run -p manifold-example` starts it, and its README has
+requests to send.
 
 ## The model
 
-Gather runs a plan in two phases.
+Manifold runs a plan in two phases.
 
 - **Resolve.** Effects run once per frame, and their results are stored.
 - **Write.** Pure fields run when the writer reaches them, straight into the response.
@@ -392,7 +393,7 @@ use std::thread;
 use std::time::Duration;
 
 use futures::executor::block_on;
-use gather::{Budget, Cut, Object, Reply, Request, Schema, Stop, resolvers};
+use manifold::{Budget, Cut, Object, Reply, Request, Schema, Stop, resolvers};
 
 #[derive(Object)]
 struct Query { version: i32 }
@@ -529,15 +530,15 @@ goes deeper before it runs.
 ### Extensions of an error
 
 `Reply::to_json_with` takes a function that is called for each listed error of a request that ran.
-If it returns an object, that is written as the error's `extensions`. An `Endpoint` of `gather-http`
-is given the same function once, with `Endpoint::extensions`. The errors of a request that was
-refused have none.
+If it returns an object, that is written as the error's `extensions`. An `Endpoint` of
+`manifold-http` is given the same function once, with `Endpoint::extensions`. The errors of a
+request that was refused have none.
 
 ```rust
 use std::fmt;
 
 use futures::executor::block_on;
-use gather::{Error, Failure, Object, Request, Schema, Value, resolvers};
+use manifold::{Error, Failure, Object, Request, Schema, Value, resolvers};
 
 /// The error of an application.
 struct Denied { code: &'static str }
@@ -585,8 +586,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Panics
 
-Gather catches no panic. A panic in a resolver unwinds through the request's future, and everything
-the request kept is dropped on the way. To isolate it is the host's choice.
+Manifold catches no panic. A panic in a resolver unwinds through the request's future, and
+everything the request kept is dropped on the way. To isolate it is the host's choice.
 
 What is wrong with a schema is returned by `build`. The libraries panic for these mistakes of the
 program: a request that lacks a context value or a loader that the operation needs; a type that is
@@ -607,7 +608,7 @@ is for code that has a planner of its own, and for running a fixed operation.
 
 ```rust
 use futures::executor::block_on;
-use gather::{Operation, Request, Ty, by_ref};
+use manifold::{Operation, Request, Ty, by_ref};
 
 struct User { id: i64, name: String, posts: Vec<Post> }
 struct Post { title: String }
@@ -640,38 +641,38 @@ another.
 
 `.args(value)` gives a field the same arguments in every request. `.args_from(recipe)` makes them
 for each request from its context, when the field is first resolved; the documentation of
-`gather::param::Args` has an example.
+`manifold::param::Args` has an example.
 
 ## Layout
 
 ```text
-crates/gather/          the typed side: a schema as Rust types, resolvers, typed parameters, loads
-crates/gather-macros/   the derives and #[resolvers]
-crates/gather-http/     GraphQL over HTTP, without a server
-crates/gather-plan/     validation, planning, introspection, variables, and the service
-crates/gather-schema/   a schema as data, built in code or read from SDL, and checked
-crates/gather-syntax/   the lexer, the parser and the printer of GraphQL documents and SDL
-crates/gather-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
-examples/server/        a server on the standard library that uses the typed side and gather-http
-benches/                a benchmark against hand-written executors; not part of the library
-check/                  a reference executor and a fuzzer that compares the engine with it
-probes/compile-time/    measures what a schema costs to compile
+crates/manifold/          the typed side: a schema as Rust types, resolvers, typed parameters, loads
+crates/manifold-macros/   the derives and #[resolvers]
+crates/manifold-http/     GraphQL over HTTP, without a server
+crates/manifold-plan/     validation, planning, introspection, variables, and the service
+crates/manifold-schema/   a schema as data, built in code or read from SDL, and checked
+crates/manifold-syntax/   the lexer, the parser and the printer of GraphQL documents and SDL
+crates/manifold-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
+examples/server/          a server on the standard library, with the typed side and manifold-http
+benches/                  a benchmark against hand-written executors; not part of the library
+check/                    a reference executor and a fuzzer that compares the engine with it
+probes/compile-time/      measures what a schema costs to compile
 ```
 
-`gather` uses only the public interfaces of the crates below it. It re-exports `gather-engine` as
-`gather::engine`, `gather-plan` as `gather::plan`, `gather-schema` as `gather::data`, and the
-macros. `gather-http` is a dependency of its own. Each crate but `gather` has a README in its
-directory, and the crate documentation of `gather-engine` lists its modules.
+`manifold` uses only the public interfaces of the crates below it. It re-exports `manifold-engine`
+as `manifold::engine`, `manifold-plan` as `manifold::plan`, `manifold-schema` as `manifold::data`,
+and the macros. `manifold-http` is a dependency of its own. Each crate but `manifold` has a README
+in its directory, and the crate documentation of `manifold-engine` lists its modules.
 
 ## Building and testing
 
 ```sh
-cargo test --workspace --exclude gather-benches
-cargo +nightly miri test -p gather-engine
+cargo test --workspace --exclude manifold-benches
+cargo +nightly miri test -p manifold-engine
 ```
 
 `rust-toolchain.toml` selects stable. The libraries need Rust 1.86 or later, for trait upcasting.
-Miri needs a nightly toolchain with the `miri` component. It cannot run all of `gather`'s tests:
+Miri needs a nightly toolchain with the `miri` component. It cannot run all of `manifold`'s tests:
 five of the test files start `cargo`.
 
 `check/` makes up plans, data and schedules, and compares what the engine answers with what a naive
@@ -679,8 +680,8 @@ executor does. A few thousand cases run with the other tests; for longer campaig
 per request or with wake-ups from other threads:
 
 ```sh
-cargo run --release -p gather-check -- --cases 1000000 --seed 1
-cargo run --release -p gather-check -- --cases 100000 --seed 1 --mode threaded
+cargo run --release -p manifold-check -- --cases 1000000 --seed 1
+cargo run --release -p manifold-check -- --cases 100000 --seed 1 --mode threaded
 ```
 
 `check/tests/runtime.rs` runs requests on Tokio's runtimes and says which loads share a call there.
@@ -690,7 +691,7 @@ The benchmark compares the engine with baseline executors on synthetic data. To 
 print tab-separated samples:
 
 ```sh
-cargo bench -p gather-benches --bench exec -- flat
+cargo bench -p manifold-benches --bench exec -- flat
 ```
 
 `benches/run.sh` runs every scenario three times on the system allocator and on mimalloc. It writes
@@ -717,8 +718,8 @@ say nothing about any published library's speed.
 
 Licensed under either of
 
-- [Apache License, Version 2.0](https://github.com/shergin/gather/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/shergin/gather/blob/main/LICENSE-MIT)
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/main/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/main/LICENSE-MIT)
 
 at your option.
 

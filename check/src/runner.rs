@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Once};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use gather_engine::{Budget, Context, Cut, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
+use manifold_engine::{Budget, Context, Cut, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
 
 use crate::choices::{Choices, Rng, join, split, to_hex};
 use crate::cover::{Point, hit, next_case};
@@ -875,7 +875,7 @@ pub fn describe(bytes: &[u8]) -> String {
             Ok(None) => unreachable!("the request is not dropped"),
             Ok(Some(Answer { response, .. })) => {
                 line(format!("found {}", String::from_utf8_lossy(&response.data)));
-                let kept = |error: &gather_engine::Error| error.source().map(|kept: &Kept| kept.number);
+                let kept = |error: &manifold_engine::Error| error.source().map(|kept: &Kept| kept.number);
                 response.errors.iter().for_each(|error| line(format!("  {:?} at {:?}, {:?}, keeps {:?}", error.message, error.path, error.kind, kept(error))));
             }
         }

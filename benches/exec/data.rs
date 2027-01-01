@@ -99,7 +99,7 @@ pub async fn posts_of_slow(user: &User) -> Vec<Post> {
     user.posts.clone()
 }
 
-/// The batch function behind both the DataLoader baseline and `gather`'s author loaders.
+/// The batch function behind both the DataLoader baseline and `manifold`'s author loaders.
 pub async fn authors_by_id(ids: &[i64]) -> Vec<Author> {
     let store = AUTHORS.get().unwrap();
     ids.iter().map(|&id| store[id as usize].clone()).collect()

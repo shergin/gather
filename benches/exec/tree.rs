@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use compact_str::CompactString;
-use gather_engine::json::{write_int, write_json_str};
+use manifold_engine::json::{write_int, write_json_str};
 
 use crate::loader::Loader;
 

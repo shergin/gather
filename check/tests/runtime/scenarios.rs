@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Wake, Waker};
 use std::time::Duration;
 
-use gather::engine::Context;
-use gather::{Failure, Load, Loaded, Loader, Lookup, Operation, Request, Resource, Response, Ty};
+use manifold::engine::Context;
+use manifold::{Failure, Load, Loaded, Loader, Lookup, Operation, Request, Resource, Response, Ty};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{unconstrained, yield_now};

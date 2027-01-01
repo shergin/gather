@@ -3,11 +3,11 @@
 mod common;
 
 use common::*;
-use gather_check::choices::Choices;
-use gather_check::limits::{Halt, Limits, Meter};
-use gather_check::model::{Kind, Model, Node, Outcome};
-use gather_check::reference::{Expected, Progress, execute, execute_within, stored_size};
-use gather_engine::{Budget, Cut, ErrorKind, PathStep};
+use manifold_check::choices::Choices;
+use manifold_check::limits::{Halt, Limits, Meter};
+use manifold_check::model::{Kind, Model, Node, Outcome};
+use manifold_check::reference::{Expected, Progress, execute, execute_within, stored_size};
+use manifold_engine::{Budget, Cut, ErrorKind, PathStep};
 
 /// A request of which nothing is known but what is said here.
 #[derive(Default)]

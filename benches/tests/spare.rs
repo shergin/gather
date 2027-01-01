@@ -1,6 +1,6 @@
 //! What a thread keeps from one request for the next, in allocator calls and bytes: that it
 //! saves calls, and that it stays small. That nothing of a request shows in the next one is
-//! tested in `crates/gather-engine/tests/spare.rs`.
+//! tested in `crates/manifold-engine/tests/spare.rs`.
 
 // `GlobalAlloc` is an unsafe trait.
 #![allow(unsafe_code)]
@@ -11,7 +11,7 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather_engine::*;
+use manifold_engine::*;
 
 // ---- Counting ---------------------------------------------------------------------------
 

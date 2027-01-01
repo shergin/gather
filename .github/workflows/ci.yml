@@ -24,8 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo test --workspace --exclude gather-benches
-      - run: cargo test -p gather-benches
+      - run: cargo test --workspace --exclude manifold-benches
+      - run: cargo test -p manifold-benches
 
   lint:
     runs-on: ubuntu-latest
@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      - run: cargo +nightly miri test -p gather-engine
+      - run: cargo +nightly miri test -p manifold-engine
 
   # Every run has a seed of its own. To repeat a failure, use the seed that the log shows.
   check:
@@ -51,5 +51,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo run --release -p gather-check -- --cases 2000000 --seed ${{ github.run_number }}
-      - run: cargo run --release -p gather-check -- --cases 400000 --mode threaded --seed ${{ github.run_number }}
+      - run: cargo run --release -p manifold-check -- --cases 2000000 --seed ${{ github.run_number }}
+      - run: cargo run --release -p manifold-check -- --cases 400000 --mode threaded --seed ${{ github.run_number }}

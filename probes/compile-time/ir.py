@@ -46,11 +46,11 @@ def functions(path):
 
 
 def of_type(name):
-    if "gather_plan::introspection::" in name or "KernelMapBuilder>::rows::<" in name:
+    if "manifold_plan::introspection::" in name or "KernelMapBuilder>::rows::<" in name:
         return "rows"
-    if "gather::resolve::List<" in name or "arrive_all" in name or "ItemList" in name:
+    if "manifold::resolve::List<" in name or "arrive_all" in name or "ItemList" in name:
         return "to list"
-    return "to object" if "gather::resolve::Object<" in name else "type"
+    return "to object" if "manifold::resolve::Object<" in name else "type"
 
 
 def kinds(options):

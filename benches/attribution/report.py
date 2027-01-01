@@ -13,7 +13,7 @@ import collections, glob, os, re, statistics, struct, subprocess, sys
 
 def ours(path):
     """The path below the repository root, for a source file of this repository."""
-    m = re.search(r"(?:^|/)((?:crates/gather[^/]*/src|benches/(?:exec|attribution))/[^/]*)$", path)
+    m = re.search(r"(?:^|/)((?:crates/manifold[^/]*/src|benches/(?:exec|attribution))/[^/]*)$", path)
     return m and m[1]
 
 
@@ -41,7 +41,7 @@ def allocs(path):
 def short(name):
     """A mangled (v0) or plain name, reduced to its words."""
     if not name.startswith("_R"):
-        return re.sub(r"\b(?:gather_engine|core|alloc|std|exec)::", "", name)
+        return re.sub(r"\b(?:manifold_engine|core|alloc|std|exec)::", "", name)
     words, i = [], 2
     text = re.sub(r"(?<=[A-Za-z])s[0-9a-zA-Z]*_(?=[0-9A-Z])", "", name)
     text = re.sub(r"Cs[0-9a-zA-Z]+_", "C", name)
@@ -55,7 +55,7 @@ def short(name):
                 i += k
         else:
             i += 1
-    drop = {"std", "core", "alloc", "exec", "gather_engine", "data", "Global", "gather"}
+    drop = {"std", "core", "alloc", "exec", "manifold_engine", "data", "Global", "manifold"}
     return "::".join([w for w in words if w not in drop][:6]) or name
 
 
@@ -88,23 +88,23 @@ RET = lambda i: i in (0xD65F03C0, 0xD65F0BFF, 0xD65F0FFF)
 ATOMIC = lambda i: i & 0x3FA07C00 == 0x08A07C00 or i & 0x3F200C00 == 0x38200000 and i & 0x3FFFFC00 != 0x38BFC000
 
 FILES = [
-    ("crates/gather-engine/src/driver.rs", "driver"),
-    ("crates/gather-engine/src/store.rs", "store"),
-    ("crates/gather-engine/src/owners.rs", "owners"),
-    ("crates/gather-engine/src/frame.rs", "frames, scopes, tasks"),
-    ("crates/gather-engine/src/scope.rs", "frames, scopes, tasks"),
-    ("crates/gather-engine/src/spawn.rs", "frames, scopes, tasks"),
-    ("crates/gather-engine/src/tasks.rs", "frames, scopes, tasks"),
-    ("crates/gather-engine/src/writer.rs", "writer and sink"),
-    ("crates/gather-engine/src/sink.rs", "writer and sink"),
-    ("crates/gather-engine/src/json.rs", "writer and sink"),
-    ("crates/gather-engine/src/plan.rs", None),
-    ("crates/gather-engine/src/row.rs", None),
-    ("crates/gather-engine/src/kernel.rs", None),
-    ("crates/gather-engine/src/ty.rs", None),
-    ("crates/gather-engine/src/exec.rs", "set-up and drop (exec.rs)"),
-    ("crates/gather/src/load.rs", "loader queue"),
-    ("crates/gather/src/", "typed resolver shims"),
+    ("crates/manifold-engine/src/driver.rs", "driver"),
+    ("crates/manifold-engine/src/store.rs", "store"),
+    ("crates/manifold-engine/src/owners.rs", "owners"),
+    ("crates/manifold-engine/src/frame.rs", "frames, scopes, tasks"),
+    ("crates/manifold-engine/src/scope.rs", "frames, scopes, tasks"),
+    ("crates/manifold-engine/src/spawn.rs", "frames, scopes, tasks"),
+    ("crates/manifold-engine/src/tasks.rs", "frames, scopes, tasks"),
+    ("crates/manifold-engine/src/writer.rs", "writer and sink"),
+    ("crates/manifold-engine/src/sink.rs", "writer and sink"),
+    ("crates/manifold-engine/src/json.rs", "writer and sink"),
+    ("crates/manifold-engine/src/plan.rs", None),
+    ("crates/manifold-engine/src/row.rs", None),
+    ("crates/manifold-engine/src/kernel.rs", None),
+    ("crates/manifold-engine/src/ty.rs", None),
+    ("crates/manifold-engine/src/exec.rs", "set-up and drop (exec.rs)"),
+    ("crates/manifold/src/load.rs", "loader queue"),
+    ("crates/manifold/src/", "typed resolver shims"),
     ("benches/", "resolvers and harness"),
 ]
 

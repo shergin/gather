@@ -1,9 +1,9 @@
 [package]
-name = "gather-benches"
+name = "manifold-benches"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Measures Gather against hand-written depth-first executors."
+description = "Measures Manifold against hand-written depth-first executors."
 
 [features]
 # Runs the benchmark on mimalloc instead of the system allocator (sensitivity check).
@@ -13,8 +13,8 @@ mimalloc = ["dep:mimalloc"]
 attribution = []
 
 [dependencies]
-gather = { path = "../crates/gather" }
-gather-engine = { path = "../crates/gather-engine" }
+manifold = { path = "../crates/manifold" }
+manifold-engine = { path = "../crates/manifold-engine" }
 # Short strings held inline, in the baselines that build a value tree.
 compact_str = "0.9"
 mimalloc = { version = "0.1", optional = true, default-features = false }

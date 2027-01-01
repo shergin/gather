@@ -13,7 +13,7 @@ import statistics
 import sys
 
 ALLOCATORS = ["system", "mimalloc"]
-CONTROL, SUBJECT = "direct-depth", "gather"
+CONTROL, SUBJECT = "direct-depth", "manifold"
 
 
 class Cell:

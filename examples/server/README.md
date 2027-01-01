@@ -1,11 +1,11 @@
 # An example server
 
 A library that lends books, served as GraphQL over HTTP with
-[Gather](https://github.com/shergin/gather). It depends on `gather`, `gather-http` and the standard
-library. The data is in memory and is gone when the server stops.
+[Manifold](https://github.com/shergin/manifold). It depends on `manifold`, `manifold-http` and the
+standard library. The data is in memory and is gone when the server stops.
 
 ```sh
-cargo run -p gather-example
+cargo run -p manifold-example
 ```
 
 It serves `http://127.0.0.1:8080/graphql`. The environment variable `ADDRESS` gives another address,
@@ -126,7 +126,7 @@ POST 294: points: 1000, errors: 120, cut short: Points
 ## Tests
 
 ```sh
-cargo test -p gather-example
+cargo test -p manifold-example
 ```
 
 `tests/http.rs` starts servers on free ports and speaks HTTP to them. `tests/service.rs` runs

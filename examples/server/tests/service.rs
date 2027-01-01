@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
-use gather::{Budget, Context, Cut, Reply, Request, Response, Stop};
-use gather_example::app::{App, Limits, Shelf};
-use gather_example::schema::Problem;
-use gather_example::server::block_on;
-use gather_example::store::{Store, Tables};
-use gather_http::HttpRequest;
+use manifold::{Budget, Context, Cut, Reply, Request, Response, Stop};
+use manifold_example::app::{App, Limits, Shelf};
+use manifold_example::schema::Problem;
+use manifold_example::server::block_on;
+use manifold_example::store::{Store, Tables};
+use manifold_http::HttpRequest;
 
 fn run(app: &App, document: &str) -> String {
     let context = app.context(None);
@@ -93,8 +93,8 @@ fn a_request_lacks_nothing() {
     assert_eq!(service.lacking(&app.context(None)), [""; 0]);
     let lacking = service.lacking(&Context::new());
     assert_eq!(lacking.len(), 7, "{lacking:#?}");
-    assert!(lacking.contains(&"the context has no context value of type `gather_example::schema::Viewer`".to_owned()), "{lacking:#?}");
-    assert!(lacking.contains(&"the context has no loader `gather_example::loaders::BookById`".to_owned()), "{lacking:#?}");
+    assert!(lacking.contains(&"the context has no context value of type `manifold_example::schema::Viewer`".to_owned()), "{lacking:#?}");
+    assert!(lacking.contains(&"the context has no loader `manifold_example::loaders::BookById`".to_owned()), "{lacking:#?}");
 }
 
 #[test]

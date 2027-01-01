@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use gather::{Args, Arguments, Enum, Failure, Id, InputObject, Interface, Load, Lookup, Object, Resource, Union, resolvers};
+use manifold::{Args, Arguments, Enum, Failure, Id, InputObject, Interface, Load, Lookup, Object, Resource, Union, resolvers};
 
 use crate::app::Shelf;
 use crate::date::Date;

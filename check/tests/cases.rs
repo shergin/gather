@@ -1,10 +1,10 @@
-//! A few thousand cases from fixed seeds. `GATHER_CHECK_CASES` sets another number for each
+//! A few thousand cases from fixed seeds. `MANIFOLD_CHECK_CASES` sets another number for each
 //! seed.
 
-use gather_check::choices::bytes_for;
-use gather_check::cover::{Cover, Point, counted};
-use gather_check::model::{Kind, Outcome};
-use gather_check::runner::{Case, Mode, check, describe, shrink_case};
+use manifold_check::choices::bytes_for;
+use manifold_check::cover::{Cover, Point, counted};
+use manifold_check::model::{Kind, Outcome};
+use manifold_check::runner::{Case, Mode, check, describe, shrink_case};
 
 /// Runs the cases of `seed`, and fails with the smallest case found for the first failure.
 #[track_caller]
@@ -22,7 +22,7 @@ fn run_cases_that(seed: u64, count: impl Fn(&[u8]) -> bool) -> Cover {
 #[track_caller]
 fn run_so_many_that(seed: u64, usual: usize, count: impl Fn(&[u8]) -> bool) -> Cover {
     let usual = if cfg!(miri) { 12 } else { usual };
-    let cases = std::env::var("GATHER_CHECK_CASES").map_or(usual, |cases| cases.parse().expect("GATHER_CHECK_CASES is a number"));
+    let cases = std::env::var("MANIFOLD_CHECK_CASES").map_or(usual, |cases| cases.parse().expect("MANIFOLD_CHECK_CASES is a number"));
     for (index, bytes) in (0..).map(|index| (index, bytes_for(seed, index))).filter(|(_, bytes)| count(bytes)).take(cases) {
         if let Err(fault) = check(&bytes) {
             // Shrinking takes thousands of runs.
@@ -351,8 +351,8 @@ fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
 fn the_cases_of_a_seed_cover_every_object_without_a_position() {
     use Point::*;
-    let homeless = |outcome: &Outcome| *outcome == Outcome::Mistake(gather_check::model::Mistake::Object);
-    let elsewhere = |outcome: &Outcome| matches!(outcome, Outcome::Mistake(gather_check::model::Mistake::Elsewhere(_)));
+    let homeless = |outcome: &Outcome| *outcome == Outcome::Mistake(manifold_check::model::Mistake::Object);
+    let elsewhere = |outcome: &Outcome| matches!(outcome, Outcome::Mistake(manifold_check::model::Mistake::Elsewhere(_)));
     let cover = run_so_many_that(8, 1000, |bytes| {
         let model = Case::read(bytes).model;
         let mut fields = model.catalog.iter().flat_map(|node| node.outcomes.iter().enumerate().map(|(field, outcome)| (model.positions[node.position].fields[field].ty.kind, outcome)));

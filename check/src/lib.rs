@@ -1,4 +1,4 @@
-//! A reference executor and a differential checker for the Gather engine.
+//! A reference executor and a differential checker for the Manifold engine.
 //!
 //! The checker makes up plans, data and schedules, runs each case through the engine's public
 //! interface and through a naive executor that builds a value tree, and compares the two.

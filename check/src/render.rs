@@ -11,8 +11,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use gather::{At, Operation, OperationBuilder};
-use gather_engine::*;
+use manifold::{At, Operation, OperationBuilder};
+use manifold_engine::*;
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
@@ -1498,7 +1498,7 @@ fn is_itemized(outcome: &Outcome) -> bool {
 
 /// Whether text of `value` would be refused if it were checked.
 fn too_deep(value: &Value) -> bool {
-    value.depth() > gather_engine::json::MAX_DEPTH
+    value.depth() > manifold_engine::json::MAX_DEPTH
 }
 
 /// Yields text: with [`Yield::raw`], or through the sink if it comes without errors.

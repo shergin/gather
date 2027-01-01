@@ -10,7 +10,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use gather_engine::{ErrorKind, ObjectId, PathStep, Ty, When};
+use manifold_engine::{ErrorKind, ObjectId, PathStep, Ty, When};
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
@@ -1377,7 +1377,7 @@ impl Reader<'_, '_> {
     fn json(&mut self) -> Text {
         let value = if self.choices.odds(12) {
             // Around the limit to which checked text may be nested.
-            let depth = gather_engine::json::MAX_DEPTH - 2 + self.choices.below(5);
+            let depth = manifold_engine::json::MAX_DEPTH - 2 + self.choices.below(5);
             hit(Point::DeepText);
             (0..depth).fold(Value::Int(1), |value, level| if level % 2 == 0 { Value::List(vec![value]) } else { Value::Object(vec![("d".into(), value)]) })
         } else {

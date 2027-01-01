@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/gather-syntax", "crates/gather-schema", "crates/gather-plan", "crates/gather-http", "crates/gather-engine", "crates/gather-macros", "crates/gather", "benches", "check", "examples/server"]
+members = ["crates/manifold-syntax", "crates/manifold-schema", "crates/manifold-plan", "crates/manifold-http", "crates/manifold-engine", "crates/manifold-macros", "crates/manifold", "benches", "check", "examples/server"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.2.0"
 edition = "2024"
 # Trait upcasting, for reading a row back as its type.
 rust-version = "1.86"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/shergin/gather"
+repository = "https://github.com/shergin/manifold"
 keywords = ["graphql", "server", "async"]
 categories = ["web-programming", "asynchronous"]
 

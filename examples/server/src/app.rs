@@ -9,8 +9,8 @@ use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use gather::{Budget, Context, ErrorKind, Id, Reply, Request, Resource, Schema, Stop, Value};
-use gather_http::{Endpoint, HttpRequest, HttpResponse};
+use manifold::{Budget, Context, ErrorKind, Id, Reply, Request, Resource, Schema, Stop, Value};
+use manifold_http::{Endpoint, HttpRequest, HttpResponse};
 
 use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
 use crate::schema::{Mutation, Problem, Query, Reader, Viewer};

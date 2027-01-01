@@ -1,13 +1,13 @@
 [package]
-name = "gather-example"
+name = "manifold-example"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "A GraphQL server on the standard library, with Gather."
+description = "A GraphQL server on the standard library, with Manifold."
 
 [dependencies]
-gather = { path = "../../crates/gather" }
-gather-http = { path = "../../crates/gather-http" }
+manifold = { path = "../../crates/manifold" }
+manifold-http = { path = "../../crates/manifold-http" }
 
 [lints]
 workspace = true

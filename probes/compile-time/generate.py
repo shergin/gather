@@ -191,9 +191,9 @@ HEADER = """#![allow(dead_code, unused_imports, unused_variables, non_camel_case
 
 use std::future::ready;
 
-use gather::engine::PureKernel;
-use gather::{Args, FieldCx, Flow, Kernel, Leaf, List, Load, Loaded, Loader, Lookup, Object, Resolver, Resource, Row, RowType, Yield, Yielded, by_ref};
-use gather_plan::{ArgumentSet, KernelMapBuilder};
+use manifold::engine::PureKernel;
+use manifold::{Args, FieldCx, Flow, Kernel, Leaf, List, Load, Loaded, Loader, Lookup, Object, Resolver, Resource, Row, RowType, Yield, Yielded, by_ref};
+use manifold_plan::{ArgumentSet, KernelMapBuilder};
 
 use crate::support::{Boxed, int, kernel, rows};
 """
@@ -270,8 +270,8 @@ use std::future::Future;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
-use gather::Kernel;
-use gather_plan::{ArgumentSet, KernelMapBuilder};
+use manifold::Kernel;
+use manifold_plan::{ArgumentSet, KernelMapBuilder};
 
 pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -336,9 +336,9 @@ mod types;
 
 use std::sync::Arc;
 
-use gather::{{Context, Object, Request, Resolver}};
-use gather_plan::{{KernelMap, Service}};
-use gather_schema::Schema;
+use manifold::{{Context, Object, Request, Resolver}};
+use manifold_plan::{{KernelMap, Service}};
+use manifold_schema::Schema;
 
 use types::type_000::Type000;
 
@@ -356,7 +356,7 @@ fn main() {{
 
     let mut map = KernelMap::builder(schema);
     support::rows::<Query>(&mut map, "Query");
-    support::kernel(&mut map, "Query", "first", Resolver::<Query, Object<Type000>, _>::kernel(gather::by_ref(|query: &Query| &query.first)));
+    support::kernel(&mut map, "Query", "first", Resolver::<Query, Object<Type000>, _>::kernel(manifold::by_ref(|query: &Query| &query.first)));
     types::register(&mut map);
     let map = map.build().unwrap_or_else(|errors| panic!("{{errors}}"));
 
@@ -374,7 +374,7 @@ fn main() {{
 
 def types_file(args, edit=None):
     ids = range(args.types)
-    out = "use gather_plan::KernelMapBuilder;\n\n" + "".join(f"pub mod {module_name(i)};\n" for i in ids)
+    out = "use manifold_plan::KernelMapBuilder;\n\n" + "".join(f"pub mod {module_name(i)};\n" for i in ids)
     out += "\npub fn describe(sdl: &mut String) {\n" + "".join(f"    sdl.push_str({module_name(i)}::SDL);\n" for i in ids) + "}\n"
     if args.style != "whole":
         return out + "\npub fn register(map: &mut KernelMapBuilder) {\n" + "".join(f"    {module_name(i)}::register(map);\n" for i in ids) + "}\n"
@@ -383,14 +383,14 @@ def types_file(args, edit=None):
     for i in ids:
         body += registrar(i, fields_of(i, args, edit if i == args.types // 2 else None), "closure").split("\n")[1:-1]
     uses = "".join(f"use {module_name(i)}::*;\n" for i in ids)
-    header = HEADER.replace("#![allow(dead_code, unused_imports, unused_variables, non_camel_case_types)]\n\n", "").replace("use gather_plan::{ArgumentSet, KernelMapBuilder};", "use gather_plan::ArgumentSet;")
+    header = HEADER.replace("#![allow(dead_code, unused_imports, unused_variables, non_camel_case_types)]\n\n", "").replace("use manifold_plan::{ArgumentSet, KernelMapBuilder};", "use manifold_plan::ArgumentSet;")
     return f"#![allow(unused_imports)]\n{header}{uses}{out}\npub fn register(map: &mut KernelMapBuilder) {{\n" + "\n".join(body) + "\n}\n"
 
 
 def manifest(args):
     crates = os.path.abspath(args.crates)
     dependencies = "".join(f"{name} = {{ path = {json.dumps(os.path.join(crates, name))} }}\n"
-                           for name in ["gather", "gather-plan", "gather-schema", "gather-syntax", "gather-engine"])
+                           for name in ["manifold", "manifold-plan", "manifold-schema", "manifold-syntax", "manifold-engine"])
     return f"""[package]
 name = "probe"
 version = "0.0.0"

@@ -11,8 +11,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use gather::{Reply, Stop};
-use gather_http::{HttpRequest, HttpResponse};
+use manifold::{Reply, Stop};
+use manifold_http::{HttpRequest, HttpResponse};
 
 use crate::app::App;
 

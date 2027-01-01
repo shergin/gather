@@ -1,4 +1,4 @@
-//! Long campaigns: `gather-check --cases N --seed S --threads T --mode M`, or `--bytes HEX` for one case.
+//! Long campaigns: `manifold-check --cases N --seed S --threads T --mode M`, or `--bytes HEX` for one case.
 //!
 //! The cases run in a process of their own. A case that ends that process, as one does that
 //! uses up the stack, leaves behind a note of what each thread was working on, and the cases of
@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gather_check::choices::{bytes_for, from_hex, to_hex};
-use gather_check::cover::{Cover, NAMES, counted};
-use gather_check::rig::Fault;
-use gather_check::runner::{Mode, check, check_in, describe, outline, shrink_case};
+use manifold_check::choices::{bytes_for, from_hex, to_hex};
+use manifold_check::cover::{Cover, NAMES, counted};
+use manifold_check::rig::Fault;
+use manifold_check::runner::{Mode, check, check_in, describe, outline, shrink_case};
 
 struct Options {
     from: u64,
@@ -24,7 +24,7 @@ struct Options {
     bytes: Option<Vec<u8>>,
 }
 
-const USAGE: &str = "gather-check [--cases N] [--from N] [--seed S] [--threads T] [--mode plain|threaded] | --bytes HEX";
+const USAGE: &str = "manifold-check [--cases N] [--from N] [--seed S] [--threads T] [--mode plain|threaded] | --bytes HEX";
 
 fn options() -> Option<Options> {
     let mut options = Options { from: 0, cases: 100_000, seed: 1, threads: std::thread::available_parallelism().map_or(1, usize::from), mode: Mode::Plain, bytes: None };
@@ -56,7 +56,7 @@ const BATCH: u64 = 64;
 const TOO_LONG: Duration = Duration::from_secs(30);
 
 /// Where a process that runs cases leaves its notes. It is set for that process only.
-const NOTES: &str = "GATHER_CHECK_NOTES";
+const NOTES: &str = "MANIFOLD_CHECK_NOTES";
 
 fn main() -> ExitCode {
     let Some(options) = options() else {
@@ -93,7 +93,7 @@ fn attempts(mode: Mode) -> usize {
 }
 
 fn supervise(options: &Options) -> ExitCode {
-    let notes: PathBuf = std::env::temp_dir().join(format!("gather-check-{}", std::process::id()));
+    let notes: PathBuf = std::env::temp_dir().join(format!("manifold-check-{}", std::process::id()));
     std::fs::create_dir_all(&notes).expect("notes can be left in the directory for temporary files");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let status = run_again(&args, &notes, false);

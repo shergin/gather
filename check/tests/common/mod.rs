@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use gather_check::model::{Condition, Entry, Field, Kind, Links, Model, Node, Obj, Outcome, Position, Seen, Type};
+use manifold_check::model::{Condition, Entry, Field, Kind, Links, Model, Node, Obj, Outcome, Position, Seen, Type};
 
 /// A type with the levels in `marks`, the outermost first: `!` is non-null, `?` is nullable.
 pub fn ty(kind: Kind, marks: &str) -> Type {
