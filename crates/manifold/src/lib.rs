@@ -156,12 +156,14 @@ pub use manifold_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, St
 /// [`Socket`](manifold_http::Socket) says what a WebSocket is to send. The types of the crate
 /// `http`, which a server hands requests over in, are `manifold::server::http`.
 #[cfg(feature = "http")]
+#[doc(inline)]
 pub use manifold_http as http;
 /// A server on tokio and hyper (the feature `server`): a
 /// [`Handler`](manifold_server::Handler) answers requests with an endpoint of [`http`], and a
 /// [`Server`](manifold_server::Server) listens. Its `manifold::server::http` is the crate
 /// `http`, whose types it takes and gives, and not `manifold::http`.
 #[cfg(feature = "server")]
+#[doc(inline)]
 pub use manifold_server as server;
 
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
