@@ -313,13 +313,10 @@ impl KernelMap {
         let planned = planner.weigh(defaults, operation.span()).and_then(|()| planner.position(operation.root_type(), vec![(operation.selection_set().id(), 0)], 0, operation.span()));
         // A subscription has a second plan, which opens it.
         let planned = planned.and_then(|(root, _)| Ok((root, if planner.subscribes { Some(planner.open(operation)?) } else { None })));
-        let (root, mut open) = planned.map_err(|mut error| {
+        let (root, open) = planned.map_err(|mut error| {
             locate(std::slice::from_mut(&mut error), operation.set.source());
             error
         })?;
-        if let Some((_, _, at)) = &mut open {
-            locate_places(vec![at], operation.set.source());
-        }
         let Planner { mut builder, conjunctions, conditions, work, mut written, .. } = planner;
         // An error at a field says where the field is written, which is found now, while the
         // text is there: one walk through it for every field.
@@ -769,12 +766,15 @@ impl<'a> Planner<'a> {
         builder.name(called(operation));
         let pos = builder.position(object_id(object), rows);
         let field = builder.field(self.map.kernels(), pos, key, Ty::SCALAR, source.kernel).name(format!("{}.{}", parent.name(), own.name()));
-        match (self.map.reader(own.id()), recipe.constant()) {
+        let field = match (self.map.reader(own.id()), recipe.constant()) {
             (Some(reader), _) => reader.give(field, recipe),
             (None, Some(arguments)) => field.args(arguments),
             (None, None) => field.args_from(recipe),
-        };
-        Ok((builder.build(), pos, (at, Location { line: 1, column: 1 })))
+        }
+        .id();
+        let location = Location::of(operation.set.source(), at.start);
+        builder.place(field, Place { line: location.line, column: location.column });
+        Ok((builder.build(), pos, (at, location)))
     }
 
     /// The type of a field as the engine declares it.
