@@ -30,6 +30,11 @@ pub const TEXT: &str = "text/plain; charset=utf-8";
 pub const COMPLETE: &str = "event: complete\ndata: \n\n";
 pub const KEEP_ALIVE: &str = ":\n\n";
 
+/// Awaits what is to come, and fails if it does not.
+pub async fn soon<F: Future>(future: F) -> F::Output {
+    timeout(PATIENCE, future).await.expect("what the test waits for did not come")
+}
+
 pub const fn ms(time: u64) -> Duration {
     Duration::from_millis(time)
 }
@@ -106,7 +111,7 @@ impl Hub {
                 changed.await;
             }
         };
-        timeout(PATIENCE, waiting).await.expect("what the test waits for did not come");
+        soon(waiting).await;
     }
 
     fn listen(&self, name: String) -> Listener {
@@ -405,12 +410,12 @@ impl Kit {
         B: http_body::Body + Send + 'static,
         B::Data: Send,
     {
-        Whole::of(timeout(PATIENCE, self.handler.handle(request)).await.expect("there is no answer")).await
+        Whole::of(soon(self.handler.handle(request)).await).await
     }
 
     /// The stream that answers a document.
     pub async fn stream(&self, document: &str) -> Pieces {
-        Pieces::of(timeout(PATIENCE, self.handler.handle(events(document))).await.expect("there is no answer"))
+        Pieces::of(soon(self.handler.handle(events(document))).await)
     }
 }
 
@@ -524,7 +529,7 @@ pub struct Whole {
 impl Whole {
     pub async fn of<B: http_body::Body<Error: std::fmt::Debug>>(response: Response<B>) -> Whole {
         let (head, body) = response.into_parts();
-        let body = timeout(PATIENCE, body.collect()).await.expect("the body has no end").unwrap().to_bytes();
+        let body = soon(body.collect()).await.unwrap().to_bytes();
         Whole { status: head.status.as_u16(), headers: head.headers, body: String::from_utf8(body.to_vec()).unwrap() }
     }
 
@@ -557,20 +562,20 @@ impl Pieces<Body> {
 
     /// The next piece, `None` at the end, and an error if the stream broke.
     pub async fn take(&mut self) -> Result<Option<String>, Panic> {
-        self.0.frame().await.transpose().map(|frame| frame.map(text))
+        soon(self.0.frame()).await.transpose().map(|frame| frame.map(text))
     }
 }
 
 impl<B: http_body::Body<Data = Bytes, Error: std::fmt::Debug> + Unpin> Pieces<B> {
     /// The next piece, which is to come.
     pub async fn next(&mut self) -> String {
-        text(timeout(PATIENCE, self.0.frame()).await.expect("nothing came").expect("the stream ended").expect("the stream broke"))
+        text(soon(self.0.frame()).await.expect("the stream ended").expect("the stream broke"))
     }
 
     /// Everything that is still to come.
     pub async fn rest(&mut self) -> Vec<String> {
         let mut rest = Vec::new();
-        while let Some(frame) = timeout(PATIENCE, self.0.frame()).await.expect("nothing came") {
+        while let Some(frame) = soon(self.0.frame()).await {
             rest.push(text(frame.expect("the stream broke")));
         }
         rest

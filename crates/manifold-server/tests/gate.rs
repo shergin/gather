@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use http::{Response, StatusCode};
 use manifold::{Budget, Context};
 use manifold_server::{Admission, Body, Gate, Handler};
-use serve_kit::{COMPLETE, Door, Kit, Script, Step, Viewer, Whole, asking, by, endpoint, events, listen, ms, next, post, posted, stopped, tick, viewer};
+use serve_kit::{COMPLETE, Door, Kit, Script, Step, Viewer, Whole, asking, by, endpoint, events, listen, ms, next, post, posted, soon, stopped, tick, viewer};
 use tokio::time::{Instant, sleep};
 
 fn refusal() -> Response<Body> {
@@ -25,7 +25,7 @@ async fn resolvers_read_the_context_that_the_gate_gives() {
 #[tokio::test]
 async fn every_event_of_a_subscription_reads_the_context_of_its_request() {
     let kit = Kit::new();
-    let response = kit.handler.handle(by("Ada", events(r#"subscription { listen(to: "a") { viewer } }"#))).await;
+    let response = soon(kit.handler.handle(by("Ada", events(r#"subscription { listen(to: "a") { viewer } }"#)))).await;
     let mut pieces = serve_kit::Pieces::of(response);
     for number in [1, 2] {
         kit.hub.send("a", number);
@@ -36,7 +36,7 @@ async fn every_event_of_a_subscription_reads_the_context_of_its_request() {
 #[tokio::test]
 async fn a_context_is_a_gate_that_lets_everyone_in_with_itself() {
     let handler = Handler::builder(endpoint().0).gate(Context::new().with(Viewer("everyone".to_owned()))).build();
-    Whole::of(handler.handle(post("{ viewer }")).await).await.is(200, r#"{"data":{"viewer":"everyone"}}"#);
+    Whole::of(soon(handler.handle(post("{ viewer }"))).await).await.is(200, r#"{"data":{"viewer":"everyone"}}"#);
 }
 
 #[tokio::test]
@@ -192,7 +192,7 @@ async fn the_gate_is_not_told_of_what_the_endpoint_refused() {
 #[tokio::test]
 async fn the_gate_is_told_of_the_answer_to_each_event_when_it_is_made() {
     let kit = Kit::new();
-    let mut pieces = serve_kit::Pieces::of(kit.handler.handle(by("Ada", events(&listen("a")))).await);
+    let mut pieces = serve_kit::Pieces::of(soon(kit.handler.handle(by("Ada", events(&listen("a"))))).await);
     assert!(kit.replies().is_empty());
     for number in 1..=3 {
         kit.hub.send("a", number);
@@ -217,6 +217,6 @@ impl Gate for Least {
 #[tokio::test]
 async fn a_gate_says_no_more_than_who_is_let_in() {
     let handler = Handler::builder(endpoint().0).gate(Least(AtomicUsize::new(0))).build();
-    Whole::of(handler.handle(posted(asking("{ viewer }"))).await).await.is(200, r#"{"data":{"viewer":"Ada"}}"#);
+    Whole::of(soon(handler.handle(posted(asking("{ viewer }")))).await).await.is(200, r#"{"data":{"viewer":"Ada"}}"#);
     assert_eq!(handler.gate().0.load(SeqCst), 1);
 }

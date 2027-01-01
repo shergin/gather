@@ -43,7 +43,7 @@ fn calls(squares: &Squares) -> Vec<usize> {
 
 fn streaming(kit: &Kit, document: &str) -> JoinHandle<Vec<String>> {
     let answering = kit.handler.handle(events(document));
-    tokio::spawn(async move { Pieces::of(answering.await).rest().await })
+    tokio::spawn(async move { Pieces::of(soon(answering).await).rest().await })
 }
 
 #[tokio::test]

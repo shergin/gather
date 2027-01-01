@@ -3,7 +3,7 @@
 mod serve_kit;
 
 use futures_util::FutureExt;
-use serve_kit::{COMPLETE, KEEP_ALIVE, Kit, events, listen, ms, next, post, tick};
+use serve_kit::{COMPLETE, KEEP_ALIVE, Kit, events, listen, ms, next, post, soon, tick};
 use tokio::time::Instant;
 
 #[tokio::test]
@@ -39,7 +39,7 @@ async fn a_request_with_one_answer_finishes() {
     let answering = tokio::spawn(kit.handler.handle(post("{ slow(millis: 5000) }")));
     tokio::task::yield_now().await;
     kit.handler.shutdown();
-    serve_kit::Whole::of(answering.await.unwrap()).await.is(200, r#"{"data":{"slow":5000}}"#);
+    serve_kit::Whole::of(soon(answering).await.unwrap()).await.is(200, r#"{"data":{"slow":5000}}"#);
     assert_eq!(start.elapsed(), ms(5_000));
 }
 
@@ -80,7 +80,7 @@ async fn a_handler_without_a_websocket_is_idle() {
     let kit = Kit::new();
     assert_eq!(kit.handler.idle().now_or_never(), Some(()));
     // A stream is part of a connection, which whatever serves it waits for.
-    let _response = kit.handler.handle(events(&listen("a"))).await;
+    let _response = soon(kit.handler.handle(events(&listen("a")))).await;
     assert_eq!(kit.handler.idle().now_or_never(), Some(()));
 }
 

@@ -6,7 +6,7 @@ use http::Request;
 use manifold::Request as EngineRequest;
 use manifold_http::HttpRequest;
 use manifold_server::Handler;
-use serve_kit::{Kit, RESPONSE, TEXT, Whole, asking, endpoint, post};
+use serve_kit::{Kit, RESPONSE, TEXT, Whole, asking, endpoint, post, soon};
 
 #[tokio::test]
 async fn a_query_is_answered() {
@@ -26,7 +26,7 @@ async fn a_mutation_is_there_for_the_next_request() {
 #[tokio::test]
 async fn a_handler_lets_everyone_in_unless_it_is_told_otherwise() {
     let handler = Handler::builder(endpoint().0).build();
-    Whole::of(handler.handle(post("{ hello }")).await).await.is(200, r#"{"data":{"hello":"hello, world"}}"#);
+    Whole::of(soon(handler.handle(post("{ hello }"))).await).await.is(200, r#"{"data":{"hello":"hello, world"}}"#);
 }
 
 #[tokio::test]
@@ -65,7 +65,7 @@ async fn what_the_endpoint_answers_is_passed_on_unchanged() {
                 request = request.header(name, value);
             }
         }
-        let answer = Whole::of(handler.handle(request.body(body.clone()).unwrap()).await).await;
+        let answer = Whole::of(soon(handler.handle(request.body(body.clone()).unwrap())).await).await;
         answer.is(wanted.status, std::str::from_utf8(&wanted.body).unwrap());
         assert_eq!((answer.header("content-type"), answer.header("allow")), (Some(wanted.content_type), wanted.allow), "{method} {query} {body}");
         statuses.push(answer.status);

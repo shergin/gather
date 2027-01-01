@@ -16,16 +16,11 @@ use manifold_server::{Gate, Handler, Server};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::serve_kit::{Door, Kit, PATIENCE, Whole, asking};
-
-/// Awaits what is to come, and fails if it does not.
-pub async fn soon<F: Future>(future: F) -> F::Output {
-    timeout(PATIENCE, future).await.expect("what the test waits for did not come")
-}
+pub use crate::serve_kit::soon;
+use crate::serve_kit::{Door, Kit, Whole, asking};
 
 // ---- The server -------------------------------------------------------------------------
 

@@ -3,7 +3,7 @@
 mod serve_kit;
 
 use manifold_server::Handler;
-use serve_kit::{Door, Kit, Script, Step, Whole, asking, endpoint, ms, post, posted, stopped, viewer};
+use serve_kit::{Door, Kit, Script, Step, Whole, asking, endpoint, ms, post, posted, soon, stopped, viewer};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -32,7 +32,7 @@ async fn a_request_has_half_a_minute_unless_the_handler_says_otherwise() {
     let (endpoint, _hub) = endpoint();
     let handler = Handler::builder(endpoint).build();
     let start = Instant::now();
-    assert_eq!(Whole::of(handler.handle(post(r#"{ wait(on: "never") }"#)).await).await.status, 294);
+    assert_eq!(Whole::of(soon(handler.handle(post(r#"{ wait(on: "never") }"#))).await).await.status, 294);
     assert_eq!(start.elapsed(), ms(30_000));
 }
 

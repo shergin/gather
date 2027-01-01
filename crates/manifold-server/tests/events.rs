@@ -8,13 +8,13 @@ use std::task::Poll;
 use futures_util::FutureExt;
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use serve_kit::{COMPLETE, KEEP_ALIVE, Kit, Pieces, Script, Step, asking, events, listen, ms, next, post, posted, stopped, tick};
+use serve_kit::{COMPLETE, KEEP_ALIVE, Kit, Pieces, Script, Step, asking, events, listen, ms, next, post, posted, soon, stopped, tick};
 use tokio::time::{Instant, sleep};
 
 #[tokio::test]
 async fn the_head_comes_before_the_first_event() {
     let kit = Kit::new();
-    let response = kit.handler.handle(events(&listen("a"))).await;
+    let response = soon(kit.handler.handle(events(&listen("a")))).await;
     assert_eq!((response.status(), response.headers().len()), (http::StatusCode::OK, 3));
     for (name, value) in [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("x-accel-buffering", "no")] {
         assert_eq!(response.headers()[name], value);
@@ -62,7 +62,7 @@ async fn several_lines_of_accept_are_one_value_for_a_stream_too() {
     for line in ["application/json", "text/event-stream"] {
         request.headers_mut().append("accept", line.parse().unwrap());
     }
-    let mut pieces = Pieces::of(Kit::new().handler.handle(request).await);
+    let mut pieces = Pieces::of(soon(Kit::new().handler.handle(request)).await);
     assert_eq!(pieces.rest().await, [next(r#"{"data":{"count":1}}"#), COMPLETE.to_owned()]);
 }
 
@@ -169,7 +169,7 @@ async fn a_query_that_is_answered_as_events_has_the_time_of_any_query() {
     // The time counts from the head here too.
     let mut request = posted(Script::new([Step::Wait(ms(100)), Step::Data(asking(r#"{ hello wait(on: "never") }"#).leak())]));
     request.headers_mut().insert("accept", "text/event-stream".parse().unwrap());
-    let mut pieces = Pieces::of(kit.handler.handle(request).await);
+    let mut pieces = Pieces::of(soon(kit.handler.handle(request)).await);
     assert_eq!(start.elapsed(), ms(100));
     assert_eq!([pieces.next().await, pieces.next().await], [KEEP_ALIVE, KEEP_ALIVE]);
     let cut = format!(r#"{{"errors":[{}],"data":{{"hello":"hello, world","wait":null}}}}"#, stopped(9, "wait"));
@@ -181,7 +181,7 @@ async fn a_query_that_is_answered_as_events_has_the_time_of_any_query() {
 #[tokio::test]
 async fn dropping_the_body_drops_the_source() {
     let kit = Kit::new();
-    let response = kit.handler.handle(events(&listen("a"))).await;
+    let response = soon(kit.handler.handle(events(&listen("a")))).await;
     assert_eq!((kit.hub.opened("a"), kit.hub.dropped("a")), (1, 0));
     drop(response);
     assert_eq!(kit.hub.dropped("a"), 1);

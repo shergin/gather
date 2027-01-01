@@ -4,7 +4,7 @@ mod serve_kit;
 
 use http_body::Body as _;
 use manifold_server::{Admission, Panic};
-use serve_kit::{Door, Kit, Pieces, events, listen, next, post, tick};
+use serve_kit::{Door, Kit, Pieces, events, listen, next, post, soon, tick};
 
 const FAILED: &str = "the server failed to answer this request";
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
@@ -69,7 +69,7 @@ async fn a_panic_in_the_middle_of_a_stream_breaks_it_off() {
 #[tokio::test]
 async fn a_gate_that_panics_at_a_reply_breaks_a_stream_off() {
     let kit = Kit::with(Door::new().replying(|| panic!("a gate of the tests panics")), |handler| handler);
-    let mut pieces = Pieces::of(kit.handler.handle(events("subscription { count(to: 2) }")).await);
+    let mut pieces = Pieces::of(soon(kit.handler.handle(events("subscription { count(to: 2) }"))).await);
     assert_eq!(pieces.take().await, Err(Panic));
     assert_eq!(pieces.take().await, Ok(None));
 }

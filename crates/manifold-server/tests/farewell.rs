@@ -111,7 +111,7 @@ async fn a_handler_is_idle_when_its_last_websocket_is_closed() {
 #[ignore = "a WebSocket is counted when its task first runs, and not when its handshake is answered"]
 async fn a_websocket_is_open_from_its_handshake_on() {
     let kit = Kit::new();
-    let response = kit.handler.handle(handshake().map(|()| String::new())).await;
+    let response = soon(kit.handler.handle(handshake().map(|()| String::new()))).await;
     assert_eq!(response.status(), 101);
     assert_eq!(kit.handler.idle().now_or_never(), None);
     // Nothing serves it, so it is over as soon as its task has run.
@@ -319,5 +319,5 @@ async fn a_server_that_is_told_at_once_serves_nothing() {
     assert!(TcpStream::connect(address).await.is_err());
     // The handler was told to wind down too.
     assert_eq!(kit.stream(&listen("a")).await.rest().await, [COMPLETE]);
-    Whole::of(kit.handler.handle(post("{ hello }")).await).await.is(200, HELLO);
+    Whole::of(soon(kit.handler.handle(post("{ hello }"))).await).await.is(200, HELLO);
 }
