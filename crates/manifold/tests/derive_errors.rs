@@ -999,6 +999,17 @@ fn parameters_that_are_rust_compile() {
     check_accepted("accepted_parameters", accepted_parameters());
 }
 
+/// The same bound on the struct and on its block, where only what is said of a list says that
+/// what is in it borrows nothing.
+#[test]
+#[ignore = "a block does not see that a parameter is `'static` if a bound of another type says so"]
+fn a_block_bounded_through_another_type_compiles() {
+    let source = "trait Kept: Send + Sync + 'static {}
+#[derive(Object)] #[graphql(name = \"Shelf\")] struct Shelf<T> where Vec<T>: Kept { #[graphql(skip)] items: Vec<T>, x: i32 }
+#[resolvers] impl<T> Shelf<T> where Vec<T>: Kept { fn a(&self) -> i32 { 1 } }";
+    check_accepted("accepted_bounds_of_others", vec![("a_block_bounded_through_a_list", source.to_owned())]);
+}
+
 /// `Self` in a bound in the angle brackets, which is a bound like any other.
 #[test]
 fn self_in_a_bound_compiles() {
