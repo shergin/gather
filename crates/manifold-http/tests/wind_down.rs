@@ -297,12 +297,15 @@ fn the_order_of_the_ends() {
 fn a_subscription_that_is_let_go_takes_no_turn_with_it() {
     let kit = Kit::new();
     let mut socket = kit.connect();
-    for (id, document) in [("1", "{ hello }".to_owned()), ("2", listen("a")), ("3", "{ hello }".to_owned())] {
+    for (id, document) in [("1", wait("a")), ("2", listen("b")), ("3", wait("c"))] {
         socket.receive(&subscribe(id, &document));
     }
-    assert_eq!(said_first(&mut socket, 1), [data("1", HELLO)]);
+    assert_eq!(said(&mut socket), [""; 0]);
+    ["a", "c"].iter().for_each(|name| kit.hub.send(name, 1));
+    let ([first, first_over], [third, third_over]) = (waited("1", 1), waited("3", 1));
+    assert_eq!(said_first(&mut socket, 1), [first]);
     socket.wind_down();
-    assert_eq!(said(&mut socket), [data("3", HELLO), complete("1"), complete("3"), AWAY.to_owned()]);
+    assert_eq!(said(&mut socket), [third, first_over, third_over, AWAY.to_owned()]);
 }
 
 /// The client may be done with one before the server has left: with a query, with a subscription,

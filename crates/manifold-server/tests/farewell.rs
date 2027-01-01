@@ -129,7 +129,9 @@ async fn an_event_that_is_being_answered_on_a_websocket_has_its_whole_answer() {
         client.say(&subscribe("1", &held("a", "b"))).await;
         client.say(&subscribe("idle", &listen("c"))).await;
         [1, 2].iter().for_each(|number| kit.hub.send("a", *number));
-        kit.hub.until("b", |channel| channel.opened == 1).await;
+        for name in ["b", "c"] {
+            kit.hub.until(name, |channel| channel.opened == 1).await;
+        }
         if through_server {
             served.stop()
         } else {
