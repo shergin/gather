@@ -218,9 +218,9 @@ A document that is refused is not known to ask for a subscription, and is anythi
   not taken for dead.
 - Drop the `EventBody` when the client closes the connection. That is how it ends a subscription.
 - To end a stream from the server's side, give the `Request` a `Stop` and call `now`. The body then
-  ends with its `complete`. A subscription that had not opened by then is refused, with an event
-  `next` that has the error. A query or a mutation is cut short, so a server that leaves does this
-  to subscriptions alone.
+  ends with its `complete`, after the answer to an event that was being made, as far as it has got.
+  A subscription that had not opened by then is refused, with an event `next` that has the error. A
+  query or a mutation is cut short, so a server that leaves does this to subscriptions alone.
 - `EventBody::is_stream` says whether the events are those of a subscription that has opened. A
   server that holds its requests to a deadline holds to it what is not: a query, a mutation, a
   refusal. The deadline is also for `serve` itself, which waits until a subscription has opened.
@@ -343,8 +343,10 @@ others go on. Without `Socket::time` no operation is bounded by a time.
   sends another.
 - To leave from the server's side, call `Socket::wind_down`, and close the connection when
   `Socket::operations` is 0 and everything was sent. Every subscription ends: with a `complete` if
-  it has opened, and with an `error` if it has not. One that is asked for afterwards is refused.
-  Queries and mutations go on to their answers, also those that are asked for afterwards.
+  it has opened, and with an `error` if it has not. If the answer to one of its events is being made
+  just then, that answer is cut short, and is sent before the `complete`. One that is asked for
+  afterwards is refused. Queries and mutations go on to their answers, also those that are asked for
+  afterwards.
 - To end everything at once, give the `Request` a `Stop` and call `now`. Queries and mutations are
   then cut short as well, and answer with what they have.
 - The example leaves out the pings that find out whether a client is still there, and a bound on how
