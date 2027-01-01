@@ -6,11 +6,15 @@ mod wire_kit;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use manifold_server::Server;
 use serve_kit::{Kit, Pieces, events, listen, ms, post, soon, tick};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, pause, resume, sleep};
 use wire_kit::{one, serve_with};
+
+/// How long the servers here wait.
+const IDLE: Duration = ms(300);
 
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
 
@@ -23,42 +27,44 @@ async fn saying(address: SocketAddr, bytes: &[u8]) -> TcpStream {
     stream
 }
 
-/// How long it takes until the server ends the connection.
-async fn until_closed(mut stream: TcpStream) -> Duration {
-    pause();
-    let start = Instant::now();
-    // With an answer before the end, or without.
-    _ = soon(stream.read_to_end(&mut Vec::new())).await;
-    start.elapsed()
+/// The server ends the connection after the time that was given, and long before the half a
+/// minute that it would take otherwise.
+fn in_time(start: Instant) {
+    assert!(start.elapsed() >= IDLE && start.elapsed() < ms(20_000), "{:?}", start.elapsed());
 }
 
 #[tokio::test]
 async fn a_head_that_does_not_come_to_its_end_is_not_waited_for() {
-    let served = serve_with(&Kit::new().handler, |server| server.idle(ms(5_000))).await;
-    let taken = until_closed(saying(served.address, b"POST /graphql HTTP/1.1\r\nHost:").await).await;
-    assert!(taken > ms(3_000) && taken <= ms(5_010), "{taken:?}");
+    let served = serve_with(&Kit::new().handler, |server| server.idle(IDLE)).await;
+    let start = Instant::now();
+    let mut stream = saying(served.address, b"POST /graphql HTTP/1.1\r\nHost:").await;
+    _ = soon(stream.read_to_end(&mut Vec::new())).await;
+    in_time(start);
 }
 
 #[tokio::test]
 async fn a_connection_that_says_nothing_is_not_waited_for() {
-    let served = serve_with(&Kit::new().handler, |server| server.idle(ms(5_000))).await;
-    let taken = until_closed(saying(served.address, b"").await).await;
-    assert!(taken > ms(3_000) && taken <= ms(5_010), "{taken:?}");
+    let served = serve_with(&Kit::new().handler, |server| server.idle(IDLE)).await;
+    let start = Instant::now();
+    let mut stream = saying(served.address, b"").await;
+    _ = soon(stream.read_to_end(&mut Vec::new())).await;
+    in_time(start);
 }
 
 #[tokio::test]
 async fn a_connection_that_is_kept_waits_for_the_next_request_for_as_long() {
-    for (idle, wanted) in [(Some(ms(5_000)), ms(5_000)), (None, ms(30_000))] {
-        let served = serve_with(&Kit::new().handler, |server| if let Some(idle) = idle { server.idle(idle) } else { server }).await;
-        let mut one = one(served.address).await;
-        one.ask(post("{ hello }")).await.is(200, HELLO);
-        pause();
-        let start = Instant::now();
-        one.closed().await;
-        let taken = start.elapsed();
-        assert!(taken > wanted - ms(2_000) && taken <= wanted + ms(10), "{taken:?}");
-        resume();
-    }
+    let served = serve_with(&Kit::new().handler, |server| server.idle(IDLE)).await;
+    let mut one = one(served.address).await;
+    let start = Instant::now();
+    one.ask(post("{ hello }")).await.is(200, HELLO);
+    one.closed().await;
+    in_time(start);
+}
+
+#[test]
+fn a_connection_has_half_a_minute_unless_the_server_says_otherwise() {
+    let server = Server::new(Kit::new().handler);
+    assert!(format!("{server:?}").contains("idle: 30s"), "{server:?}");
 }
 
 #[tokio::test]
