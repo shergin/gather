@@ -1,6 +1,7 @@
 //! The example without a connection: its schema, how often it asks the store, and what the
 //! server is told of a request besides the response.
 
+use manifold::data::{Change, Impact, Schema};
 use manifold::http::HttpRequest;
 use manifold::server::Handler;
 use manifold::{Budget, Context, Cut, Reply, Request, Response};
@@ -123,8 +124,25 @@ fn a_request_lacks_nothing() {
     assert!(lacking.contains(&"the context has no loader `manifold_example::loaders::BookById`".to_owned()), "{lacking:#?}");
 }
 
+/// What is different between the contract, the schema that clients are written for, and the schema
+/// that the types make.
+fn changes() -> Vec<Change> {
+    let contract: Schema = include_str!("schema.graphql").parse().unwrap();
+    contract.changes_to(sample().endpoint().service().schema())
+}
+
+/// A server that takes the place of another needs this test, with the schema of the other as the
+/// contract: no operation that is valid for it is refused, or answered with a value of another type.
 #[test]
-fn the_schema_is_what_the_types_say() {
-    let library = sample();
-    assert_eq!(library.endpoint().service().schema().to_string(), include_str!("schema.graphql").trim_end());
+fn no_client_of_the_contract_is_broken() {
+    let breaking: Vec<String> = changes().iter().filter(|change| change.impact() == Impact::Breaking).map(Change::to_string).collect();
+    assert!(breaking.is_empty(), "the types break clients of `schema.graphql`:\n{}", breaking.join("\n"));
+}
+
+/// The contract says everything that the types do, so that what is new is held to from the day that
+/// it is there.
+#[test]
+fn the_contract_is_what_the_types_say() {
+    let changes: Vec<String> = changes().iter().map(Change::to_string).collect();
+    assert!(changes.is_empty(), "`schema.graphql` is not what the types say, and is to be written anew:\n{}", changes.join("\n"));
 }

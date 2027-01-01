@@ -26,7 +26,7 @@ one more than a request has.
 | `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
 | `src/main.rs` | the address, and the server until Ctrl-C |
-| `tests/schema.graphql` | the schema that all this makes, held to by a test |
+| `tests/schema.graphql` | the contract: the schema that clients are written for, which tests hold the types to |
 
 `App` in `src/app.rs` is the application as `manifold::server` sees it, a `Gate`. Its `admit` is
 asked about each request before the body is read, and answers with the context that resolvers read,
@@ -240,3 +240,9 @@ cargo test -p manifold-example
 `tests/service.rs` runs requests without a connection. It counts the calls of the loaders, and
 checks what the server is told of a request: its points, whether it was cut short, and why a field
 failed.
+
+It also compares the contract in `tests/schema.graphql` with the schema that the types make
+(`Schema::changes_to`). One test fails if the types break a client of the contract, and prints the
+changes that do. A server that takes the place of another needs that test, with the schema of the
+other server as the contract. A second test fails if anything is different at all, down to a
+description, so that the contract does not go stale.
