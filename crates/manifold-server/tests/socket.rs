@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{Response, StatusCode};
-use manifold::{Budget, Context};
+use manifold::{Budget, Context, Value};
 use manifold_server::{Admission, Body, Close, Gate, Handler};
 use serve_kit::{Door, Kit, Viewer, endpoint, listen, ms, viewer};
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -220,7 +221,7 @@ async fn the_gate_sees_the_payload_and_the_head_of_the_handshake() {
         let seen = seen.clone();
         move |head, payload| {
             let origin = head.headers["origin"].to_str().unwrap().to_owned();
-            seen.lock().unwrap().push((origin, head.uri.to_string(), payload.map(str::to_owned)));
+            seen.lock().unwrap().push((origin, head.uri.to_string(), payload.clone()));
             async { Ok(viewer("Ada")) }
         }
     });
@@ -236,7 +237,8 @@ async fn the_gate_sees_the_payload_and_the_head_of_the_handshake() {
     }
     let seen = seen.lock().unwrap();
     assert!(seen.iter().all(|(origin, uri, _)| origin == "https://example.test" && uri == "/graphql?from=test"), "{seen:?}");
-    assert_eq!(seen.iter().map(|(.., payload)| payload.as_deref()).collect::<Vec<_>>(), [Some(r#"{"token": "t"}"#), None, None]);
+    assert_eq!(seen.iter().map(|(.., payload)| payload.is_null()).collect::<Vec<_>>(), [false, true, true]);
+    assert_eq!(seen.iter().map(|(.., payload)| payload.get("token").and_then(Value::as_str)).collect::<Vec<_>>(), [Some("t"), None, None]);
 }
 
 #[tokio::test]
@@ -311,6 +313,12 @@ async fn a_message_may_be_a_mebibyte_unless_the_handler_says_otherwise() {
     let mut client = connect(served.address).await;
     client.say(&(PING.to_owned() + &" ".repeat((1 << 20) - PING.len()))).await;
     assert_eq!(client.hear().await, PONG);
+    // The head of a frame that says it is a byte longer, which is as far as it is read.
+    let mut head = vec![0x81, 0xff];
+    head.extend(((1_u64 << 20) + 1).to_be_bytes());
+    head.extend([0; 4]);
+    client.0.get_mut().write_all(&head).await.unwrap();
+    assert_eq!(client.hear().await, "1009: Message too big");
 }
 
 #[tokio::test]
@@ -322,7 +330,7 @@ async fn one_operation_too_many_is_refused() {
     client.say(&subscribe("2", &listen("b"))).await;
     client.say(&subscribe("3", &listen("c"))).await;
     let error = client.hear().await;
-    assert!(error.starts_with(r#"{"id":"3","type":"error","payload":[{"message":"this connection runs 2 operations"#), "{error}");
+    assert!(error.starts_with(r#"{"id":"3","type":"error","payload":[{"message":"this connection runs as many operations at once as it may, which is 2"#), "{error}");
     kit.hub.send("b", 1);
     assert_eq!(client.hear().await, heard("2", 1));
     // One that ends makes room.
@@ -412,18 +420,18 @@ async fn a_client_that_closes_ends_its_operations() {
 }
 
 #[tokio::test]
-#[ignore = "the close of a client is not answered: the connection is dropped before the answer is written"]
 async fn a_client_that_closes_is_answered_with_a_close() {
     let served = Kit::new().serve().await;
     for acknowledged in [true, false] {
         let mut client = if acknowledged { connect(served.address).await } else { open(served.address).await };
         client.send(Message::Close(Some(CloseFrame { code: 1000.into(), reason: "done".into() }))).await;
         assert_eq!(client.hear().await, "1000: done", "acknowledged: {acknowledged}");
+        // The server has ended the connection, as is its part.
+        assert!(client.frame().await.is_none());
     }
 }
 
 #[tokio::test]
-#[ignore = "nothing is read from the connection for as long as there is always something to send"]
 async fn a_client_is_heard_while_a_source_always_has_an_event() {
     let served = Kit::new().serve().await;
     let mut client = connect(served.address).await;
@@ -441,4 +449,25 @@ async fn a_handler_with_a_context_for_a_gate_lets_every_connection_in() {
     let mut client = connect(served.address).await;
     client.say(&subscribe("1", "{ viewer }")).await;
     assert_eq!(client.hear().await, data("1", r#"{"viewer":"everyone"}"#));
+}
+
+#[tokio::test]
+async fn a_payload_that_nests_too_deep_closes_the_connection() {
+    let door = Door::new().greeting(|_, _| async { panic!("the gate is not asked") });
+    let served = Kit::with(door, |handler| handler).serve().await;
+    let mut client = open(served.address).await;
+    let depth = Value::MAX_DEPTH + 1;
+    client.say(&format!(r#"{{"type":"connection_init","payload":{{"a":{}{}}}}}"#, "[".repeat(depth), "]".repeat(depth))).await;
+    let close = client.hear().await;
+    assert!(close.starts_with("4400: in the `payload` of `connection_init`, "), "{close}");
+}
+
+#[tokio::test]
+async fn the_gate_is_not_told_of_an_operation_too_many() {
+    let kit = Kit::built(|handler| handler.operations(0));
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    client.say(&subscribe("1", "{ hello }")).await;
+    assert!(client.hear().await.starts_with(r#"{"id":"1","type":"error""#));
+    assert!(kit.replies().is_empty());
 }

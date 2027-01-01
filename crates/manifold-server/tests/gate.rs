@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use http::{Response, StatusCode};
 use manifold::{Budget, Context};
-use manifold_server::{Admission, Body, Gate, Handler};
+use manifold_server::{Admission, Body, Gate, Handler, Peer, plain};
 use serve_kit::{COMPLETE, Door, Kit, Script, Step, Viewer, Whole, asking, by, endpoint, events, listen, ms, next, post, posted, soon, stopped, tick, viewer};
 use tokio::time::{Instant, sleep};
 
@@ -219,4 +219,27 @@ async fn a_gate_says_no_more_than_who_is_let_in() {
     let handler = Handler::builder(endpoint().0).gate(Least(AtomicUsize::new(0))).build();
     Whole::of(soon(handler.handle(posted(asking("{ viewer }")))).await).await.is(200, r#"{"data":{"viewer":"Ada"}}"#);
     assert_eq!(handler.gate().0.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_subscription_that_is_asked_for_as_one_response_is_not_told_of() {
+    let kit = Kit::new();
+    let answer = kit.ask(post(&listen("a"))).await;
+    assert_eq!((answer.status, kit.replies(), kit.hub.opened("a")), (422, vec![], 0));
+    assert!(answer.body.contains("`Accept: text/event-stream`"), "{}", answer.body);
+}
+
+#[tokio::test]
+async fn a_handler_that_is_called_directly_knows_no_peer() {
+    let door = Door::new().admitting(|head| {
+        assert_eq!(head.extensions.get::<Peer>(), None);
+        async { Ok(Admission::default()) }
+    });
+    assert_eq!(Kit::with(door, |handler| handler).ask(post("{ hello }")).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_plain_response_has_a_status_and_a_sentence() {
+    Whole::of(plain(StatusCode::IM_A_TEAPOT, "short and stout")).await.says(418, "short and stout");
+    Whole::of(plain(StatusCode::TOO_MANY_REQUESTS, format!("wait {} seconds", 5))).await.says(429, "wait 5 seconds");
 }

@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::error::Error;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
@@ -18,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message};
+use tower_service::Service;
 
 pub use crate::serve_kit::soon;
 use crate::serve_kit::{Door, Kit, Whole, asking};
@@ -37,7 +39,11 @@ pub async fn serve<G: Gate>(handler: &Handler<G>) -> Served<G> {
     serve_with(handler, |server| server).await
 }
 
-pub async fn serve_with<G: Gate>(handler: &Handler<G>, more: impl FnOnce(Server<G>) -> Server<G>) -> Served<G> {
+pub async fn serve_with<G: Gate, S, B>(handler: &Handler<G>, more: impl FnOnce(Server<G>) -> Server<G, S>) -> Served<G>
+where
+    S: Service<Request<Incoming>, Response = Response<B>, Future: Send + 'static, Error: Into<Box<dyn Error + Send + Sync>>> + Clone + Send + 'static,
+    B: http_body::Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -68,6 +74,8 @@ impl Kit {
 
 /// One connection of HTTP/1.1. Dropping it closes the connection.
 pub struct One {
+    /// The client's own.
+    pub address: SocketAddr,
     sender: http1::SendRequest<Full<Bytes>>,
     connection: JoinHandle<()>,
 }
@@ -80,8 +88,9 @@ impl Drop for One {
 
 pub async fn one(address: SocketAddr) -> One {
     let stream = soon(TcpStream::connect(address)).await.unwrap();
+    let own = stream.local_addr().unwrap();
     let (sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-    One { sender, connection: tokio::spawn(async move { _ = connection.with_upgrades().await }) }
+    One { address: own, sender, connection: tokio::spawn(async move { _ = connection.with_upgrades().await }) }
 }
 
 impl One {
@@ -95,6 +104,11 @@ impl One {
         Whole::of(self.send(request).await).await
     }
 
+    /// Sends a request that is given no response.
+    pub async fn fail(&mut self, request: Request<Full<Bytes>>) {
+        assert!(soon(self.sender.send_request(request)).await.is_err());
+    }
+
     /// Waits until the server has closed the connection.
     pub async fn closed(mut self) {
         soon(&mut self.connection).await.unwrap();
@@ -103,6 +117,8 @@ impl One {
 
 /// One connection of HTTP/2, which the client begins with what it knows the server speaks.
 pub struct Two {
+    /// The client's own.
+    pub address: SocketAddr,
     sender: http2::SendRequest<Full<Bytes>>,
     connection: JoinHandle<()>,
 }
@@ -115,8 +131,9 @@ impl Drop for Two {
 
 pub async fn two(address: SocketAddr) -> Two {
     let stream = soon(TcpStream::connect(address)).await.unwrap();
+    let own = stream.local_addr().unwrap();
     let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
-    Two { sender, connection: tokio::spawn(async move { _ = connection.await }) }
+    Two { address: own, sender, connection: tokio::spawn(async move { _ = connection.await }) }
 }
 
 impl Two {

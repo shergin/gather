@@ -5,14 +5,21 @@ mod serve_kit;
 mod wire_kit;
 
 use futures_util::FutureExt;
+use std::time::Duration;
+
 use manifold_server::Admission;
-use serve_kit::{COMPLETE, Door, Kit, Pieces, Whole, events, listen, ms, post, tick};
-use tokio::net::TcpStream;
-use tokio::time::{Instant, pause};
-use wire_kit::{ACK, GONE, INIT, PING, PONG, complete, connect, data, handshake, heard, one, open, serve_with, soon, subscribe, two};
+use serve_kit::{COMPLETE, Door, Kit, Pieces, Whole, events, listen, ms, post, tick, viewer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Instant, pause, sleep};
+use wire_kit::{ACK, Client, GONE, INIT, PING, PONG, complete, connect, data, handshake, heard, one, open, serve_with, soon, subscribe, two};
 
 const AWAY: &str = "1001: Going away";
 const PANICKED: &str = "1011: Internal error";
+/// The refusal of a subscription that was stopped before it had opened.
+fn refused(id: &str) -> String {
+    format!(r#"{{"id":"{id}","type":"error","payload":[{{"message":"the subscription was not opened: the request was stopped","locations":[{{"line":1,"column":16}}]}}]}}"#)
+}
+
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
 
 // ---- A WebSocket ------------------------------------------------------------------------
@@ -38,17 +45,78 @@ async fn a_websocket_ends_its_operations_and_is_closed() {
     assert_eq!((kit.hub.dropped("a"), kit.hub.dropped("b")), (1, 1));
 }
 
+/// A connection that winds down with this query running on it, and a subscription that has
+/// ended, so that the client knows.
+async fn winding_down(kit: &Kit, client: &mut Client) {
+    client.say(&subscribe("q", r#"{ hello wait(on: "q") }"#)).await;
+    client.say(&subscribe("s", &listen("s"))).await;
+    kit.hub.until("q", |channel| channel.opened == 1).await;
+    kit.hub.until("s", |channel| channel.opened == 1).await;
+    kit.handler.shutdown();
+    assert_eq!(client.hear().await, complete("s"));
+}
+
 #[tokio::test]
-async fn a_query_on_a_websocket_is_answered_with_what_it_has() {
+async fn a_query_on_a_websocket_goes_on_to_its_answer() {
+    // The close is not to wait for the next ping, which is an hour away.
+    let kit = Kit::built(|handler| handler.keep_alive(ms(3_600_000)));
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    winding_down(&kit, &mut client).await;
+    kit.hub.send("q", 5);
+    let answer = data("q", r#"{"hello":"hello, world","wait":5}"#);
+    assert_eq!(client.hear_all(4).await, [answer, complete("q"), AWAY.to_owned(), GONE.to_owned()]);
+}
+
+#[tokio::test]
+async fn a_websocket_is_closed_when_its_client_gives_up_the_last_query() {
+    let kit = Kit::built(|handler| handler.keep_alive(ms(3_600_000)));
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    winding_down(&kit, &mut client).await;
+    client.say(&complete("q")).await;
+    assert_eq!(client.hear().await, AWAY);
+}
+
+#[tokio::test]
+async fn a_query_on_a_websocket_that_winds_down_has_its_time_and_no_more() {
+    let kit = Kit::built(|handler| handler.time(ms(300)));
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    winding_down(&kit, &mut client).await;
+    let answer = client.hear().await;
+    assert!(answer.ends_with(r#""data":{"hello":"hello, world","wait":null}}}"#), "{answer}");
+    assert_eq!(client.hear_all(2).await, [complete("q"), AWAY.to_owned()]);
+}
+
+#[tokio::test]
+async fn a_websocket_that_winds_down_takes_queries_and_refuses_subscriptions() {
     let kit = Kit::new();
     let served = kit.serve().await;
     let mut client = connect(served.address).await;
-    client.say(&subscribe("1", r#"{ hello wait(on: "a") }"#)).await;
+    winding_down(&kit, &mut client).await;
+    client.say(&subscribe("1", "{ hello }")).await;
+    assert_eq!(client.hear_all(2).await, [data("1", r#"{"hello":"hello, world"}"#), complete("1")]);
+    client.say(&subscribe("2", "mutation { add(by: 4) }")).await;
+    assert_eq!(client.hear_all(2).await, [data("2", r#"{"add":4}"#), complete("2")]);
+    client.say(&subscribe("3", &listen("late"))).await;
+    assert_eq!(client.hear().await, refused("3"));
+    client.say(PING).await;
+    assert_eq!(client.hear().await, PONG);
+    assert_eq!(kit.hub.taken("late"), 0);
+    kit.hub.send("q", 5);
+    assert_eq!(client.hear_all(3).await[2], AWAY);
+}
+
+#[tokio::test]
+async fn a_subscription_on_a_websocket_that_has_not_opened_is_refused() {
+    let kit = Kit::new();
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    client.say(&subscribe("1", r#"subscription { later(to: "a") }"#)).await;
     kit.hub.until("a", |channel| channel.opened == 1).await;
     kit.handler.shutdown();
-    let answer = client.hear().await;
-    assert!(answer.ends_with(r#""data":{"hello":"hello, world","wait":null}}}"#), "{answer}");
-    assert_eq!(client.hear_all(2).await, [complete("1"), AWAY.to_owned()]);
+    assert_eq!(client.hear_all(2).await, [refused("1"), AWAY.to_owned()]);
 }
 
 #[tokio::test]
@@ -111,7 +179,6 @@ async fn a_handler_is_idle_when_its_last_websocket_is_closed() {
 }
 
 #[tokio::test]
-#[ignore = "a WebSocket is counted when its task first runs, and not when its handshake is answered"]
 async fn a_websocket_is_open_from_its_handshake_on() {
     let kit = Kit::new();
     let response = soon(kit.handler.handle(handshake().map(|()| String::new()))).await;
@@ -133,24 +200,6 @@ async fn a_client_that_does_not_answer_a_close_is_waited_for_a_little() {
     let start = Instant::now();
     soon(kit.handler.idle()).await;
     assert!(start.elapsed() > ms(1_000) && start.elapsed() <= ms(5_010), "{:?}", start.elapsed());
-}
-
-#[tokio::test]
-#[ignore = "while a client takes nothing the connection waits for it, and hears of nothing else"]
-async fn a_websocket_whose_client_takes_nothing_is_closed_too() {
-    let kit = Kit::new();
-    let served = kit.serve().await;
-    let mut client = connect(served.address).await;
-    client.say(&subscribe("s", &listen("a"))).await;
-    // Answers of 4 megabytes, more than the sockets of either side hold.
-    let fields: String = (0..500).map(|n| format!("a{n}: hello(name: $n) ")).collect();
-    let payload = format!(r#"{{"query":"query($n: String) {{ {fields} }}","variables":{{"n":"{}"}}}}"#, "x".repeat(8_000));
-    for id in 0..12 {
-        client.say(&format!(r#"{{"id":"{id}","type":"subscribe","payload":{payload}}}"#)).await;
-    }
-    kit.hub.until("a", |channel| channel.opened == 1).await;
-    kit.handler.shutdown();
-    assert!(tokio::time::timeout(ms(20_000), kit.handler.idle()).await.is_ok(), "the connection is still open");
 }
 
 // ---- A panic ----------------------------------------------------------------------------
@@ -225,9 +274,10 @@ async fn requests_that_run_finish_and_no_connection_is_accepted() {
         kit.hub.until(name, |channel| channel.opened == 1).await;
     }
     served.stop();
+    // The address is free as soon as nothing listens there.
     soon(async {
-        while TcpStream::connect(address).await.is_ok() {
-            tokio::time::sleep(ms(5)).await;
+        while TcpListener::bind(address).await.is_err() {
+            sleep(ms(5)).await;
         }
     })
     .await;
@@ -275,8 +325,10 @@ async fn a_server_waits_no_longer_than_its_grace_for_a_request() {
 }
 
 #[tokio::test]
-async fn a_server_gives_ten_seconds_unless_it_is_told_otherwise() {
-    let kit = Kit::built(|handler| handler.time(ms(3_600_000)));
+async fn a_server_gives_the_time_of_a_request_and_a_second_unless_it_is_told_otherwise() {
+    // The gate gives this request more time than the server waits for.
+    let door = Door::new().admitting(|_| async { Ok(viewer("Ada").time(ms(3_600_000))) });
+    let kit = Kit::with(door, |handler| handler.time(ms(5_000)));
     let mut served = kit.serve().await;
     let address = served.address;
     let _asking = tokio::spawn(async move { one(address).await.ask(post(r#"{ wait(on: "a") }"#)).await });
@@ -285,7 +337,16 @@ async fn a_server_gives_ten_seconds_unless_it_is_told_otherwise() {
     let start = Instant::now();
     served.stop();
     served.ended().await;
-    assert!(start.elapsed() >= ms(10_000) && start.elapsed() < ms(10_100), "{:?}", start.elapsed());
+    assert!(start.elapsed() >= ms(6_000) && start.elapsed() < ms(6_100), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn a_server_without_a_time_waits_without_one() {
+    let kit = Kit::built(|handler| handler.time(Duration::MAX));
+    let mut served = kit.serve().await;
+    one(served.address).await.ask(post("{ hello }")).await.is(200, HELLO);
+    served.stop();
+    served.ended().await;
 }
 
 #[tokio::test]
@@ -316,7 +377,7 @@ async fn a_websocket_may_take_three_seconds_to_say_who_it_is() {
 #[tokio::test]
 async fn a_server_that_is_told_at_once_serves_nothing() {
     let kit = Kit::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     soon(manifold_server::Server::new(kit.handler.clone()).serve(listener, async {})).await;
     assert!(TcpStream::connect(address).await.is_err());

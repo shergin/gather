@@ -16,7 +16,7 @@ use http::request::Parts;
 use http::{HeaderMap, Request, Response};
 use http_body::{Frame, SizeHint};
 use http_body_util::{BodyExt, Full};
-use manifold::{Context, EventStream, Failure, Loaded, Loader, Lookup, Object, Reply, Resource, Schema, resolvers};
+use manifold::{Context, EventStream, Failure, Loaded, Loader, Lookup, Object, Reply, Resource, Schema, Value, resolvers};
 use manifold_server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, Panic};
 use tokio::sync::Notify;
 use tokio::time::{Sleep, sleep, timeout};
@@ -312,7 +312,7 @@ pub fn endpoint() -> (Endpoint, Hub) {
 
 type Later<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Admit = Box<dyn Fn(&Parts) -> Later<Result<Admission, Response<Body>>> + Send + Sync>;
-type Greet = Box<dyn Fn(&Parts, Option<&str>) -> Later<Result<Admission, Close>> + Send + Sync>;
+type Greet = Box<dyn Fn(&Parts, &Value) -> Later<Result<Admission, Close>> + Send + Sync>;
 
 /// A gate that does as a test says, and records what it is told. Unless a test says otherwise it
 /// lets everyone in, as the viewer that the header `Authorization` names.
@@ -347,7 +347,7 @@ impl Door {
         self
     }
 
-    pub fn greeting<F: Future<Output = Result<Admission, Close>> + Send + 'static>(mut self, greet: impl Fn(&Parts, Option<&str>) -> F + Send + Sync + 'static) -> Door {
+    pub fn greeting<F: Future<Output = Result<Admission, Close>> + Send + 'static>(mut self, greet: impl Fn(&Parts, &Value) -> F + Send + Sync + 'static) -> Door {
         self.greet = Box::new(move |head, payload| Box::pin(greet(head, payload)));
         self
     }
@@ -369,7 +369,7 @@ impl Gate for Door {
         (self.admit)(head).await
     }
 
-    async fn admit_socket(&self, head: &Parts, payload: Option<&str>) -> Result<Admission, Close> {
+    async fn admit_socket(&self, head: &Parts, payload: &Value) -> Result<Admission, Close> {
         (self.greet)(head, payload).await
     }
 
