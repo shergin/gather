@@ -81,7 +81,7 @@ fn a_change_by_itself() {
     let second = schema("type T { b: E } enum E { A B } type Mutation { m: Int }");
     let changes = first.changes_to(&second);
     let shown: Vec<String> = changes.iter().map(Change::to_string).collect();
-    assert_eq!(shown, ["safe: there are mutations, which start at `Mutation`", "breaking: field `T.a` is gone", "dangerous: value `E.B` is new", "safe: type `Mutation` is new"]);
+    assert_eq!(shown, ["safe: there are mutations now, which start at `Mutation`", "breaking: field `T.a` is gone", "dangerous: value `E.B` is new", "safe: type `Mutation` is new"]);
     let parts: Vec<_> = changes.iter().map(|change| (change.impact(), change.coordinate())).collect();
     assert_eq!(parts, [(Impact::Safe, None), (Impact::Breaking, Some("T.a")), (Impact::Dangerous, Some("E.B")), (Impact::Safe, Some("Mutation"))]);
     assert_eq!(changes[1].message(), "field `T.a` is gone");
@@ -102,14 +102,14 @@ fn root_types() {
     let with = |roots: &str| format!("schema {{ query: Query {roots} }} {types}");
     let (none, mutation, other, both) = (with(""), with("mutation: A"), with("mutation: B"), with("mutation: A subscription: B"));
     changes(&[
-        (&none, &mutation, &["safe: there are mutations, which start at `A`"]),
+        (&none, &mutation, &["safe: there are mutations now, which start at `A`"]),
         (&mutation, &none, &["breaking: there are no mutations any more"]),
         (&mutation, &other, &["breaking: mutations start at `B`, and started at `A`"]),
-        (&mutation, &both, &["safe: there are subscriptions, which start at `B`"]),
+        (&mutation, &both, &["safe: there are subscriptions now, which start at `B`"]),
         (&both, &none, &["breaking: there are no mutations any more", "breaking: there are no subscriptions any more"]),
         (&none, &format!("schema {{ query: A }} {types}"), &["breaking: queries start at `A`, and started at `Query`"]),
         // With a type that is new or gone.
-        ("type Query { a: Int }", "type Query { a: Int } type Mutation { a: Int }", &["safe: there are mutations, which start at `Mutation`", "safe Mutation: type `Mutation` is new"]),
+        ("type Query { a: Int }", "type Query { a: Int } type Mutation { a: Int }", &["safe: there are mutations now, which start at `Mutation`", "safe Mutation: type `Mutation` is new"]),
         (
             "type Query { a: Int } type Subscription { a: Int }",
             "type Query { a: Int }",
@@ -203,14 +203,14 @@ fn members_of_a_union() {
     let types = "type A { a: Int } type B { a: Int }";
     let of = |members: &str| format!("{types} union U = {members}");
     changes(&[
-        (&of("A"), &of("A | B"), &["dangerous U: type `B` is in union `U`"]),
+        (&of("A"), &of("A | B"), &["dangerous U: type `B` is in union `U` now"]),
         (&of("A | B"), &of("A"), &["breaking U: type `B` is not in union `U` any more"]),
-        (&of("A"), &of("B"), &["breaking U: type `A` is not in union `U` any more", "dangerous U: type `B` is in union `U`"]),
+        (&of("A"), &of("B"), &["breaking U: type `A` is not in union `U` any more", "dangerous U: type `B` is in union `U` now"]),
         (&of("A | B"), &of("B | A"), &[]),
         // One that is gone is gone everywhere, and is said once. One that is new is said of
         // the union as well: that is what a client may be answered with.
         ("type A { a: Int } type B { a: Int } union U = A | B", "type A { a: Int } union U = A", &["breaking B: type `B` is gone"]),
-        ("type A { a: Int } union U = A", "type A { a: Int } type B { a: Int } union U = A | B", &["dangerous U: type `B` is in union `U`", "safe B: type `B` is new"]),
+        ("type A { a: Int } union U = A", "type A { a: Int } type B { a: Int } union U = A | B", &["dangerous U: type `B` is in union `U` now", "safe B: type `B` is new"]),
     ]);
 }
 
@@ -220,19 +220,19 @@ fn members_of_a_union() {
 fn types_that_implement_an_interface() {
     let of = |x: &str, i: &str| format!("interface I {i} {{ a: Int }} interface J {{ a: Int }} type X {x} {{ a: Int }}");
     changes(&[
-        (&of("", ""), &of("implements I", ""), &["dangerous I: type `X` implements interface `I`"]),
+        (&of("", ""), &of("implements I", ""), &["dangerous I: type `X` implements interface `I` now"]),
         (&of("implements I", ""), &of("", ""), &["breaking I: type `X` does not implement interface `I` any more"]),
-        (&of("implements I", ""), &of("implements J", ""), &["breaking I: type `X` does not implement interface `I` any more", "dangerous J: type `X` implements interface `J`"]),
+        (&of("implements I", ""), &of("implements J", ""), &["breaking I: type `X` does not implement interface `I` any more", "dangerous J: type `X` implements interface `J` now"]),
         (&of("implements I & J", ""), &of("implements J & I", ""), &[]),
         // An interface by itself, and with an object type that has to say the same.
-        (&of("", ""), &of("", "implements J"), &["safe I: interface `I` implements `J`"]),
+        (&of("", ""), &of("", "implements J"), &["safe I: interface `I` implements `J` now"]),
         (&of("", "implements J"), &of("", ""), &["safe I: interface `I` does not implement `J` any more"]),
-        (&of("implements I", ""), &of("implements I & J", "implements J"), &["safe I: interface `I` implements `J`", "dangerous J: type `X` implements interface `J`"]),
+        (&of("implements I", ""), &of("implements I & J", "implements J"), &["safe I: interface `I` implements `J` now", "dangerous J: type `X` implements interface `J` now"]),
         // With an interface or an object type that is gone or new.
         ("interface I { a: Int } type X implements I { a: Int } interface J implements I { a: Int }", "type X { a: Int } interface J { a: Int }", &["breaking I: interface `I` is gone"]),
         ("type X { a: Int } interface J { a: Int }", "interface I { a: Int } type X implements I { a: Int } interface J implements I { a: Int }", &["safe I: interface `I` is new"]),
         ("interface I { a: Int } type X implements I { a: Int }", "interface I { a: Int }", &["breaking X: type `X` is gone"]),
-        ("interface I { a: Int }", "interface I { a: Int } type X implements I { a: Int }", &["dangerous I: type `X` implements interface `I`", "safe X: type `X` is new"]),
+        ("interface I { a: Int }", "interface I { a: Int } type X implements I { a: Int }", &["dangerous I: type `X` implements interface `I` now", "safe X: type `X` is new"]),
     ]);
 }
 
@@ -240,7 +240,7 @@ fn types_that_implement_an_interface() {
 fn where_a_scalar_is_specified() {
     let (none, a, b) = ("scalar S", "scalar S @specifiedBy(url: \"https://a\")", "scalar S @specifiedBy(url: \"https://b\")");
     changes(&[
-        (none, a, &["safe S: scalar `S` is specified by \"https://a\""]),
+        (none, a, &["safe S: scalar `S` is specified by \"https://a\" now"]),
         (a, none, &["safe S: scalar `S` does not say any more where it is specified"]),
         (a, b, &["dangerous S: scalar `S` is specified by \"https://b\", and was by \"https://a\""]),
     ]);
@@ -472,10 +472,50 @@ fn what_is_said_of_a_default() {
             &with("Int = null"),
             &["safe T.f(a:): argument `T.f(a:)` is of type `Int`, and was of type `Int!`", "safe T.f(a:): argument `T.f(a:)` need not be given, and is `null` then"],
         ),
-        // With a type that does not, what the default is makes nothing better.
-        (&with("Int = 1"), &with("Int! = 2"), &["breaking T.f(a:): argument `T.f(a:)` is of type `Int!`, and was of type `Int`"]),
         ("input P { a: Int = 1 }", "input P { a: Int = 2 }", &["dangerous P.a: input field `P.a` is `2` where it is not given, and was `1`"]),
         ("input P { a: Int! = 1 }", "input P { a: Int! }", &["breaking P.a: input field `P.a` has to be given, and was `1` where it was not"]),
+    ]);
+}
+
+/// Whatever a type that is another does, the default beside it is a change of its own, as far as
+/// the one value can be taken for the other.
+#[test]
+fn defaults_beside_another_type() {
+    let with = |argument: &str| format!("type T {{ f(a: {argument}): Int }} enum E {{ A }}");
+    let ty = |was: &str, is: &str| format!("breaking T.f(a:): argument `T.f(a:)` is of type `{is}`, and was of type `{was}`");
+    for (was, is, default) in [
+        ("Int = 1", "Int! = 1", None),
+        ("Int = 1", "Int! = 2", Some("dangerous T.f(a:): argument `T.f(a:)` is `2` where it is not given, and was `1`")),
+        ("Int = 1", "Int!", Some("breaking T.f(a:): argument `T.f(a:)` has to be given, and was `1` where it was not")),
+        ("Int", "Int! = 1", Some("dangerous T.f(a:): argument `T.f(a:)` is `1` where it is not given, and had no default")),
+        ("Int = 1", "[Int]", Some("dangerous T.f(a:): argument `T.f(a:)` has no default any more, which was `1`")),
+        ("Int!", "[Int] = 1", Some("safe T.f(a:): argument `T.f(a:)` need not be given, and is `1` then")),
+        // The same for the other type, in its own writing.
+        ("Int = 1", "[Int] = [1]", None),
+        ("Int = 1", "Float = 1.0", None),
+        ("Int = 1", "ID = \"1\"", None),
+        ("Int = 1", "[Int] = [1, 1]", Some("dangerous T.f(a:): argument `T.f(a:)` is `[1, 1]` where it is not given, and was `1`")),
+        // What the one was, the other cannot be.
+        ("Int = 1", "String = \"1\"", Some("dangerous T.f(a:): argument `T.f(a:)` is `\"1\"` where it is not given, and was `1`")),
+        ("Int = 1", "E = A", Some("dangerous T.f(a:): argument `T.f(a:)` is `A` where it is not given, and was `1`")),
+    ] {
+        let named = |argument: &str| argument.split(" =").next().unwrap().to_owned();
+        let ty = ty(&named(was), &named(is));
+        let expected: Vec<&str> = [&*ty].into_iter().chain(default).collect();
+        changes(&[(&with(was), &with(is), &expected)]);
+    }
+    changes(&[
+        (
+            "input P { a: Int = 1 }",
+            "input P { a: Int! = 2 }",
+            &["breaking P.a: input field `P.a` is of type `Int!`, and was of type `Int`", "dangerous P.a: input field `P.a` is `2` where it is not given, and was `1`"],
+        ),
+        // Nobody who writes an operation gives this one.
+        (
+            "directive @d(a: Int = 1) on OBJECT",
+            "directive @d(a: ID!) on OBJECT",
+            &["safe @d(a:): argument `@d(a:)` is of type `ID!`, and was of type `Int`", "safe @d(a:): argument `@d(a:)` has to be given, and was `1` where it was not"],
+        ),
     ]);
 }
 
@@ -570,7 +610,6 @@ fn a_default_that_leaves_out_a_field() {
 /// The order of the fields of an input object is no difference, and neither is the order that a
 /// default gives them in, nor both.
 #[test]
-#[ignore = "`Comparison::defaults` compares what two defaults are made as with `==`, which goes by the order of the fields: that is the order of the input object, which may be another in the other schema"]
 fn a_default_in_the_order_of_its_type() {
     same("type T { f(p: P = { x: 1, y: 2 }): Int } input P { x: Int y: Int }", "type T { f(p: P = { y: 2, x: 1 }): Int } input P { y: Int x: Int }");
     same("type T { f(p: P = { x: 1, y: 2 }): Int } input P { x: Float y: Int }", "type T { f(p: P = { x: 1.0, y: 2 }): Int } input P { y: Int x: Float }");
@@ -579,7 +618,6 @@ fn a_default_in_the_order_of_its_type() {
 /// A default that is the same and written otherwise, where its input object has a new field: the
 /// field is new, and that is all.
 #[test]
-#[ignore = "`Comparison::defaults` compares what two defaults are made as, and the second is made with the default of the new field in it"]
 fn a_default_beside_a_new_field() {
     changes(&[("type T { f(p: P = { x: 1 }): Int } input P { x: Float }", "type T { f(p: P = { x: 1.0 }): Int } input P { x: Float y: Int = 3 }", &["safe P.y: input field `P.y` is new"])]);
 }
@@ -660,7 +698,7 @@ fn locations_of_a_directive() {
         changes(&[
             (&alone, "", &[&format!("{breaking} @d: directive `@d` is gone")]),
             ("", &alone, &["safe @d: directive `@d` is new"]),
-            (&without, &both, &[&format!("safe @d: directive `@d` can be applied to {location}")]),
+            (&without, &both, &[&format!("safe @d: directive `@d` can be applied to {location} now")]),
             (&both, &without, &[&format!("{breaking} @d: directive `@d` cannot be applied to {location} any more")]),
         ]);
     }
@@ -674,7 +712,7 @@ fn directives_for_clients_and_for_schemas() {
         let with = |arguments: &str| format!("directive @d{arguments} on {locations}");
         let (none, more) = (with(""), with(" repeatable"));
         for (first, second, impact, coordinate, message) in [
-            (&*none, &*more, "safe", "@d", "directive `@d` can be repeated"),
+            (&*none, &*more, "safe", "@d", "directive `@d` can be repeated now"),
             (&more, &none, breaking, "@d", "directive `@d` cannot be repeated any more"),
             (&none, &with("(a: Int = 1)"), "safe", "@d(a:)", "argument `@d(a:)` is new"),
             (&none, &with("(a: Int!)"), breaking, "@d(a:)", "argument `@d(a:)` is new, and has to be given"),
@@ -747,7 +785,8 @@ fn descriptions() {
     for (coordinate, called) in THINGS {
         let (none, one, other, empty) = (described(coordinate, ""), described(coordinate, "\"one\" "), described(coordinate, "\"\"\"\n  other\n\"\"\" "), described(coordinate, "\"\" "));
         let at = if coordinate.is_empty() { "safe".to_owned() } else { format!("safe {coordinate}") };
-        let (new, gone, another) = (format!("{at}: {called} has a description"), format!("{at}: {called} has no description any more"), format!("{at}: {called} has another description"));
+        let (new, gone, another) =
+            (format!("{at}: {called} has a description now"), format!("{at}: {called} has no description any more"), format!("{at}: {called} has another description"));
         changes(&[(&none, &one, &[&new]), (&one, &none, &[&gone]), (&one, &other, &[&another]), (&none, &empty, &[&new]), (&one, &described(coordinate, "\"\"\"one\"\"\" "), &[])]);
     }
 }
@@ -772,11 +811,16 @@ fn deprecations() {
     for coordinate in places {
         let (_, called) = THINGS.iter().find(|(thing, _)| *thing == coordinate).expect("the thing has a name");
         let (none, default, reason) = (with(coordinate, ""), with(coordinate, "@deprecated"), with(coordinate, "@deprecated(reason: \"it is old\")"));
+        let empty = with(coordinate, "@deprecated(reason: \"\")");
         changes(&[
-            (&none, &reason, &[&format!("safe {coordinate}: {called} is deprecated: it is old")]),
-            (&none, &default, &[&format!("safe {coordinate}: {called} is deprecated: No longer supported")]),
+            (&none, &reason, &[&format!("safe {coordinate}: {called} is deprecated now, for this reason: it is old")]),
+            (&none, &default, &[&format!("safe {coordinate}: {called} is deprecated now, for this reason: No longer supported")]),
             (&reason, &none, &[&format!("safe {coordinate}: {called} is not deprecated any more")]),
-            (&default, &reason, &[&format!("safe {coordinate}: {called} is deprecated for another reason: it is old")]),
+            (&default, &reason, &[&format!("safe {coordinate}: {called} was deprecated before, and is for this reason: it is old")]),
+            (&none, &empty, &[&format!("safe {coordinate}: {called} is deprecated now, with no reason")]),
+            (&reason, &empty, &[&format!("safe {coordinate}: {called} was deprecated before, and is with no reason")]),
+            (&empty, &reason, &[&format!("safe {coordinate}: {called} was deprecated before, and is for this reason: it is old")]),
+            (&empty, &none, &[&format!("safe {coordinate}: {called} is not deprecated any more")]),
             (&default, &with(coordinate, "@deprecated(reason: \"No longer supported\")"), &[]),
         ]);
     }
@@ -817,18 +861,26 @@ fn directives_that_are_applied() {
 }
 
 /// What is built in can have a directive of the schema's own applied to it, and is written with
-/// it, as an extension.
+/// it, as an extension. What is said of it comes before what is said of the schema's own types.
 #[test]
-#[ignore = "`Comparison::schemas` leaves out every type and every directive that is built in, and with them what a schema applies to those"]
 fn directives_that_are_applied_to_what_is_built_in() {
-    changes(&[
-        ("directive @mark on SCALAR", "directive @mark on SCALAR extend scalar Int @mark", &["safe Int: scalar `Int` has other directives applied to it"]),
-        (
-            "directive @mark on DIRECTIVE_DEFINITION",
-            "directive @mark on DIRECTIVE_DEFINITION extend directive @skip @mark",
-            &["safe @skip: directive `@skip` has other directives applied to it"],
-        ),
-    ]);
+    const MARK: &str = "directive @mark repeatable on SCALAR | DIRECTIVE_DEFINITION scalar S";
+    let scalars = ["String", "Int", "Float", "Boolean", "ID"].map(|name| (format!("scalar {name}"), name.to_owned(), format!("scalar `{name}`")));
+    let directives = ["include", "skip", "deprecated", "specifiedBy", "oneOf"].map(|name| (format!("directive @{name}"), format!("@{name}"), format!("directive `@{name}`")));
+    for (thing, at, called) in scalars.iter().chain(&directives) {
+        let (one, two) = (format!("{MARK} extend {thing} @mark"), format!("{MARK} extend {thing} @mark @mark"));
+        let expected = format!("safe {at}: {called} has other directives applied to it");
+        changes(&[(MARK, &one, &[&expected]), (&one, &two, &[&expected]), (&two, MARK, &[&expected])]);
+    }
+    changes(&[(
+        MARK,
+        "extend directive @skip @mark scalar S @mark extend scalar Int @mark directive @mark repeatable on SCALAR | DIRECTIVE_DEFINITION",
+        &[
+            "safe Int: scalar `Int` has other directives applied to it",
+            "safe @skip: directive `@skip` has other directives applied to it",
+            "safe S: scalar `S` has other directives applied to it",
+        ],
+    )]);
 }
 
 /// A directive that the specification defines is compared by what it says.
@@ -840,8 +892,8 @@ fn directives_of_the_specification_that_are_applied() {
             "input P @oneOf { a: Int } scalar S @specifiedBy(url: \"u\") type T { a: Int @deprecated }",
             &[
                 "breaking P: input object `P` is given exactly one field, and was given any number",
-                "safe S: scalar `S` is specified by \"u\"",
-                "safe T.a: field `T.a` is deprecated: No longer supported",
+                "safe S: scalar `S` is specified by \"u\" now",
+                "safe T.a: field `T.a` is deprecated now, for this reason: No longer supported",
             ],
         ),
         ("directive @mark on SCALAR scalar S @mark @specifiedBy(url: \"u\")", "directive @mark on SCALAR scalar S @specifiedBy(url: \"u\") @mark", &[]),
@@ -914,31 +966,31 @@ fn the_order_of_changes() {
         .replace("directive @new on OBJECT", "directive @new repeatable on SCHEMA")
         .as_str(),
         &[
-            "safe: there are mutations, which start at `New`",
+            "safe: there are mutations now, which start at `New`",
             "safe: the schema has no description any more",
             "safe: the schema has other directives applied to it",
             "safe Query.q: field `Query.q` is of type `Int!`, and was of type `Int`",
             "breaking Query.q(a:): argument `Query.q(a:)` is of type `Int!`, and was of type `Int`",
-            "safe Query.q(a:): argument `Query.q(a:)` has a description",
+            "safe Query.q(a:): argument `Query.q(a:)` has a description now",
             "breaking Query.q(b:): argument `Query.q(b:)` is gone",
             "safe Query.q(c:): argument `Query.q(c:)` is new",
-            "safe Query.q: field `Query.q` has a description",
+            "safe Query.q: field `Query.q` has a description now",
             "breaking Query.r: field `Query.r` is gone",
             "safe Query.s: field `Query.s` is new",
-            "safe E.A: value `E.A` is deprecated: ",
+            "safe E.A: value `E.A` is deprecated now, with no reason",
             "safe E.B: value `E.B` is gone",
             "safe E.C: value `E.C` is new",
-            "safe T: type `T` has a description",
+            "safe T: type `T` has a description now",
             "breaking T.a: field `T.a` is gone",
             "breaking T.b: field `T.b` is of type `[Int]`, and was of type `Int`",
-            "safe T.b: field `T.b` is deprecated: No longer supported",
+            "safe T.b: field `T.b` is deprecated now, for this reason: No longer supported",
             "safe T.c: field `T.c` is new",
             "breaking U: type `Query` is not in union `U` any more",
-            "dangerous U: type `New` is in union `U`",
+            "dangerous U: type `New` is in union `U` now",
             "safe New: type `New` is new",
             "breaking @gone: directive `@gone` is gone",
             "safe @d: directive `@d` cannot be applied to OBJECT any more",
-            "safe @d: directive `@d` can be applied to QUERY",
+            "safe @d: directive `@d` can be applied to QUERY now",
             "breaking @d: directive `@d` cannot be repeated any more",
             "breaking @d(a:): argument `@d(a:)` is gone",
             "safe @d(b:): argument `@d(b:)` is of type `Int`, and was of type `Int!`",
@@ -1072,9 +1124,9 @@ fn a_schema_and_itself() {
     }
 }
 
-/// Everything that the readers of a schema say, by coordinate, in no order: each a line. What is
-/// built in is left out.
-type Facts = BTreeMap<String, BTreeSet<String>>;
+/// Everything that the readers of a schema say, by coordinate: each thing that can be different
+/// under a name of its own, with what it is. Of what is built in that is what is applied to it.
+type Facts = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Every default by its coordinate, as it is written and in the one way of [`value`].
 type Defaults = BTreeMap<String, (String, String)>;
@@ -1083,80 +1135,132 @@ type Defaults = BTreeMap<String, (String, String)>;
 /// became of the types of the fields in it: that is said of them.
 fn facts(schema: &Schema, known: &Defaults) -> (Facts, Defaults) {
     let (mut facts, mut defaults) = (Facts::new(), Defaults::new());
-    let mut add = |at: &str, fact: String| {
-        facts.entry(at.to_owned()).or_default().insert(fact);
+    let mut add = |at: &str, name: &str, what: Option<String>| {
+        let of = facts.entry(at.to_owned()).or_default();
+        what.and_then(|what| of.insert(name.to_owned(), what));
     };
-    for operation in [OperationType::Query, OperationType::Mutation, OperationType::Subscription] {
-        if let Some(root) = schema.root(operation) {
-            add("", format!("{operation}: {}", root.name()));
-        }
+    // Of everything that has a name.
+    macro_rules! said {
+        ($at:expr, $thing:expr) => {
+            add($at, "description", $thing.description().map(str::to_owned));
+            add($at, "directives", applied($thing.directives()));
+        };
     }
-    add("", format!("described {:?}, applied {}", schema.description(), applied(schema.directives())));
-    let mut input = |add: &mut dyn FnMut(&str, String), at: &str, input: InputValueDefinition<'_>| {
-        add(at, format!("described {:?}, applied {}, deprecated {:?}", input.description(), applied(input.directives()), input.deprecation()));
-        add(at, format!("type {}", schema.written(input.ty())));
-        if let Some(default) = input.default_value() {
-            let written = default.to_string();
-            let known = known.get(at).filter(|(known, _)| *known == written).map(|(_, made)| made.clone());
-            let made = known.unwrap_or_else(|| value(schema, input.ty(), default).to_string());
-            add(at, format!("default {made}"));
-            defaults.insert(at.to_owned(), (written, made));
-        }
-    };
-    for ty in schema.types().iter().filter(|ty| !ty.is_built_in()) {
-        let name = ty.name();
-        add(name, format!("{:?} described {:?}, applied {}", ty.kind(), ty.description(), applied(ty.directives())));
-        add(name, format!("one of {}, specified {:?}", ty.is_one_of(), ty.specified_by_url()));
-        for possible in ty.possible_types() {
-            add(name, format!("possible {}", possible.name()));
-        }
-        if ty.kind() == TypeKind::Interface {
-            for interface in ty.interfaces() {
-                add(name, format!("implements {}", interface.name()));
+    for operation in [OperationType::Query, OperationType::Mutation, OperationType::Subscription] {
+        add("", operation.as_str(), schema.root(operation).map(|root| root.name().to_owned()));
+    }
+    said!("", schema);
+    macro_rules! input {
+        ($at:expr, $input:expr) => {
+            let (at, input): (&str, InputValueDefinition<'_>) = ($at, $input);
+            said!(at, input);
+            add(at, "deprecation", input.deprecation().map(str::to_owned));
+            add(at, "type", Some(schema.written(input.ty()).to_string()));
+            if let Some(default) = input.default_value() {
+                let written = default.to_string();
+                let known = known.get(at).filter(|(known, _)| *known == written).map(|(_, made)| made.clone());
+                let made = known.unwrap_or_else(|| value(schema, input.ty(), default).to_string());
+                add(at, "default", Some(made.clone()));
+                defaults.insert(at.to_owned(), (written, made));
             }
+        };
+    }
+    for ty in schema.types() {
+        let name = ty.name();
+        if ty.is_built_in() {
+            add(name, "directives", applied(ty.directives()));
+            continue;
+        }
+        said!(name, ty);
+        add(name, "kind", Some(format!("{:?}", ty.kind())));
+        add(name, "one of", ty.is_one_of().then(String::new));
+        add(name, "specified", ty.specified_by_url().map(str::to_owned));
+        for possible in ty.possible_types() {
+            add(name, &format!("possible {}", possible.name()), Some(String::new()));
+        }
+        for interface in ty.interfaces().iter().filter(|_| ty.kind() == TypeKind::Interface) {
+            add(name, &format!("implements {}", interface.name()), Some(String::new()));
         }
         for field in ty.fields() {
             let at = format!("{name}.{}", field.name());
-            add(&at, format!("type {}", schema.written(field.ty())));
-            add(&at, format!("described {:?}, applied {}, deprecated {:?}", field.description(), applied(field.directives()), field.deprecation()));
+            said!(&at, field);
+            add(&at, "deprecation", field.deprecation().map(str::to_owned));
+            add(&at, "type", Some(schema.written(field.ty()).to_string()));
             for argument in field.arguments() {
-                input(&mut add, &format!("{at}({}:)", argument.name()), argument);
+                input!(&format!("{at}({}:)", argument.name()), argument);
             }
         }
         for value in ty.values() {
-            add(&format!("{name}.{}", value.name()), format!("described {:?}, applied {}, deprecated {:?}", value.description(), applied(value.directives()), value.deprecation()));
+            let at = format!("{name}.{}", value.name());
+            said!(&at, value);
+            add(&at, "deprecation", value.deprecation().map(str::to_owned));
         }
         for field in ty.input_fields() {
-            input(&mut add, &format!("{name}.{}", field.name()), field);
+            input!(&format!("{name}.{}", field.name()), field);
         }
     }
-    for directive in schema.directive_definitions().iter().filter(|directive| !directive.is_built_in()) {
+    for directive in schema.directive_definitions() {
         let at = format!("@{}", directive.name());
-        let locations: Vec<String> = directive.locations().map(|location| location.to_string()).collect();
-        add(&at, format!("repeatable {}, on {}", directive.is_repeatable(), locations.join(" ")));
-        add(&at, format!("described {:?}, applied {}, deprecated {:?}", directive.description(), applied(directive.directives()), directive.deprecation()));
+        if directive.is_built_in() {
+            add(&at, "directives", applied(directive.directives()));
+            continue;
+        }
+        said!(&at, directive);
+        add(&at, "deprecation", directive.deprecation().map(str::to_owned));
+        add(&at, "repeatable", directive.is_repeatable().then(String::new));
+        for location in directive.locations() {
+            add(&at, &format!("on {location}"), Some(String::new()));
+        }
         for argument in directive.arguments() {
-            input(&mut add, &format!("{at}({}:)", argument.name()), argument);
+            input!(&format!("{at}({}:)", argument.name()), argument);
         }
     }
     (facts, defaults)
 }
 
+/// How many changes there should be at each coordinate that has any: one for each thing that is
+/// different about it, and one for what is new, gone or a type of another kind, of which nothing
+/// more is said.
+fn expected(before: &Facts, after: &Facts) -> BTreeMap<String, usize> {
+    let mut expected = BTreeMap::new();
+    let whole = |at: &str| before.get(at).zip(after.get(at)).is_some_and(|(was, is)| was.get("kind") == is.get("kind"));
+    for at in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        if !owners(at).into_iter().all(whole) {
+            continue;
+        }
+        let (Some(was), Some(is)) = (before.get(at), after.get(at)) else {
+            expected.insert(at.clone(), 1);
+            continue;
+        };
+        if !whole(at) {
+            expected.insert(at.clone(), 1);
+            continue;
+        }
+        let is_said = |name: &str| match name.split_once(' ') {
+            // A type that is gone is not missing wherever it was listed, and neither is an
+            // interface that is new.
+            Some(("possible", ty)) => after.contains_key(ty),
+            Some(("implements", ty)) => before.contains_key(ty) && after.contains_key(ty),
+            _ => true,
+        };
+        let names: BTreeSet<&String> = was.keys().chain(is.keys()).collect();
+        let different = names.into_iter().filter(|name| was.get(*name) != is.get(*name) && is_said(name)).count();
+        if different > 0 {
+            expected.insert(at.clone(), different);
+        }
+    }
+    expected
+}
+
 /// The directives of the schema's own that are applied, in order, each with its arguments in
-/// the order of their names.
-fn applied<'a>(directives: List<'a, Directive<'a>>) -> String {
+/// the order of their names. `None` if there are none.
+fn applied<'a>(directives: List<'a, Directive<'a>>) -> Option<String> {
     let one = |directive: Directive<'a>| {
         let arguments: BTreeMap<_, _> = directive.arguments().iter().map(|argument| (argument.name(), argument.value().to_string())).collect();
         format!("@{}{arguments:?}", directive.name())
     };
-    directives.iter().filter(|directive| !directive.definition().is_built_in()).map(one).collect()
-}
-
-/// What a schema applies to the types and the directives that are built in.
-fn applied_to_built_in(schema: &Schema) -> BTreeMap<&str, String> {
-    let types = schema.types().iter().filter(|ty| ty.is_built_in()).map(|ty| (ty.name(), applied(ty.directives())));
-    let directives = schema.directive_definitions().iter().filter(|directive| directive.is_built_in()).map(|directive| (directive.name(), applied(directive.directives())));
-    types.chain(directives).collect()
+    let all: String = directives.iter().filter(|directive| !directive.definition().is_built_in()).map(one).collect();
+    (!all.is_empty()).then_some(all)
 }
 
 /// `value` in one way of the many that it can be written in for type `ty`: a list where one is
@@ -1184,17 +1288,18 @@ fn value(schema: &Schema, ty: TypeRef, given: &Value) -> Value {
     }
 }
 
-/// The coordinates of what the thing at `coordinate` belongs to, and its own.
-fn up(coordinate: &str) -> Vec<&str> {
-    let mut up = vec![coordinate];
-    let field = coordinate.split_once('(').map_or(coordinate, |(field, _)| field);
-    up.extend([field, field.split_once('.').map_or(field, |(ty, _)| ty)]);
-    up
+/// The coordinates of what the thing at `coordinate` belongs to: a field and its type, of an
+/// argument.
+fn owners(coordinate: &str) -> Vec<&str> {
+    let mut owners = Vec::new();
+    for end in ['(', '.'] {
+        owners.extend(coordinate.split_once(end).map(|(owner, _)| owner));
+    }
+    owners
 }
 
-/// There are changes exactly where two schemas say something else, and each is about that: a
-/// text and the same with a token or a definition changed, for every text that is a schema
-/// still.
+/// Everything that two schemas say otherwise is a change, once, and nothing else is: for a text
+/// and the same with a token or a definition changed, if that is a schema still.
 #[test]
 fn there_are_changes_where_two_schemas_differ() {
     let mut tally = Tally::new();
@@ -1223,40 +1328,24 @@ fn there_are_changes_where_two_schemas_differ() {
                 count(&mut tally, "no schema", 1);
                 continue;
             };
-            if applied_to_built_in(&first) != applied_to_built_in(&second) {
-                // It is not among the changes: `directives_that_are_applied_to_what_is_built_in`.
-                continue;
-            }
             let changes = first.changes_to(&second);
             let (after, _) = facts(&second, &defaults);
             let fail = |what: &str| panic!("{what}, for seed {seed}:\n{first}\n\n{second}\n\n{changes:#?}");
             count(&mut tally, if changes.is_empty() { "no change" } else { "changes" }, 1);
-            if changes.is_empty() != (before == after) {
-                fail("what two schemas say is the same without changes, and is not with them");
+            let mut found = BTreeMap::new();
+            for change in &changes {
+                let at = change.coordinate().unwrap_or("");
+                *found.entry(at.to_owned()).or_insert(0) += 1;
+                if !at.is_empty() && !change.message().contains(&format!("`{at}`")) {
+                    fail(&format!("the change does not name `{at}`: {change}"));
+                }
+            }
+            let expected = expected(&before, &after);
+            if found != expected {
+                fail(&format!("there are changes at {found:?}, and should be at {expected:?}"));
             }
             if second.changes_to(&first).is_empty() != changes.is_empty() {
                 fail("the one is different from the other, and not the other from it");
-            }
-            let nothing = BTreeSet::new();
-            let changed_at = |at: &str| changes.iter().any(|change| change.coordinate().unwrap_or("") == at);
-            for at in before.keys().chain(after.keys()) {
-                let (was, is) = (before.get(at).unwrap_or(&nothing), after.get(at).unwrap_or(&nothing));
-                for fact in was.symmetric_difference(is) {
-                    // A type that is gone is not said to be missing where it was listed.
-                    let listed = fact.strip_prefix("possible ").or(fact.strip_prefix("implements ")).is_some_and(changed_at);
-                    if !listed && !up(at).into_iter().any(changed_at) {
-                        fail(&format!("nothing is said of `{at}`, where {fact}"));
-                    }
-                }
-            }
-            for change in &changes {
-                let at = change.coordinate().unwrap_or("");
-                if before.get(at) == after.get(at) {
-                    fail(&format!("`{at}` is the same, and is said to be another: {change}"));
-                }
-                if change.coordinate().is_some() && !change.message().contains(&format!("`{at}`")) {
-                    fail(&format!("the change does not name `{at}`: {change}"));
-                }
             }
         }
     }
