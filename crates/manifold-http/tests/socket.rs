@@ -789,6 +789,90 @@ fn an_operation_goes_before_those_that_come_later() {
     assert!(!of("first", &said).is_empty(), "it is not asked in {} turns, and {} operations run", said.len(), socket.operations());
 }
 
+/// What is said for the connection, a `pong`, takes turns with what the operations have to say.
+#[test]
+fn a_connection_and_its_operations_take_turns() {
+    let kit = Kit::new();
+    let mut socket = kit.connect();
+    for id in ["1", "2"] {
+        socket.receive(&subscribe(id, &format!("subscription {{ always(say: {id}) }}")));
+    }
+    for _ in 0..3 {
+        socket.receive(Socket::PING);
+    }
+    let answer = |id: &str| data(id, &format!(r#"{{"always":{id}}}"#));
+    // The round of the operations goes on behind each `pong` where it was.
+    let wanted = [PONG, &answer("1"), PONG, &answer("2"), PONG, &answer("1"), &answer("2"), &answer("1"), &answer("2")];
+    assert_eq!(said_first(&mut socket, 9), wanted);
+}
+
+/// A client that sends a `ping` after every `pong` keeps no operation from its answer.
+#[test]
+fn a_ping_after_every_pong() {
+    let kit = Kit::new();
+    let mut socket = kit.connect();
+    socket.receive(&subscribe("1", r#"{ wait(on: "a") }"#));
+    socket.receive(&subscribe("2", r#"subscription { listen(to: "b") { number } }"#));
+    let mut pinged = |times: usize| {
+        let mut said = Vec::new();
+        for _ in 0..times {
+            socket.receive(Socket::PING);
+            said.extend(said_first(&mut socket, 1));
+        }
+        said
+    };
+    assert_eq!(pinged(5), [PONG; 5]);
+    kit.hub.send("a", 7);
+    kit.hub.send("b", 8);
+    let said = pinged(6);
+    assert_eq!((of("1", &said), of("2", &said)), (vec![data("1", r#"{"wait":7}"#), complete("1")], vec![data("2", r#"{"listen":{"number":8}}"#)]));
+}
+
+/// Nor does it keep one from being stopped when its time is over.
+#[test]
+fn a_ping_after_every_pong_and_a_time_that_is_over() {
+    let kit = Kit::new();
+    let mut socket = kit.connect().time(HOUR);
+    socket.receive(&subscribe("1", &wait("a")));
+    let mut said = Vec::new();
+    for turn in 0..8 {
+        if turn == 3 {
+            assert_eq!(said, [PONG; 3]);
+            socket.expire(later());
+        }
+        socket.receive(Socket::PING);
+        said.extend(said_first(&mut socket, 1));
+    }
+    assert_eq!((of("1", &said), socket.operations()), (wait_stopped("1").to_vec(), 0));
+    assert_eq!(kit.hub.all_listeners(), 0);
+}
+
+/// An operation that has something by now goes before the rest of what the connection has to
+/// say, which goes on in its order where no operation has anything.
+#[test]
+fn what_is_said_for_a_connection_goes_out_in_its_order() {
+    let kit = Kit::new();
+    let mut socket = kit.connect().limit(1);
+    socket.receive(&subscribe("1", r#"subscription { listen(to: "a") { number } }"#));
+    for id in ["2", "3", "4", "5"] {
+        socket.receive(&subscribe(id, "{ hello }"));
+    }
+    socket.receive(Socket::PING);
+    assert_eq!(said_first(&mut socket, 2), [too_many("2", 1), too_many("3", 1)]);
+    kit.hub.send("a", 1);
+    assert_eq!(said(&mut socket), [data("1", r#"{"listen":{"number":1}}"#), too_many("4", 1), too_many("5", 1), PONG.to_owned()]);
+}
+
+/// Whatever the client has sent by then.
+#[test]
+fn a_connection_is_acknowledged_first() {
+    let kit = Kit::new();
+    let mut socket = Socket::new(&kit.endpoint, Request::default());
+    socket.receive(&subscribe("1", "subscription { always(say: 1) }"));
+    socket.receive(Socket::PING);
+    assert_eq!(said_first(&mut socket, 3), [ACK, &data("1", r#"{"always":1}"#), PONG]);
+}
+
 // ---- Waiting ----------------------------------------------------------------------------
 
 /// Everything that is to be sent, where every wait is given up as soon as there is one.

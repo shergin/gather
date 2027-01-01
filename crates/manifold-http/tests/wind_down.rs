@@ -324,7 +324,7 @@ fn a_connection_that_winds_down_with_a_limit() {
     socket.wind_down();
     socket.receive(&subscribe("3", "{ hello }"));
     socket.receive(&subscribe("3", &listen("c")));
-    assert_eq!(said(&mut socket), [too_many("3", 2), too_many("3", 2), complete("1")]);
+    assert_eq!(said(&mut socket), [too_many("3", 2), complete("1"), too_many("3", 2)]);
 
     for _ in 0..3 {
         socket.receive(&subscribe("3", &listen("c")));
