@@ -1049,10 +1049,10 @@ fn an_opening_that_fails_with_no_errors_listed() {
 fn an_opening_that_is_stopped_with_no_errors_listed() {
     let stop = Stop::new();
     stop.now();
-    for way in [Way::Effect, Way::Waits] {
+    for way in WAYS {
         let service = giving(way, || vec![Int(1)]);
         let request = Request::default().stop(&stop).budget(Points { errors: 0, ..Points::UNLIMITED });
-        assert_eq!(refused(&service, "subscription { number }", None, request), at_source("field `number` was not resolved: the request was stopped", 16), "{way:?}");
+        assert_eq!(refused(&service, "subscription { number }", None, request), at_source(NOT_OPENED, 16), "{way:?}");
     }
 }
 
@@ -1164,28 +1164,15 @@ fn a_stop_of_what_has_one_reply() {
     assert!(block_on(subscription.next()).is_none());
 }
 
-/// An opening is stopped as well: its effect is not started, or is given up.
-#[test]
-fn a_stop_of_an_opening() {
-    let stop = Stop::new();
-    stop.now();
-    for way in [Way::Effect, Way::Waits] {
-        let service = giving(way, || vec![Int(1)]);
-        let request = Request::default().stop(&stop);
-        assert_eq!(refused(&service, "subscription { number }", None, request), at_source("field `number` was not resolved: the request was stopped", 16));
-    }
-}
-
 const NOT_OPENED: &str = "the subscription was not opened: the request was stopped";
-const NOT_RESOLVED: &str = "field `number` was not resolved: the request was stopped";
 
-/// A request that is stopped by the time its subscription would start is refused, whether the
-/// opening waits or not: a subscription that ends without an event is one that had none. It makes
-/// no difference that the stop comes before `subscribe` or after it, and what was handed over is
-/// dropped without being asked for anything.
+/// A request that is stopped by the time its subscription would start is refused, and nothing is
+/// asked to open: a subscription that ends without an event is one that had none. It makes no
+/// difference whether the stop comes before `subscribe` or after it, nor whether the opening
+/// would wait.
 #[test]
 fn a_stop_before_a_subscription_has_opened() {
-    for (way, message) in [(Way::Pure, NOT_OPENED), (Way::Effect, NOT_RESOLVED), (Way::Waits, NOT_RESOLVED)] {
+    for way in WAYS {
         for stopped_first in [true, false] {
             let (channel, stop) = (Channel::default(), Stop::new());
             let service = listening_by(way, &channel);
@@ -1199,9 +1186,9 @@ fn a_stop_before_a_subscription_has_opened() {
             stop.now();
             for refusal in [block_on(starting).map(drop), block_on(prepared).map(drop)] {
                 let refusal = refusal.expect_err("it is stopped");
-                assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(message, 16), "{way:?}");
+                assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(NOT_OPENED, 16), "{way:?}");
             }
-            assert_eq!((channel.opened(), channel.dropped(), channel.asked()), if matches!(way, Way::Pure) { (2, 2, 0) } else { (0, 0, 0) }, "{way:?}");
+            assert_eq!(channel.opened(), 0, "{way:?}");
         }
     }
 }
@@ -1250,7 +1237,7 @@ fn a_stop_while_an_opening_waits() {
     stop.now();
     assert!(woken.0.load(SeqCst), "the stop wakes who waits for the opening");
     let Poll::Ready(Err(refusal)) = woken.poll(starting.as_mut()) else { panic!("it is not given up") };
-    assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(NOT_RESOLVED, 16));
+    assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(NOT_OPENED, 16));
     assert_eq!((channel.opened(), channel.dropped(), channel.asked()), (1, 1, 0));
 }
 
@@ -1295,21 +1282,30 @@ fn a_stop_after_a_subscription_has_opened() {
     }
 }
 
-/// An opening that fails is refused in its own words if it got as far as to say them.
+/// An opening that fails by itself is refused in its own words, also where the stop comes as it
+/// fails. One that a stop has cut short has none: that is the kind of the error, and it is taken
+/// for the stop's only if there was one.
 #[test]
 fn a_stop_of_an_opening_that_fails() {
-    for (way, message) in [(Way::Pure, "there is nothing to hear"), (Way::Effect, NOT_RESOLVED), (Way::Waits, NOT_RESOLVED)] {
-        let (channel, stop) = (Channel::default(), Stop::new());
-        let service = service(way, {
-            let channel = channel.clone();
-            move |_, cx, out| {
-                cx.context::<Opening>().open(channel.receiver());
-                out.fail("there is nothing to hear")
-            }
-        });
-        stop.now();
-        assert_eq!(refused(&service, "subscription { number }", None, Request::default().stop(&stop)), at_source(message, 16), "{way:?}");
-        assert_eq!(channel.opened(), channel.dropped(), "{way:?}");
+    const OWN: &str = "there is nothing to hear";
+    for way in WAYS {
+        for (kind, stops, message) in
+            [(ErrorKind::Mistake, false, OWN), (ErrorKind::Mistake, true, OWN), (ErrorKind::Failed, true, OWN), (ErrorKind::Cut, false, OWN), (ErrorKind::Cut, true, NOT_OPENED)]
+        {
+            let (channel, stop) = (Channel::default(), Arc::new(Stop::new()));
+            let service = service(way, {
+                let (channel, stop) = (channel.clone(), stop.clone());
+                move |_, cx, out| {
+                    cx.context::<Opening>().open(channel.receiver());
+                    if stops {
+                        stop.now();
+                    }
+                    out.fail(Failure::from(OWN).kind(kind))
+                }
+            });
+            assert_eq!(refused(&service, "subscription { number }", None, Request::default().stop(&stop)), at_source(message, 16), "{way:?}, {kind:?}");
+            assert_eq!((channel.opened(), channel.dropped()), (1, 1), "{way:?}, {kind:?}");
+        }
     }
 }
 
