@@ -2200,6 +2200,9 @@ impl fmt::Display for Rendering {
         if self.patient {
             f.write_str(", patient")?;
         }
+        if self.refusals != [0; 8] {
+            write!(f, ", without points {:02x?}", self.refusals)?;
+        }
         if self.builder {
             write!(f, ", built with the typed crate, loaders wait {:02x?}", self.loads.map(|wait| wait.0))?;
         }

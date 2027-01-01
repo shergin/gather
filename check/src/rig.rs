@@ -762,7 +762,7 @@ pub enum Refusal {
     Fails,
     /// It does nothing, and holds them still.
     Holds,
-    /// It lets go of one of them, and holds the others.
+    /// It lets go of some of them, and holds the others.
     HoldsSome,
 }
 
