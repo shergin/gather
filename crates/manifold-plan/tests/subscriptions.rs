@@ -4,6 +4,7 @@
 //! That the replies are what the specification says for any document is held in `differential`.
 
 mod common;
+mod observe_kit;
 mod reference;
 mod service_kit;
 
@@ -22,6 +23,7 @@ use manifold_engine::{
 };
 use manifold_plan::*;
 use manifold_schema::{FieldId, Schema};
+use observe_kit::Seen;
 use service_kit::{block_on, written};
 
 // ---- Data -------------------------------------------------------------------------------
@@ -1426,6 +1428,85 @@ fn the_futures_are_send() {
         });
     });
     assert_eq!(polls.load(SeqCst), 1);
+}
+
+// ---- An observer ------------------------------------------------------------------------
+
+/// What opens a subscription is an operation of the same name as its events are.
+#[test]
+fn an_observer_is_told_of_the_opening_and_of_each_event() {
+    for (document, name) in [("subscription { some: users { slow loaded } }", "subscription"), ("subscription Users { users { slow loaded } }", "subscription Users")] {
+        for way in WAYS {
+            let service = giving(way, || vec![users(&[1, 2, 3]), users(&[4]), Null]);
+            let (context, seen) = (Context::new().with(Calls::default()), Seen::default());
+            let mut subscription = subscribed(&service, document, None, Request::new(&context).observer(&seen));
+            let operation = format!("Operation {name} 1");
+            // The kernel of a source may be pure.
+            let opens: &[&str] = if matches!(way, Way::Pure) { &[] } else { &["Effect Subscription.users 1"] };
+            assert_eq!(seen.take(), [&[&*operation], opens].concat(), "{way:?}");
+            for users in [3, 1] {
+                let _ = next(&mut subscription);
+                let works = [format!("Effect User.slow {users}"), format!("Effect User.loaded {users}"), format!("Batch {} {users}", type_name::<Loads>())];
+                assert_eq!(seen.take(), [std::slice::from_ref(&operation), &works[..]].concat());
+            }
+            let _ = next(&mut subscription);
+            assert_eq!(seen.take(), [&*operation]);
+            // That there is no other event is none of the operation's work.
+            assert!(block_on(subscription.next()).is_none());
+            assert_eq!(seen.take(), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn an_observer_is_told_of_one_reply_once() {
+    let service = giving(Way::Pure, Vec::new);
+    let seen = Seen::default();
+    for (document, told) in [("query Q { user { slow } }", &["Operation query Q 1", "Effect User.slow 1"][..]), ("mutation { count }", &["Operation mutation 1"])] {
+        let mut subscription = subscribed(&service, document, None, Request::default().observer(&seen));
+        assert_eq!(seen.take(), [""; 0], "nothing has run");
+        assert_eq!(rest(&mut subscription).len(), 1);
+        assert_eq!(seen.take(), told);
+    }
+}
+
+/// What was going on ends with it: the opening, or the answer to an event. Waiting for an event is
+/// no work.
+#[test]
+fn work_ends_when_a_subscription_is_given_up() {
+    let channel = Channel::default();
+    let service = listening_by(Way::Waits, &channel);
+    let seen = Seen::default();
+    let request = Request::default().observer(&seen);
+    let waker = Waker::noop();
+    {
+        let mut opening = pin!(service.subscribe("subscription S { user { slow } }", None, None, request));
+        assert!(opening.as_mut().poll(&mut TaskContext::from_waker(waker)).is_pending());
+        assert_eq!(seen.open(), ["Operation subscription S 1", "Effect Subscription.user 1"]);
+    }
+    assert_eq!(seen.take(), ["Operation subscription S 1", "Effect Subscription.user 1"]);
+
+    let mut subscription = subscribed(&service, "subscription S { user { slow } }", None, request);
+    seen.take();
+    {
+        let mut next = pin!(subscription.next());
+        assert!(next.as_mut().poll(&mut TaskContext::from_waker(waker)).is_pending());
+        assert_eq!(seen.take(), [""; 0]);
+        channel.send(user(1));
+        assert!(next.as_mut().poll(&mut TaskContext::from_waker(waker)).is_pending());
+        assert_eq!(seen.open(), ["Operation subscription S 1", "Effect User.slow 1"]);
+    }
+    assert_eq!(seen.take(), ["Operation subscription S 1", "Effect User.slow 1"]);
+}
+
+/// One that is stopped before anything was asked to open has no opening.
+#[test]
+fn a_subscription_that_is_stopped_before_it_opens_is_no_work() {
+    let service = giving(Way::Effect, Vec::new);
+    let (seen, stop) = (Seen::default(), Stop::new());
+    stop.now();
+    assert!(block_on(service.subscribe("subscription { user { id } }", None, None, Request::default().stop(&stop).observer(&seen))).is_err());
+    assert_eq!(seen.take(), [""; 0]);
 }
 
 // ---- What is not built ------------------------------------------------------------------
