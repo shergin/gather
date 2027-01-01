@@ -83,7 +83,7 @@ fn ask(document: &str) -> String {
     let service = schema::<Query>().serve().query(Query { users: vec![user(1, "ada"), user(2, "bob")] }).build().unwrap();
     let reply = block_on(service.execute(document, None, None, Request::default()));
     let code = |error: &Error| Some(Value::Object(vec![("code".into(), error.source::<MyError>()?.code.into())]));
-    String::from_utf8(reply.to_json_with(&code)).unwrap()
+    String::from_utf8(reply.to_json_with(&code, None)).unwrap()
 }
 
 #[track_caller]

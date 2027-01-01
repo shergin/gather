@@ -348,7 +348,7 @@ async fn a_query_is_a_stream_of_one_event() {
 async fn a_subscription_to_no_book_is_refused() {
     let server = sample().await;
     let document = r#"subscription { reviewAdded(book: "book-9") { id } }"#;
-    let refused = r#"{"errors":[{"message":"there is no `book-9`","locations":[{"line":1,"column":16}]}]}"#;
+    let refused = r#"{"errors":[{"message":"there is no `book-9`","locations":[{"line":1,"column":16}],"extensions":{"code":"NOT_FOUND"}}]}"#;
     let mut events = Events::open(server, document).await;
     assert_eq!(events.next().await, next(refused));
     events.complete().await;

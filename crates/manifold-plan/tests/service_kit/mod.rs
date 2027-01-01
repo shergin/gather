@@ -330,15 +330,25 @@ pub fn written(reply: &Reply) -> String {
     text
 }
 
-/// The same for a reply that is written with the extensions `extensions` gives, which are
-/// checked to stand where they belong and are the caller's to hold against what it gave.
+/// The same for a reply whose errors are written with the extensions that `errors` gives, which
+/// are checked to stand where they belong and are the caller's to hold against what it gave.
 #[track_caller]
-pub fn written_with(reply: &Reply, extensions: &dyn Fn(&manifold_engine::Error) -> Option<Value>) -> String {
-    let text = String::from_utf8(reply.to_json_with(extensions)).expect("a response is UTF-8");
+pub fn written_with(reply: &Reply, errors: &dyn Fn(&manifold_engine::Error) -> Option<Value>) -> String {
+    written_beside(reply, errors, None)
+}
+
+/// The same with `extensions` as the response's own, which stand after everything else in it.
+#[track_caller]
+pub fn written_beside(reply: &Reply, extensions: &dyn Fn(&manifold_engine::Error) -> Option<Value>, own: Option<&Value>) -> String {
+    let text = String::from_utf8(reply.to_json_with(extensions, own)).expect("a response is UTF-8");
     let whole = Json::read(&text);
     // The engine's check is the strict one of the two, and goes only so deep.
     assert!(manifold_engine::json::is_json(&text) || depth(&whole) > manifold_engine::json::MAX_DEPTH, "the engine does not take this for JSON: {text}");
-    let Json::Object(members) = whole else { panic!("a response is an object: {text}") };
+    let Json::Object(mut members) = whole else { panic!("a response is an object: {text}") };
+    if let Some(Value::Object(_)) = own {
+        let last = members.pop();
+        assert!(matches!(&last, Some((key, Json::Object(_))) if key == "extensions"), "its own extensions are the last of a response: {text}");
+    }
     let keys: Vec<&str> = members.iter().map(|(key, _)| &**key).collect();
     let errors = match members.first() {
         Some((key, Json::List(errors))) if key == "errors" => {
@@ -356,7 +366,8 @@ pub fn written_with(reply: &Reply, extensions: &dyn Fn(&manifold_engine::Error) 
                 message: error.message().to_owned(),
                 location: error.location().map(|location| place(location.line, location.column)),
                 path: None,
-                extended: false,
+                // Only one that a resolver failed with has an error to ask about.
+                extended: error.failure().is_some_and(|failure| matches!(extensions(failure), Some(Value::Object(_)))),
             });
             assert_eq!(said, Vec::from_iter(expected), "{text}");
         }

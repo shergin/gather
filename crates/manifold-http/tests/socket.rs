@@ -12,7 +12,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use http_kit::{Json, Random, Woken, block_on};
-use hub_kit::Viewer;
+use hub_kit::{Viewer, nothing_else_ran};
 use manifold_engine::{Budget, Context, Error, Request, Stop};
 use manifold_http::{Close, Frame, Hello, Socket};
 use manifold_plan::{Reply, Step, Value};
@@ -216,10 +216,11 @@ fn the_payload_of_a_subscribe() {
 }
 
 /// An operation that is refused is answered with its errors, and with nothing after them: also
-/// one that is a query, and whichever step it does not get past.
+/// one that is a query, and whichever step it does not get past. Nothing ran but the one that
+/// opens a subscription, whose error is the only one that the endpoint is asked about.
 #[test]
 fn an_operation_that_is_refused() {
-    let kit = Kit::with(|endpoint| endpoint.extensions(|_| panic!("nothing ran")));
+    let kit = Kit::with(|endpoint| endpoint.error_extensions(nothing_else_ran("not \"today\"")));
     let mut socket = kit.connect();
     let two = "query A { hello } query B { hello }";
     for (payload, step, errors) in [
@@ -266,7 +267,7 @@ fn an_operation_that_is_refused_for_several_reasons() {
 fn a_field_that_fails() {
     let code = |error: &Error| Some(Value::Object(vec![("code".into(), error.message.to_uppercase().into())]));
     let extended = [r#","extensions":{"code":"1 IS ODD"}"#, r#","extensions":{"code":"GONE"}"#];
-    for (kit, extensions) in [(Kit::new(), ["", ""]), (Kit::with(|endpoint| endpoint.extensions(code)), extended)] {
+    for (kit, extensions) in [(Kit::new(), ["", ""]), (Kit::with(|endpoint| endpoint.error_extensions(code)), extended)] {
         let [odd, gone] = extensions;
         let mut socket = kit.connect();
         socket.receive(&subscribe("1", r#"{ hello fail(with: "gone") }"#));
@@ -1104,7 +1105,7 @@ fn dropping_a_connection_ends_its_operations() {
 /// A message that was written from a reply comes with it: a `next` and an `error`, and no other.
 #[test]
 fn the_replies_of_messages() {
-    let kit = Kit::with(|endpoint| endpoint.extensions(|_| None));
+    let kit = Kit::with(|endpoint| endpoint.error_extensions(|_| None));
     let mut socket = Socket::new(&kit.endpoint, Request::default());
     socket.receive(Socket::PING);
     for (id, document) in [("1", "subscription { count(to: 2) }"), ("2", r#"{ hello fail(with: "no") }"#), ("3", "{ nothing }"), ("4", r#"subscription { refuse(with: "no") }"#)] {

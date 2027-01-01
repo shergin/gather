@@ -30,7 +30,7 @@ pub fn library(store: Store, shelf: Shelf) -> Result<HandlerBuilder<App>, Box<dy
     if !lacking.is_empty() {
         return Err(lacking.join("\n").into());
     }
-    let endpoint = Endpoint::new(service).extensions(|error| {
+    let endpoint = Endpoint::new(service).error_extensions(|error| {
         let code = match error.kind {
             ErrorKind::Cut => "CUT_SHORT",
             _ => error.source::<Problem>()?.code(),

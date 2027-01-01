@@ -21,7 +21,7 @@ const CLIENTS: [&str; 2] = ["application/graphql-response+json", "application/js
 fn both(make: &dyn Fn() -> Endpoint, http: HttpRequest<'_>, request: &dyn Fn() -> Request<'static>) -> (HttpResponse, Option<Reply>) {
     let (response, reply) = block_on(make().answer(http, request()));
     if let Some(reply) = &reply {
-        assert_eq!(response.body, reply.to_json_with(&code), "{http:?}");
+        assert_eq!(response.body, reply.to_json_with(&code, None), "{http:?}");
     }
     let Answer::Whole(served, told) = block_on(make().serve(http, request())) else { panic!("{http:?}\nis answered with events") };
     assert_eq!(response, served, "{http:?}");
@@ -112,7 +112,7 @@ fn endpoint() -> Endpoint {
     let mut b = Schema::builder();
     b.register::<Query>();
     let service = b.build().unwrap_or_else(|error| panic!("{error}")).serve().query(Query).build().unwrap_or_else(|errors| panic!("{errors}"));
-    Endpoint::new(service).extensions(code)
+    Endpoint::new(service).error_extensions(code)
 }
 
 const RAN: [(u16, &str); 4] = [(200, RESPONSE), (200, JSON), (200, RESPONSE), (200, JSON)];

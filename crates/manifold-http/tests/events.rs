@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use http_kit::{EVENTS, Event, JSON, Json, RESPONSE, Random, Woken, asking, block_on, encoded, events, get, post, quoted, told};
-use hub_kit::{Kit, Viewer};
+use hub_kit::{Kit, Viewer, nothing_else_ran};
 use manifold_engine::{Budget, Context, Error, Request, Stop};
 use manifold_http::{Answer, Endpoint, EventBody, HttpRequest, HttpResponse};
 use manifold_plan::{Reply, Step, Value};
@@ -655,7 +655,7 @@ fn operation_names_and_variables() {
 fn a_field_that_fails() {
     let code = |error: &Error| Some(Value::Object(vec![("code".into(), error.message.to_uppercase().into())]));
     let extended = [r#","extensions":{"code":"1 IS ODD"}"#, r#","extensions":{"code":"GONE"}"#];
-    for (kit, [odd, gone]) in [(Kit::new(), ["", ""]), (Kit::with(|endpoint| endpoint.extensions(code)), extended)] {
+    for (kit, [odd, gone]) in [(Kit::new(), ["", ""]), (Kit::with(|endpoint| endpoint.error_extensions(code)), extended)] {
         let failed = format!(r#"{{"errors":[{{"message":"gone","locations":[{{"line":1,"column":9}}],"path":["fail"]{gone}}}],"data":{{"hello":"hello, world","fail":null}}}}"#);
         assert_eq!(sent(&mut stream(&kit, r#"{ hello fail(with: "gone") }"#)), next(&failed) + COMPLETE);
 
@@ -694,10 +694,11 @@ fn the_request_is_every_event_s() {
 // ---- What is wrong with a request -------------------------------------------------------
 
 /// A client that reads events is told of it in the stream, with the same words as in a response.
-/// Nothing ran, and no error has extensions.
+/// Nothing ran but the one that opens a subscription, whose error is the only one that the
+/// endpoint is asked about.
 #[test]
 fn a_request_that_is_refused() {
-    let kit = Kit::with(|endpoint| endpoint.extensions(|_| panic!("nothing ran")));
+    let kit = Kit::with(|endpoint| endpoint.error_extensions(nothing_else_ran("not\n\"today\"")));
     let two = "query A { hello } subscription B { count(to: 1) }";
     let message = |message: &str| format!(r#"{{"errors":[{{"message":{}}}]}}"#, quoted(message));
     for (body, expected) in [
@@ -886,7 +887,7 @@ fn a_piece_is_one_event() {
 #[test]
 fn the_replies_of_events() {
     let code = |error: &Error| Some(Value::Object(vec![("code".into(), error.message.clone().into())]));
-    let kit = Kit::with(move |endpoint| endpoint.extensions(code));
+    let kit = Kit::with(move |endpoint| endpoint.error_extensions(code));
     let failing = (asking(r#"{ hello fail(with: "no") }"#), vec![String::new()]);
     for (body, answers) in bodies().into_iter().chain([failing]) {
         let mut stream = served(&kit, HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default());
@@ -900,7 +901,7 @@ fn the_replies_of_events() {
                 continue;
             };
             replies += 1;
-            assert_eq!(said, [String::from_utf8(reply.to_json_with(&code)).unwrap().replace("\r\n", "\n").replace('\r', "\n")], "{body}");
+            assert_eq!(said, [String::from_utf8(reply.to_json_with(&code, None)).unwrap().replace("\r\n", "\n").replace('\r', "\n")], "{body}");
             match reply {
                 Reply::Refused(refusal) => assert_eq!(refusal.step, if body.contains("refuse") { Step::Source } else { Step::Validation }),
                 Reply::Answered(response) => assert_eq!(response.errors.len(), usize::from(body.contains("fail"))),

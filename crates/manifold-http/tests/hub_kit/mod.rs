@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use manifold::{EventStream, Flow, Object, Resource, Scalar, ScalarType, Schema, ServiceBuilder, Sink, Value, resolvers};
+use manifold::{Error, ErrorKind, EventStream, Flow, Object, Resource, Scalar, ScalarType, Schema, ServiceBuilder, Sink, Value, resolvers};
 use manifold_http::Endpoint;
 
 use crate::http_kit::Turns;
@@ -251,6 +251,15 @@ impl Subscription {
     /// Each of these, as it is written.
     fn raws(&self, of: Vec<Raw>) -> EventStream<Option<Raw>> {
         EventStream::of(of.into_iter().map(Some))
+    }
+}
+
+/// What an endpoint is asked of errors with where one resolver ran, which failed with `message`:
+/// no extensions for that error, and it is asked about no other.
+pub fn nothing_else_ran(message: &'static str) -> impl Fn(&Error) -> Option<Value> + Send + Sync + 'static {
+    move |error| {
+        assert_eq!((error.kind, &*error.message), (ErrorKind::Failed, message), "nothing else ran");
+        None
     }
 }
 

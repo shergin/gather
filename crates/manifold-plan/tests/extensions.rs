@@ -285,10 +285,11 @@ fn an_error_of_the_whole_response_has_extensions() {
 /// The paths of the errors that the function is asked about, in turn.
 fn asked(reply: &Reply) -> Vec<String> {
     let asked = RefCell::new(Vec::new());
-    reply.to_json_with(&|error| {
+    let errors = |error: &Error| {
         asked.borrow_mut().push(error.path_json());
         Some(object([]))
-    });
+    };
+    reply.to_json_with(&errors, None);
     asked.into_inner()
 }
 
@@ -322,10 +323,10 @@ fn a_refused_request_has_no_extensions() {
 fn a_reply_is_written_after_what_is_there() {
     for document in ["{ deny(code: 1) fail }", "{ nothing }", "{"] {
         let reply = reply(document);
-        let once = reply.to_json_with(&code);
+        let once = reply.to_json_with(&code, None);
         let mut out = b"before".to_vec();
-        reply.write_json_with(&mut out, &code);
-        reply.write_json_with(&mut out, &code);
+        reply.write_json_with(&mut out, &code, None);
+        reply.write_json_with(&mut out, &code, None);
         assert_eq!(out, [b"before", &once[..], &once[..]].concat(), "{document}");
     }
 }
