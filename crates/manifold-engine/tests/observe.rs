@@ -1226,7 +1226,8 @@ fn a_stop_ends_what_was_going_on() {
 
 // ---- What a batcher is asked ------------------------------------------------------------
 
-/// A request that is not patient asks nothing, and no request asks for a name.
+/// A request that is not patient asks nothing until it has run out of points, and no request asks
+/// for a name.
 #[test]
 fn a_request_without_an_observer_asks_batchers_for_little() {
     let ready = everything();
@@ -1235,7 +1236,8 @@ fn a_request_without_an_observer_asks_batchers_for_little() {
         let world = world(&context);
         let _ = run(&ready, world, &context, None, setting);
         assert_eq!(world.asked.names.load(SeqCst), 0);
-        assert!(setting.patient || world.asked.waiting.load(SeqCst) == 0, "{setting:?}");
+        let may_ask = setting.patient || setting.budget.points != u64::MAX;
+        assert!(may_ask || world.asked.waiting.load(SeqCst) == 0, "{setting:?}");
     }
 }
 
@@ -1318,14 +1320,12 @@ fn a_future_goes_before_its_work_ends() {
 
 /// One that is ready when it is polled as a task for the first time.
 #[test]
-#[ignore = "`Driver::admit` drops the span of a spawned task before the task: the one is bound after the other in its loop"]
 fn a_future_that_is_ready_as_a_new_task_goes_before_its_work_ends() {
     assert_eq!(open_when_it_goes(2, 0), [["Operation query Left 1", "Effect a 1"]]);
 }
 
 /// One whose request is cut short before it is polled as a task.
 #[test]
-#[ignore = "`Driver::admit` drops the span of a spawned task before the task: the one is bound after the other in its loop"]
 fn a_future_that_a_cut_keeps_from_being_a_task_goes_before_its_work_ends() {
     assert_eq!(open_when_it_goes(3, 1), [["Operation query Left 1", "Effect a 1"]]);
 }
