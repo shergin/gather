@@ -229,7 +229,7 @@ impl<'a, L: Loader> Lookup<'a, L> {
     ///
     /// A failed load is the loader's [`Failure`]. A resolver that returns
     /// `Result<_, Failure>` passes it on with `?`, with what it kept; `?` also turns it into
-    /// a `String` or a boxed error, which keep its message.
+    /// a boxed error, which keeps all of it too, or into a `String`, which keeps its message.
     pub fn get(&self, key: L::Key) -> Get<'a, L> {
         Get { cx: self.cx, key: Some(key), ticket: None }
     }

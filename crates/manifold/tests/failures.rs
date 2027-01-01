@@ -325,7 +325,6 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
 /// still to be found, and of what kind it was: a key that there are not the points for is one that
 /// the request was cut short for, and no failure of the resolver's.
 #[test]
-#[ignore = "a `Failure` that is boxed, as `?` does it, keeps its message alone: its kind and its value are lost, and with them `Response::cut`"]
 fn a_failed_load_that_goes_through_a_box() {
     struct Dear;
     impl Loader for Dear {

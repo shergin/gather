@@ -636,7 +636,6 @@ fn a_stop_that_takes_nothing() {
 /// stored pure fields are not computed then, as they would have been with points or without: the
 /// stop takes them.
 #[test]
-#[ignore = "the response says that the points were missing for `kids`, and it was the stop: `Driver::is_over` asks whether a task is in flight, and not whether objects wait for their frame"]
 fn a_stop_that_takes_the_fields_of_what_has_arrived() {
     in_time(|| {
         let (gate, stop) = (Gate::new(), Arc::new(Stop::new()));

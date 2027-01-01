@@ -69,8 +69,8 @@ impl Error {
 
     /// The error of the engine's that this one was made of, if a subscription could not be
     /// opened ([`Step::Source`](crate::Step::Source)): the resolver that opens it failed, its
-    /// arguments could not be made, or the request had not the points for it. It says which by
-    /// its kind, and has the value that a failure came from
+    /// arguments could not be made, or the request had not the points for it, which its kind
+    /// says (`ErrorKind::Cut`). It has the value that a failure came from
     /// ([`Error::source`](manifold_engine::Error::source)). Nothing else that a request is
     /// refused for has one, and nor has a subscription that was stopped before it opened.
     pub fn failure(&self) -> Option<&Failed> {

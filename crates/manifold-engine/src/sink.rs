@@ -73,8 +73,9 @@ pub type Source = Arc<dyn Any + Send + Sync>;
 ///
 /// A failure is not itself an error type: if it could be displayed, it could not also be
 /// made from everything that can. Code that is handed one and fails with something else
-/// reads its [`message`](Failure::message). `?` turns it into a `String` or a boxed error,
-/// which keep the message and nothing else:
+/// reads its [`message`](Failure::message). `?` turns it into a boxed error, which is the same
+/// failure again when a resolver fails with it, or into a `String`, which keeps the message and
+/// nothing else:
 ///
 /// ```
 /// use manifold_engine::Failure;
@@ -114,6 +115,11 @@ impl Failure {
 
 impl<E: Display + Any + Send + Sync> From<E> for Failure {
     fn from(error: E) -> Self {
+        // A failure that was boxed on its way here, by `?` say, is itself again.
+        let boxed = (&error as &dyn Any).downcast_ref::<Box<dyn std::error::Error + Send + Sync>>();
+        if let Some(Boxed(failure)) = boxed.and_then(|boxed| boxed.downcast_ref()) {
+            return failure.clone();
+        }
         let message = error.to_string();
         let is_text = [TypeId::of::<String>(), TypeId::of::<&'static str>()].contains(&TypeId::of::<E>());
         Failure { message, kind: ErrorKind::Failed, source: (!is_text).then(|| Arc::new(error) as Source) }
@@ -149,9 +155,21 @@ impl From<Failure> for String {
 
 impl From<Failure> for Box<dyn std::error::Error + Send + Sync> {
     fn from(failure: Failure) -> Self {
-        failure.message.into()
+        Box::new(Boxed(failure))
     }
 }
+
+/// A failure as an error of the standard library's.
+#[derive(Debug)]
+struct Boxed(Failure);
+
+impl Display for Boxed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for Boxed {}
 
 /// The start of `text`, if it is long: for a message that quotes what a kernel wrote.
 fn brief(text: &str) -> std::borrow::Cow<'_, str> {
