@@ -56,6 +56,14 @@
 //! ([`SchemaBuilder::field`]). [`resolve`] lists the forms a resolver takes, and [`param`]
 //! what it may take besides its parent.
 //!
+//! What serves a schema comes with a feature, and none is on by default: this crate brings no
+//! runtime unless it is asked to.
+//!
+//! | Feature | Module | What it is |
+//! |---|---|---|
+//! | `http` | `manifold::http` | GraphQL over HTTP, server-sent events and WebSockets with no I/O, for a server that is there already |
+//! | `server` | `manifold::server` | a server on tokio and hyper; it turns `http` on |
+//!
 //! Under a schema there is the plan of one operation, which can be put together by hand
 //! too, one field at a time, with [`OperationBuilder`], and run with
 //! [`Operation::execute`]:
@@ -142,6 +150,19 @@ pub use manifold_schema::Value;
 pub use manifold_plan as plan;
 /// What a schema's code is planned and served by.
 pub use manifold_plan::{ArgumentSet, Refusal, Reply, Service, ServiceBuilder, Step, Subscription};
+
+/// GraphQL over HTTP, with no server in it (the feature `http`): an
+/// [`Endpoint`](manifold_http::Endpoint) takes a request and gives the response, and a
+/// [`Socket`](manifold_http::Socket) says what a WebSocket is to send. The types of the crate
+/// `http`, which a server hands requests over in, are `manifold::server::http`.
+#[cfg(feature = "http")]
+pub use manifold_http as http;
+/// A server on tokio and hyper (the feature `server`): a
+/// [`Handler`](manifold_server::Handler) answers requests with an endpoint of [`http`], and a
+/// [`Server`](manifold_server::Server) listens. Its `manifold::server::http` is the crate
+/// `http`, whose types it takes and gives, and not `manifold::http`.
+#[cfg(feature = "server")]
+pub use manifold_server as server;
 
 /// The untyped core: everything a kernel, a task or a batcher written by hand needs.
 pub use manifold_engine as engine;

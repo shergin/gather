@@ -19,8 +19,10 @@ manifold-engine = { version = "=0.2.2", path = "../manifold-engine" }
 hifijson = { version = "0.5", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-# The example of the readme, and some of the tests, have a schema that is derived.
-manifold = { version = "=0.2.2", path = "../manifold" }
+# The example of the readme, and some of the tests, have a schema that is derived. With no
+# version: `manifold` depends on this crate and is published after it, and Cargo leaves a
+# dev-dependency that has only a path out of what it publishes.
+manifold = { path = "../manifold" }
 # Gives a scalar of the tests' schema its check.
 manifold-schema = { version = "=0.2.2", path = "../manifold-schema" }
 

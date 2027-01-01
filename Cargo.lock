@@ -406,9 +406,11 @@ version = "0.2.2"
 dependencies = [
  "futures",
  "manifold-engine",
+ "manifold-http",
  "manifold-macros",
  "manifold-plan",
  "manifold-schema",
+ "manifold-server",
 ]
 
 [[package]]

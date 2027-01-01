@@ -30,8 +30,10 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 [dev-dependencies]
-# The examples of the documentation, and the tests, have a schema that is derived.
-manifold = { version = "=0.2.2", path = "../manifold" }
+# The examples of the documentation, and the tests, have a schema that is derived. With no
+# version: `manifold` depends on this crate and is published after it, and Cargo leaves a
+# dev-dependency that has only a path out of what it publishes.
+manifold = { path = "../manifold" }
 # What a program that serves has of the runtime, besides what this crate needs of it, and for the
 # tests a clock that stands still until nothing else is to be done.
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "test-util"] }
