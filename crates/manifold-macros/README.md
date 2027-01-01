@@ -217,6 +217,118 @@ compiler has read its `cfg_attr`. A parameter of a method that is a field cannot
 `#[cfg(..)]` if it takes the field's arguments as `Args<A>`, or if the method takes arguments by
 name. Put the condition on the method.
 
+## Type parameters
+
+A struct may have types as parameters. It is then an object type for each type that it is used with.
+
+```rust
+use manifold::{Object, ObjectType, resolvers};
+
+#[derive(Object)]
+struct Review {
+    stars: i32,
+}
+
+#[derive(Object)]
+struct User {
+    name: String,
+}
+
+/// One page of a list.
+#[derive(Object)]
+struct Page<T: ObjectType> {
+    items: Vec<T>,
+    next: Option<String>,
+}
+
+#[resolvers]
+impl<T: ObjectType> Page<T> {
+    fn count(&self) -> i32 {
+        self.items.len() as i32
+    }
+
+    fn last(&self) -> Option<&T> {
+        self.items.last()
+    }
+}
+
+/// Where the reviews are kept.
+trait Store: Send + Sync + 'static {
+    fn reviews(&self, first: u32) -> Vec<Review>;
+}
+
+#[derive(Object)]
+#[graphql(name = "Query")]
+struct Root<S: Store> {
+    #[graphql(skip)]
+    store: S,
+    users: Page<User>,
+}
+
+#[resolvers]
+impl<S: Store> Root<S> {
+    fn reviews(&self, first: u32) -> Page<Review> {
+        Page { items: self.store.reviews(first), next: None }
+    }
+}
+```
+
+In the schema this is:
+
+```graphql
+type Query {
+  users: UserPage!
+  reviews(first: Int!): ReviewPage!
+}
+
+"""One page of a list."""
+type UserPage {
+  items: [User!]!
+  next: String
+  count: Int!
+  last: User
+}
+
+type User {
+  name: String!
+}
+
+"""One page of a list."""
+type ReviewPage {
+  items: [Review!]!
+  next: String
+  count: Int!
+  last: Review
+}
+
+type Review {
+  stars: Int!
+}
+```
+
+**The bound** of a parameter says what it is to the schema: `T: ObjectType`, `T: UnionType` or
+`T: InterfaceType`. The derive adds no bound of its own. `T: ObjectType` is all that an object type
+needs. An object is kept for as long as a request needs it and is sent between threads, so any other
+parameter has `Send + Sync + 'static` in its bounds too, as `Store` has.
+
+**The name** of the type is what its type parameters are called in the schema, in their order, and
+then the name of the struct: `Page<Review>` is `ReviewPage`, and `Page<Page<Review>>` is
+`ReviewPagePage`. The option `name` puts a parameter's name where it has the parameter in braces:
+with `name = "PageOf{T}"` it is `PageOfReview`. A name without braces is taken as it is written.
+Such a name is needed if a parameter is no type of the schema, as `S` is none here. Two Rust types
+that come to one name are an error when the schema is built. A name has at most 256 bytes.
+
+**The block** is for every type that the struct is for. It has the parameters and the bounds of the
+struct. A block for `Page<Review>` alone does not compile, and neither does one that asks more of
+`T` than the struct does.
+
+The struct may also have a `where` clause, defaults of its parameters, and constants:
+`struct Page<T: ObjectType = Review, const N: usize = 10>`. A constant is not in the name, so a
+schema has `Page<Review, N>` for one `N` only.
+
+An object type has no lifetimes. What is borrowed is what a method returns: `Vec<&T>`, and not
+`Page<&T>`.
+
 ## Enums, scalars, input objects and arguments
 
 ```rust
@@ -485,9 +597,9 @@ These hold for both:
 A field and an argument are named as GraphQL writes names: `created_at` is `createdAt`. So is a
 value of an enum: `ByTitle` is `BY_TITLE`, `HttpError` and `HTTPError` are `HTTP_ERROR`, and `Rgb8`
 is `RGB8`. An object type, an enum, a union, an interface and an input object have the name of their
-Rust type. The option
-`name` gives another name, which is taken as it is written. The name of a scalar is
-`ScalarType::NAME`.
+Rust type. That of an object type with type parameters [starts with theirs](#type-parameters). The
+option `name` gives another name, which is taken as it is written, but for a type parameter in
+braces. The name of a scalar is `ScalarType::NAME`.
 
 Documentation comments are descriptions in the schema: those of a type that is in the schema, of its
 fields or values, of methods, of parameters that are arguments, and of the fields of a struct of
@@ -506,7 +618,7 @@ For `Object` and `#[resolvers]`:
 
 | Where | Option | Meaning |
 |---|---|---|
-| struct | `name = ".."` | the name of the object type |
+| struct | `name = ".."` | the name of the object type; `{T}` in it is the name of the type parameter `T` |
 | struct, field, method, parameter | `description = ".."` | the description, in place of the documentation; empty for none |
 | field | `name = ".."` | the name of the field |
 | field | `skip` | the field is not in the schema |
@@ -547,14 +659,15 @@ there for the rest of the program.
 
 ## What is not there yet
 
-- Types with parameters: `struct Page<T>`, or a struct with a lifetime.
-- Arguments by name for a batch. It takes them as one value, `Args<A>`.
-- Loads of anything but objects.
+- A struct with a lifetime as an object type.
+- Parameters of any kind on an enum, a scalar, an input object and a struct of arguments, and types
+  as parameters of a union and an interface.
+- A scalar or an enum as the type parameter of an object type: `Page<i32>`.
 - Arguments by name on a method that has a type or a constant as a parameter of its own.
 
 ## Dependencies
 
 The crate has none. The macros read the tokens of an item by hand: names, attributes, and where
 a type starts and ends. They do not look into a type any further, except to see the form of a
-parameter and to put the type's name where it says `Self`, so a mistake in a type is reported by
-the compiler.
+parameter and to put the type that is meant where it says `Self`, so a mistake in a type is reported
+by the compiler.
