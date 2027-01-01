@@ -355,7 +355,8 @@ async fn a_connection_runs_a_hundred_operations_unless_the_handler_says_otherwis
 
 #[tokio::test]
 async fn an_operation_that_takes_too_long_is_stopped_and_the_others_go_on() {
-    let kit = Kit::built(|handler| handler.time(ms(200)));
+    // No ping wakes the connection in the meantime.
+    let kit = Kit::built(|handler| handler.time(ms(200)).keep_alive(ms(3_600_000)));
     let served = kit.serve().await;
     let mut client = connect(served.address).await;
     client.say(&subscribe("s", &listen("a"))).await;
@@ -374,7 +375,7 @@ async fn an_operation_that_takes_too_long_is_stopped_and_the_others_go_on() {
 #[tokio::test]
 async fn the_time_of_an_operation_is_that_of_the_admission_if_it_says_one() {
     let door = Door::new().greeting(|_, _| async { Ok(viewer("Ada").time(ms(100))) });
-    let served = Kit::with(door, |handler| handler).serve().await;
+    let served = Kit::with(door, |handler| handler.time(ms(3_600_000))).serve().await;
     let mut client = connect(served.address).await;
     client.say(&subscribe("1", r#"{ wait(on: "never") }"#)).await;
     assert!(client.hear().await.ends_with(r#""data":{"wait":null}}}"#));

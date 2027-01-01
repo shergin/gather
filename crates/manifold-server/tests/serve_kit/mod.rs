@@ -214,8 +214,9 @@ impl Query {
         Ok(squares.get(number).await?.copied())
     }
 
-    /// The square of a number, after something of tokio's that is ready.
-    async fn squared(&self, of: i32, squares: Lookup<'_, Squares>) -> Result<Option<i32>, Failure> {
+    /// The square of a number, after a channel has ended and something of tokio's that is ready.
+    async fn squared(&self, of: i32, after: String, squares: Lookup<'_, Squares>) -> Result<Option<i32>, Failure> {
+        self.hub.listen(after).next().await;
         tokio::task::consume_budget().await;
         Ok(squares.get(of).await?.copied())
     }
@@ -574,12 +575,15 @@ impl<B: http_body::Body<Data = Bytes, Error: std::fmt::Debug> + Unpin> Pieces<B>
 
     /// Everything that is still to come.
     pub async fn rest(&mut self) -> Vec<String> {
-        let mut rest = Vec::new();
-        while let Some(frame) = soon(self.0.frame()).await {
-            rest.push(text(frame.expect("the stream broke")));
-            assert!(rest.len() < 10_000, "there is no end to it");
-        }
-        rest
+        let reading = async {
+            let mut rest = Vec::new();
+            while let Some(frame) = self.0.frame().await {
+                rest.push(text(frame.expect("the stream broke")));
+                assert!(rest.len() < 10_000, "there is no end to it");
+            }
+            rest
+        };
+        soon(reading).await
     }
 }
 

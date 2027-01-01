@@ -33,7 +33,7 @@ async fn feed(hub: &Hub) {
 
 /// Asks for three hundred squares, of which tokio would let a task have 128 at once.
 fn many() -> String {
-    format!("{{ {}}}", (0..300).map(|number| format!("n{number}: squared(of: {number}) ")).collect::<String>())
+    format!("{{ {}}}", (0..300).map(|number| format!("n{number}: squared(of: {number}, after: \"a\") ")).collect::<String>())
 }
 
 /// The sizes of the calls.
@@ -71,18 +71,39 @@ async fn what_two_wakes_make_ready_is_loaded_in_one_call() {
 
 #[tokio::test]
 async fn a_request_does_not_stop_for_the_budget_that_tokio_gives_a_task() {
-    let (kit, squares) = loading();
-    assert_eq!(kit.ask(post(&many())).await.status, 200);
-    assert_eq!(calls(&squares), [300]);
+    // What is waited for is there from the start, or comes when the request waits for it.
+    for waits in [false, true] {
+        let ready = |kit: &Kit| {
+            if !waits {
+                kit.hub.end("a");
+            }
+        };
+        let end = async |kit: &Kit| {
+            kit.hub.until("a", |channel| channel.opened == 300).await;
+            kit.hub.end("a");
+        };
 
-    let (kit, squares) = loading();
-    assert_eq!(soon(streaming(&kit, &many())).await.unwrap().len(), 2);
-    assert_eq!(calls(&squares), [300]);
+        let (kit, squares) = loading();
+        ready(&kit);
+        let answering = tokio::spawn(kit.handler.handle(post(&many())));
+        end(&kit).await;
+        assert_eq!(soon(answering).await.unwrap().status(), 200);
+        assert_eq!(calls(&squares), [300]);
 
-    let (kit, squares) = loading();
-    let served = kit.serve().await;
-    let mut client = connect(served.address).await;
-    client.say(&subscribe("1", &many())).await;
-    client.hear().await;
-    assert_eq!(calls(&squares), [300]);
+        let (kit, squares) = loading();
+        ready(&kit);
+        let answering = streaming(&kit, &many());
+        end(&kit).await;
+        assert_eq!(soon(answering).await.unwrap().len(), 2);
+        assert_eq!(calls(&squares), [300]);
+
+        let (kit, squares) = loading();
+        ready(&kit);
+        let served = kit.serve().await;
+        let mut client = connect(served.address).await;
+        client.say(&subscribe("1", &many())).await;
+        end(&kit).await;
+        client.hear().await;
+        assert_eq!(calls(&squares), [300]);
+    }
 }
