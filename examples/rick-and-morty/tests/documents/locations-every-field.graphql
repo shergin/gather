@@ -1,0 +1,10 @@
+{ locations { results { ...all } } }
+
+fragment all on Location {
+  id
+  name
+  type
+  dimension
+  residents { id }
+  created
+}

@@ -1,0 +1,8 @@
+{
+  name: locations(filter: { name: "earth" }) { results { name } }
+  type: locations(filter: { type: "planet" }) { results { type } }
+  dimension: locations(filter: { dimension: "c-137" }) { results { name dimension } }
+  letters: locations(filter: { name: "árboles" }) { results { name } }
+  several: locations(filter: { name: "earth", type: "planet" }) { results { name type } }
+  nothing: locations(filter: { name: "asdasdasd" }) { results { id } }
+}

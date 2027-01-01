@@ -1,0 +1,5 @@
+{
+  pilot: episode(id: 1) { name }
+  second: episode(id: 2) { name }
+  nothing: episode(id: 9999999) { id }
+}

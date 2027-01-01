@@ -1,0 +1,7 @@
+{
+  name: episodes(filter: { name: "Pilot" }) { results { name } }
+  code: episodes(filter: { episode: "s01e01" }) { results { episode } }
+  season: episodes(filter: { episode: "S02" }) { info { count } results { air_date episode } }
+  several: episodes(filter: { name: "pilot", episode: "s01e01" }) { results { name episode } }
+  nothing: episodes(filter: { name: "asdasdasd" }) { results { id } }
+}

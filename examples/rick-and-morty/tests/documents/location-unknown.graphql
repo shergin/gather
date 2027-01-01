@@ -1,0 +1,16 @@
+# Number 0 is found by its number, and is in no list. Character 2 is from there.
+{
+  location(id: 0) { ...all }
+  locationsByIds(ids: [1, 0]) { id name }
+  locations(filter: { name: "unknown" }) { info { count } results { id name } }
+  morty: character(id: 2) { origin { name type dimension residents { id } } }
+}
+
+fragment all on Location {
+  id
+  name
+  type
+  dimension
+  residents { id }
+  created
+}

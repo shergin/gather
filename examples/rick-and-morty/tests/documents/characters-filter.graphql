@@ -1,0 +1,9 @@
+{
+  name: characters(filter: { name: "Rick Sanchez" }) { results { name } }
+  status: characters(filter: { status: "dead" }) { results { status } }
+  species: characters(filter: { species: "Human" }) { results { species } }
+  type: characters(filter: { type: "Parasite" }) { results { type } }
+  gender: characters(filter: { gender: "female" }) { results { gender } }
+  several: characters(filter: { name: "rick", status: "dead" }) { results { name status } }
+  nothing: characters(filter: { name: "asdasdasd" }) { results { id } }
+}

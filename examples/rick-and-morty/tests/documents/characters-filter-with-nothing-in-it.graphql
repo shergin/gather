@@ -1,0 +1,7 @@
+{
+  none: characters(page: null, filter: null) { info { count } }
+  empty: characters(filter: {}) { info { count } }
+  nothing: characters(filter: { name: null }) { info { count } }
+  text: characters(filter: { name: "" }) { info { count } }
+  space: characters(filter: { name: "  " }) { info { count } }
+}

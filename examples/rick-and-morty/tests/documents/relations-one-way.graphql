@@ -1,0 +1,7 @@
+# Episode 10 has character 663, who has not that episode. Character 125 has episodes 18 and 21 and
+# location 35, which have not that character.
+{
+  episode(id: 10) { characters { id } }
+  character(id: 663) { episode { id } }
+  other: character(id: 125) { location { id residents { id } } episode { id characters { id } } }
+}

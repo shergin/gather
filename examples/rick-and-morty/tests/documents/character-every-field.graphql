@@ -1,0 +1,15 @@
+{ character(id: 1) { ...all } }
+
+fragment all on Character {
+  id
+  name
+  status
+  species
+  type
+  gender
+  origin { id }
+  location { id }
+  image
+  episode { id }
+  created
+}

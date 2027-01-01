@@ -1,0 +1,4 @@
+{
+  character(id: 2) { origin { id name created } }
+  other: character(id: 19) { location { id name created } }
+}

@@ -1,0 +1,5 @@
+{
+  rick: character(id: 1) { name }
+  morty: character(id: 2) { name }
+  nobody: character(id: 9999999) { id }
+}

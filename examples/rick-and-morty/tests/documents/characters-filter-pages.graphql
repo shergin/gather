@@ -1,0 +1,5 @@
+{
+  first: characters(filter: { name: "rick", status: "alive" }) { info { count pages next prev } results { id } }
+  second: characters(page: 2, filter: { name: "rick", status: "alive" }) { info { count pages next prev } results { name } }
+  past: characters(page: 3, filter: { name: "rick", status: "alive" }) { info { count pages next prev } results { name } }
+}

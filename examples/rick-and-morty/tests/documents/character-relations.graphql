@@ -1,0 +1,8 @@
+{
+  character(id: 1) {
+    name
+    origin { name }
+    location { residents { name } }
+    episode { name }
+  }
+}

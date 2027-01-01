@@ -1,0 +1,5 @@
+{
+  earth: location(id: 1) { name }
+  abadango: location(id: 2) { name }
+  nowhere: location(id: 9999999) { id }
+}

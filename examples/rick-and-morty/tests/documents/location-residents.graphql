@@ -1,0 +1,1 @@
+{ location(id: 1) { residents { name } } }

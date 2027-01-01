@@ -1,0 +1,5 @@
+{
+  characters { info { count } }
+  locations { info { count } }
+  episodes { info { count } }
+}

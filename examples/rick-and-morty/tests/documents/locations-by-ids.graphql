@@ -1,0 +1,6 @@
+{
+  one: locationsByIds(ids: [1]) { name }
+  two: locationsByIds(ids: [1, 2]) { name }
+  five: locationsByIds(ids: [1, 2, 3, 4, 5]) { id }
+  none: locationsByIds(ids: [9999999]) { id }
+}

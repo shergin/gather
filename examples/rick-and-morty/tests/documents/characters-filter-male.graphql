@@ -1,0 +1,8 @@
+# What begins with `male` is looked for where a text begins. Character 604 is a `Female Scorpion`.
+{
+  male: characters(filter: { gender: "male" }) { info { count } results { gender } }
+  capitals: characters(filter: { gender: " MALE " }) { info { count } }
+  part: characters(filter: { gender: "ale" }) { info { count } }
+  name: characters(filter: { name: "male" }) { info { count } results { name } }
+  female: characters(filter: { name: "female" }) { info { count } results { id name } }
+}

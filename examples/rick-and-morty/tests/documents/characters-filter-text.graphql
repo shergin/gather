@@ -1,0 +1,9 @@
+# A filter is a part of the text, without the space around it, and no pattern.
+{
+  space: characters(filter: { name: "  Summer  " }) { results { name } }
+  inside: characters(filter: { status: "LIV" }) { info { count } }
+  bracket: characters(filter: { name: "(" }) { results { name } }
+  dot: characters(filter: { name: "." }) { info { count } }
+  star: characters(filter: { name: ".*" }) { info { count } }
+  quote: characters(filter: { name: "RICK’S" }) { results { name } }
+}

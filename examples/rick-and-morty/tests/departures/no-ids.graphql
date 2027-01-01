@@ -1,0 +1,5 @@
+{
+  charactersByIds(ids: []) { id name }
+  locationsByIds(ids: []) { id name }
+  episodesByIds(ids: []) { id name }
+}

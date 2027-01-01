@@ -1,0 +1,15 @@
+{ characters { results { ...all } } }
+
+fragment all on Character {
+  id
+  name
+  status
+  species
+  type
+  gender
+  origin { name type dimension }
+  location { name type dimension }
+  image
+  episode { id }
+  created
+}

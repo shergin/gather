@@ -1,0 +1,10 @@
+{ episodes { results { ...all } } }
+
+fragment all on Episode {
+  id
+  name
+  air_date
+  episode
+  characters { id }
+  created
+}

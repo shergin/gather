@@ -1,0 +1,6 @@
+{
+  one: charactersByIds(ids: [1]) { name }
+  two: charactersByIds(ids: [1, 2]) { name }
+  five: charactersByIds(ids: [1, 2, 3, 4, 5]) { id }
+  none: charactersByIds(ids: [9999999]) { id }
+}

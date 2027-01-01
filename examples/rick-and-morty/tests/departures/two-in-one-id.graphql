@@ -1,0 +1,4 @@
+{
+  character(id: "1,2") { id }
+  charactersByIds(ids: ["1,2", 3]) { id }
+}

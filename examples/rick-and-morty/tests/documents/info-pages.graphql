@@ -1,0 +1,10 @@
+{
+  first: characters { info { count pages next prev } }
+  second: characters(page: 2) { info { count pages next prev } }
+  last: characters(page: 42) { info { count pages next prev } results { id } }
+  past: characters(page: 2000) { info { count pages next prev } results { id } }
+  zero: characters(page: 0) { info { count pages next prev } }
+  negative: characters(page: -3) { info { count pages next prev } }
+  locations(page: 7) { info { count pages next prev } results { id } }
+  episodes(page: 3) { info { count pages next prev } results { id } }
+}

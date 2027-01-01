@@ -1,0 +1,135 @@
+"""Where queries start. A page has 20 results, and the first page is number 1."""
+type Query {
+  character(id: ID!): Character
+  """A page of the characters that the filter takes, or of all."""
+  characters(page: Int, filter: FilterCharacter): Characters!
+  """The characters with these ids, by number. An id that is not there is left out."""
+  charactersByIds(ids: [ID!]!): [Character!]!
+  location(id: ID!): Location
+  """A page of the locations that the filter takes, or of all."""
+  locations(page: Int, filter: FilterLocation): Locations!
+  """The locations with these ids, by number. An id that is not there is left out."""
+  locationsByIds(ids: [ID!]!): [Location!]!
+  episode(id: ID!): Episode
+  """A page of the episodes that the filter takes, or of all."""
+  episodes(page: Int, filter: FilterEpisode): Episodes!
+  """The episodes with these ids, by number. An id that is not there is left out."""
+  episodesByIds(ids: [ID!]!): [Episode!]!
+}
+
+"""Someone who was in the show."""
+type Character {
+  name: String!
+  status: Status!
+  species: String!
+  """What kind of its species it is, or an empty text."""
+  type: String!
+  gender: Gender!
+  """The URL of a portrait, 300 pixels wide and high."""
+  image: String!
+  """When the original wrote it down."""
+  created: String!
+  id: ID!
+  """Where it is from."""
+  origin: Location
+  """Where it was seen last."""
+  location: Location
+  """The episodes that it is in."""
+  episode: [Episode!]!
+}
+
+enum Status {
+  Alive
+  Dead
+  unknown
+}
+
+enum Gender {
+  Female
+  Male
+  Genderless
+  unknown
+}
+
+"""A place of the show. Number 0 is the one that is not known."""
+type Location {
+  name: String!
+  type: String
+  dimension: String
+  """When the original wrote it down."""
+  created: String!
+  id: ID!
+  """Who was seen there last."""
+  residents: [Character!]!
+}
+
+type Episode {
+  name: String!
+  """The day it was first shown, such as `December 2, 2013`."""
+  air_date: String!
+  """Its code: `S01E01` is the first of the first season."""
+  episode: String!
+  """When the original wrote it down."""
+  created: String!
+  id: ID!
+  """Who is in it."""
+  characters: [Character!]!
+}
+
+type Characters {
+  info: Info!
+  results: [Character!]!
+}
+
+"""Where a page is among the others. All of it is null for a page that has no results."""
+type Info {
+  """How many results there are on all pages."""
+  count: Int
+  pages: Int
+  """The number of the next page, if there is one."""
+  next: Int
+  """The number of the page before, if there is one."""
+  prev: Int
+}
+
+"""
+Which characters are wanted. Each of these is a part of what the character has there, in small
+or capital letters.
+"""
+input FilterCharacter {
+  name: String
+  status: String
+  species: String
+  type: String
+  gender: String
+}
+
+type Locations {
+  info: Info!
+  results: [Location!]!
+}
+
+"""
+Which locations are wanted. Each of these is a part of what the location has there, in small or
+capital letters.
+"""
+input FilterLocation {
+  name: String
+  type: String
+  dimension: String
+}
+
+type Episodes {
+  info: Info!
+  results: [Episode!]!
+}
+
+"""
+Which episodes are wanted. Each of these is a part of what the episode has there, in small or
+capital letters.
+"""
+input FilterEpisode {
+  name: String
+  """The code, such as `S01E01`, or `S01` for a season."""
+  episode: String
+}
