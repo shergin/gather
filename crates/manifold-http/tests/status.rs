@@ -161,13 +161,15 @@ fn a_body_that_is_refused() {
         ("", 400, not_json),
         // "If the request is not a well-formed GraphQL-over-HTTP request": 422.
         (r#"{"qeury": "{__typename}"}"#, 422, "no `query`"),
+        (r#"{"query": ""}"#, 422, "no `query`"),
         (r#"{"query": "query Q ($i:Int!) { q(i: $i) }", "variables": [7]}"#, 422, "`variables` is not an object"),
         (r#"{"query": "{ hello }", "variables": [7]}"#, 422, "`variables` is not an object"),
         (r#"{"query": 7}"#, 422, "`query` is not a string"),
         ("[]", 422, "not a JSON object"),
         // "If the GraphQL document in the request cannot be parsed": 400.
         (r#"{"query": "{"}"#, 400, "end of the document"),
-        (r#"{"query": ""}"#, 400, "end of the document"),
+        (r#"{"query": " "}"#, 400, "end of the document"),
+        (r##"{"query": "# nothing"}"##, 400, "end of the document"),
         (r#"{"query": "NONSENSE"}"#, 400, "NONSENSE"),
         // "If the request does not pass GraphQL validation": 422.
         (r#"{"query": "{ nothing }"}"#, 422, "nothing"),

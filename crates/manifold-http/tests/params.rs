@@ -40,16 +40,23 @@ fn query_is_the_document_and_has_to_be_there() {
     for body in ["{}", r#"{"variables": {}, "operationName": "A"}"#, r#"{"qeury": "{ hello }"}"#, r#"{"Query": "{ hello }"}"#] {
         assert_eq!(kit.refusal(post(body)), (422, missing.to_owned()), "{body}");
     }
-    // Null is a way to leave it out, as it is for any parameter.
-    for body in [r#"{"query": null}"#, r#"{"query": null, "operationName": null, "variables": null, "extensions": null, "documentId": null}"#] {
+    // Null is a way to leave it out, as it is for any parameter, and so is an empty text.
+    for body in [
+        r#"{"query": ""}"#,
+        r#"{"query": "", "operationName": "A", "variables": {}}"#,
+        r#"{"query": null}"#,
+        r#"{"query": null, "operationName": null, "variables": null, "extensions": null, "documentId": null}"#,
+    ] {
         assert_eq!(kit.refusal(post(body)), (422, missing.to_owned()), "{body}");
     }
     for value in ["{}", "7", "[]", r#"["{ hello }"]"#, "true", "false"] {
         let body = format!(r#"{{"query": {value}}}"#);
         assert_eq!(kit.refusal(post(&body)), (422, "`query` is not a string".to_owned()), "{body}");
     }
-    // An empty text is a string, and a document that cannot be read.
-    assert_eq!(kit.refused(post(r#"{"query": ""}"#)).0, 400);
+    // One that has blanks or a comment is there, and is a document that cannot be read.
+    for document in [" ", "\n", "\u{feff}", ",", "#", "# { hello }"] {
+        assert_eq!(kit.refused(post(&asking(document))).0, 400, "{document:?}");
+    }
 }
 
 #[test]
@@ -113,6 +120,9 @@ fn a_member_given_twice_is_refused() {
         ("documentId", [r#""a""#, r#""a""#]),
         ("documentId", ["null", r#""a""#]),
         ("query", ["null", r#""{ hello }""#]),
+        ("query", [r#""""#, r#""{ hello }""#]),
+        ("query", [r#""{ hello }""#, r#""""#]),
+        ("query", [r#""""#, r#""""#]),
     ] {
         let [first, second] = values;
         let document = if name == "query" { "" } else { r#""query": "{ hello }", "# };

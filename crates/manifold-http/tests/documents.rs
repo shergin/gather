@@ -58,15 +58,6 @@ impl Carrier {
         http.chain([Carrier::Socket]).collect()
     }
 
-    /// The one that is like this and carries the parameters as JSON.
-    fn with_json(self) -> Carrier {
-        match self {
-            Answered(_, accept) => Answered("POST", accept),
-            Served(_, accept) => Served("POST", accept),
-            Carrier::Socket => Carrier::Socket,
-        }
-    }
-
     /// Those that carry the parameters as JSON.
     fn of_json() -> Vec<Carrier> {
         Carrier::all().into_iter().filter(|carrier| !carrier.is_get()).collect()
@@ -84,17 +75,24 @@ impl Carrier {
     /// What a client is told whose request the endpoint refuses before the service is asked: one
     /// error, and there is no reply for a log.
     fn refusal(self, status: u16, message: &str, code: Option<&str>) -> Told {
-        let errors = errors(message, code);
+        self.refused(status, &errors(message, code), None)
+    }
+
+    /// What a client is told whose request is refused with these errors, which are written from
+    /// `reply` if the service was asked.
+    fn refused(self, status: u16, errors: &str, reply: Option<String>) -> Told {
         let body = format!(r#"{{"errors":{errors}}}"#);
         let (head, said) = match self {
-            Carrier::Socket => (None, vec![error("1", &errors)]),
+            Carrier::Socket => (None, vec![error("1", errors)]),
             Served(_, Some(EVENTS)) => (Some((200, EVENTS, None)), vec![format!("event: next\ndata: {body}\n\n"), "event: complete\ndata: \n\n".to_owned()]),
             Answered(_, accept) | Served(_, accept) => {
                 let media = if status == 200 || accept == Some(JSON_FIRST) { JSON } else { RESPONSE };
                 (Some((status, media, None)), vec![body])
             }
         };
-        Told { head, said: said.into_iter().map(|text| (text, None)).collect(), goes_on: false }
+        // A stream has its `complete` behind that, which is written from none.
+        let replies = std::iter::once(reply).chain(std::iter::repeat(None));
+        Told { head, said: said.into_iter().zip(replies).collect(), goes_on: false }
     }
 
     /// What a client is told whose parameters are not what a request has: over a WebSocket that is no
@@ -318,14 +316,15 @@ fn what_a_request_has_and_what_becomes_of_it() {
         // What is refused is refused in the endpoint's words, and nothing that runs here fails.
         let more = |endpoint: Endpoint| endpoint.ad_hoc(ad_hoc).error_extensions(|_| panic!("no field failed"));
         let (kit, log) = if has_documents { kit_knowing(KNOWN, more) } else { (Kit::with(more), Log::default()) };
-        for query in [None, Some(OF_ITS_OWN)] {
+        // An empty text is no document, and is in the way of no name beside it.
+        for query in [None, Some(""), Some(OF_ITS_OWN)] {
             for id in [None, Some("version-1"), Some("version-2"), Some(ID_OF_HASH)] {
                 for hash in [None, Some(HASH), Some("version-1")] {
                     let asked = Asked { query, id, hash, ..Asked::default() };
                     for carrier in Carrier::all() {
                         let runs = |document: &str| ask(&plain, carrier, &Asked::query(document));
                         // What the client is told, and what the function is asked for.
-                        let (expected, finds) = match (query, id, hash) {
+                        let (expected, finds) = match (query.filter(|query| !query.is_empty()), id, hash) {
                             (Some(query), ..) if ad_hoc => (runs(query), None),
                             (Some(_), ..) => (carrier.refusal(422, BROUGHT, None), None),
                             (None, None, None) => (carrier.neither(ad_hoc), None),
@@ -407,7 +406,7 @@ fn the_settings_that_are_given_last_count() {
 
 /// Operations of each kind, and what goes wrong with one at each step, as a document, an operation
 /// name and variables.
-const OPERATIONS: [(&str, Option<&str>, Option<&str>); 30] = [
+const OPERATIONS: [(&str, Option<&str>, Option<&str>); 31] = [
     ("{ hello }", None, None),
     ("{ hello }", None, Some("null")),
     ("#é😀\r\nquery A {\n\thello(name: \"\\u00e9😀\")\n}\n", Some("A"), Some("{}")),
@@ -426,6 +425,7 @@ const OPERATIONS: [(&str, Option<&str>, Option<&str>); 30] = [
     // Its text.
     ("", None, None),
     (" ", None, None),
+    ("# { hello }", None, None),
     ("{ hello", None, None),
     ("{ hello }}", Some("A"), None),
     ("mutation { add(by: 1)", None, None),
@@ -461,9 +461,15 @@ fn a_document_that_is_named_and_the_same_one_brought() {
             for _ in 0..2 {
                 for (at, (document, operation, variables)) in OPERATIONS.into_iter().enumerate() {
                     let (place, with) = (at.to_string(), Asked { operation, variables, ..Asked::default() });
-                    // A URL brings no empty document, and JSON does.
-                    let brings = if document.is_empty() { carrier.with_json() } else { carrier };
-                    let expected = ask(&brought, brings, &Asked { query: Some(document), ..with });
+                    // No request brings an empty document, and a name may lead to one. Then the
+                    // service says what is wrong with it.
+                    let expected = if document.is_empty() {
+                        let refusal = brought.endpoint.service().prepare(document, operation).unwrap_err();
+                        let errors = String::from_utf8(refusal.errors_json()).unwrap();
+                        carrier.refused(400, &errors, logged(Some(Reply::Refused(refusal))))
+                    } else {
+                        ask(&brought, carrier, &Asked { query: Some(document), ..with })
+                    };
                     for (kit, asked) in named.iter().zip([Asked { id: Some(&place), ..with }, Asked { hash: Some(&place), ..with }]) {
                         assert_eq!(ask(kit, carrier, &asked), expected, "{carrier:?} {asked:?}, which is {document}");
                         assert_eq!(kit.sum(), brought.sum(), "{carrier:?} {document}");
@@ -544,18 +550,19 @@ fn nothing_is_prepared_for_a_request_that_is_refused() {
             assert!(kept(true, &asked, carrier), "{carrier:?} {asked:?}");
             assert!(!kept(false, &asked, carrier), "{carrier:?} {asked:?}");
         }
-        for asked in [Asked::id("b"), Asked::hash("b"), Asked::default()] {
+        for asked in [Asked::id("b"), Asked::hash("b"), Asked::default(), Asked::query(""), Asked { id: Some("b"), ..Asked::query("") }] {
             assert!(kept(true, &asked, carrier) && kept(false, &asked, carrier), "{carrier:?} {asked:?}");
         }
-        assert!(!kept(true, &Asked::id("a"), carrier), "{carrier:?}");
+        for asked in [Asked::id("a"), Asked { id: Some("a"), ..Asked::query("") }] {
+            assert!(!kept(true, &asked, carrier), "{carrier:?} {asked:?}");
+        }
     }
     // Nor is it read: what is wrong with the document is not what is said.
     let kit = Kit::with(|endpoint| endpoint.ad_hoc(false));
     for (document, operation, variables) in OPERATIONS {
         for carrier in Carrier::all() {
             let asked = Asked { query: Some(document), operation, variables, ..Asked::default() };
-            let brings = !(document.is_empty() && carrier.is_get());
-            let refused = if brings { carrier.refusal(422, BROUGHT, None) } else { carrier.neither(false) };
+            let refused = if document.is_empty() { carrier.neither(false) } else { carrier.refusal(422, BROUGHT, None) };
             assert_eq!(ask(&kit, carrier, &asked), refused, "{carrier:?} {asked:?}");
         }
     }
@@ -884,11 +891,56 @@ fn a_parameter_that_is_empty_in_a_url() {
             assert_eq!([&kit, &strict].map(|kit| tell(kit, carrier, "", url)), [true, false].map(|ad_hoc| carrier.neither(ad_hoc)), "{carrier:?} {url}");
         }
     }
-    // In a body it is a text, and a document that cannot be read.
+}
+
+/// As JSON, `query` is the one that is left out so: a client may have to send a text there. It is in
+/// the way of no name beside it either, wherever it stands and however it is written.
+#[test]
+fn a_query_that_is_empty_in_a_body() {
+    let (kit, log) = kit_knowing(KNOWN, |endpoint| endpoint);
+    let (strict, strict_log) = kit_knowing(KNOWN, |endpoint| endpoint.ad_hoc(false));
     for carrier in Carrier::of_json() {
-        let told = tell(&kit, carrier, r#"{"query":"","documentId":"version-1"}"#, "");
-        assert!(told.said[0].0.contains("expected a definition, found the end of the document"), "{carrier:?} {told:?}");
-        assert_eq!(log.take(), [""; 0]);
+        for named in [Asked::id("version-1"), Asked::hash(HASH)] {
+            let (expected, body) = (ask(&kit, carrier, &named), named.body());
+            let (found, name) = (log.take(), &body[1..body.len() - 1]);
+            assert_eq!(found.len(), 1);
+            for body in [format!(r#"{{"query":"",{name}}}"#), format!(r#"{{{name},"query":""}}"#), format!(r#"{{ "operationName" : null, "qu\u0065ry" : "" , {name} }}"#)] {
+                for (kit, log) in [(&kit, &log), (&strict, &strict_log)] {
+                    assert_eq!(tell(kit, carrier, &body, ""), expected, "{carrier:?} {body}");
+                    assert_eq!(log.take(), found, "{carrier:?} {body}");
+                }
+            }
+        }
+        for body in [r#"{"query":""}"#, r#"{"query":"","documentId":null,"extensions":{},"variables":{}}"#, r#"{"query":"","operationName":"A"}"#] {
+            assert_eq!([&kit, &strict].map(|kit| tell(kit, carrier, body, "")), [true, false].map(|ad_hoc| carrier.neither(ad_hoc)), "{carrier:?} {body}");
+        }
+        assert_eq!((log.take(), strict_log.take()), (vec![], vec![]), "{carrier:?}");
+        // An empty id is an id, and one that is not known.
+        for (kit, log) in [(&kit, &log), (&strict, &strict_log)] {
+            assert_eq!(tell(kit, carrier, r#"{"query":"","documentId":""}"#, ""), carrier.refusal(422, ID_NOT_FOUND, Some(NOT_FOUND)), "{carrier:?}");
+            assert_eq!(log.take(), [""], "{carrier:?}");
+        }
+    }
+}
+
+/// A text with nothing to run in it is not an empty one. It is a document that the request brings
+/// and that cannot be read, whatever is named beside it, and no other is looked for.
+#[test]
+fn a_query_of_blanks_or_of_a_comment_is_a_document() {
+    let (kit, log) = kit_knowing(KNOWN, |endpoint| endpoint);
+    let (strict, strict_log) = kit_knowing(KNOWN, |endpoint| endpoint.ad_hoc(false));
+    for document in [" ", "\n", "\t\r\n  ", ",", "\u{feff}", "#", "# version-1", "# a\n# b\n"] {
+        for named in [Asked::default(), Asked::id("version-1"), Asked::hash(HASH), Asked::id("version-2")] {
+            let asked = Asked { query: Some(document), ..named };
+            for carrier in Carrier::all() {
+                let refusal = kit.endpoint.service().prepare(document, None).unwrap_err();
+                let errors = String::from_utf8(refusal.errors_json()).unwrap();
+                assert!(errors.starts_with(r#"[{"message":"expected a definition, found the end of the document","#), "{document:?}: {errors}");
+                assert_eq!(ask(&kit, carrier, &asked), carrier.refused(400, &errors, logged(Some(Reply::Refused(refusal)))), "{carrier:?} {asked:?}");
+                assert_eq!(ask(&strict, carrier, &asked), carrier.refusal(422, BROUGHT, None), "{carrier:?} {asked:?}");
+                assert_eq!((log.take(), strict_log.take()), (vec![], vec![]), "{carrier:?} {asked:?}");
+            }
+        }
     }
 }
 

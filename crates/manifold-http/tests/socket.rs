@@ -225,7 +225,8 @@ fn an_operation_that_is_refused() {
     let two = "query A { hello } query B { hello }";
     for (payload, step, errors) in [
         (http_kit::asking("{ hello"), Step::Syntax, reason("expected a field, `...` or `}`, found the end of the document", 8)),
-        (http_kit::asking(""), Step::Syntax, reason("expected a definition, found the end of the document", 1)),
+        (http_kit::asking(" "), Step::Syntax, reason("expected a definition, found the end of the document", 2)),
+        (http_kit::asking("# nothing"), Step::Syntax, reason("expected a definition, found the end of the document", 10)),
         (http_kit::asking("subscription { nothing }"), Step::Validation, reason("type `Subscription` has no field `nothing`", 16)),
         (http_kit::asking(two), Step::Operation, r#"[{"message":"the document has several operations: the request has to name one"}]"#.to_owned()),
         (format!(r#"{{"query":"{two}","operationName":"C"}}"#), Step::Operation, r#"[{"message":"the document has no operation named `C`"}]"#.to_owned()),
@@ -540,6 +541,7 @@ fn a_message_that_is_not_what_its_type_is() {
         (payload("{}"), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"Query":"{ hello }"}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"query":null}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
+        (payload(r#"{"query":""}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"query":null,"documentId":null,"extensions":null}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"query":"{ hello }","query":"{ hello }"}"#), "in the `payload` of a `subscribe`, `query` is given twice"),
         (payload(r#"{"documentId":"a","documentId":"a"}"#), "in the `payload` of a `subscribe`, `documentId` is given twice"),
@@ -657,7 +659,14 @@ fn a_reason_fits_a_close_frame() {
         }
     }
     // What is said of a payload is long in itself.
-    for payload in [r#"{"query":"\ud83d"}"#, r#"{"query":1}"#, "{}", r#"{"query":"","operationName":{}}"#, r#"{"query":"","extensions":1}"#, r#"{"query":"","operationName":"\udc00"}"#] {
+    for payload in [
+        r#"{"query":"\ud83d"}"#,
+        r#"{"query":1}"#,
+        "{}",
+        r#"{"query":"{ hello }","operationName":{}}"#,
+        r#"{"query":"{ hello }","extensions":1}"#,
+        r#"{"query":"{ hello }","operationName":"\udc00"}"#,
+    ] {
         let Close { code, reason } = closed(&[&subscribe_with("1", payload)]);
         assert!(code == 4400 && reason.contains("`payload`") && reason.len() <= 123, "{code}: {reason}");
     }
