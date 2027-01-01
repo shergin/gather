@@ -11,7 +11,7 @@ use manifold_engine::Request;
 use manifold_http::{Frame, Socket};
 
 use crate::http_kit::{Woken, asking, quoted};
-pub use crate::hub_kit::{Kit, Viewer};
+pub use crate::hub_kit::Kit;
 
 impl Kit {
     /// A connection that was acknowledged, and whose client knows.
@@ -68,6 +68,16 @@ pub fn reason(message: &str, column: usize) -> String {
     format!(r#"[{{"message":{},"locations":[{{"line":1,"column":{column}}}]}}]"#, quoted(message))
 }
 
+/// The error of a field that a stop left unresolved, in the first line of its document.
+pub fn cut(field: &str, column: usize, path: &str) -> String {
+    format!(r#"[{{"message":"field `{field}` was not resolved: the request was stopped","locations":[{{"line":1,"column":{column}}}],"path":[{path}]}}]"#)
+}
+
+/// An operation is not started, for there are `most` already.
+pub fn too_many(id: &str, most: usize) -> String {
+    error(id, &format!(r#"[{{"message":"this connection runs {most} operations, which is as many as it may: one of them is to end first"}}]"#))
+}
+
 // ---- Listening --------------------------------------------------------------------------
 
 /// A frame as a line: the text of a message, or the code and the reason of a close.
@@ -76,6 +86,12 @@ pub fn line(frame: Frame) -> String {
         Frame::Text(text) => text,
         Frame::Close(close) => format!("{}: {}", close.code, close.reason),
     }
+}
+
+/// The messages of one operation, of those that were said.
+pub fn of(id: &str, said: &[String]) -> Vec<String> {
+    let start = format!(r#"{{"id":{},"#, quoted(id));
+    said.iter().filter(|text| text.starts_with(&start)).cloned().collect()
 }
 
 /// Everything that is to be sent, until there is nothing for now or the connection is closed.

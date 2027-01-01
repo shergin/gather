@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use http_kit::{Json, Random, Woken, block_on};
+use hub_kit::Viewer;
 use manifold_engine::{Budget, Context, Error, Request, Stop};
 use manifold_http::{Close, Frame, Hello, Socket};
 use manifold_plan::{Reply, Step, Value};
@@ -94,6 +96,7 @@ fn the_words_of_the_protocol() {
     assert_eq!((Socket::PING, Socket::PONG), (r#"{"type":"ping"}"#, r#"{"type":"pong"}"#));
     assert_eq!(line_of(Close::forbidden()), "4403: Forbidden");
     assert_eq!(line_of(Close::init_timeout()), "4408: Connection initialisation timeout");
+    assert_eq!(line_of(Close::binary()), "4400: a message of this protocol is text, and a binary one was sent");
 }
 
 fn line_of(close: Close) -> String {
@@ -629,12 +632,6 @@ fn a_reason_fits_a_close_frame() {
 
 // ---- Several operations -----------------------------------------------------------------
 
-/// The messages of one operation, of those that were said.
-fn of(id: &str, said: &[String]) -> Vec<String> {
-    let start = format!(r#"{{"id":{},"#, http_kit::quoted(id));
-    said.iter().filter(|text| text.starts_with(&start)).cloned().collect()
-}
-
 /// Each says what it says alone, in its order, wherever the others come between.
 #[test]
 fn operations_at_once() {
@@ -943,9 +940,6 @@ fn a_stop_of_what_is_being_done() {
     assert_eq!(said(&mut socket), [""; 0]);
     stop.now();
     let said = said(&mut socket);
-    let cut = |field: &str, column: usize, path: &str| {
-        format!(r#"[{{"message":"field `{field}` was not resolved: the request was stopped","locations":[{{"line":1,"column":{column}}}],"path":[{path}]}}]"#)
-    };
     let answer = |errors: String, data: &str| format!(r#"{{"errors":{errors},"data":{data}}}"#);
     assert_eq!(of("1", &said), [next("1", &answer(cut("held", 41, r#""listen","held""#), r#"{"listen":{"number":1,"held":null}}"#)), complete("1")]);
     assert_eq!(of("2", &said), [next("2", &answer(cut("wait", 3, r#""wait""#), r#"{"wait":null,"hello":"hello, world"}"#)), complete("2")]);
@@ -1122,6 +1116,8 @@ struct Running {
     /// Whether the last of `due` is the last thing that is said for it.
     ends: bool,
     channel: Option<(How, String)>,
+    /// How many hours it has, if it has a time and was not stopped for it.
+    hours: Option<u64>,
     /// How many messages of others were sent while there was something to say for this one.
     passed: usize,
 }
@@ -1135,6 +1131,10 @@ struct Model {
     due: VecDeque<String>,
     closed: Option<&'static [u16]>,
     close: Option<Close>,
+    /// How many hours an operation has that starts now.
+    hours: Option<u64>,
+    /// How many operations may run at once.
+    most: Option<usize>,
     /// How many messages of each type were sent, and how many closes with each code.
     counts: BTreeMap<String, usize>,
 }
@@ -1167,6 +1167,13 @@ const WRONG: [&str; 10] = [
     r#"{"type":"connection_init","payload":{}}"#,
 ];
 
+impl Running {
+    /// Whether it waits for its opening or its answer, and its time goes on.
+    fn waits(&self) -> bool {
+        !self.ends && matches!(self.channel, Some((How::Opens | How::Waits, _)))
+    }
+}
+
 impl Model {
     fn close(&mut self, codes: &'static [u16]) {
         self.running.clear();
@@ -1197,9 +1204,13 @@ impl Model {
             Judged::Pong => {}
             Judged::Complete(id) => self.running.retain(|running| running.id != id),
             Judged::Subscribe { id, .. } if self.running.iter().any(|running| running.id == id) => self.close(&[4409]),
+            Judged::Subscribe { id, .. } if self.most.is_some_and(|most| self.running.len() >= most) => {
+                self.due.push_back(too_many(&id, self.most.unwrap_or_default()));
+                self.count("too many");
+            }
             Judged::Subscribe { id, payload } => {
                 let due = if channel.is_some() { VecDeque::new() } else { alone(kit, &id, &payload) };
-                self.running.push(Running { id, due, ends: channel.is_none(), channel, passed: 0 });
+                self.running.push(Running { id, due, ends: channel.is_none(), channel, hours: self.hours, passed: 0 });
             }
         }
     }
@@ -1229,6 +1240,27 @@ impl Model {
         }
     }
 
+    /// The fewest hours that an operation has, of those that are bounded: one that waits for its
+    /// opening or its answer. Everything that was due was said.
+    fn first_hours(&self) -> Option<u64> {
+        self.running.iter().filter(|running| running.waits()).filter_map(|running| running.hours).min()
+    }
+
+    /// The time of those is over that had up to so many hours.
+    fn expires(&mut self, hours: u64) {
+        let mut stopped = 0;
+        for running in self.running.iter_mut().filter(|running| running.waits() && running.hours.is_some_and(|has| has <= hours)) {
+            let id = running.id.clone();
+            match running.channel {
+                Some((How::Opens, _)) => running.due.push_back(error(&id, &reason("field `later` was not resolved: the request was stopped", 16))),
+                _ => running.due.extend([next(&id, &format!(r#"{{"errors":{},"data":{{"wait":null}}}}"#, cut("wait", 3, r#""wait""#))), complete(&id)]),
+            }
+            (running.ends, running.hours) = (true, None);
+            stopped += 1;
+        }
+        *self.counts.entry("stopped".to_owned()).or_default() += stopped;
+    }
+
     /// The server sends `frame`, which has to be something that is due.
     #[track_caller]
     fn says(&mut self, frame: Frame) {
@@ -1247,7 +1279,13 @@ impl Model {
         };
         assert!(self.closed.is_none(), "{text} is sent, and the connection is closed");
         if self.due.front() == Some(&text) {
-            self.count(if text == ACK { "connection_ack" } else { "pong" });
+            self.count(if text == ACK {
+                "connection_ack"
+            } else if text == PONG {
+                "pong"
+            } else {
+                "error"
+            });
             self.due.pop_front();
             return;
         }
@@ -1327,7 +1365,11 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
     let (kit, stop, woken) = (Kit::new(), Stop::new(), Arc::new(Woken::default()));
     let mut random = Random(seed);
     let mut socket = Socket::new(&kit.endpoint, Request::default().stop(&stop));
-    let mut model = Model { due: [ACK.to_owned()].into(), ..Model::default() };
+    let most = [None, None, Some(IDS.len() - 1), Some(2), Some(0)][random.below(5)];
+    if let Some(most) = most {
+        socket = socket.limit(most);
+    }
+    let (mut model, begun) = (Model { due: [ACK.to_owned()].into(), most, ..Model::default() }, Instant::now());
     let mut channels = 0;
     // A number for one of the channels, also of those that nobody listens to any more.
     let event = |random: &mut Random, model: &mut Model, channels: usize| {
@@ -1345,7 +1387,29 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
         !live.is_empty()
     };
     for _ in 0..random.below(200) {
-        match random.below(10) {
+        match random.below(12) {
+            // What starts from now on has another time, by whole hours, which a test does not take.
+            10 => {
+                let hours = 1 + random.below(20) as u64;
+                socket = socket.time(Duration::from_secs(hours * 3600));
+                model.hours = Some(hours);
+            }
+            // The time of some is over. Everything that is there is said before, so that each
+            // operation has come as far as it does.
+            11 => {
+                while model.closed.is_none()
+                    && let Poll::Ready(frame) = woken.poll(pin!(socket.next()))
+                {
+                    model.says(frame);
+                }
+                assert!(model.closed.is_some() || model.is_quiet(), "nothing is sent: {model:#?}");
+                let hours_until = |deadline: Instant| deadline.duration_since(begun).as_secs() / 3600;
+                assert_eq!(socket.deadline().map(hours_until), model.first_hours(), "{model:#?}");
+                let hours = random.below(20) as u64;
+                socket.expire(begun + Duration::from_secs(hours * 3600 + 1800));
+                model.expires(hours);
+                assert_eq!(socket.deadline().map(hours_until), model.first_hours(), "{model:#?}");
+            }
             0..=2 => {
                 channels += 1;
                 let (text, channel) = message(&mut random, &model, channels);
@@ -1421,7 +1485,7 @@ fn random_connections() {
             *counts.entry(what).or_insert(0) += count;
         }
     }
-    for what in ["connection_ack", "pong", "next", "error", "complete", "4400", "4409", "4429"] {
+    for what in ["connection_ack", "pong", "next", "error", "complete", "4400", "4409", "4429", "stopped", "too many"] {
         assert!(counts.get(what).is_some_and(|count| *count >= 5), "{counts:?}, and not enough of {what}");
     }
 }
