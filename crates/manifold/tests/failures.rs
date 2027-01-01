@@ -1,4 +1,4 @@
-//! What a resolver fails with: a message, or a [`Failure`] that also keeps the value it came from.
+//! What a resolver fails with: a message, or a value of the application's, which the error keeps.
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ impl fmt::Display for Denied {
         write!(f, "denied with {}", self.code)
     }
 }
+
+impl std::error::Error for Denied {}
 
 fn denied(code: i64) -> Failure {
     Denied { code }.into()
@@ -154,6 +156,72 @@ fn an_error_that_is_not_a_failure_is_kept() {
     assert_eq!(messages, ["no", "denied with 1", "denied with 4"]);
 }
 
+/// The application's own type in every place where a resolver may fail, with no `Failure` written
+/// anywhere but where several errors meet: each error has the value that it was made of.
+#[test]
+fn every_way_to_fail_keeps_the_value() {
+    fn fails<T>(user: &User, way: i64) -> Result<T, Denied> {
+        Err(Denied { code: user.id * 100 + way })
+    }
+    async fn asked(user: &User) -> Result<i64, Failure> {
+        // Two errors of different types, each by `?`.
+        let n: i64 = "7".parse::<i64>()?;
+        fails::<()>(user, n)?;
+        Ok(n)
+    }
+    async fn batch(users: Vec<&User>) -> Result<Vec<i64>, Denied> {
+        fails(users[0], 8)
+    }
+    async fn rows(users: Vec<&User>) -> Vec<Result<Option<i64>, Denied>> {
+        users.into_iter().map(|user| fails(user, 9)).collect()
+    }
+    let ways: [&str; 9] = ["pure", "awaited", "object", "leaves", "items", "maybe", "asked", "batch", "rows"];
+    let response = users(|b, user| {
+        let found = b.position::<User>();
+        b.field(found, "id", Ty::INT, |user: &User| user.id);
+        b.field(user, "pure", Ty::INT, |user: &User| fails::<i64>(user, 1));
+        b.field(user, "awaited", Ty::INT, async |user: &User| fails::<Option<i64>>(user, 2));
+        b.field(user, "object", found.object(), |user: &User| fails::<User>(user, 3));
+        b.field(user, "leaves", Ty::INT.list(), |user: &User| vec![Ok(1), fails::<i64>(user, 4)]);
+        b.field(user, "items", found.list(), |user: &User| vec![fails::<User>(user, 5), Ok(User { id: 1 })]);
+        b.field(user, "maybe", found.object(), |user: &User| Some(fails::<User>(user, 6)));
+        b.field(user, "asked", Ty::INT, asked);
+        b.field(user, "batch", Ty::INT, batch);
+        b.field(user, "rows", Ty::INT, rows);
+    });
+    let user = r#"{"pure":null,"awaited":null,"object":null,"leaves":[1,null],"items":[null,{"id":1}],"maybe":null,"asked":null,"batch":null,"rows":null}"#;
+    assert_eq!(String::from_utf8(response.data.clone()).unwrap(), format!(r#"{{"users":[{user},{user},{user}]}}"#));
+    // The batch fails once, with what it says of its first user.
+    let code = |id: i64, way: i64| if way == 8 { 108 } else { id * 100 + way };
+    assert_eq!(codes(&response), (1..=3).flat_map(|id| (1..=9).map(move |way| Some(code(id, way)))).collect::<Vec<_>>());
+    for (at, error) in response.errors.iter().enumerate() {
+        let item = ["", "", "", ",1", ",0", "", "", "", ""][at % 9];
+        assert_eq!(error.path_json(), format!(r#"["users",{},"{}"{item}]"#, at / 9, ways[at % 9]));
+        assert_eq!(error.message, format!("denied with {}", codes(&response)[at].unwrap()));
+    }
+}
+
+/// An error of any type in a box is found in its box.
+#[test]
+fn an_error_in_a_box() {
+    type Boxed = Box<dyn std::error::Error + Send + Sync>;
+    fn checked(user: &User) -> Result<i64, Boxed> {
+        match user.id {
+            1 => Err(Denied { code: 1 }.into()),
+            2 => Err("a text in a box".into()),
+            _ => Ok("x".parse()?),
+        }
+    }
+    let response = users(|b, user| _ = b.field(user, "x", Ty::INT, checked));
+    let errors = [r#"denied with 1 @ ["users",0,"x"]"#, r#"a text in a box @ ["users",1,"x"]"#, r#"invalid digit found in string @ ["users",2,"x"]"#];
+    check(&response, r#"{"users":[{"x":null},{"x":null},{"x":null}]}"#, &errors);
+    let boxed: Vec<&Boxed> = response.errors.iter().map(|error| error.source().unwrap()).collect();
+    assert_eq!(boxed[0].downcast_ref(), Some(&Denied { code: 1 }));
+    assert!(boxed[2].is::<std::num::ParseIntError>());
+    // What is in the box is not what the error was made of.
+    assert_eq!(codes(&response), [None; 3]);
+}
+
 // ---- Loads ------------------------------------------------------------------------------
 
 /// Fails for keys below 0, and has nobody for the rest.
@@ -251,4 +319,33 @@ fn a_failed_load_has_the_kind_that_its_loader_gave() {
     check(&response, r#"{"one":null,"get":null,"no_key":null,"denied":null}"#, &errors);
     let found: Vec<_> = response.errors.iter().map(|error| (error.kind, error.source::<Denied>())).collect();
     assert_eq!(found, [(ErrorKind::Unrepresentable, None), (ErrorKind::Unrepresentable, None), (ErrorKind::Failed, None), (ErrorKind::Mistake, Some(&Denied { code: 3 }))]);
+}
+
+/// A resolver whose own error is a box passes a failed load on with `?`. What the loader failed with is
+/// still to be found, and of what kind it was: a key that there are not the points for is one that
+/// the request was cut short for, and no failure of the resolver's.
+#[test]
+#[ignore = "a `Failure` that is boxed, as `?` does it, keeps its message alone: its kind and its value are lost, and with them `Response::cut`"]
+fn a_failed_load_that_goes_through_a_box() {
+    struct Dear;
+    impl Loader for Dear {
+        type Key = i64;
+        type Value = User;
+        const COST: u32 = 1;
+
+        async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
+            keys.iter().map(|key| Loaded::Failed(denied(*key))).collect()
+        }
+    }
+    async fn boxed(user: &User, loads: Lookup<'_, Dear>) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(loads.get(user.id).await?.map(|user| user.id))
+    }
+    let mut b = Operation::builder();
+    let query = b.position::<User>();
+    b.field(query, "boxed", Ty::INT, boxed);
+    let (operation, context, root) = (b.build(), Context::new().with(Dear), User { id: 4 });
+    let run = |points| block_on(operation.execute(query, &root, Request::new(&context).budget(Budget { points, ..Budget::UNLIMITED })));
+    assert_eq!(codes(&run(1)), [Some(4)]);
+    let response = run(0);
+    assert_eq!((response.errors[0].kind, response.cut), (ErrorKind::Cut, Some(Cut::Points)));
 }

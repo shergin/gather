@@ -523,3 +523,23 @@ fn deprecating_what_is_optional() {
     assert_eq!(n.input_field("b").unwrap().deprecation(), Some("old"));
     assert!(!n.input_field("c").unwrap().is_deprecated());
 }
+
+/// A value of the language made of one of Rust's: an integer with all its digits, whatever the type
+/// `Int` has room for, and an object of its fields, in their order.
+#[test]
+fn values_of_rust_values() {
+    for (value, written) in [
+        (Value::from(0_u64), "0"),
+        (Value::from(u64::MAX), "18446744073709551615"),
+        (Value::from(u64::from(u32::MAX) + 1), "4294967296"),
+        (Value::from([("code", "GONE"), ("because", "a \"b\"")]), r#"{code: "GONE", because: "a \"b\""}"#),
+        (Value::from([("b".to_owned(), 1_u64), ("a".to_owned(), 2)]), "{b: 1, a: 2}"),
+        (Value::from([("list", Value::from(vec![1, 2])), ("none", Value::from(None::<i32>)), ("in", Value::from([("x", true)]))]), "{list: [1, 2], none: null, in: {x: true}}"),
+        (Value::from([("x", 1); 0]), "{}"),
+    ] {
+        assert_eq!(value.to_string(), written);
+    }
+    let value = Value::from([("a", 1), ("b", 2)]);
+    assert_eq!(value, Value::Object(vec![("a".into(), 1.into()), ("b".into(), 2.into())]));
+    assert_eq!((value.get("b"), value.get("c")), (Some(&2.into()), None));
+}

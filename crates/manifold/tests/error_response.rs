@@ -1,12 +1,13 @@
 //! What a client is told of an error, from a schema of Rust types to the JSON of the reply: the
 //! place of the field, and the extensions that a host makes of what a resolver failed with.
 
+mod common;
 mod derive_kit;
 
 use std::fmt;
 
+use common::block_on;
 use derive_kit::schema;
-use futures::executor::block_on;
 use manifold::*;
 
 /// The error of an application.
@@ -191,6 +192,9 @@ fn what_a_subscription_could_not_be_opened_for() {
         let refusal = block_on(service.subscribe(&format!("subscription {{ {field} }}"), None, None, request)).unwrap_err();
         let expected = format!(r#"[{{"message":"{message}","locations":[{{"line":1,"column":16}}],"extensions":{{"code":"{code_of_it}"}}}}]"#);
         assert_eq!(String::from_utf8(refusal.errors_json_with(&code)).unwrap(), expected);
+        // An argument that is refused is a failure too, and keeps nothing of the application's.
+        let failure = refusal.errors[0].failure().unwrap();
+        assert_eq!((failure.kind, failure.source.is_some()), (ErrorKind::Failed, code_of_it != "UNKNOWN"));
     }
     let refusal = block_on(service.subscribe("subscription { edits(post: 1) }", None, None, request.budget(Budget { points: 4, ..Budget::UNLIMITED }))).unwrap_err();
     let expected = r#"[{"message":"the request had not enough points left","locations":[{"line":1,"column":16}],"extensions":{"code":"CUT_SHORT"}}]"#;

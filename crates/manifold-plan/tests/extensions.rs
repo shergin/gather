@@ -156,6 +156,7 @@ fn every_kind_of_value() {
     check(false.into(), "false");
     check((-12).into(), "-12");
     check(Value::Int("123456789012345678901234567890".into()), "123456789012345678901234567890");
+    check(u64::MAX.into(), "18446744073709551615");
     check(1.5.into(), "1.5");
     check(Value::Float("-1.50e+3".into()), "-1.50e+3");
     check("text".into(), r#""text""#);
@@ -164,6 +165,7 @@ fn every_kind_of_value() {
     check(vec![1, 2, 3].into(), "[1,2,3]");
     check(object([]), "{}");
     check(object([("a", 1.into()), ("b", Value::Null)]), r#"{"a":1,"b":null}"#);
+    check([("code", "GONE"), ("why", "é")].into(), r#"{"code":"GONE","why":"é"}"#);
 }
 
 #[test]
@@ -466,11 +468,18 @@ fn the_error_that_a_subscription_could_not_be_opened_for() {
 /// Whoever makes extensions of an error reads from it where its field is written, and the error of
 /// an opening is at a field like any other.
 #[test]
-#[ignore = "the plan that opens a subscription is not told where its field is written"]
 fn the_error_of_an_opening_has_a_place() {
     let place = |error: &Error| Some(object([("line", error.place.map(|place| place.line).into()), ("column", error.place.map(|place| place.column).into())]));
-    let expected = r#"[{"message":"no","locations":[{"line":2,"column":3}],"extensions":{"line":2,"column":3}}]"#;
-    assert_eq!(errors_of(&opening("subscription {\n  fail\n}"), &place), expected);
+    for (document, line, column) in [
+        ("subscription {\n  fail\n}", 2, 3),
+        // Where the field is written, and not where the fragment is spread.
+        ("subscription {\n  ...F\n}\nfragment F on Subscription { given: fail }", 4, 30),
+        // The place counts characters, and the first of two selections stands.
+        ("subscription { # é\n   fail fail }", 2, 4),
+    ] {
+        let expected = format!(r#"[{{"message":"no","locations":[{{"line":{line},"column":{column}}}],"extensions":{{"line":{line},"column":{column}}}}}]"#);
+        assert_eq!(errors_of(&opening(document), &place), expected, "{document}");
+    }
 }
 
 /// No resolver ran for any other refusal, and none of its errors is one.
