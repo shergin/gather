@@ -1004,6 +1004,15 @@ fn self_in_a_bound_compiles() {
     );
 }
 
+/// A constant with the name of a type that is there: a parameter all the same.
+#[test]
+#[ignore = "a constant is passed on by its name alone, which the compiler reads as a type's if there is one"]
+fn a_constant_named_as_a_type_compiles() {
+    let source = "struct N;\n#[derive(Object)] struct Page<T: ObjectType, const N: usize> { items: Vec<T>, me: Option<Box<Self>> }
+#[resolvers] impl<T: ObjectType, const N: usize> Page<T, { N }> { fn a(&self, n: i32) -> Option<&Self> { None } async fn b(all: Vec<&Self>, n: i32) -> Vec<i32> { vec![n; all.len()] } }";
+    check_accepted("accepted_constants", vec![denied("a_constant_named_as_a_type", source)]);
+}
+
 /// Braces after `where` that are an expression in angle brackets, and not the item's.
 #[test]
 #[ignore = "braces in a `where` are taken for the body of the item"]
