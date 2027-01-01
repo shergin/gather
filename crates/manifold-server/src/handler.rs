@@ -167,6 +167,10 @@ impl<G: Gate> HandlerBuilder<G> {
     /// the ping before is taken for gone, and so is one that does not take what it is sent
     /// for so long. A [`Server`](crate::Server) asks the same of a connection of HTTP/2.
     /// Unless this says otherwise, 15 seconds.
+    ///
+    /// What counts as a sign of a WebSocket's client is a whole message or frame. One message
+    /// that takes longer to arrive than two of these is taken for silence, and its connection
+    /// for gone.
     pub fn keep_alive(mut self, every: Duration) -> Self {
         self.keep_alive = every;
         self

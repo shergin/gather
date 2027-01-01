@@ -16,6 +16,7 @@ use hyper_util::rt::TokioIo;
 use manifold_engine::{Context, Request as EngineRequest};
 use manifold_http::{Close, Frame, Hello, Socket};
 use manifold_plan::Reply;
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout};
@@ -105,6 +106,9 @@ impl<G> Drop for Open<G> {
 enum End {
     /// The server closes the connection, with this.
     Close(Close),
+    /// The server closes the connection, with this, for what its frames were: they are not
+    /// read any more, and more of them may still be on their way.
+    Broken(Close),
     /// The client closed it, and is owed the answer to its close.
     Closed,
     /// The client is gone: there is nobody to say anything to.
@@ -118,11 +122,13 @@ async fn converse<G: Gate>(open: Open<G>, head: Parts, upgrading: OnUpgrade) {
     let Ok(upgraded) = upgrading.await else { return };
     let config = WebSocketConfig::default().max_message_size(Some(shared.message)).max_frame_size(Some(shared.message));
     let mut wire = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-    let close = match contained(talk(shared, &head, &mut wire)).await {
-        Ok(End::Close(close)) => Some(CloseFrame { code: CloseCode::from(close.code), reason: close.reason.into() }),
-        Ok(End::Closed) => None,
+    let frame = |close: Close| Some(CloseFrame { code: CloseCode::from(close.code), reason: close.reason.into() });
+    let (close, broken) = match contained(talk(shared, &head, &mut wire)).await {
+        Ok(End::Close(close)) => (frame(close), false),
+        Ok(End::Broken(close)) => (frame(close), true),
+        Ok(End::Closed) => (None, false),
         Ok(End::Gone) => return,
-        Err(_) => Some(CloseFrame { code: CloseCode::Error, reason: "Internal error".into() }),
+        Err(_) => (Some(CloseFrame { code: CloseCode::Error, reason: "Internal error".into() }), false),
     };
     // A close is answered with a close, whoever says it first. The answer to the client's is
     // there already, with what frames the connection, and goes out when that is next asked
@@ -134,7 +140,14 @@ async fn converse<G: Gate>(open: Open<G>, head: Parts, upgrading: OnUpgrade) {
             None => wire.flush().await,
         };
         if said.is_ok() {
+            // Until the client has answered. Then the connection is the server's to end.
             while let Some(Ok(_)) = wire.next().await {}
+            // Where the frames gave up, on a message that is too long say, more of it may
+            // still be on its way. A connection that is closed with bytes unread is reset,
+            // and the client may lose the close with it: so what comes is read, as bytes,
+            // until the client ends the connection or the time for all this is over.
+            let mut rest = [0; 4096];
+            while broken && wire.get_mut().read(&mut rest).await.is_ok_and(|read| read > 0) {}
         }
     })
     .await;
@@ -159,8 +172,11 @@ fn text(message: Option<Result<Message, WebSocketError>>) -> Result<Option<Messa
         // A ping is answered by what frames the connection, and a pong says only that the
         // client is there.
         Some(Ok(_)) => Ok(None),
-        Some(Err(WebSocketError::Capacity(_))) => Err(End::Close(Close { code: 1009, reason: "Message too big".to_owned() })),
-        // The frames are broken, or the connection is.
+        // What the frames themselves have a code for.
+        Some(Err(WebSocketError::Capacity(_))) => Err(End::Broken(Close { code: 1009, reason: "Message too big".to_owned() })),
+        Some(Err(WebSocketError::Utf8(_))) => Err(End::Broken(Close { code: 1007, reason: "Invalid frame payload data".to_owned() })),
+        Some(Err(WebSocketError::Protocol(_))) => Err(End::Broken(Close { code: 1002, reason: "Protocol error".to_owned() })),
+        // The connection is broken, or has ended.
         Some(Err(_)) | None => Err(End::Gone),
     }
 }
@@ -231,11 +247,11 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
                     socket.receive(text.as_str());
                 }
             }
-            said = unconstrained(socket.next_with_reply()) => deliver(shared, &context, wire, said).await?,
-            () = at(deadline) => socket.expire(Instant::now()),
             // A frame of the WebSocket, and no message of the protocol: a browser answers it
             // without its page knowing. Whoever is there has answered the one before, or has
-            // said something else since.
+            // said something else since. It comes after what is read, so that an answer which
+            // has arrived is seen before it is missed, and before what is sent, which a
+            // subscription with always another event would keep it behind for ever.
             () = &mut beat => {
                 if unanswered {
                     return Err(End::Gone);
@@ -244,6 +260,8 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
                 unanswered = true;
                 beat.set(sleep(shared.keep_alive));
             }
+            said = unconstrained(socket.next_with_reply()) => deliver(shared, &context, wire, said).await?,
+            () = at(deadline) => socket.expire(Instant::now()),
         }
     }
 }

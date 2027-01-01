@@ -16,7 +16,7 @@ manifold-http = { version = "=0.2.2", path = "../manifold-http" }
 manifold-plan = { version = "=0.2.2", path = "../manifold-plan" }
 manifold-engine = { version = "=0.2.2", path = "../manifold-engine" }
 # The runtime: tasks, timers and sockets, and `select!`.
-tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 # HTTP/1.1 and HTTP/2, and the types that a request and a response are handed over in.
 hyper = { version = "1.13", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.23", default-features = false, features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
