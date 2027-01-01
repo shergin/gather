@@ -338,6 +338,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     }
     let field = attributes.text("name")?.unwrap_or_else(|| camel(&name.to_string()));
     // A batch returns one result for each object, and the field is of the type of one.
+    let whole = returns;
     let one;
     let returns = match batch {
         false => returns.as_slice(),
@@ -350,7 +351,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     };
     let returned: TokenStream = without_self(returns.iter().cloned().collect(), row);
     parts.push((format!("__Method{number}"), TokenStream::from(TokenTree::Ident(name.clone()))));
-    parts.push((format!("__Returns{number}"), with_lifetime(returned.clone(), "_", true)));
+    parts.push((format!("__Returns{number}"), with_lifetime(returned, "_", true)));
 
     let roles: Vec<Role> = taken.iter().map(|parameter| role(&parameter.ty)).collect();
     let by_name = roles.iter().any(|role| matches!(role, Role::Argument | Role::Text | Role::MaybeText | Role::Slice(_)));
@@ -380,20 +381,18 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     };
     parts.push((format!("__RowAt{number}"), row.clone().into_iter().map(at_method).collect()));
     let (mut resolver, mut arguments) = (format!("__RowAt{number}::__Method{number}"), String::new());
-    if by_name && batch {
-        return Err(Error::new(name.span(), "a batch cannot take arguments by name yet: take them as one value, `Args<A>`"));
-    }
     if by_name {
         if *generic == Generic::Types {
             return Err(Error::new(name.span(), "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`"));
         }
         // The function that calls the method has one lifetime, the request's: that of the
-        // object, of what the context lends and of the arguments. A method that names
+        // object, or of all of them for a batch, of what the context lends and of the arguments. A method that names
         // lifetimes of its own, to say that its result is borrowed from a context value or
         // from a loader, has them all said to be that one, where it only left them out
         // otherwise.
         let named = *generic == Generic::Lifetimes;
-        parts.push((format!("__Lent{number}"), with_lifetime(returned, "__row", named)));
+        parts.push((format!("__Lent{number}"), with_lifetime(without_self(whole.iter().cloned().collect(), row), "__row", named)));
+        let parent = if batch { "::std::vec::Vec<&'__row __Row>" } else { "&'__row __Row" };
         let (mut members_of, mut declared, mut read, mut taken_as, mut passed) = (String::new(), String::new(), String::new(), String::new(), String::new());
         for (at, (parameter, role)) in taken.iter().zip(&roles).enumerate() {
             let part = format!("__P{number}_{at}");
@@ -466,7 +465,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
                 }}
             }}
 
-            {asyncness}fn __resolve<'__row>(__row: &'__row __Row, {taken_as} ::manifold::Args(__arguments): ::manifold::Args<'__row, __Arguments>) -> __Lent{number} {{
+            {asyncness}fn __resolve<'__row>(__row: {parent}, {taken_as} ::manifold::Args(__arguments): ::manifold::Args<'__row, __Arguments>) -> __Lent{number} {{
                 __Row::__Method{number}(__row, {passed}){awaited}
             }}\n"
         );

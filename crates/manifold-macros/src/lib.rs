@@ -154,12 +154,11 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 /// takes `Vec<&Self>` first. A type has one such block.
 ///
 /// A method is a resolver as `manifold` takes one. With `&self` it is called for one object:
-/// pure, `async`, or a load, which returns `Load<L>` and resolves a field of the object
-/// type that the loader's values are the rows of, nullable. With `Vec<&Self>` it is a
-/// batch, called once with every object that waits, and returns a `Vec` with one result
-/// for each: the field is of the type of one. What a method returns says the type of the
-/// field
-/// (`manifold::OutputType`). After its first parameter it takes, in any order:
+/// pure, `async`, or a load, which returns `Load<L>` and resolves the field with what the
+/// loader finds. With `Vec<&Self>` it is a batch, called once with every object that waits,
+/// and returns a `Vec` with one result for each: the field is of the type of one. What a
+/// method returns says the type of the field (`manifold::OutputType`). After its first
+/// parameter it takes, in any order:
 ///
 /// - what the engine hands a resolver by its type, passed on as it is: a reference to a
 ///   context value, a `Lookup<L>`, the `FieldCx`;
@@ -171,8 +170,7 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 ///   what is written as documentation of the parameter is its description, unless
 ///   `#[graphql(description = "..")]` says another, or says none with `""`;
 /// - or all the arguments as one value, `Args<A>`, written by that name: the field then has
-///   the arguments that `A` says it has (`manifold::Arguments`), and none by name. A batch
-///   takes its arguments this way only.
+///   the arguments that `A` says it has (`manifold::Arguments`), and none by name.
 ///
 /// On a method, `#[graphql(name = "..")]`, `#[graphql(deprecated = "..")]` and
 /// `#[graphql(cost = ..)]` say what they say, its documentation is the field's description
