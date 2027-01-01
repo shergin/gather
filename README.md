@@ -4,14 +4,12 @@ Manifold is a GraphQL engine for Rust, at an early stage. A schema is written as
 document is checked against the schema and made into a plan, and the plan is run so that loads and
 batches for many objects go out together. The API will change.
 
-**Nothing is published under this name yet.** Manifold was called Gather until now: an earlier form
-of the engine is on crates.io as `gather` and `gather-engine` 0.0.1, and the examples below do not
-compile with it. What crates.io has as `manifold` 0.1.0 is a geometry library, from before the name
-was given to this project. Until the first release, use the repository:
-
 ```sh
-cargo add manifold --git https://github.com/shergin/manifold
+cargo add manifold
 ```
+
+Manifold was called Gather before version 0.2.0. Version 0.1.0 of `manifold` on crates.io is a
+geometry library, from before the name was given to this project.
 
 ## Quick start
 
@@ -327,7 +325,7 @@ the `Subscription` drops the stream.
 status, the content type and the body to send back. It can be told what an error has as its
 `extensions`. The server is yours. The [README of
 `manifold-http`](https://github.com/shergin/manifold/blob/main/crates/manifold-http/README.md) has
-an example, and says what it does and does not do. The crate is not published yet either.
+an example, and says what it does and does not do.
 
 [`examples/server`](https://github.com/shergin/manifold/tree/main/examples/server) is a small
 lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
