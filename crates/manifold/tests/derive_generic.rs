@@ -327,6 +327,42 @@ type ReviewTree {{
     );
 }
 
+/// A type with a parameter that is read from a request too, as an argument of its own methods.
+#[test]
+fn self_as_an_argument() {
+    #[derive(Object, Clone)]
+    #[graphql(name = "Query")]
+    struct Step<const BY: i32> {
+        at: i32,
+    }
+
+    impl<const BY: i32> InputType for Step<BY> {
+        type Kind = Leaf;
+
+        fn ty(_: &mut SchemaBuilder) -> Type<Leaf> {
+            INT.non_null()
+        }
+
+        fn read(value: Option<&Value>) -> Result<Self, String> {
+            value.and_then(Value::as_i32).map(|at| Step { at: at * BY }).ok_or("it is no step".to_owned())
+        }
+    }
+
+    #[resolvers]
+    impl<const BY: i32> Step<BY> {
+        fn sum(&self, all: &[Self], other: Self, maybe: Option<Self>) -> i32 {
+            all.iter().chain([&other]).chain(&maybe).map(|step| step.at).sum::<i32>() + self.at
+        }
+
+        async fn later(&self, all: &[Self], by_name: Vec<Step<BY>>) -> i32 {
+            (all.len() * 10 + by_name.len()) as i32
+        }
+    }
+
+    check_schema::<Step<2>>("type Query {\n  at: Int!\n  sum(all: [Int!]!, other: Int!, maybe: Int): Int!\n  later(all: [Int!]!, byName: [Int!]!): Int!\n}");
+    check(Step::<3> { at: 1 }, "{ at sum(all: [1, 2], other: 3) more: sum(all: [], other: 1, maybe: 1) later(all: [1, 2], byName: 1) }", r#"{"at":1,"sum":19,"more":7,"later":21}"#);
+}
+
 // ---- Parameters -------------------------------------------------------------------------
 
 /// A bound is the same one in the brackets and after `where`, on the struct and on the block.
