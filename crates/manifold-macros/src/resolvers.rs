@@ -3,7 +3,7 @@
 use proc_macro::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 
 use crate::generic::Generics;
-use crate::parse::{Attributes, Cursor, Error, ErrorList, camel, closed, peel, splice, without_self};
+use crate::parse::{Attributes, Cursor, Error, ErrorList, bracketed, camel, closed, peel, splice, without_self};
 
 /// What a parameter of a method is to the field.
 enum Role {
@@ -380,8 +380,8 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         token.set_span(token.span().located_at(name.span()));
         token
     };
-    parts.push((format!("__RowAt{number}"), row.clone().into_iter().map(at_method).collect()));
-    let (mut resolver, mut arguments) = (format!("<__RowAt{number}>::__Method{number}"), String::new());
+    parts.push((format!("__RowAt{number}"), bracketed(row.clone()).into_iter().map(at_method).collect()));
+    let (mut resolver, mut arguments) = (format!("__RowAt{number}::__Method{number}"), String::new());
     if by_name {
         if *generic == Generic::Types {
             return Err(Error::new(name.span(), "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`"));
@@ -494,7 +494,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
             "#[allow(dead_code)]
             fn __is_send<'__row, __Declared>(__row: {parent}{taken_as}) __Where {{
                 fn __send<T: ::core::marker::Send>(_: T) {{}}
-                __send(<__RowAt{number}>::__Method{number}(__row{passed}));
+                __send(__RowAt{number}::__Method{number}(__row{passed}));
             }}\n"
         );
     }

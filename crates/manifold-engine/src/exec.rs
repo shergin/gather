@@ -236,9 +236,10 @@ pub struct Error {
     pub source: Option<Source>,
     /// Where the field that the error is at was written, if its plan was told
     /// ([`PlanBuilder::place`](crate::PlanBuilder::place)): the field of the plan that is
-    /// innermost in the path, at the first of its occurrences that the request includes. An error with no path is at no field: a response that is
-    /// found to be too large only when it is whole. (Found at an object on the way, that
-    /// error has the path and the place of where it was found.)
+    /// innermost in the path, at the first of its occurrences that the request includes. An
+    /// error with no path is at no field: a response that is found to be too large only when
+    /// it is whole. (Found at an object on the way, that error has the path and the place of
+    /// where it was found.)
     pub place: Option<Place>,
 }
 
