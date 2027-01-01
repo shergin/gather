@@ -12,6 +12,10 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::body::Panic;
 
+/// How long the server waits for a client to be done with a connection that it has nothing more
+/// to hear from: to answer a close, or to have sent the rest of what nobody reads.
+pub(crate) const FAREWELL: Duration = Duration::from_secs(5);
+
 /// Awaits `future`, and says so if it panicked. A future that panicked is not polled again,
 /// and is dropped where this returns.
 ///

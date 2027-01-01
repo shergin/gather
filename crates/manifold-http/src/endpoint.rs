@@ -150,9 +150,9 @@ pub enum Answer<'a> {
 /// A server writes each piece as it comes, and ends the response when there are no more.
 /// Dropping the body ends what it is the answers of: a subscription stops, and its source
 /// is dropped. That is how a client ends a subscription, by closing the connection, which
-/// the server sees and drops the body for. A server that is to end one itself has the body
-/// wind down ([`wind_down`](EventBody::wind_down)), or stops the request
-/// ([`Stop`]) to end it at once; either way it ends with `complete`.
+/// the server sees and drops the body for. A server that is to end one itself stops the
+/// request ([`Stop`]), and the body ends with `complete`. One that is to leave has the body
+/// wind down ([`wind_down`](EventBody::wind_down)).
 pub struct EventBody<'a> {
     state: Events<'a>,
     /// What the answers are written by, and the context of the request.
@@ -240,9 +240,11 @@ impl<'a> EventBody<'a> {
     }
 
     /// Has the body wind down, for a server that is to leave and is to cut nobody's answer
-    /// short. A subscription ends: an event that is being answered has its whole answer, and
-    /// then, or at once if an event is waited for, comes `complete`. What has one answer is not
-    /// touched, and goes on to it.
+    /// short. What has one answer is not touched, and goes on to it. The body of a subscription
+    /// ends: an event that is being answered has its whole answer, and then, or at once if an
+    /// event is waited for, there are no more pieces, and no `complete` among them. That would
+    /// say that the subscription is over. It is not, it is only this server that leaves, and a
+    /// client whose stream ends without it asks for the subscription again.
     pub fn wind_down(&self) {
         if let Some(end) = &self.end {
             end.now();
@@ -284,7 +286,8 @@ impl<'a> EventBody<'a> {
             }
             None => {
                 self.state = Events::Done;
-                Some((Self::COMPLETE.to_vec(), None))
+                let leaving = self.end.as_ref().is_some_and(|end| end.is_set());
+                (!leaving).then(|| (Self::COMPLETE.to_vec(), None))
             }
         }
     }

@@ -9,17 +9,19 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
-use http::{HeaderMap, Request, Response, StatusCode};
+use http::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, EXPECT, HeaderName, HeaderValue};
+use http::request::Parts;
+use http::{HeaderMap, Request, Response, StatusCode, Version};
+use hyper::ext::ReasonPhrase;
 use manifold_engine::{Budget, Context, Request as EngineRequest, Stop};
 use manifold_http::{Answer, Endpoint, EventBody, HttpRequest, HttpResponse};
 use tokio::sync::watch;
 use tokio::task::unconstrained;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::body::{Body, Outlet, Part, Running};
 use crate::gate::Gate;
-use crate::hold::{after, at, contained, until, within, wound_down};
+use crate::hold::{FAREWELL, after, at, contained, until, within, wound_down};
 use crate::socket;
 
 /// What one answer may use unless a handler or its gate says otherwise: 64 errors are listed,
@@ -247,18 +249,19 @@ impl<G: Gate> Handler<G> {
         }
     }
 
-    /// Says that the server winds down. What has no end of its own is ended: a subscription,
-    /// with its `complete`, whether it is sent as a stream of events or over a WebSocket. What
-    /// has one answer is not touched, however it was asked for: it goes on to its answer, in
-    /// the time that it has. A WebSocket is closed with 1001 when its last operation has
-    /// ended.
+    /// Says that the server winds down. What has one answer is not touched, however it was asked
+    /// for: it goes on to its answer, in the time that it has. What has no end of its own is let
+    /// go: the stream of a subscription's events ends, and a WebSocket is closed with 1001 when
+    /// its last query or mutation has its answer.
     ///
-    /// Nobody's answer is cut short: if the answer to an event of a subscription is being made
-    /// just then, it is sent whole before the `complete`.
+    /// A subscription gets no `complete`. That would say that it is over, and its client would
+    /// not ask for it again. It is only this server that leaves: a client whose stream or
+    /// connection ends under a subscription asks for it again, and is answered by whoever
+    /// answers then. If the answer to an event is being made just now, it is sent whole first.
     ///
     /// New requests are answered as before: to stop them from coming is for whatever accepts
     /// connections. A subscription that is asked for from now on is not kept: as a stream of
-    /// events it ends at once, and over a WebSocket it is refused.
+    /// events it ends at once, and over a WebSocket it is not started.
     pub fn shutdown(&self) {
         self.shared.down.send_replace(true);
     }
@@ -328,15 +331,26 @@ where
 {
     let start = Instant::now();
     let (head, body) = request.into_parts();
-    let admission = match within(after(start, shared.time), shared.gate.admit(&head)).await {
-        Some(Ok(admission)) => admission,
-        Some(Err(refusal)) => return Some(refusal),
-        None => return Some(plain(StatusCode::SERVICE_UNAVAILABLE, "the server could not say in time whether it takes this request")),
+    let mut body = pin!(body);
+    let refusal = match within(after(start, shared.time), shared.gate.admit(&head)).await {
+        Some(Ok(admission)) => Ok(admission),
+        Some(Err(refusal)) => Err(refusal),
+        None => Err(plain(StatusCode::SERVICE_UNAVAILABLE, "the server could not say in time whether it takes this request")),
+    };
+    let admission = match refusal {
+        Ok(admission) => admission,
+        Err(refusal) => {
+            pass_over(&head, body, false).await;
+            return Some(refusal);
+        }
     };
     let deadline = after(start, admission.time.unwrap_or(shared.time));
-    let body = match within(deadline, collect(body, shared.body)).await {
+    let body = match within(deadline, collect(body.as_mut(), shared.body)).await {
         Some(Ok(body)) => body,
-        Some(Err(Unread::Long)) => return Some(plain(StatusCode::PAYLOAD_TOO_LARGE, "the body of the request is longer than this server takes")),
+        Some(Err(Unread::Long { begun })) => {
+            pass_over(&head, body, begun).await;
+            return Some(plain(StatusCode::PAYLOAD_TOO_LARGE, "the body of the request is longer than this server takes"));
+        }
         Some(Err(Unread::Broken)) => return Some(plain(StatusCode::BAD_REQUEST, "the body of the request could not be read to its end")),
         None => return Some(plain(StatusCode::REQUEST_TIMEOUT, "the body of the request did not come in time")),
     };
@@ -408,18 +422,17 @@ async fn stream<G: Gate>(shared: &Shared<G>, mut events: EventBody<'_>, context:
 
 /// Why the body of a request was not read.
 enum Unread {
-    /// It is longer than it may be.
-    Long,
+    /// It is longer than it may be, which was seen before any of it was read or after.
+    Long { begun: bool },
     /// What carries it failed before its end.
     Broken,
 }
 
 /// Reads a body to its end, if it is at most `most` bytes long.
-async fn collect<B: http_body::Body>(body: B, most: usize) -> Result<Vec<u8>, Unread> {
-    let mut body = pin!(body);
+async fn collect<B: http_body::Body>(mut body: Pin<&mut B>, most: usize) -> Result<Vec<u8>, Unread> {
     // A body that says how long it is, and is too long, is not read at all.
     if body.size_hint().lower() > most as u64 {
-        return Err(Unread::Long);
+        return Err(Unread::Long { begun: false });
     }
     let mut bytes = Vec::new();
     while let Some(frame) = poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
@@ -427,7 +440,7 @@ async fn collect<B: http_body::Body>(body: B, most: usize) -> Result<Vec<u8>, Un
         // What is no data is trailers, which say nothing here.
         let Ok(mut data) = frame.into_data() else { continue };
         if data.remaining() > most - bytes.len() {
-            return Err(Unread::Long);
+            return Err(Unread::Long { begun: true });
         }
         while data.has_remaining() {
             let chunk = data.chunk();
@@ -437,6 +450,35 @@ async fn collect<B: http_body::Body>(body: B, most: usize) -> Result<Vec<u8>, Un
         }
     }
     Ok(bytes)
+}
+
+/// How much of a body is read that nobody wants, so that its client hears the answer.
+const UNWANTED: u64 = 16 << 20;
+
+/// Reads past what is left of a body, for a request that is answered without it. A connection of
+/// HTTP/1.1 that is closed with bytes unread is reset, and a client that is still sending may
+/// lose the answer with it: it sees a network that failed, and not a 401 or a 413. So the rest is
+/// read, and kept nowhere, up to a bound and for a while. `begun` is whether any of the body was
+/// read.
+pub(crate) async fn pass_over<B: http_body::Body>(head: &Parts, mut body: Pin<&mut B>, begun: bool) {
+    // Over HTTP/2 a request ends by itself, without its connection. And a client that asks first
+    // whether it is to send the body has sent none of it, until somebody reads.
+    if head.version > Version::HTTP_11 || !begun && head.headers.contains_key(EXPECT) {
+        return;
+    }
+    let mut left = UNWANTED;
+    // What is longer than that is not read to its end, and then there is nothing gained.
+    if body.size_hint().lower() > left {
+        return;
+    }
+    let _ = timeout(FAREWELL, async {
+        while let Some(Ok(frame)) = poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+            let read = frame.data_ref().map_or(0, |data| data.remaining() as u64);
+            let Some(rest) = left.checked_sub(read) else { break };
+            left = rest;
+        }
+    })
+    .await;
 }
 
 /// The values of a header that may come in several lines, as the one value that means the
@@ -455,6 +497,10 @@ fn whole(answer: HttpResponse) -> Response<Body> {
     let mut response = Response::new(Body::from(answer.body));
     // An endpoint answers with a status that there is.
     *response.status_mut() = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    // The one status that GraphQL over HTTP adds, which nothing here has a name for.
+    if answer.status == 294 {
+        response.extensions_mut().insert(ReasonPhrase::from_static(b"Partial Success"));
+    }
     response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(answer.content_type));
     if let Some(allow) = answer.allow {
         response.headers_mut().insert(ALLOW, HeaderValue::from_static(allow));

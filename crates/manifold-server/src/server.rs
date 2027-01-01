@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::error::Error;
-use std::future::{Future, poll_fn, ready};
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use tower_service::Service;
 
 use crate::body::Body;
 use crate::gate::Gate;
-use crate::handler::{Answering, Handler, plain};
+use crate::handler::{Answering, Handler, pass_over, plain};
 
 /// A GraphQL server: a [`Handler`] that listens. It speaks HTTP/1.1 and HTTP/2 on the
 /// connections of a `TcpListener`, answers at one path, and winds down when it is told to.
@@ -98,7 +98,14 @@ where
     }
 
     fn call(&mut self, request: Request<B>) -> Answering {
-        if request.uri().path() == &*self.path { Service::call(&mut self.handler, request) } else { Box::pin(ready(Ok(plain(StatusCode::NOT_FOUND, "there is nothing at this path")))) }
+        if request.uri().path() == &*self.path {
+            return Service::call(&mut self.handler, request);
+        }
+        Box::pin(async move {
+            let (head, body) = request.into_parts();
+            pass_over(&head, pin!(body), false).await;
+            Ok(plain(StatusCode::NOT_FOUND, "there is nothing at this path"))
+        })
     }
 }
 
@@ -180,8 +187,8 @@ impl<G: Gate, S> Server<G, S> {
     }
 
     /// Serves the connections that `listener` accepts, until `shutdown` completes. Then it
-    /// winds down: it accepts no more, lets the requests that run go on to their answers, has
-    /// the subscriptions end ([`Handler::shutdown`]), and returns when every connection has
+    /// winds down: it accepts no more, lets the requests that run go on to their answers, lets
+    /// the subscriptions go ([`Handler::shutdown`]), and returns when every connection has
     /// ended, or when the time that [`grace`](Server::grace) gives them is over. What still
     /// runs then ends when the runtime does.
     ///

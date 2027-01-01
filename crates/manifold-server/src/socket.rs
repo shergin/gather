@@ -15,7 +15,7 @@ use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use manifold_engine::{Context, Request as EngineRequest};
 use manifold_http::{Close, Frame, Hello, Socket};
-use manifold_plan::Reply;
+use manifold_plan::{Reply, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::task::unconstrained;
@@ -29,14 +29,10 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use crate::body::Body;
 use crate::gate::{Admission, Gate};
 use crate::handler::{Shared, plain};
-use crate::hold::{at, contained, wound_down};
+use crate::hold::{FAREWELL, at, contained, wound_down};
 
 /// A connection that was upgraded, as frames.
 type WebSocket = WebSocketStream<TokioIo<Upgraded>>;
-
-/// How long a client has to answer a close, before the connection is dropped without its
-/// answer.
-const FAREWELL: Duration = Duration::from_secs(5);
 
 /// The words of a header that lists them: its values, in however many lines, split at commas.
 fn words<'h>(headers: &'h HeaderMap, name: &HeaderName) -> impl Iterator<Item = &'h str> {
@@ -222,17 +218,7 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
         match contained(unconstrained(socket.next())).now_or_never() {
             // The operation that panicked has ended, and the next turn says so to its client.
             Some(Err(_)) => continue,
-            Some(Ok(said)) => {
-                deliver(shared, &context, wire, said).await?;
-                // That may have been the end of the last operation. Then there is nothing to
-                // wait for below: what is still to be said is said, one thing a turn, and the
-                // connection is closed.
-                if winding_down && socket.operations() == 0 {
-                    continue;
-                }
-            }
-            // Every operation has ended, and everything was said.
-            None if winding_down && socket.operations() == 0 => return Err(End::Close(going_away())),
+            Some(Ok(said)) => deliver(shared, &context, wire, said).await?,
             None => {}
         }
         // Looked at here, and not only waited for below: where there is always something to
@@ -244,7 +230,8 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
         let deadline = socket.deadline().map(tokio::time::Instant::from_std);
         tokio::select! {
             biased;
-            // The subscriptions end, and what has one answer goes on to it.
+            // The subscriptions are let go, and what has one answer goes on to it. Then the socket
+            // says that the connection is to be closed.
             () = wound_down(&mut down), if !winding_down => {
                 winding_down = true;
                 socket.wind_down();
@@ -301,8 +288,29 @@ async fn greet<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebSocket, 
         };
         let Some(Message::Text(text)) = text(message)? else { continue };
         match Socket::hello(text.as_str()).map_err(End::Close)? {
-            Hello::Init(payload) => return shared.gate.admit_socket(head, &payload).await.map_err(End::Close),
+            Hello::Init(payload) => return admitted(shared, head, &payload, wire, down).await,
             // All of this has the time that a connection has to start in.
+            Hello::Ping => send(wire, Message::text(Socket::PONG), shared.hello).await?,
+            Hello::Pong => {}
+        }
+    }
+}
+
+/// Asks the gate whether the client is let in, and hears the client meanwhile: one that asks
+/// for an operation before it was let in is closed for it, and for one that has gone the gate
+/// has nothing more to say.
+async fn admitted<G: Gate>(shared: &Shared<G>, head: &Parts, payload: &Value, wire: &mut WebSocket, down: &mut watch::Receiver<bool>) -> Result<Admission, End> {
+    let mut asking = pin!(shared.gate.admit_socket(head, payload));
+    loop {
+        let message = tokio::select! {
+            biased;
+            admitted = &mut asking => return admitted.map_err(End::Close),
+            () = wound_down(down) => return Err(End::Close(going_away())),
+            message = wire.next() => message,
+        };
+        let Some(Message::Text(text)) = text(message)? else { continue };
+        match Socket::hello(text.as_str()).map_err(End::Close)? {
+            Hello::Init(_) => return Err(End::Close(Close::init_twice())),
             Hello::Ping => send(wire, Message::text(Socket::PONG), shared.hello).await?,
             Hello::Pong => {}
         }

@@ -55,6 +55,12 @@ impl Close {
         Close::new(4408, "Connection initialisation timeout")
     }
 
+    /// What a server closes a connection with that sends `connection_init` a second time: one
+    /// that was acknowledged, which [`Socket::receive`] sees to, or one that still waits to be.
+    pub fn init_twice() -> Close {
+        Close::new(4429, "Too many initialisation requests")
+    }
+
     /// What a server closes a connection with that sent a binary message: every message of
     /// the protocol is text.
     pub fn binary() -> Close {
@@ -163,8 +169,8 @@ async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, v
 /// `next` may be given up at any time, to take a message say: what was being waited for is
 /// kept, and the next call waits for it again. Dropping the socket ends every operation on
 /// it. A server that is to leave has the connection wind down
-/// ([`wind_down`](Socket::wind_down)): its subscriptions end, and what has one answer goes on
-/// to it. One that is to end everything at once stops the request ([`Stop`]): every operation
+/// ([`wind_down`](Socket::wind_down)): its subscriptions are let go, and what has one answer
+/// goes on to it. One that is to end everything at once stops the request ([`Stop`]): every operation
 /// then ends with the messages that it has still to send, an answer that is cut short among
 /// them.
 ///
@@ -347,23 +353,28 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// Has the connection wind down, for a server that is to leave and is to take from nobody
-    /// the one answer that they wait for. Every subscription ends: with its `complete` if it
-    /// had opened, and refused with an `error` if it had not. One that is asked for from now
-    /// on is refused the same way. An operation with one answer is not touched, and one that
-    /// is asked for from now on is run: each goes on to its answer, in the time that it has
-    /// ([`time`](Socket::time)). When no operation is left ([`operations`](Socket::operations))
-    /// the server closes the connection.
+    /// Has the connection wind down, for a server that is to leave and is to cut nobody's
+    /// answer short. An operation with one answer is not touched, and one that is asked for
+    /// from now on is run: each goes on to its answer, in the time that it has
+    /// ([`time`](Socket::time)). When no operation is left the connection is closed with 1001,
+    /// which [`next`](Socket::next) says.
     ///
-    /// Nobody's answer is cut short: if the answer to an event of a subscription is being made
-    /// just then, it is sent whole before the `complete`.
+    /// A subscription is let go, and its client is told nothing of it: neither `complete` nor
+    /// `error`, both of which say that it is over. It is not, it is only this server that leaves,
+    /// and a client whose connection closes under a subscription asks for it again where it
+    /// connects next. If the answer to one of its events is being made just then, that answer is
+    /// sent whole first. A subscription that is asked for from now on is not started, and is
+    /// told nothing either.
     pub fn wind_down(&mut self) {
         self.leaving = true;
-        for operation in self.operations.iter_mut().filter(|operation| operation.stream) {
-            operation.shared.end.get().map_or(&operation.shared.stop, |end| &**end).now();
-            // It is stopped already, and no time is over for it any more.
-            operation.deadline = None;
+        let mut unopened = Vec::new();
+        for operation in self.operations.iter().filter(|operation| operation.stream) {
+            match operation.shared.end.get() {
+                Some(end) => end.now(),
+                None => unopened.push(operation.id.clone()),
+            }
         }
+        unopened.iter().for_each(|id| self.end(id));
     }
 
     /// Whether the connection is to be closed: [`next`](Socket::next) says with what.
@@ -445,7 +456,10 @@ impl<'a> Socket<'a> {
             Err(wrong) => return self.close(4400, wrong),
         };
         match &*message.ty {
-            "connection_init" => self.close(4429, "Too many initialisation requests"),
+            "connection_init" => {
+                let Close { code, reason } = Close::init_twice();
+                self.close(code, reason);
+            }
             "ping" => self.outbox.push_back(Self::PONG.to_owned()),
             "pong" => {}
             "subscribe" => {
@@ -476,13 +490,13 @@ impl<'a> Socket<'a> {
                     Err(Unplanned::Wrong(wrong)) => return self.turn_away(&id, &wrong.errors_json()),
                 };
                 let stream = prepared.as_ref().is_ok_and(|plan| plan.operation_type() == OperationType::Subscription);
-                let shared = Arc::new(Shared::default());
                 if stream && self.leaving {
-                    // Stopped before it has opened, which is to say refused.
-                    shared.stop.now();
+                    // Its client asks for it again where it connects next.
+                    return;
                 }
+                let shared = Arc::new(Shared::default());
                 let running = Box::pin(run(self.endpoint.service(), prepared, asked.variables.map(Cow::into_owned), self.request, shared.clone()));
-                let deadline = self.time.filter(|_| !shared.stop.is_set()).and_then(|time| Instant::now().checked_add(time));
+                let deadline = self.time.and_then(|time| Instant::now().checked_add(time));
                 self.start(Operation { id: id.into_owned(), running, shared, stream, deadline });
             }
             "complete" => match message.id {
@@ -532,53 +546,68 @@ impl<'a> Socket<'a> {
                 operation.shared.stop.now();
             }
         }
-        let running = self.operations.len();
-        for offset in 0..running {
-            let at = (self.turn + offset) % running;
-            self.asked = Some(at);
-            let operation = &mut self.operations[at];
-            let ended = operation.running.as_mut().poll(cx);
-            self.asked = None;
-            // An operation that has left an answer waits for it to be taken, and has not
-            // ended.
-            let left = operation.shared.take();
-            if left.is_none() && ended.is_pending() {
-                continue;
+        'asking: loop {
+            let running = self.operations.len();
+            for offset in 0..running {
+                let at = (self.turn + offset) % running;
+                self.asked = Some(at);
+                let operation = &mut self.operations[at];
+                let ended = operation.running.as_mut().poll(cx);
+                self.asked = None;
+                // An operation that has left an answer waits for it to be taken, and has not
+                // ended.
+                let left = operation.shared.take();
+                if left.is_none() && ended.is_pending() {
+                    continue;
+                }
+                // One that ends because the connection winds down is let go without a word. The
+                // others are asked again, with one less among them.
+                if left.is_none() && operation.shared.end.get().is_some_and(|end| end.is_set()) {
+                    self.operations.remove(at);
+                    self.turn = at;
+                    continue 'asking;
+                }
+                let mut text = b"{\"id\":".to_vec();
+                write_json_str(&mut text, &operation.id);
+                let reply = match (left, ended) {
+                    (Some(reply), _) => {
+                        text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
+                        text.extend_from_slice(&self.endpoint.written(self.request.context, &reply));
+                        // It has answered, or has opened: its time bounds nothing more.
+                        operation.deadline = None;
+                        self.turn = at + 1;
+                        Some(reply)
+                    }
+                    (None, Poll::Ready(Some(refusal))) => {
+                        text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
+                        text.extend_from_slice(&refusal.errors_json_with(&|error| self.endpoint.of_error(error)));
+                        self.operations.remove(at);
+                        self.turn = at;
+                        Some(Reply::Refused(refusal))
+                    }
+                    (None, _) => {
+                        text.extend_from_slice(b",\"type\":\"complete\"");
+                        self.operations.remove(at);
+                        self.turn = at;
+                        None
+                    }
+                };
+                text.push(b'}');
+                // An engine writes strings and what kernels hand over as strings.
+                let text = String::from_utf8(text).expect("a reply is UTF-8");
+                return Poll::Ready((Frame::Text(text), reply));
             }
-            let mut text = b"{\"id\":".to_vec();
-            write_json_str(&mut text, &operation.id);
-            let reply = match (left, ended) {
-                (Some(reply), _) => {
-                    text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
-                    text.extend_from_slice(&self.endpoint.written(self.request.context, &reply));
-                    // It has answered, or has opened: its time bounds nothing more.
-                    operation.deadline = None;
-                    self.turn = at + 1;
-                    Some(reply)
-                }
-                (None, Poll::Ready(Some(refusal))) => {
-                    text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
-                    text.extend_from_slice(&refusal.errors_json_with(&|error| self.endpoint.of_error(error)));
-                    self.operations.remove(at);
-                    self.turn = at;
-                    Some(Reply::Refused(refusal))
-                }
-                (None, _) => {
-                    text.extend_from_slice(b",\"type\":\"complete\"");
-                    self.operations.remove(at);
-                    self.turn = at;
-                    None
-                }
-            };
-            text.push(b'}');
-            // An engine writes strings and what kernels hand over as strings.
-            let text = String::from_utf8(text).expect("a reply is UTF-8");
-            return Poll::Ready((Frame::Text(text), reply));
+            break;
         }
         // No operation has anything, so the turn is the connection's again.
         if let Some(text) = self.outbox.pop_front() {
             self.spoke = true;
             return Poll::Ready((Frame::Text(text), None));
+        }
+        // Everything was said, and nothing is to come.
+        if self.leaving && self.operations.is_empty() {
+            self.close(1001, "Going away");
+            return Poll::Ready((Frame::Close(self.closed.clone().expect("it was just closed")), None));
         }
         Poll::Pending
     }
