@@ -5,9 +5,10 @@ mod serve_kit;
 mod wire_kit;
 
 use http_body::Body as _;
+use manifold::{Context, Reply, Value};
 use manifold_server::{Admission, Endpoint, Handler, Panic};
 use serve_kit::{Door, Kit, Pieces, endpoint, events, listen, ms, next, post, soon, tick};
-use wire_kit::{ACK, AWAY, Client, GONE, INIT, PANICKED, PING, PONG, complete, connect, data, heard, one, open, serve, subscribe};
+use wire_kit::{ACK, AWAY, Client, GONE, INIT, PANICKED, PING, PONG, complete, connect, data, heard, one, open, subscribe};
 
 const FAILED: &str = "the server failed to answer this request";
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
@@ -230,6 +231,99 @@ async fn a_websocket_that_winds_down_goes_on_past_a_panic() {
     served.ended().await;
 }
 
+/// One that the server lets go hears nothing of a panic either: its client is to ask for it again.
+/// Whether it is in a resolver or where the answer is written.
+#[tokio::test]
+async fn a_subscription_that_panics_when_the_server_leaves_is_let_go() {
+    for (document, writes) in [(r#"subscription { listen(to: "a") { lucky(after: "b") } }"#, false), (r#"subscription { listen(to: "a") { number held(by: "b") } }"#, true)] {
+        let kit = extended(move |_, reply| if writes { unlucky(reply) } else { None });
+        let mut served = kit.serve().await;
+        let (mut client, mut idle) = (connect(served.address).await, connect(served.address).await);
+        client.say(&subscribe("1", document)).await;
+        kit.hub.send("a", 13);
+        kit.hub.until("b", |channel| channel.opened == 1).await;
+        served.stop();
+        assert_eq!(idle.hear_all(2).await, [AWAY, GONE], "{document}");
+        // The connection was told too, which a `ping` is answered behind.
+        is_quiet(&mut client).await;
+        kit.hub.send("b", 1);
+        assert_eq!(client.hear_all(2).await, [AWAY, GONE], "{document}");
+        assert_eq!((kit.hub.dropped("a"), kit.replies()), (1, vec![]), "{document}");
+        served.ended().await;
+    }
+}
+
+// ---- Where the answer is written --------------------------------------------------------
+
+/// A function of the application's that has nothing to say of a reply, and panics for one that has
+/// the number 13.
+fn unlucky(reply: &Reply) -> Option<Value> {
+    assert!(!String::from_utf8(reply.to_json()).unwrap().contains("13"), "a function of the tests panics");
+    None
+}
+
+/// A kit whose responses have their extensions from this.
+fn extended(extensions: impl Fn(&Context, &Reply) -> Option<Value> + Send + Sync + 'static) -> Kit {
+    changed(|endpoint| endpoint.reply_extensions(extensions))
+}
+
+/// A kit whose endpoint is changed like this.
+fn changed(more: impl FnOnce(Endpoint) -> Endpoint) -> Kit {
+    let (endpoint, hub) = endpoint();
+    Kit { handler: Handler::builder(more(endpoint)).gate(Door::new()).build(), hub }
+}
+
+/// To write an answer is a part of its operation, which ends with the `error`. That holds for one
+/// that always has another event too, which is not asked again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_for_extensions_that_panics_ends_its_operation() {
+    let replies = || extended(|_, reply| unlucky(reply));
+    let errors = || changed(|endpoint| endpoint.error_extensions(|_| panic!("a function of the tests panics")));
+    for (kit, document) in [(replies(), r#"{ hello(name: "13") }"#), (replies(), "subscription { always(say: 13) }"), (replies(), &*listen("a")), (errors(), r#"{ fail(with: "no") }"#)] {
+        kit.hub.send("a", 13);
+        let served = kit.serve().await;
+        let (mut client, mut other) = (connect(served.address).await, connect(served.address).await);
+        client.say(&subscribe("s", &listen("s"))).await;
+        client.say(&subscribe("1", document)).await;
+        assert_eq!(client.hear().await, failed("1"), "{document}");
+        // The gate was told of none, and the connection and the server go on.
+        assert_eq!(kit.replies(), [""; 0], "{document}");
+        client.say(&subscribe("1", "{ hello }")).await;
+        assert_eq!(client.hear_all(2).await, hello("1"), "{document}");
+        kit.hub.send("s", 1);
+        assert_eq!(client.hear().await, heard("s", 1), "{document}");
+        is_quiet(&mut client).await;
+        is_quiet(&mut other).await;
+        one(served.address).await.ask(post("{ hello }")).await.is(200, HELLO);
+    }
+}
+
+/// The answers before it are there.
+#[tokio::test]
+async fn a_function_for_extensions_that_panics_at_an_event_ends_its_subscription() {
+    let kit = extended(|_, reply| unlucky(reply));
+    let served = kit.serve().await;
+    let mut client = connect(served.address).await;
+    for number in [12, 13, 14] {
+        kit.hub.send("a", number);
+    }
+    client.say(&subscribe("1", &listen("a"))).await;
+    assert_eq!(client.hear_all(2).await, [heard("1", 12), failed("1")]);
+    is_quiet(&mut client).await;
+    assert_eq!((kit.hub.taken("a"), kit.hub.dropped("a"), kit.replies().len()), (2, 1, 1));
+}
+
+/// Where the answer is a response or an event, that is over with it.
+#[tokio::test]
+async fn a_function_for_extensions_that_panics_ends_its_request() {
+    let kit = extended(|_, reply| unlucky(reply));
+    kit.ask(post(r#"{ hello(name: "13") }"#)).await.says(500, FAILED);
+    let mut pieces = kit.stream("subscription { always(say: 13) }").await;
+    assert_eq!(pieces.take().await, Err(Panic));
+    assert_eq!(pieces.take().await, Ok(None));
+    assert!(kit.replies().is_empty());
+}
+
 // ---- What is no operation's -------------------------------------------------------------
 
 #[tokio::test]
@@ -256,40 +350,13 @@ async fn a_gate_that_panics_closes_the_websocket() {
     one(served.address).await.ask(post("{ nothing }")).await.says(500, FAILED);
 }
 
-/// A handler for an endpoint that is changed like this.
-fn handler(more: impl FnOnce(Endpoint) -> Endpoint) -> Handler {
-    Handler::builder(more(endpoint().0)).build()
-}
-
 /// The function that finds documents is asked where the message is read.
 #[tokio::test]
 async fn a_function_for_documents_that_panics_closes_the_websocket() {
-    let handler = handler(|endpoint| endpoint.documents(|_| panic!("a function of the tests panics")));
-    let served = serve(&handler).await;
+    let kit = changed(|endpoint| endpoint.documents(|_| panic!("a function of the tests panics")));
+    let served = kit.serve().await;
     let mut client = connect(served.address).await;
     client.say(r#"{"id":"1","type":"subscribe","payload":{"documentId":"a"}}"#).await;
     assert_eq!(client.hear_all(2).await, [PANICKED, GONE]);
-    soon(handler.idle()).await;
-}
-
-#[tokio::test]
-#[ignore = "the connection goes on, and the client has a `complete` and never the answer: `Socket::next` does not say that the panic was no operation's, and the host takes every one for an operation's"]
-async fn a_function_for_extensions_that_panics_closes_the_websocket() {
-    let handler = handler(|endpoint| endpoint.reply_extensions(|_, _| panic!("a function of the tests panics")));
-    let served = serve(&handler).await;
-    let mut client = connect(served.address).await;
-    client.say(&subscribe("1", "{ hello }")).await;
-    assert_eq!(client.hear().await, PANICKED);
-    assert_eq!(client.hear().await, GONE);
-    soon(handler.idle()).await;
-}
-
-/// The same function, where the answer is a response or an event.
-#[tokio::test]
-async fn a_function_for_extensions_that_panics_ends_its_request() {
-    let handler = handler(|endpoint| endpoint.reply_extensions(|_, _| panic!("a function of the tests panics")));
-    serve_kit::Whole::of(soon(handler.handle(post("{ hello }"))).await).await.says(500, FAILED);
-    let mut pieces = Pieces::of(soon(handler.handle(events("subscription { count(to: 2) }"))).await);
-    assert_eq!(pieces.take().await, Err(Panic));
-    assert_eq!(pieces.take().await, Ok(None));
+    soon(kit.handler.idle()).await;
 }

@@ -5,16 +5,20 @@
 mod serve_kit;
 mod wire_kit;
 
+use std::future::ready;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 
-use http::{Request, StatusCode, Version};
-use manifold_server::{Route, Server, plain};
+use http::request::Parts;
+use http::{Request, Response, StatusCode, Version};
+use hyper::client::conn::http2;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use manifold_server::{Admission, Body, Gate, Handler, Route, Server, plain};
 use serve_kit::{Door, Kit, Script, Step, Whole, asking, ms, post, posted, soon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tower_service::Service;
 use wire_kit::two;
 
@@ -23,6 +27,7 @@ const LONG: &str = "the body of the request is longer than this server takes";
 const LATE: &str = "the server could not say in time whether it takes this request";
 const NOWHERE: &str = "there is nothing at this path";
 const STRANGER: &str = "say who you are";
+const FAILED: &str = "the server failed to answer this request";
 
 /// How much is read past at most.
 const MOST: usize = 16 << 20;
@@ -32,11 +37,12 @@ fn mebibyte() -> &'static str {
     " ".repeat(1 << 20).leak()
 }
 
-/// A gate that refuses whom it is told to, and never answers another.
+/// A gate that refuses whom it is told to, panics for another, and never answers a third.
 fn door() -> Door {
     Door::new().admitting(|head| {
-        let [refused, late] = ["x-refused", "x-late"].map(|name| head.headers.contains_key(name));
+        let [refused, late, wrong] = ["x-refused", "x-late", "x-wrong"].map(|name| head.headers.contains_key(name));
         async move {
+            assert!(!wrong, "a gate of the tests panics");
             if late {
                 std::future::pending::<()>().await;
             }
@@ -57,8 +63,13 @@ fn kit() -> (Kit, Route<Door>) {
 type Way = Option<(&'static str, &'static str)>;
 
 /// The ways to be answered before the body is read to its end, and the answers.
-const WAYS: [(Way, u16, &str); 4] =
-    [(Some(("x-refused", "/graphql")), 401, STRANGER), (Some(("x-late", "/graphql")), 503, LATE), (Some(("x-other", "/other")), 404, NOWHERE), (None, 413, LONG)];
+const WAYS: [(Way, u16, &str); 5] = [
+    (Some(("x-refused", "/graphql")), 401, STRANGER),
+    (Some(("x-late", "/graphql")), 503, LATE),
+    (Some(("x-wrong", "/graphql")), 500, FAILED),
+    (Some(("x-other", "/other")), 404, NOWHERE),
+    (None, 413, LONG),
+];
 
 fn led<B>(way: Way, mut request: Request<B>) -> Request<B> {
     if let Some((header, path)) = way {
@@ -152,6 +163,27 @@ async fn a_body_of_http_2_is_not_read_past() {
             assert_eq!(polls(&route, request, (status, text)).await, read, "{status} {version:?}");
         }
     }
+}
+
+/// A gate that panics where it is called, before there is a future to ask.
+struct Hasty;
+
+impl Gate for Hasty {
+    fn admit(&self, head: &Parts) -> impl Future<Output = Result<Admission, Response<Body>>> + Send {
+        assert!(!head.headers.contains_key("x-wrong"), "a gate of the tests panics");
+        ready(Ok(Admission::default()))
+    }
+}
+
+/// It is a gate that panicked as any other, and its client sends a body as any other does.
+#[tokio::test]
+#[ignore = "`admit` is called outside of what contains the panic of its future, so the panic is the request's, and the body is not read past"]
+async fn a_gate_that_panics_where_it_is_called() {
+    let handler = Handler::builder(serve_kit::endpoint().0).gate(Hasty).build();
+    let body = Script::new([Step::Data(mebibyte())]);
+    let polled = body.polled();
+    Whole::of(soon(handler.handle(led(Some(("x-wrong", "/graphql")), posted(body)))).await).await.says(500, FAILED);
+    assert_eq!(polled.load(SeqCst), 2);
 }
 
 /// A request that is answered for what its body has is not touched by any of this.
@@ -276,4 +308,123 @@ async fn a_connection_of_http_2_goes_on_after_a_refusal() {
             two.ask(post("{ hello }")).await.is(200, HELLO);
         }
     }
+}
+
+// ---- The windows of HTTP/2 --------------------------------------------------------------
+
+/// A client of HTTP/2 whose bodies come piece by piece, as its connection takes them.
+async fn sending(address: SocketAddr) -> (http2::SendRequest<Script>, tokio::task::JoinHandle<()>) {
+    let stream = soon(TcpStream::connect(address)).await.unwrap();
+    let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    (sender, tokio::spawn(async move { _ = connection.await }))
+}
+
+/// How long a piece is of the bodies that are sent here.
+const PIECE: usize = 32 << 10;
+
+/// A request with a body of a mebibyte, which asks for `hello`.
+fn long() -> Request<Script> {
+    let (mut pieces, blank): (Vec<Step>, &'static str) = (vec![Step::Data(asking("{ hello }").leak())], " ".repeat(PIECE).leak());
+    pieces.extend((0..32).map(|_| Step::Data(blank)));
+    let mut request = posted(Script::new(pieces));
+    *request.uri_mut() = "http://localhost/graphql".parse().unwrap();
+    *request.version_mut() = Version::HTTP_2;
+    request
+}
+
+/// A handler that takes long bodies, and whose gate lets those who say that they are late in when `a`
+/// has a number for each.
+fn slow() -> Kit {
+    let (endpoint, hub) = serve_kit::endpoint();
+    let asked = hub.clone();
+    let door = Door::new().admitting(move |head| {
+        let (late, hub) = (head.headers.contains_key("x-late"), asked.clone());
+        async move {
+            if late {
+                hub.number("a").await;
+            }
+            Ok(serve_kit::viewer("Ada"))
+        }
+    });
+    Kit { handler: Handler::builder(endpoint).gate(door).body(2 << 20).time(ms(20_000)).build(), hub }
+}
+
+/// Waits until nothing more is taken of these bodies, and gives how many bytes of each were.
+async fn settled(polled: &[Arc<AtomicUsize>]) -> Vec<usize> {
+    let counts = || polled.iter().map(|polled| polled.load(SeqCst) * PIECE).collect::<Vec<_>>();
+    let mut before = counts();
+    loop {
+        sleep(ms(150)).await;
+        let now = counts();
+        if now == before {
+            return now;
+        }
+        before = now;
+    }
+}
+
+/// A body that nobody reads yet, since the gate takes its time, takes what its own window has, and the
+/// other requests of the connection are answered. It is read to its end when the gate has answered.
+#[tokio::test]
+async fn a_body_that_waits_for_its_gate_stops_no_other() {
+    for waiting in [1, 15] {
+        let kit = slow();
+        let served = kit.serve().await;
+        let (sender, _connection) = sending(served.address).await;
+        let ask = |mut request: Request<Script>, late: bool| {
+            let mut sender = sender.clone();
+            if late {
+                request.headers_mut().insert("x-late", "yes".parse().unwrap());
+            }
+            tokio::spawn(async move {
+                soon(sender.ready()).await.unwrap();
+                Whole::of(soon(sender.send_request(request)).await.unwrap()).await
+            })
+        };
+        // By then the client knows the windows.
+        soon(ask(long(), false)).await.unwrap().is(200, HELLO);
+
+        let late: Vec<_> = (0..waiting).map(|_| long()).collect();
+        let polled: Vec<_> = late.iter().map(|request| request.body().polled()).collect();
+        let late: Vec<_> = late.into_iter().map(|request| ask(request, true)).collect();
+        kit.hub.until("a", |channel| channel.opened == waiting).await;
+        for taken in settled(&polled).await {
+            assert!(((256 << 10)..=(256 << 10) + 2 * PIECE).contains(&taken), "{taken} bytes of a body were taken, and {waiting} wait");
+        }
+        for _ in 0..3 {
+            soon(ask(long(), false)).await.unwrap().is(200, HELLO);
+        }
+        assert!(late.iter().all(|late| !late.is_finished()));
+        (0..waiting).for_each(|number| kit.hub.send("a", number as i32));
+        for late in late {
+            soon(late).await.unwrap().is(200, HELLO);
+        }
+    }
+}
+
+/// What a client is told of them when its connection begins: 256 KiB for each body, and 4 MiB for all
+/// that are on their way at once.
+#[tokio::test]
+async fn a_client_is_told_the_windows() {
+    let (kit, _route) = kit();
+    let served = kit.serve().await;
+    let mut stream = soon(TcpStream::connect(served.address)).await.unwrap();
+    // The preface, and settings that set nothing.
+    soon(stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")).await.unwrap();
+    // A connection begins with 65,535 bytes, which no setting changes, and is given more.
+    let (mut of_stream, mut of_connection) = (None, 65_535);
+    while of_stream.is_none() || of_connection == 65_535 {
+        let mut head = [0; 9];
+        soon(stream.read_exact(&mut head)).await.unwrap();
+        let mut frame = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        soon(stream.read_exact(&mut frame)).await.unwrap();
+        let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+        match (head[3], number(&head[5..])) {
+            // Settings, of which the fourth is the window that a stream begins with.
+            (4, 0) => of_stream = of_stream.or(frame.chunks(6).find(|setting| setting[..2] == [0, 4]).map(|setting| number(&setting[2..]))),
+            (8, 0) => of_connection += number(&frame),
+            _ => {}
+        }
+    }
+    assert_eq!((of_stream, of_connection), (Some(256 << 10), 4 << 20));
 }

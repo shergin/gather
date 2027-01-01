@@ -283,8 +283,11 @@ impl Tick {
         viewer.0.clone()
     }
 
-    /// The number, which is not to be 13.
-    async fn lucky(&self) -> i32 {
+    /// The number, which is not to be 13, as soon as it is asked for or when a channel has one.
+    async fn lucky(&self, after: Option<String>) -> i32 {
+        if let Some(name) = after {
+            self.hub.listen(name).next().await;
+        }
         assert_ne!(self.number, 13, "a resolver of the tests panics");
         self.number
     }
