@@ -538,15 +538,19 @@ fn a_message_that_is_not_what_its_type_is() {
         (payload("null"), "a `subscribe` has no `payload`"),
         (payload("{}"), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"Query":"{ hello }"}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
+        (payload(r#"{"query":null}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
+        (payload(r#"{"query":null,"documentId":null,"extensions":null}"#), "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
         (payload(r#"{"query":"{ hello }","query":"{ hello }"}"#), "in the `payload` of a `subscribe`, `query` is given twice"),
+        (payload(r#"{"documentId":"a","documentId":"a"}"#), "in the `payload` of a `subscribe`, `documentId` is given twice"),
         (r#"{"type":"complete"}"#.to_owned(), "a `complete` has no `id`, which is a string"),
         (r#"{"type":"complete","payload":{"id":"1"}}"#.to_owned(), "a `complete` has no `id`, which is a string"),
     ];
-    for value in ["null", "1", "{}", r#"["{ hello }"]"#] {
+    for value in ["1", "{}", r#"["{ hello }"]"#, "false"] {
         wrong.push((payload(&format!(r#"{{"query":{value}}}"#)), "in the `payload` of a `subscribe`, `query` is not a string"));
     }
     for value in ["1", "{}", r#"["A"]"#, "false"] {
         wrong.push((payload(&format!(r#"{{"query":"{{ hello }}","operationName":{value}}}"#)), "in the `payload` of a `subscribe`, `operationName` is not a string"));
+        wrong.push((payload(&format!(r#"{{"query":"{{ hello }}","documentId":{value}}}"#)), "in the `payload` of a `subscribe`, `documentId` is not a string"));
     }
     for value in ["1", "[]", r#""{}""#, "false"] {
         wrong.push((payload(&format!(r#"{{"query":"{{ hello }}","variables":{value}}}"#)), "in the `payload` of a `subscribe`, `variables` is not an object"));

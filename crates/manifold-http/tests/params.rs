@@ -40,8 +40,11 @@ fn query_is_the_document_and_has_to_be_there() {
     for body in ["{}", r#"{"variables": {}, "operationName": "A"}"#, r#"{"qeury": "{ hello }"}"#, r#"{"Query": "{ hello }"}"#] {
         assert_eq!(kit.refusal(post(body)), (422, missing.to_owned()), "{body}");
     }
-    // Null is a way to leave out what may be left out, which the document may not.
-    for value in ["null", "{}", "7", "[]", r#"["{ hello }"]"#, "true", "false"] {
+    // Null is a way to leave it out, as it is for any parameter.
+    for body in [r#"{"query": null}"#, r#"{"query": null, "operationName": null, "variables": null, "extensions": null, "documentId": null}"#] {
+        assert_eq!(kit.refusal(post(body)), (422, missing.to_owned()), "{body}");
+    }
+    for value in ["{}", "7", "[]", r#"["{ hello }"]"#, "true", "false"] {
         let body = format!(r#"{{"query": {value}}}"#);
         assert_eq!(kit.refusal(post(&body)), (422, "`query` is not a string".to_owned()), "{body}");
     }
@@ -107,6 +110,9 @@ fn a_member_given_twice_is_refused() {
         ("variables", ["null", "null"]),
         ("extensions", ["{}", "{}"]),
         ("extensions", ["null", "{}"]),
+        ("documentId", [r#""a""#, r#""a""#]),
+        ("documentId", ["null", r#""a""#]),
+        ("query", ["null", r#""{ hello }""#]),
     ] {
         let [first, second] = values;
         let document = if name == "query" { "" } else { r#""query": "{ hello }", "# };
@@ -135,7 +141,7 @@ fn members_of_other_names_are_passed_over() {
         r#"{"query": "{", "a": {"a": [{}]}, "a": 1}"#,
     ];
     for value in values {
-        for name in ["other", "", "QUERY", "query ", "documentId", "\\u00e9", "\\ud83d\\ude00"] {
+        for name in ["other", "", "QUERY", "query ", "documentid", "document", "\\u00e9", "\\ud83d\\ude00"] {
             let body = format!(r#"{{"{name}": {value}, "query": "{{ hello }}", "{name}": {value}}}"#);
             assert_eq!(kit.data(post(&body)), r#"{"hello":"hello, world"}"#, "{body}");
         }
@@ -188,7 +194,7 @@ fn escapes_in_the_operation_name_are_what_they_stand_for() {
 #[test]
 fn strings_that_are_not_json_are_refused() {
     let kit = Kit::new();
-    for name in ["query", "operationName", "variables", "extensions", "other"] {
+    for name in ["query", "operationName", "documentId", "variables", "extensions", "other"] {
         for string in [r#""\x""#, r#""\u12g4""#, r#""\u12""#, r#""\'""#, "\"a\tb\"", "\"a\nb\"", "\"\0\"", r#""open"#, r#""open\"#, r#""open\""#, "'a'"] {
             let value = if matches!(name, "variables" | "extensions") { format!(r#"{{"v": {string}}}"#) } else { string.to_owned() };
             let body = format!(r#"{{"{name}": {value}}}"#);
@@ -368,7 +374,7 @@ fn a_body_that_is_not_json_is_refused_with_the_reason_and_the_place() {
         assert_eq!(kit.refusal(post(body)), (400, expected), "{body:?}");
     }
     for value in ["tru", "nul", "nullx", "True", "-", "1.", ".5", "1e", "1e+", "0x1", "[1,]", "[,1]", "[", "]", r#"{"a"}"#, r#"{"a":}"#, "{1: 2}", "{'a': 1}", "undefined"] {
-        for name in ["query", "operationName", "variables", "extensions", "other"] {
+        for name in ["query", "operationName", "documentId", "variables", "extensions", "other"] {
             let body = format!(r#"{{"query": "{{ hello }}", "{name}": {value}}}"#);
             assert_eq!(kit.refused(post(&body)).0, 400, "{body}");
         }
@@ -513,7 +519,7 @@ fn a_name_in_a_query_is_decoded_too() {
 fn an_empty_value_is_the_same_as_none() {
     let kit = Kit::new();
     let two = encoded(TWO);
-    for empty in ["", "&operationName=", "&operationName", "&variables=&extensions=", "&operationName=&variables&extensions"] {
+    for empty in ["", "&operationName=", "&operationName", "&variables=&extensions=", "&operationName=&variables&extensions", "&documentId=", "&documentId"] {
         assert_eq!(kit.data(get(&format!("query=%7Bhello%7D{empty}"))), r#"{"hello":"hello, world"}"#, "{empty}");
         assert_eq!(kit.refused(get(&format!("query={two}{empty}"))).0, 422, "{empty}");
     }
@@ -539,6 +545,8 @@ fn a_parameter_given_twice_is_refused() {
         ("operationName", ["", "A"]),
         ("variables", ["%7B%7D", "%7B%7D"]),
         ("extensions", ["%7B%7D", ""]),
+        ("documentId", ["a", "a"]),
+        ("documentId", ["", "a"]),
     ] {
         let [first, second] = values;
         let document = if name == "query" { "" } else { "query=%7Bhello%7D&" };
