@@ -27,8 +27,8 @@ use manifold_engine::json::write_json_str;
 use manifold_engine::{Request, Stop};
 use manifold_plan::{OperationPlan, OperationType, Refusal, Reply, Service, Value, json};
 
-use crate::endpoint::Endpoint;
-use crate::params::{self, Params, Unread};
+use crate::endpoint::{Endpoint, Unplanned, Wrong};
+use crate::params::{self, Unread};
 
 /// Why a connection is to be closed: the code and the reason of a WebSocket close frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,13 +389,25 @@ impl<'a> Socket<'a> {
         self.closed = Some(Close::new(code, reason));
     }
 
+    /// Keeps the `error` that turns away the operation of this id, which was not started.
+    fn turn_away(&mut self, id: &str, errors: &[u8]) {
+        let mut text = b"{\"id\":".to_vec();
+        write_json_str(&mut text, id);
+        text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
+        text.extend_from_slice(errors);
+        text.push(b'}');
+        // An id is a string that was read, and the rest is written here.
+        self.outbox.push_back(String::from_utf8(text).expect("a message is UTF-8"));
+    }
+
     /// Takes the text of one message that the client sent.
     ///
     /// - `subscribe` starts an operation, of any kind: a subscription, which is answered
     ///   with a `next` for each event and a `complete` when its source ends, or a query or
-    ///   a mutation, with one `next` and a `complete`. An operation that is refused is
-    ///   answered with an `error`, which has its errors, and nothing after it. An id that
-    ///   an operation of the connection still runs under closes the connection.
+    ///   a mutation, with one `next` and a `complete`. Its payload brings its document or
+    ///   names it, as a request over HTTP does ([`Endpoint::documents`]). An operation that is
+    ///   refused is answered with an `error`, which has its errors, and nothing after it. An id
+    ///   that an operation of the connection still runs under closes the connection.
     /// - `complete` ends the operation of that id, if there is one: nothing more is sent
     ///   for it.
     /// - `ping` is answered with `pong`.
@@ -404,10 +416,10 @@ impl<'a> Socket<'a> {
     /// closes the connection.
     ///
     /// A message adds at most one to what is to be sent at once: a `pong`, the refusal of an
-    /// operation too many. What is to be sent is kept until it is taken, and is not bounded.
-    /// So a server takes what [`next`](Socket::next) has between the messages that it feeds:
-    /// one that only reads, for as long as there is something to read, lets a client that
-    /// never stops sending fill its memory.
+    /// operation too many or of a document that is not known. What is to be sent is kept until
+    /// it is taken, and is not bounded. So a server takes what [`next`](Socket::next) has
+    /// between the messages that it feeds: one that only reads, for as long as there is
+    /// something to read, lets a client that never stops sending fill its memory.
     pub fn receive(&mut self, text: &str) {
         if self.closed.is_some() {
             return;
@@ -426,38 +438,34 @@ impl<'a> Socket<'a> {
                     return self.close(4409, format!("Subscriber for {} already exists", brief(&id)));
                 }
                 let asked = match message.payload.map(params::from_json) {
-                    Some(Ok(params)) if params.document.is_some() => params,
+                    Some(Ok(params)) if params.asks() => params,
                     Some(Ok(_)) => return self.close(4400, "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
                     Some(Err(Unread::Syntax(wrong))) => return self.close(4400, format!("the `payload` {wrong}")),
                     Some(Err(Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
                     None => return self.close(4400, "a `subscribe` has no `payload`"),
                 };
                 if self.operations.len() >= self.most {
-                    let mut text = b"{\"id\":".to_vec();
-                    write_json_str(&mut text, &id);
-                    text.extend_from_slice(b",\"type\":\"error\",\"payload\":[{\"message\":");
                     let full = match self.most {
                         0 => "this connection runs no operations".to_owned(),
                         most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
                     };
-                    write_json_str(&mut text, &full);
-                    text.extend_from_slice(b"}]}");
-                    // An id is a string that was read, and the rest is written here.
-                    self.outbox.push_back(String::from_utf8(text).expect("a message is UTF-8"));
-                    return;
+                    return self.turn_away(&id, &Wrong::new(422, full).errors_json());
                 }
-                let Params { document, operation, variables } = asked;
                 // The document is read and planned here, and what is wrong with it is said
-                // when the operation is first asked what it has.
-                let service = self.endpoint.service();
-                let prepared = service.prepare(&document.unwrap_or_default(), operation.as_deref());
+                // when the operation is first asked what it has. One that is not known is no
+                // operation.
+                let prepared = match self.endpoint.plan(&asked) {
+                    Ok(plan) => Ok(plan),
+                    Err(Unplanned::Refused(refusal)) => Err(refusal),
+                    Err(Unplanned::Wrong(wrong)) => return self.turn_away(&id, &wrong.errors_json()),
+                };
                 let stream = prepared.as_ref().is_ok_and(|plan| plan.operation_type() == OperationType::Subscription);
                 let shared = Arc::new(Shared::default());
                 if stream && self.leaving {
                     // Stopped before it has opened, which is to say refused.
                     shared.stop.now();
                 }
-                let running = Box::pin(run(service, prepared, variables.map(Cow::into_owned), self.request, shared.clone()));
+                let running = Box::pin(run(self.endpoint.service(), prepared, asked.variables.map(Cow::into_owned), self.request, shared.clone()));
                 let deadline = self.time.filter(|_| !shared.stop.is_set()).and_then(|time| Instant::now().checked_add(time));
                 self.start(Operation { id: id.into_owned(), running, shared, stream, deadline });
             }
@@ -476,8 +484,8 @@ impl<'a> Socket<'a> {
     /// Beside the frame is the reply that its message was written from, if it was written from
     /// one: what a server logs and bills by. A `next` has the reply that it carries, and an
     /// `error` the refusal of the service. The `error` that turns an operation away because
-    /// the connection runs as many as it may ([`limit`](Socket::limit)) has none: the service
-    /// was not asked.
+    /// the connection runs as many as it may ([`limit`](Socket::limit)), or because its
+    /// document is not one that the endpoint answers, has none: the service was not asked.
     pub async fn next(&mut self) -> (Frame, Option<Reply>) {
         std::future::poll_fn(|cx| self.poll_next(cx)).await
     }

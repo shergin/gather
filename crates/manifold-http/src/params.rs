@@ -7,6 +7,7 @@ use hifijson::num::Lex as _;
 use hifijson::str::{Lex as _, LexAlloc as _};
 use hifijson::token::Lex as _;
 use hifijson::{Expect, SliceLexer};
+use manifold_plan::json;
 use manifold_syntax::Location;
 
 /// What a request asks, as GraphQL over HTTP has it sent.
@@ -14,10 +15,29 @@ use manifold_syntax::Location;
 pub(crate) struct Params<'a> {
     /// The text of the document: the parameter `query`.
     pub(crate) document: Option<Cow<'a, str>>,
+    /// The parameter `documentId`, which names a document that the request does not bring.
+    pub(crate) id: Option<Cow<'a, str>>,
     /// The parameter `operationName`.
     pub(crate) operation: Option<Cow<'a, str>>,
     /// The parameter `variables`, as the JSON it is given in.
     pub(crate) variables: Option<Cow<'a, str>>,
+    /// The parameter `extensions`, as the JSON it is given in.
+    pub(crate) extensions: Option<Cow<'a, str>>,
+}
+
+impl Params<'_> {
+    /// The hash that names a document in the other form there is for it: the member
+    /// `sha256Hash` of the member `persistedQuery` of `extensions`.
+    pub(crate) fn hash(&self) -> Option<String> {
+        // What is anything else there has nothing to say to this endpoint.
+        let extensions = json::parse(self.extensions.as_deref()?).ok()?;
+        Some(extensions.get("persistedQuery")?.get("sha256Hash")?.as_str()?.to_owned())
+    }
+
+    /// Whether it says which document it asks for, in any way.
+    pub(crate) fn asks(&self) -> bool {
+        self.document.is_some() || self.id.is_some() || self.hash().is_some()
+    }
 }
 
 /// Why the parameters of a request could not be read.
@@ -46,14 +66,14 @@ fn set<'a>(slot: &mut Option<Cow<'a, str>>, name: &str, value: Option<Cow<'a, st
     Ok(())
 }
 
-/// Reads the parameters from the JSON of a body: an object with `query`, and maybe with
-/// `operationName`, `variables` and `extensions`. A member of another name is passed over,
-/// and null for one that may be left out is the same as leaving it out.
+/// Reads the parameters from the JSON of a body: an object that may have `query`,
+/// `operationName`, `variables`, `extensions` and `documentId`. A member of another name is
+/// passed over, and null for one is the same as leaving it out.
 pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
     let mut lexer = SliceLexer::new(text.as_bytes());
     let offset = |lexer: &SliceLexer<'_>| text.len() - lexer.as_slice().len();
     let mut params = Params::default();
-    let mut seen = [false; 4];
+    let mut seen = [false; 5];
     let mut shape = None;
     let read = lexer.exactly_one(SliceLexer::ws_peek, |next, lexer| {
         if next != b'{' {
@@ -67,30 +87,33 @@ pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
             let name = lexer.str_string()?;
             lexer.expect(SliceLexer::ws_peek, b':').ok_or(Expect::Colon)?;
             let next = lexer.ws_peek().ok_or(Expect::Value)?;
-            let known = ["query", "operationName", "variables", "extensions"].iter().position(|known| *known == name);
+            let known = ["query", "operationName", "documentId", "variables", "extensions"].iter().position(|known| *known == name);
             // What kind of value it is shows in how it starts.
             let (is_null, is_string, is_object) = (next == b'n', next == b'"', next == b'{');
             let start = offset(lexer);
             let value = match (known, is_string) {
-                (Some(0 | 1), true) => Some(lexer.discarded().str_string()?),
+                (Some(0..=2), true) => Some(lexer.discarded().str_string()?),
                 _ => {
                     skip(next, lexer, MAX_DEPTH)?;
-                    (known == Some(2) && is_object).then(|| Cow::Borrowed(&text[start..offset(lexer)]))
+                    (known.is_some() && is_object).then(|| Cow::Borrowed(&text[start..offset(lexer)]))
                 }
             };
             let wrong = match known {
+                _ if is_null => None,
                 Some(0) if !is_string => Some("`query` is not a string"),
-                Some(1) if !is_string && !is_null => Some("`operationName` is not a string"),
-                Some(2) if !is_object && !is_null => Some("`variables` is not an object"),
-                Some(3) if !is_object && !is_null => Some("`extensions` is not an object"),
+                Some(1) if !is_string => Some("`operationName` is not a string"),
+                Some(2) if !is_string => Some("`documentId` is not a string"),
+                Some(3) if !is_object => Some("`variables` is not an object"),
+                Some(4) if !is_object => Some("`extensions` is not an object"),
                 _ => None,
             };
             let set = match (known, wrong) {
                 (_, Some(wrong)) => Err(Unread::Shape(wrong.to_owned())),
                 (Some(0), None) => set(&mut params.document, "query", value, &mut seen[0]),
                 (Some(1), None) => set(&mut params.operation, "operationName", value, &mut seen[1]),
-                (Some(2), None) => set(&mut params.variables, "variables", value, &mut seen[2]),
-                (Some(_), None) => set(&mut None, "extensions", None, &mut seen[3]),
+                (Some(2), None) => set(&mut params.id, "documentId", value, &mut seen[2]),
+                (Some(3), None) => set(&mut params.variables, "variables", value, &mut seen[3]),
+                (Some(_), None) => set(&mut params.extensions, "extensions", value, &mut seen[4]),
                 (None, None) => Ok(()),
             };
             // The first thing wrong with the shape is kept, and the reading goes on: whether
@@ -249,7 +272,7 @@ fn skip(next: u8, lexer: &mut SliceLexer<'_>, depth: usize) -> Result<(), hifijs
 /// and an empty value for a parameter that may be left out is the same as leaving it out.
 pub(crate) fn from_query(query: &str) -> Result<Params<'_>, Unread> {
     let mut params = Params::default();
-    let mut seen = [false; 4];
+    let mut seen = [false; 5];
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decode(name);
@@ -257,14 +280,15 @@ pub(crate) fn from_query(query: &str) -> Result<Params<'_>, Unread> {
         match &*name {
             "query" => set(&mut params.document, "query", Some(Cow::Owned(decode(value).into_owned())), &mut seen[0])?,
             "operationName" => set(&mut params.operation, "operationName", given(decode(value)), &mut seen[1])?,
-            "variables" => set(&mut params.variables, "variables", given(decode(value)), &mut seen[2])?,
+            "documentId" => set(&mut params.id, "documentId", given(decode(value)), &mut seen[2])?,
+            "variables" => set(&mut params.variables, "variables", given(decode(value)), &mut seen[3])?,
             "extensions" => {
-                // Nothing is made of them, and they are still to be what a request has.
+                // Little is made of them, and they are still to be what a request has.
                 let value = decode(value);
                 if !value.is_empty() && !is_object_or_null(&value) {
                     return Err(Unread::Shape("`extensions` is not the JSON of an object".to_owned()));
                 }
-                set(&mut None, "extensions", None, &mut seen[3])?;
+                set(&mut params.extensions, "extensions", given(value), &mut seen[4])?;
             }
             _ => {}
         }

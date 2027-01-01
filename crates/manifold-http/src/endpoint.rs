@@ -1,5 +1,6 @@
 //! An endpoint: an HTTP request in, an HTTP response out.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -53,6 +54,8 @@ pub struct HttpResponse {
 ///   client whose `Accept` header ranks that higher. A client that takes `application/json`
 ///   and not the other is answered in it where the request went well, and in the other
 ///   where it did not, as the specification has it for clients from before its media type.
+/// - A request brings its document, as the parameter `query`, or names one that the endpoint
+///   is told of ([`documents`](Endpoint::documents)).
 /// - The status says how far the request got: 200 if it ran and nothing failed, 294 if it
 ///   ran and some field failed, 400 if the body or the document could not be read, 422 if
 ///   the request or the document is not right, 405, 406 and 415 for a method, an `Accept`
@@ -62,7 +65,12 @@ pub struct Endpoint {
     get: bool,
     partial: u16,
     extensions: Option<Extensions>,
+    documents: Option<Box<Documents>>,
+    ad_hoc: bool,
 }
+
+/// The function that finds a document by its id.
+type Documents = dyn Fn(&str) -> Option<Arc<str>> + Send + Sync;
 
 /// What an error of a field is given as its `extensions`.
 type Extensions = Box<Extends>;
@@ -72,11 +80,42 @@ type Extends = dyn Fn(&Error) -> Option<Value> + Send + Sync;
 
 /// What is wrong with a request before the service is asked: the status that says so in
 /// one response, and the words.
-struct Wrong {
+pub(crate) struct Wrong {
     status: u16,
-    message: String,
+    message: Cow<'static, str>,
+    /// What a program tells this refusal from others by, where it is one that a client can do
+    /// something about: the `code` in the error's `extensions`.
+    code: Option<&'static str>,
     /// With status 405, the methods that are answered.
     allow: Option<&'static str>,
+}
+
+impl Wrong {
+    pub(crate) fn new(status: u16, message: impl Into<Cow<'static, str>>) -> Wrong {
+        Wrong { status, message: message.into(), code: None, allow: None }
+    }
+
+    fn code(self, code: &'static str) -> Wrong {
+        Wrong { code: Some(code), ..self }
+    }
+
+    /// It as the JSON array that a response has as its `errors`.
+    pub(crate) fn errors_json(&self) -> Vec<u8> {
+        let mut json = b"[{\"message\":".to_vec();
+        write_json_str(&mut json, &self.message);
+        if let Some(code) = self.code {
+            json.extend_from_slice(b",\"extensions\":{\"code\":");
+            write_json_str(&mut json, code);
+            json.push(b'}');
+        }
+        json.extend_from_slice(b"}]");
+        json
+    }
+
+    /// It as the JSON of a response.
+    fn to_json(&self) -> Vec<u8> {
+        [b"{\"errors\":", &*self.errors_json(), b"}"].concat()
+    }
 }
 
 /// What a request asks for, with the plan of its operation.
@@ -86,7 +125,8 @@ struct Asked<'h> {
 }
 
 /// Why a request has no plan.
-enum Unplanned {
+pub(crate) enum Unplanned {
+    /// The service was not asked.
     Wrong(Wrong),
     /// The service refused its document.
     Refused(Refusal),
@@ -144,11 +184,8 @@ impl<'a> EventBody<'a> {
     /// `EventSource` is not told of an event without any.
     const COMPLETE: &'static [u8] = b"event: complete\ndata: \n\n";
 
-    fn said(message: &str) -> Self {
-        let mut json = b"{\"errors\":[{\"message\":".to_vec();
-        write_json_str(&mut json, message);
-        json.extend_from_slice(b"}]}");
-        EventBody { state: Events::Said(Self::event(&json), None), extensions: None, stream: false }
+    fn said(wrong: &Wrong) -> Self {
+        EventBody { state: Events::Said(Self::event(&wrong.to_json()), None), extensions: None, stream: false }
     }
 
     fn refused(refusal: Refusal) -> Self {
@@ -256,7 +293,7 @@ impl std::fmt::Debug for EventBody<'_> {
 
 impl Endpoint {
     pub fn new(service: Service) -> Endpoint {
-        Endpoint { service, get: true, partial: 294, extensions: None }
+        Endpoint { service, get: true, partial: 294, extensions: None, documents: None, ad_hoc: true }
     }
 
     pub fn service(&self) -> &Service {
@@ -294,9 +331,60 @@ impl Endpoint {
     /// an object of the schema's language, or nothing ([`Reply::to_json_with`]). It is asked
     /// about each error that is listed. An error has the value
     /// that its failure kept (`manifold_engine::Failure::of`), for this to read a code or
-    /// whatever else a client is to be told from. Without this, no error has extensions.
+    /// whatever else a client is to be told from. Without this, no error of an operation has
+    /// extensions.
     pub fn extensions(mut self, extensions: impl Fn(&Error) -> Option<Value> + Send + Sync + 'static) -> Self {
         self.extensions = Some(Box::new(extensions));
+        self
+    }
+
+    /// Gives the endpoint what finds a document by its id, for requests that name their
+    /// document and do not bring it, over HTTP or over a WebSocket: persisted documents. A
+    /// client that is built with its documents registered sends a short name for a long text,
+    /// and a server that is told of them can answer no others ([`ad_hoc`](Endpoint::ad_hoc)).
+    ///
+    /// A request names its document in one of two forms, and the function is asked for the
+    /// same id for both:
+    ///
+    /// - With the parameter `documentId`, in the body or in the query of the URL. The id is
+    ///   what the client says, as it says it: one that starts with `sha256:` has the SHA-256
+    ///   hash of the document after it, in lowercase hexadecimal digits, and one with no colon
+    ///   is whatever the client and the server have agreed on.
+    /// - With `{ "persistedQuery": { "version": 1, "sha256Hash": ".." } }` as its
+    ///   `extensions`, which is how Apollo's clients do it. The id is that hash with `sha256:`
+    ///   before it.
+    ///
+    /// The document that is found is prepared as one that the request had brought: it is
+    /// checked against the schema, and its plan is kept. The function is asked for each
+    /// request, and does not wait: documents that are kept elsewhere are loaded before. A
+    /// request that brings a document is answered for that one, whatever it names beside it.
+    ///
+    /// A request whose id is not found is refused, with the code `PERSISTED_QUERY_NOT_FOUND` in
+    /// the `extensions` of its error, and with `PERSISTED_QUERY_NOT_SUPPORTED` if the endpoint
+    /// was given no function: a client that has the document can send it then. The status is
+    /// 422 for a `documentId`. For the other form it is 200, in `application/json`, with the
+    /// messages that its clients look for. A client that offers a document together with its
+    /// hash has it run, and not kept.
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::sync::Arc;
+    ///
+    /// # fn told(endpoint: manifold_http::Endpoint) -> manifold_http::Endpoint {
+    /// let documents: HashMap<String, Arc<str>> = HashMap::from([("version-1".into(), "{ version }".into())]);
+    /// endpoint.documents(move |id| documents.get(id).cloned()).ad_hoc(false)
+    /// # }
+    /// ```
+    pub fn documents(mut self, find: impl Fn(&str) -> Option<Arc<str>> + Send + Sync + 'static) -> Self {
+        self.documents = Some(Box::new(find));
+        self
+    }
+
+    /// Says whether a request may bring its own document. It may unless this says not: then
+    /// the documents that are run are those that [`documents`](Endpoint::documents) finds, and
+    /// a request that brings one is refused, with status 422, whatever it names beside it.
+    pub fn ad_hoc(mut self, answered: bool) -> Self {
+        self.ad_hoc = answered;
         self
     }
 
@@ -326,7 +414,7 @@ impl Endpoint {
             // those of whoever calls it.
             Some((media, Ok(Asked { plan, .. }))) if plan.operation_type() == OperationType::Subscription => {
                 let message = "a subscription is answered with a stream of events, which one response has no room for: ask for it with `Accept: text/event-stream`, or over a WebSocket";
-                Err((self.said(media, &Wrong { status: 422, message: message.to_owned(), allow: None }), None))
+                Err((self.said(media, &Wrong::new(422, message)), None))
             }
             Some((media, Ok(Asked { params, plan }))) => Ok((media, self.service.run(plan, params.variables.as_deref(), request))),
             Some((media, Err(Unplanned::Refused(refusal)))) => {
@@ -358,7 +446,6 @@ impl Endpoint {
     /// Reads what a request asks for from where HTTP carries it, or says why that cannot be
     /// read.
     fn read<'h>(&self, http: &HttpRequest<'h>) -> Result<Params<'h>, Wrong> {
-        let wrong = |status: u16, message: &str| Wrong { status, message: message.to_owned(), allow: (status == 405).then_some(self.allow()) };
         let params = match http.method {
             "GET" if self.get => params::from_query(http.query),
             "POST" => match http.content_type {
@@ -366,38 +453,77 @@ impl Endpoint {
                     Ok(text) => params::from_json(text),
                     Err(_) => Err(Unread::Syntax("is not UTF-8".to_owned())),
                 },
-                Some(_) => return Err(wrong(415, "the body of a request is to be JSON, with the content type application/json")),
-                None => return Err(wrong(415, "the request does not say what its body is: it is to have the content type application/json")),
+                Some(_) => return Err(Wrong::new(415, "the body of a request is to be JSON, with the content type application/json")),
+                None => return Err(Wrong::new(415, "the request does not say what its body is: it is to have the content type application/json")),
             },
-            _ => return Err(wrong(405, &format!("a request is to be made with {}", self.allow().replace(", ", " or ")))),
+            _ => {
+                let message = format!("a request is to be made with {}", self.allow().replace(", ", " or "));
+                return Err(Wrong { allow: Some(self.allow()), ..Wrong::new(405, message) });
+            }
         };
-        match params {
-            Ok(params) if params.document.is_some() => Ok(params),
-            Ok(_) => Err(wrong(422, "the request has no `query`, which is the document it asks for")),
-            Err(Unread::Syntax(wrong)) => Err(Wrong { status: 400, message: format!("the body of the request {wrong}"), allow: None }),
-            Err(Unread::Shape(message)) => Err(Wrong { status: 422, message, allow: None }),
+        params.map_err(|unread| match unread {
+            Unread::Syntax(wrong) => Wrong::new(400, format!("the body of the request {wrong}")),
+            Unread::Shape(message) => Wrong::new(422, message),
+        })
+    }
+
+    /// Finds the plan of the operation that a request asks for: of the document that it
+    /// brings, or of the one that it names.
+    pub(crate) fn plan(&self, params: &Params<'_>) -> Result<Arc<OperationPlan>, Unplanned> {
+        let named;
+        let document = match &params.document {
+            Some(document) if self.ad_hoc => &**document,
+            Some(_) => return Err(Unplanned::Wrong(Wrong::new(422, "this endpoint answers the documents that it knows by an id, and the request brings one of its own"))),
+            None => {
+                named = self.named(params).map_err(Unplanned::Wrong)?;
+                &*named
+            }
+        };
+        self.service.prepare(document, params.operation.as_deref()).map_err(Unplanned::Refused)
+    }
+
+    /// Finds the document that a request names.
+    fn named(&self, params: &Params<'_>) -> Result<Arc<str>, Wrong> {
+        const NOT_FOUND: &str = "PERSISTED_QUERY_NOT_FOUND";
+        const NOT_SUPPORTED: &str = "PERSISTED_QUERY_NOT_SUPPORTED";
+        if let Some(id) = &params.id {
+            let Some(find) = &self.documents else {
+                return Err(Wrong::new(422, "this endpoint knows no documents by an id, and the request has a `documentId` and no `query`").code(NOT_SUPPORTED));
+            };
+            return find(id).ok_or_else(|| Wrong::new(422, "this endpoint knows no document by the `documentId` of the request").code(NOT_FOUND));
         }
+        if let Some(hash) = params.hash() {
+            // The status and the words are those of the protocol that this form is from: its
+            // clients send the document after the one, and no more hashes after the other.
+            let Some(find) = &self.documents else { return Err(Wrong::new(200, "PersistedQueryNotSupported").code(NOT_SUPPORTED)) };
+            return find(&format!("sha256:{hash}")).ok_or_else(|| Wrong::new(200, "PersistedQueryNotFound").code(NOT_FOUND));
+        }
+        Err(Wrong::new(
+            422,
+            match self.ad_hoc {
+                true => "the request has no `query`, which is the document it asks for",
+                false => "the request has no `documentId`, which names the document it asks for",
+            },
+        ))
     }
 
     /// Reads what a request asks for and finds the plan of its operation, or says why there
     /// is none to run.
     fn asked<'h>(&self, http: &HttpRequest<'h>) -> Result<Asked<'h>, Unplanned> {
         let params = self.read(http).map_err(Unplanned::Wrong)?;
-        let document = params.document.as_deref().unwrap_or_default();
-        let plan = self.service.prepare(document, params.operation.as_deref()).map_err(Unplanned::Refused)?;
+        let plan = self.plan(&params)?;
         if http.method == "GET" && plan.operation_type() == OperationType::Mutation {
-            let message = "a mutation is to be asked for with POST".to_owned();
-            return Err(Unplanned::Wrong(Wrong { status: 405, message, allow: Some("POST") }));
+            return Err(Unplanned::Wrong(Wrong { allow: Some("POST"), ..Wrong::new(405, "a mutation is to be asked for with POST") }));
         }
         Ok(Asked { params, plan })
     }
 
-    /// The response that says what is wrong with a request, in `media`.
+    /// The response that says what is wrong with a request, in `media`. One with a status of
+    /// success is in `application/json`: in the specification's media type there is none
+    /// without data.
     fn said(&self, media: Media, wrong: &Wrong) -> HttpResponse {
-        let mut body = b"{\"errors\":[{\"message\":".to_vec();
-        write_json_str(&mut body, &wrong.message);
-        body.extend_from_slice(b"}]}");
-        HttpResponse { status: wrong.status, content_type: media.content_type(wrong.status), allow: wrong.allow, body }
+        let media = if wrong.status == 200 { Media::Json } else { media };
+        HttpResponse { status: wrong.status, content_type: media.content_type(wrong.status), allow: wrong.allow, body: wrong.to_json() }
     }
 
     /// Answers one HTTP request with one response, or with a stream of server-sent events:
@@ -500,7 +626,7 @@ impl Endpoint {
             Err(Unplanned::Wrong(wrong)) => Started::Said(match wrong.status {
                 // In the specification's media type, if the client takes no such response.
                 405 | 415 => Answer::Whole(self.said(media::accepted(http.accept).unwrap_or(Media::Response), &wrong), None),
-                _ => Answer::Events(EventBody::said(&wrong.message)),
+                _ => Answer::Events(EventBody::said(&wrong)),
             }),
         };
         async move {
