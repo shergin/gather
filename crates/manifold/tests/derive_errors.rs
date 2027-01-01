@@ -500,6 +500,91 @@ fn schema() {{ Schema::builder().register::<Query>(); }}"
     ]
 }
 
+/// What the option `directives` refuses, wherever it is written.
+fn refused_directives() -> Vec<Refused> {
+    const NO_LIST: &str = "`directives` is given a list of them: `directives = [Directive::new(\"key\").argument(\"fields\", \"id\")]`";
+    const TWICE: &str = "`directives` is said twice";
+    const SKIPPED: &str = "`directives` is said of a field of the schema, and a field that is skipped is none";
+    const NO_ARGUMENT: &str = "`directives` is said of an argument, and this parameter is none: the engine hands it over by its type";
+    let list = |name, source: &str, says| item(name, &format!("fn key() -> Directive {{ Directive::new(\"key\") }}\n{source}"), says);
+    let of_block = |name, body: &str, says| list(name, &format!("{QUERY}#[resolvers] impl Query {{ {body} }}"), says);
+    vec![
+        // No list at all, in every place that takes one.
+        item("no_directives_of_a_type", "#[derive(Object)] #[graphql(/*^*/directives)] struct Query { x: i32 }", NO_LIST),
+        item("no_directives_of_a_field", "#[derive(Object)] struct Query { #[graphql(/*^*/directives, deprecated)] x: i32 }", NO_LIST),
+        item("no_directives_of_a_union", "#[derive(Union)] #[graphql(/*^*/directives)] enum Found { Post(Post) }", NO_LIST),
+        item("no_directives_of_an_interface", "#[derive(Interface)] #[graphql(fields = [\"title\"], /*^*/directives)] enum Node { Post(Post) }", NO_LIST),
+        item("no_directives_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/directives)] enum Color { Red }", NO_LIST),
+        item("no_directives_of_a_value", "#[derive(Enum)] enum Color { #[graphql(/*^*/directives)] Red }", NO_LIST),
+        item("no_directives_of_an_input", "#[derive(InputObject)] #[graphql(/*^*/directives)] struct Filter { x: i32 }", NO_LIST),
+        item("no_directives_of_an_input_field", "#[derive(InputObject)] struct Filter { #[graphql(/*^*/directives)] x: i32 }", NO_LIST),
+        item("no_directives_of_an_argument", "#[derive(Arguments)] struct Page { #[graphql(/*^*/directives)] x: i32 }", NO_LIST),
+        of_block("no_directives_of_a_method", "#[graphql(/*^*/directives)] fn a(&self) -> i32 { 1 }", NO_LIST),
+        of_block("no_directives_of_a_parameter", "fn a(&self, #[graphql(/*^*/directives)] n: i32) -> i32 { 1 }", NO_LIST),
+        item("directives_in_parentheses", "#[derive(Object)] struct Query { #[graphql(directives/*^*/(key()))] x: i32 }", "a comma is expected between options"),
+        item("directives_that_are_left_out", "#[derive(Object)] struct Query { #[graphql(/*^*/directives = )] x: i32 }", "`directives` is given nothing after its `=`"),
+        // Two lists, and one where nothing of the schema is.
+        list("directives_said_twice", "#[derive(Object)] #[graphql(directives = [key()])] #[graphql(/*^*/directives = [key()])] struct Query { x: i32 }", TWICE),
+        list("directives_of_a_value_said_twice", "#[derive(Enum)] enum Color { #[graphql(directives = [key()], /*^*/directives = [key()])] Red }", TWICE),
+        of_block("directives_of_a_parameter_said_twice", "fn a(&self, #[graphql(directives = [key()], /*^*/directives = [])] n: i32) -> i32 { 1 }", TWICE),
+        list("directives_of_a_skipped_field", "#[derive(Object)] struct Query { x: i32, #[graphql(skip, /*^*/directives = [key()])] y: i32 }", SKIPPED),
+        list("directives_of_a_skipped_input_field", "#[derive(InputObject)] struct Filter { x: i32, #[graphql(/*^*/directives = [key()], skip)] y: i32 }", SKIPPED),
+        list("directives_of_a_skipped_argument", "#[derive(Arguments)] struct Page { x: i32, #[graphql(skip, /*^*/directives = [key()])] y: i32 }", SKIPPED),
+        of_block(
+            "directives_of_a_skipped_method",
+            "#[graphql(skip, /*^*/directives = [key()])] fn a(&self) -> i32 { 1 }",
+            "`directives` is said of a field, and a method that is skipped is none",
+        ),
+        of_block(
+            "directives_of_a_function",
+            "#[graphql(/*^*/directives = [key()])] fn a() -> i32 { 1 }",
+            "`directives` is said of a field, and a function that does not take `&self` is none",
+        ),
+        of_block("directives_of_a_constant", "#[graphql(/*^*/directives = [key()])] const A: i32 = 1;", "`directives` is said of a method, and this is none"),
+        of_block("directives_of_a_context_value", "fn a(&self, #[graphql(/*^*/directives = [key()])] mark: &Mark, n: i32) -> i32 { 1 }", NO_ARGUMENT),
+        of_block("directives_of_all_arguments", "fn a(&self, #[graphql(/*^*/directives = [key()])] args: Args<ArgumentSet>) -> i32 { 1 }", NO_ARGUMENT),
+        list(
+            "directives_of_a_block",
+            &format!("{QUERY}#[resolvers] #[graphql(/*^*/directives = [key()])] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"),
+            "`graphql` says nothing of a block: what a method is to the schema is said on the method",
+        ),
+        list(
+            "directives_of_a_scalar",
+            "#[derive(Scalar)] #[graphql(/*^*/directives = [key()])] struct Own(i32);",
+            "`directives` is not an option here: `Scalar` takes `description`, and the scalar's name is its `ScalarType`'s to say",
+        ),
+        list("directives_of_arguments", "#[derive(Arguments)] #[graphql(/*^*/directives = [key()])] struct Page { x: i32 }", "`directives` is not an option here: there is none"),
+        list(
+            "directives_of_a_value_of_a_union",
+            "#[derive(Union)] enum Found { #[graphql(/*^*/directives = [key()])] Post(Post) }",
+            "`directives` is not an option here: a value of a union takes none",
+        ),
+        list(
+            "directives_of_what_a_value_holds",
+            "#[derive(Interface)] #[graphql(fields = [\"title\"])] enum Node { Post(#[graphql(/*^*/directives = [key()])] Post) }",
+            "`directives` is not an option here: what a value of an interface holds takes none",
+        ),
+        // What is no list of directives.
+        by_the_compiler(list("one_directive_and_no_list", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/key())] x: i32 }", "`manifold::Directive` is not an iterator")),
+        by_the_compiler(list("a_list_of_names", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/[\"key\"])] x: i32 }", "expected `Directive`, found `&str`")),
+        by_the_compiler(list("directives_by_reference", "#[derive(Object)] struct Query { #[graphql(directives = /*^*/&[key()])] x: i32 }", "expected `Directive`, found `&Directive`")),
+        by_the_compiler(list("one_directive_of_a_value", "#[derive(Enum)] enum Color { #[graphql(directives = /*^*/key())] Red }", "`manifold::Directive` is not an iterator")),
+        by_the_compiler(of_block("one_directive_of_a_method", "#[graphql(directives = /*^*/key())] fn a(&self) -> i32 { 1 }", "`manifold::Directive` is not an iterator")),
+        by_the_compiler(of_block("one_directive_of_a_parameter", "fn a(&self, #[graphql(directives = /*^*/key())] n: i32) -> i32 { 1 }", "`manifold::Directive` is not an iterator")),
+        by_the_compiler(list("a_directive_of_no_function", "#[derive(Object)] struct Query { #[graphql(directives = [/*^*/lock()])] x: i32 }", "cannot find function `lock` in this scope")),
+        by_the_compiler(of_block(
+            "a_value_of_no_kind",
+            "#[graphql(directives = [key().argument(\"a\", /*^*/std::time::Duration::ZERO)])] fn a(&self) -> i32 { 1 }",
+            "the trait bound `manifold::Value: From<Duration>` is not satisfied",
+        )),
+        by_the_compiler(of_block(
+            "the_object_of_a_method",
+            "#[graphql(directives = [key().argument(\"a\", /*^*/self.title.clone())])] fn a(&self) -> i32 { 1 }",
+            "`self` value is a keyword only available in methods with a `self` parameter",
+        )),
+    ]
+}
+
 /// What makes `$name` a scalar, for a type that derives it.
 const SCALAR: &str = "macro_rules! scalar { ($name:ident $value:expr) => { impl ScalarType for $name {
     const NAME: &'static str = \"Own\"; fn read(_: &Value) -> Result<Self, String> { Ok($value) } fn write(&self, sink: &mut Sink) -> Flow { sink.int(1) }
@@ -812,6 +897,21 @@ object!(dyn Shown + Send);"
         ),
         method("all_arguments_of_a_skipped_method", "#[graphql(skip)] fn a(&self, #[cfg(any())] no: Args<NoSuchType>, #[cfg(all())] args: Args<ArgumentSet>) -> i32 { 1 }"),
         method("all_arguments_of_a_function", "fn a(#[cfg(any())] no: Args<NoSuchType>, #[cfg(all())] args: Args<ArgumentSet>) -> i32 { 1 }"),
+        denied(
+            "directives_everywhere",
+            "fn key() -> Directive { Directive::new(\"key\") }
+#[derive(Object)] #[graphql(directives = [key()])] struct Page<T: ObjectType> { #[graphql(directives = [key()])] of: T, #[graphql(directives = [])] x: i32 }
+#[resolvers] impl<T: ObjectType> Page<T> {
+    #[graphql(directives = [key()])] fn a(&self, #[graphql(directives = [key()])] color: Color, #[graphql(directives = [])] filter: Filter) -> i32 { 1 }
+    #[graphql(directives = (0..2).map(|_| key()))] async fn b(all: Vec<&Self>, args: Args<'_, Given>) -> Vec<i32> { vec![1; all.len()] }
+}
+#[derive(Enum, Clone)] #[graphql(directives = [key()])] enum Color { #[graphql(directives = [key()], deprecated)] Red, #[graphql(directives = [])] Blue }
+#[derive(InputObject, Clone)] #[graphql(directives = [key()])] struct Filter { #[graphql(directives = [key()], default = 1)] x: i32, #[graphql(directives = [])] y: i32 }
+#[derive(Arguments)] struct Given { #[graphql(directives = [key()], default = 1)] x: i32, #[graphql(directives = [])] y: i32 }
+#[derive(Union)] #[graphql(directives = [key()])] enum Found<'a> { Post(&'a Post) }
+#[derive(Interface)] #[graphql(directives = [key()], fields = [\"title\"])] enum Node<'a> { Post(&'a Post) }
+fn rest(found: Found<'_>, node: Node<'_>) { Schema::builder().register::<Page<Post>>(); }",
+        ),
         // Lints of what a macro writes, and of what it gives back, are not the user's.
         denied("a_deprecated_type", "#[deprecated] #[derive(Object)] struct Old { x: i32, #[deprecated] y: i32 }\n#[resolvers] #[allow(deprecated)] impl Old { fn a(&self, n: i32) -> i32 { n } }"),
         // That a future is `Send` is asked for in a function that nothing calls.
@@ -1042,6 +1142,11 @@ fn a_block_that_no_type_has_is_an_error() {
             of_block("a_bound_of_another_type", "impl<T: ObjectType> Page<T> where Of<T>: Is { fn a(&self) -> i32 { 1 } }", "the trait bound `Of<T>: Is` is not satisfied"),
         ],
     );
+}
+
+#[test]
+fn directives_that_do_not_compile_say_why_and_where() {
+    check_refused("refused_directives", refused_directives());
 }
 
 #[test]
