@@ -13,7 +13,8 @@ use crate::{Case, block_on, case, clock};
 // What a service allows a document unless its builder says otherwise. It does not say what it
 // allows, so this is written again.
 const TEXT: manifold_syntax::Budget = manifold_syntax::Budget { bytes: 1 << 20, tokens: 100_000 };
-const WORK: Budget = Budget { work: 1_000_000, errors: 100 };
+const CHECKING: Budget = Budget { work: 100_000, errors: 100 };
+const PLANNING: Budget = Budget { work: 50_000, errors: 100 };
 
 /// What a request waits for while it runs.
 #[derive(Clone, Copy)]
@@ -104,7 +105,7 @@ impl<R: Copy + Send + Sync + 'static> Asked<R> {
         let schema = caching.schema();
         if document_steps {
             let parse = || Document::parse(black_box(document), TEXT).unwrap();
-            let bind = move |read: &Document| OperationSet::bind(schema, read, WORK).unwrap();
+            let bind = move |read: &Document| OperationSet::bind(schema, read, CHECKING).unwrap();
             let read: &'static Document = Box::leak(Box::new(parse()));
             let bound: &'static OperationSet = Box::leak(Box::new(bind(read)));
             let operation = bound.operation(None).unwrap();
@@ -113,7 +114,7 @@ impl<R: Copy + Send + Sync + 'static> Asked<R> {
                 step("(find)", move || caching.prepare(black_box(document), None)),
                 step("(parse)", parse),
                 step("(bind)", move || bind(black_box(read))),
-                step("(plan)", move || caching.kernels().plan(black_box(operation), WORK)),
+                step("(plan)", move || caching.kernels().plan(black_box(operation), PLANNING)),
                 step("(variables)", move || read_variables(caching, defined.variables(), black_box(variables))),
             ]);
         }
