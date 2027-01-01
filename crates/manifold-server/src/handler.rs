@@ -244,7 +244,7 @@ impl<G: Gate> Handler<G> {
                 Some(Ok(Some(response))) => response,
                 None => events(Body::events(running, outlet)),
                 // It panicked. (A request ends with a response or after a stream.)
-                Some(Ok(None) | Err(_)) => plain(StatusCode::INTERNAL_SERVER_ERROR, "the server failed to answer this request"),
+                Some(Ok(None) | Err(_)) => failed(),
             }
         }
     }
@@ -332,9 +332,12 @@ where
     let start = Instant::now();
     let (head, body) = request.into_parts();
     let mut body = pin!(body);
-    let refusal = match within(after(start, shared.time), shared.gate.admit(&head)).await {
-        Some(Ok(admission)) => Ok(admission),
-        Some(Err(refusal)) => Err(refusal),
+    // A panic is contained here and not only around the request, so that the client hears of it
+    // also if it sends a body.
+    let refusal = match within(after(start, shared.time), contained(shared.gate.admit(&head))).await {
+        Some(Ok(Ok(admission))) => Ok(admission),
+        Some(Ok(Err(refusal))) => Err(refusal),
+        Some(Err(_)) => Err(failed()),
         None => Err(plain(StatusCode::SERVICE_UNAVAILABLE, "the server could not say in time whether it takes this request")),
     };
     let admission = match refusal {
@@ -450,6 +453,11 @@ async fn collect<B: http_body::Body>(mut body: Pin<&mut B>, most: usize) -> Resu
         }
     }
     Ok(bytes)
+}
+
+/// What a request is answered with that something panicked for.
+fn failed() -> Response<Body> {
+    plain(StatusCode::INTERNAL_SERVER_ERROR, "the server failed to answer this request")
 }
 
 /// How much of a body is read that nobody wants, so that its client hears the answer.

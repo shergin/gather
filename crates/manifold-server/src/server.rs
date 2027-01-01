@@ -213,6 +213,9 @@ impl<G: Gate, S> Server<G, S> {
         // keeps its streams alive, and dropped if it does not say so in that time again.
         let beat = waited(handler.shared.keep_alive);
         connections.http2().timer(TokioTimer::new()).keep_alive_interval(beat).keep_alive_timeout(beat.unwrap_or(Duration::from_secs(20)));
+        // The bodies of a connection share its window. One that is not read yet, for a gate that
+        // takes its time, fills its own and leaves room for the others.
+        connections.http2().initial_stream_window_size(256 << 10).initial_connection_window_size(4 << 20);
         let graceful = GracefulShutdown::new();
         let mut shutdown = pin!(shutdown);
         loop {

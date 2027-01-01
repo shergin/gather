@@ -126,6 +126,13 @@ impl Shared {
 /// the socket, and comes to the refusal that ended it, if it was refused.
 type Running<'a> = Pin<Box<dyn Future<Output = Option<Refusal>> + Send + 'a>>;
 
+/// A message that is to be sent for the connection, and not by an operation that runs.
+struct Said {
+    /// The operation that it ends, if it is an `error`.
+    id: Option<String>,
+    text: String,
+}
+
 /// An operation that the client asked for and that has not ended.
 struct Operation<'a> {
     id: String,
@@ -240,7 +247,7 @@ pub struct Socket<'a> {
     /// so that none waits behind one that always has something. It is at most the number of
     /// operations.
     turn: usize,
-    outbox: VecDeque<String>,
+    outbox: VecDeque<Said>,
     /// Whether what was sent last came from the outbox: then the operations are asked
     /// first.
     spoke: bool,
@@ -251,8 +258,8 @@ pub struct Socket<'a> {
     most: usize,
     /// Whether the connection winds down: a subscription is not started any more.
     leaving: bool,
-    /// The operation that is being asked what it has. It is one only while that is asked, so
-    /// if there is one before that, a panic came out of it.
+    /// The operation that is being asked what it has, until what it says is written. It is one
+    /// only meanwhile, so if there is one before that, a panic came out of it.
     asked: Option<usize>,
 }
 
@@ -296,7 +303,7 @@ impl<'a> Socket<'a> {
     /// is where a server puts who the client is; its budget, which each answer has whole; and
     /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
-        let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
+        let outbox = VecDeque::from([Said { id: None, text: r#"{"type":"connection_ack"}"#.to_owned() }]);
         Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, spoke: false, closed: None, time: None, most: usize::MAX, leaving: false, asked: None }
     }
 
@@ -324,7 +331,8 @@ impl<'a> Socket<'a> {
 
     /// How many operations are running on the connection.
     pub fn operations(&self) -> usize {
-        self.operations.len()
+        // One that a panic came out of has ended, and is there until the next call.
+        self.operations.len() - usize::from(self.asked.is_some())
     }
 
     /// When the time of an operation is over, for the one whose time is over first: what a
@@ -332,7 +340,8 @@ impl<'a> Socket<'a> {
     /// operation is bounded by a time now. It changes as operations start and end, so a
     /// server asks again each time it has fed the socket or sent something for it.
     pub fn deadline(&self) -> Option<Instant> {
-        self.operations.iter().filter(|operation| !operation.shared.is_open()).filter_map(|operation| operation.deadline).min()
+        let running = self.operations.iter().enumerate().filter(|(at, operation)| self.asked != Some(*at) && !operation.shared.is_open());
+        running.filter_map(|(_, operation)| operation.deadline).min()
     }
 
     /// Stops the operations whose time was over by `now`. What comes of that is sent as
@@ -366,6 +375,7 @@ impl<'a> Socket<'a> {
     /// sent whole first. A subscription that is asked for from now on is not started, and is
     /// told nothing either.
     pub fn wind_down(&mut self) {
+        self.bury();
         self.leaving = true;
         let mut unopened = Vec::new();
         for operation in self.operations.iter().filter(|operation| operation.stream) {
@@ -405,14 +415,27 @@ impl<'a> Socket<'a> {
     }
 
     /// Ends the operation that a panic came out of, if one did, and keeps the `error` that says
-    /// so.
+    /// so. A subscription of a connection that winds down is let go without one, as any is.
     fn bury(&mut self) {
         if let Some(at) = self.asked.take() {
-            let id = std::mem::take(&mut self.operations[at].id);
-            self.operations.remove(at);
+            let Operation { id, stream, .. } = self.operations.remove(at);
             self.turn -= usize::from(at < self.turn);
+            if stream && self.leaving {
+                return;
+            }
             self.turn_away(&id, &Wrong::new(500, "the server failed to answer this operation").errors_json());
         }
+    }
+
+    /// What is wrong with an operation that would be one too many.
+    fn full(&self) -> Wrong {
+        Wrong::new(
+            422,
+            match self.most {
+                0 => "this connection runs no operations".to_owned(),
+                most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
+            },
+        )
     }
 
     /// Keeps the `error` that turns away the operation of this id, which was not started.
@@ -423,7 +446,8 @@ impl<'a> Socket<'a> {
         text.extend_from_slice(errors);
         text.push(b'}');
         // An id is a string that was read, and the rest is written here.
-        self.outbox.push_back(String::from_utf8(text).expect("a message is UTF-8"));
+        let text = String::from_utf8(text).expect("a message is UTF-8");
+        self.outbox.push_back(Said { id: Some(id.to_owned()), text });
     }
 
     /// Takes the text of one message that the client sent.
@@ -460,7 +484,7 @@ impl<'a> Socket<'a> {
                 let Close { code, reason } = Close::init_twice();
                 self.close(code, reason);
             }
-            "ping" => self.outbox.push_back(Self::PONG.to_owned()),
+            "ping" => self.outbox.push_back(Said { id: None, text: Self::PONG.to_owned() }),
             "pong" => {}
             "subscribe" => {
                 let Some(id) = message.id else { return self.close(4400, "a `subscribe` has no `id`, which is a string") };
@@ -474,12 +498,11 @@ impl<'a> Socket<'a> {
                     Some(Err(Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
                     None => return self.close(4400, "a `subscribe` has no `payload`"),
                 };
-                if self.operations.len() >= self.most {
-                    let full = match self.most {
-                        0 => "this connection runs no operations".to_owned(),
-                        most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
-                    };
-                    return self.turn_away(&id, &Wrong::new(422, full).errors_json());
+                let full = self.operations.len() >= self.most;
+                // (A connection that winds down tells a subscription nothing, full or not, and
+                // whether it is one is seen further down.)
+                if full && !self.leaving {
+                    return self.turn_away(&id, &self.full().errors_json());
                 }
                 // The document is read and planned here, and what is wrong with it is said
                 // when the operation is first asked what it has. One that is not known is no
@@ -494,14 +517,21 @@ impl<'a> Socket<'a> {
                     // Its client asks for it again where it connects next.
                     return;
                 }
+                if full {
+                    return self.turn_away(&id, &self.full().errors_json());
+                }
                 let shared = Arc::new(Shared::default());
                 let running = Box::pin(run(self.endpoint.service(), prepared, asked.variables.map(Cow::into_owned), self.request, shared.clone()));
                 let deadline = self.time.and_then(|time| Instant::now().checked_add(time));
                 self.start(Operation { id: id.into_owned(), running, shared, stream, deadline });
             }
             "complete" => match message.id {
-                // An id that no operation runs under is one that ended already.
-                Some(id) => self.end(&id),
+                // An id that no operation runs under is one that ended already. If that is still
+                // to be said, nobody is waiting to hear it.
+                Some(id) => {
+                    self.end(&id);
+                    self.outbox.retain(|said| said.id.as_deref() != Some(&*id));
+                }
                 None => self.close(4400, "a `complete` has no `id`, which is a string"),
             },
             other => self.close(4400, format!("`{}` is not a message that a client sends", brief(other))),
@@ -534,9 +564,9 @@ impl<'a> Socket<'a> {
         // otherwise keep every operation from being asked: none would answer, and none would
         // be stopped when its time is over.
         if !std::mem::take(&mut self.spoke) {
-            if let Some(text) = self.outbox.pop_front() {
+            if let Some(said) = self.outbox.pop_front() {
                 self.spoke = true;
-                return Poll::Ready((Frame::Text(text), None));
+                return Poll::Ready((Frame::Text(said.text), None));
             }
         }
         // What stops the connection stops each of its operations, which have stops of their
@@ -553,16 +583,17 @@ impl<'a> Socket<'a> {
                 self.asked = Some(at);
                 let operation = &mut self.operations[at];
                 let ended = operation.running.as_mut().poll(cx);
-                self.asked = None;
                 // An operation that has left an answer waits for it to be taken, and has not
                 // ended.
                 let left = operation.shared.take();
                 if left.is_none() && ended.is_pending() {
+                    self.asked = None;
                     continue;
                 }
                 // One that ends because the connection winds down is let go without a word. The
                 // others are asked again, with one less among them.
                 if left.is_none() && operation.shared.end.get().is_some_and(|end| end.is_set()) {
+                    self.asked = None;
                     self.operations.remove(at);
                     self.turn = at;
                     continue 'asking;
@@ -592,6 +623,9 @@ impl<'a> Socket<'a> {
                         None
                     }
                 };
+                // Until here the application's functions for extensions may have been called, and
+                // one that panics ends this operation too.
+                self.asked = None;
                 text.push(b'}');
                 // An engine writes strings and what kernels hand over as strings.
                 let text = String::from_utf8(text).expect("a reply is UTF-8");
@@ -600,9 +634,9 @@ impl<'a> Socket<'a> {
             break;
         }
         // No operation has anything, so the turn is the connection's again.
-        if let Some(text) = self.outbox.pop_front() {
+        if let Some(said) = self.outbox.pop_front() {
             self.spoke = true;
-            return Poll::Ready((Frame::Text(text), None));
+            return Poll::Ready((Frame::Text(said.text), None));
         }
         // Everything was said, and nothing is to come.
         if self.leaving && self.operations.is_empty() {
