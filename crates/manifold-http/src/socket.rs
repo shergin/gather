@@ -230,6 +230,9 @@ pub struct Socket<'a> {
     /// operations.
     turn: usize,
     outbox: VecDeque<String>,
+    /// Whether what was sent last came from the outbox: then the operations are asked
+    /// first.
+    spoke: bool,
     closed: Option<Close>,
     /// How long an operation may take, if that is bounded.
     time: Option<Duration>,
@@ -280,7 +283,7 @@ impl<'a> Socket<'a> {
     /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
         let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
-        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None, time: None, most: usize::MAX, leaving: false }
+        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, spoke: false, closed: None, time: None, most: usize::MAX, leaving: false }
     }
 
     /// Says how long an operation may take: a query or a mutation to its answer, and a
@@ -483,8 +486,15 @@ impl<'a> Socket<'a> {
         if let Some(close) = &self.closed {
             return Poll::Ready((Frame::Close(close.clone()), None));
         }
-        if let Some(text) = self.outbox.pop_front() {
-            return Poll::Ready((Frame::Text(text), None));
+        // What is said for the connection, a `pong` say, and what its operations have to say
+        // take turns. A client that keeps the first coming, a `ping` after every `pong`, would
+        // otherwise keep every operation from being asked: none would answer, and none would
+        // be stopped when its time is over.
+        if !std::mem::take(&mut self.spoke) {
+            if let Some(text) = self.outbox.pop_front() {
+                self.spoke = true;
+                return Poll::Ready((Frame::Text(text), None));
+            }
         }
         // What stops the connection stops each of its operations, which have stops of their
         // own.
@@ -533,6 +543,11 @@ impl<'a> Socket<'a> {
             // An engine writes strings and what kernels hand over as strings.
             let text = String::from_utf8(text).expect("a reply is UTF-8");
             return Poll::Ready((Frame::Text(text), reply));
+        }
+        // No operation has anything, so the turn is the connection's again.
+        if let Some(text) = self.outbox.pop_front() {
+            self.spoke = true;
+            return Poll::Ready((Frame::Text(text), None));
         }
         Poll::Pending
     }
