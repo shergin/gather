@@ -5,11 +5,12 @@
 # instructions and the median cycles of three runs of each. Ratios are to the first executor.
 usage() {
     cat >&2 <<'EOF'
-usage: icount.sh [-m] [-t <tree>] [-i <iters>] <scenario> <rows> [executor ...]
+usage: icount.sh [-b <bench>] [-m] [-t <tree>] [-i <iters>] <scenario> <rows> [executor ...]
+  -b <bench>  exec or pipeline (default: exec)
   -m          build with mimalloc (default: the system allocator)
   -t <tree>   the repository to build and run (default: the one this script is in)
   -i <iters>  iterations of the long run (default: 20,000,000 / rows, at most 2,000,000)
-  executors default to: direct-depth manifold
+  executors default to: direct-depth manifold, and for pipeline to: (engine) cached uncached
 CARGO_TARGET_DIR and RUSTFLAGS are passed through.
 EOF
     exit 2
@@ -25,10 +26,12 @@ positive() {
 }
 
 tree="$(dirname "$0")/.."
+bench="exec"
 features=""
 iters=""
-while getopts mt:i: option; do
+while getopts b:mt:i: option; do
     case "$option" in
+        b) bench="$OPTARG" ;;
         m) features="--features mimalloc" ;;
         t) tree="$OPTARG" ;;
         i) iters="$OPTARG"; positive "-i" "$iters" ;;
@@ -41,7 +44,11 @@ scenario="$1"
 rows="$2"
 shift 2
 positive "<rows>" "$rows"
-[ $# -gt 0 ] || set -- direct-depth manifold
+case "$bench" in
+    exec) [ $# -gt 0 ] || set -- direct-depth manifold ;;
+    pipeline) [ $# -gt 0 ] || set -- "(engine)" cached uncached ;;
+    *) usage ;;
+esac
 if [ -z "$iters" ]; then
     iters=$((20000000 / rows))
     [ "$iters" -le 2000000 ] || iters=2000000
@@ -50,28 +57,28 @@ fi
 
 cd "$tree" || exit 2
 # An older harness would ignore COUNT_EXECUTOR and run the whole benchmark instead.
-grep -q COUNT_EXECUTOR benches/exec/main.rs ||
-    die "$PWD/benches/exec/main.rs has no COUNT_EXECUTOR mode; copy the current benches/ there"
+grep -q COUNT_EXECUTOR "benches/$bench/main.rs" ||
+    die "$PWD/benches/$bench/main.rs has no COUNT_EXECUTOR mode; copy the current benches/ there"
 
 # A tree outside the repository misses its rust-toolchain.toml and may get another compiler.
 echo "$PWD: $(rustc --version)" >&2
 
 # json-render-diagnostics: compiler errors still go to stderr as text.
 # shellcheck disable=SC2086
-messages="$(cargo bench -p manifold-benches --bench exec $features --no-run --message-format=json-render-diagnostics)" || exit 1
+messages="$(cargo bench -p manifold-benches --bench "$bench" $features --no-run --message-format=json-render-diagnostics)" || exit 1
 binary="$(printf '%s\n' "$messages" | python3 -c '
 import json, sys
-found = None
+bench, found = sys.argv[1], None
 for line in sys.stdin:
     if not line.startswith("{"):
         continue
     m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "exec" and "bench" in m["target"]["kind"]:
+    if m.get("reason") == "compiler-artifact" and m["target"]["name"] == bench and "bench" in m["target"]["kind"]:
         found = m.get("executable") or found
 if not found:
-    sys.exit("icount.sh: cargo reported no executable for the exec bench")
+    sys.exit(f"icount.sh: cargo reported no executable for the {bench} bench")
 print(found)
-')" || exit 1
+' "$bench")" || exit 1
 
 exec python3 - "$binary" "$scenario" "$rows" "$iters" "$@" <<'EOF'
 import os, re, statistics, subprocess, sys

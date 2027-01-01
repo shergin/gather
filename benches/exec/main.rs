@@ -24,45 +24,21 @@ mod data;
 mod direct;
 mod driver_scenarios;
 mod flow;
+mod harness;
 mod loader;
 mod manifold;
 mod tree;
 
 use std::hint::black_box;
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
 
 use data::*;
 use flow::{Bubble, Flow};
+use harness::{Case, SIZES, Scenario, block_on, case};
 use manifold_engine::json::{write_int, write_json_str};
 use tree::{Value, owned, stored};
 
 #[global_allocator]
 static ALLOC: alloc::Counting = alloc::Counting;
-
-/// The same for every executor. Makes no system call per suspension, which would add the same
-/// constant to all of them and hide differences.
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    // `(resolvers only)` suspends once per object, one after another.
-    for _ in 0..1_000_000 {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return value;
-        }
-    }
-    panic!("stuck: nothing in this benchmark waits on the outside world");
-}
-
-pub(crate) struct Case {
-    executor: &'static str,
-    /// Returns the response body, or nothing for `(resolvers only)`.
-    run: Box<dyn Fn() -> Vec<u8>>,
-}
-
-pub(crate) fn case(executor: &'static str, run: impl Fn() -> Vec<u8> + 'static) -> Case {
-    Case { executor, run: Box::new(run) }
-}
 
 fn tree_case<R: Copy + Sync + 'static>(executor: &'static str, root: R, sel: &'static tree::Sel<R>) -> Case {
     match executor {
@@ -343,87 +319,7 @@ fn check_nested_holes() {
     assert_eq!(text, r#"[{"in":{"a":0,"x":0,"y":0},"id":0,"ok":"yes"},null,{"in":{"a":14,"x":2,"y":2},"id":2,"ok":"yes"}]"#);
 }
 
-// ---- Harness ----------------------------------------------------------------------------
-
-fn env(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
-fn time(run: &dyn Fn() -> Vec<u8>, iterations: u64) -> f64 {
-    let start = Instant::now();
-    for _ in 0..iterations {
-        black_box(run());
-    }
-    start.elapsed().as_nanos() as f64 / iterations as f64
-}
-
-/// The one case that a single-executor mode asks for.
-fn select(scenario: Option<&str>, n: usize, executor: &str) -> Result<Case, String> {
-    let scenario = scenario.ok_or("this mode needs a scenario argument")?;
-    let Some(&(_, make, sizes)) = SCENARIOS.iter().find(|s| s.0 == scenario) else {
-        return Err(format!("no scenario {scenario}"));
-    };
-    // The deep scenarios ignore the number of rows, so another one would mislabel the result.
-    if sizes == [1] && n != 1 {
-        return Err(format!("{scenario} runs only at n=1, not n={n}"));
-    }
-    let mut cases = make(n);
-    match cases.iter().position(|c| c.executor == executor) {
-        Some(i) => Ok(cases.swap_remove(i)),
-        None => {
-            let names: Vec<_> = cases.iter().map(|c| c.executor).collect();
-            Err(format!("{scenario} has no executor {executor}, only {names:?}"))
-        }
-    }
-}
-
-/// Runs one case a fixed number of times, so that a count taken from outside, less that of a
-/// run with no iterations, is the cost of the iterations alone.
-fn count(executor: &str, scenario: Option<&str>) -> Result<(), String> {
-    // Unlike `env`, rejects a typo: a silent default would give a wrong count per operation.
-    let number = |name: &str, default: Option<u64>| match std::env::var(name) {
-        Ok(v) => v.parse().map_err(|_| format!("{name}={v} is not a number")),
-        Err(_) => default.ok_or(format!("count mode needs {name}")),
-    };
-    let (n, iterations) = (number("COUNT_N", Some(1))?, number("COUNT_ITERS", None)?);
-    let case = select(scenario, n as usize, executor)?;
-    // Names in parentheses are floors that produce no response.
-    if (case.run)().is_empty() && !executor.starts_with('(') {
-        return Err(format!("{executor} produced no output"));
-    }
-    for _ in 0..iterations {
-        drop(black_box((case.run)()));
-    }
-    eprintln!("counted {executor} {} n={n} iterations={iterations}", scenario.unwrap_or_default());
-    Ok(())
-}
-
-/// Runs one case in a loop so that a profiler can attach to the printed process id.
-fn profile(executor: &str, filter: Option<&str>) {
-    let (n, secs) = (env("PROFILE_N", 1) as usize, env("PROFILE_SECS", 10));
-    let case = select(filter, n, executor).unwrap_or_else(|e| panic!("{e}"));
-    let scenario = filter.unwrap_or_default();
-    eprintln!("profiling {scenario} n={n} {executor} for {secs} s, allocator {}, pid {}", alloc::NAME, std::process::id());
-    let (start, limit) = (Instant::now(), Duration::from_secs(secs));
-    // Look at the clock about once a millisecond, so that it does not show in the profile.
-    let mut iterations = 1;
-    while start.elapsed() < limit {
-        if time(&case.run, iterations) * (iterations as f64) < 1e6 {
-            iterations *= 2;
-        }
-    }
-}
-
-/// The case that every other one must agree with: the first real executor. Names in
-/// parentheses are floors that produce no response.
-fn reference(cases: &[Case]) -> Option<&Case> {
-    cases.iter().find(|c| !c.executor.starts_with('('))
-}
-
-/// A name, the cases for a given number of rows, and the sizes to run.
-type Scenario = (&'static str, fn(usize) -> Vec<Case>, &'static [usize]);
-
-const SIZES: &[usize] = &[1, 10, 100, 1000, 10_000];
+// ---- Scenarios --------------------------------------------------------------------------
 
 /// The baselines' cases followed by `manifold`'s, on one data set.
 fn both(baselines: fn(Root) -> Vec<Case>, manifold: fn(Root) -> Vec<Case>, n: usize) -> Vec<Case> {
@@ -451,68 +347,5 @@ const SCENARIOS: &[Scenario] = &[
 
 fn main() {
     check_nested_holes();
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with("--"));
-    if let Ok(executor) = std::env::var("PROFILE_EXECUTOR") {
-        return profile(&executor, filter.as_deref());
-    }
-    if let Ok(executor) = std::env::var("COUNT_EXECUTOR") {
-        if let Err(e) = count(&executor, filter.as_deref()) {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-        return;
-    }
-    #[cfg(feature = "attribution")]
-    if let Ok(executor) = std::env::var("ATTRIBUTE_EXECUTOR") {
-        return attribution::attribute(&executor, filter.as_deref());
-    }
-    if let Some(f) = &filter {
-        assert!(SCENARIOS.iter().any(|s| s.0 == f), "no scenario {f}");
-    }
-    let (samples, sample_ns) = (env("SAMPLES", 15), env("SAMPLE_MS", 30) as f64 * 1e6);
-    eprintln!("allocator: {}; {samples} samples of about {} ms", alloc::NAME, sample_ns / 1e6);
-
-    println!("scenario\tn\texecutor\tallocs\tbytes\toutput\tsamples_ns");
-    for &(name, make, sizes) in SCENARIOS {
-        if filter.as_ref().is_some_and(|f| name != f) {
-            continue;
-        }
-        for &n in sizes {
-            let cases = make(n);
-            let Some(reference) = reference(&cases) else { continue };
-            let expected = (reference.run)();
-            for case in cases.iter().filter(|c| !c.executor.starts_with('(')) {
-                assert!((case.run)() == expected, "{name} n={n}: {} differs from {}", case.executor, reference.executor);
-            }
-            // Warm up and pick an iteration count per case.
-            let iterations: Vec<u64> = cases
-                .iter()
-                .map(|case| {
-                    let mut iterations = 1;
-                    loop {
-                        let ns = time(&case.run, iterations) * iterations as f64;
-                        if ns >= sample_ns / 2.0 {
-                            break ((iterations as f64 * sample_ns / ns) as u64).max(1);
-                        }
-                        iterations *= 2;
-                    }
-                })
-                .collect();
-            // Round robin with a rotating start, so that drift in clock speed or background
-            // load falls on all executors alike.
-            let mut times = vec![Vec::new(); cases.len()];
-            for round in 0..samples as usize {
-                for k in 0..cases.len() {
-                    let i = (round + k) % cases.len();
-                    times[i].push(time(&cases[i].run, iterations[i]));
-                }
-            }
-            for (case, times) in cases.iter().zip(times) {
-                let (calls, bytes) = alloc::count(|| drop(black_box((case.run)())));
-                let times: Vec<String> = times.iter().map(|t| format!("{t:.1}")).collect();
-                println!("{name}\t{n}\t{}\t{calls}\t{bytes}\t{}\t{}", case.executor, expected.len(), times.join(" "));
-            }
-            eprintln!("{name} n={n} done");
-        }
-    }
+    harness::run(SCENARIOS);
 }

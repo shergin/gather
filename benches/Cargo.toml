@@ -3,7 +3,7 @@ name = "manifold-benches"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Measures Manifold against hand-written depth-first executors."
+description = "Measures Manifold: its engine against hand-written executors, and a request from its text to its reply."
 
 [features]
 # Runs the benchmark on mimalloc instead of the system allocator (sensitivity check).
@@ -15,6 +15,8 @@ attribution = []
 [dependencies]
 manifold = { path = "../crates/manifold" }
 manifold-engine = { path = "../crates/manifold-engine" }
+# Parsing, the one step of a service that `manifold` does not hand on.
+manifold-syntax = { path = "../crates/manifold-syntax" }
 # Short strings held inline, in the baselines that build a value tree.
 compact_str = "0.9"
 mimalloc = { version = "0.1", optional = true, default-features = false }
@@ -22,6 +24,11 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 [[bench]]
 name = "exec"
 path = "exec/main.rs"
+harness = false
+
+[[bench]]
+name = "pipeline"
+path = "pipeline/main.rs"
 harness = false
 
 # Not the workspace's `forbid`: the counting allocator and the baselines have `unsafe` of their

@@ -16,28 +16,7 @@ use crate::{Case, case, direct, direct_case, int, loader, manifold, text, tree, 
 
 // ---- staggered, staggered-each ----------------------------------------------------------
 
-pub struct Timed {
-    pub id: i64,
-    pub name: String,
-    pub score: i64,
-    /// The step of the clock at which `score` is known.
-    pub due: u64,
-}
-
-#[derive(Clone, Copy)]
-pub struct TimedRoot {
-    pub items: &'static [Timed],
-}
-
-pub async fn timed_score(item: &Timed) -> i64 {
-    clock::sleep(item.due).await;
-    item.score
-}
-
-fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
-    let items: Vec<_> = (0..n).map(|i| Timed { id: i as i64, name: format!("item-{i}"), score: (i * 138) as i64, due: due(i) }).collect();
-    let root = TimedRoot { items: items.leak() };
-
+fn staggered_by(root: TimedRoot) -> Vec<Case> {
     let t_item = tree::Sel::new()
         .sync("id", |i: &Timed| Value::Int(i.id))
         .sync("name", |i: &Timed| stored(&i.name))
@@ -71,44 +50,17 @@ fn staggered_by(n: usize, due: fn(usize) -> u64) -> Vec<Case> {
     ]
 }
 
-/// 64 waves: row `i` finishes at step `1 + i % 64`, so every row suspends at least once.
 pub fn staggered(n: usize) -> Vec<Case> {
-    staggered_by(n, |i| 1 + i as u64 % 64)
+    staggered_by(waves(n))
 }
 
-/// Every row at its own time: row `i` finishes at step `1 + i`, so every row suspends.
 pub fn staggered_each(n: usize) -> Vec<Case> {
-    staggered_by(n, |i| 1 + i as u64)
+    staggered_by(one_by_one(n))
 }
 
 // ---- mixed ------------------------------------------------------------------------------
 
-pub struct PostEntry {
-    pub id: i64,
-    pub title: String,
-    pub owner: i64,
-}
-
-pub struct PhotoEntry {
-    pub id: i64,
-    pub caption: String,
-    pub owner: i64,
-}
-
-pub struct EventEntry {
-    pub id: i64,
-    pub venue: String,
-    pub owner: i64,
-}
-
-/// The feed as the application stores it. The baselines have one selection over this enum;
-/// `manifold` has a position per concrete type.
-pub enum Entry {
-    Post(PostEntry),
-    Photo(PhotoEntry),
-    Event(EventEntry),
-}
-
+/// What the baselines read of an entry, whichever it is.
 impl Entry {
     fn id(&self) -> i64 {
         match self {
@@ -135,11 +87,6 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct FeedRoot {
-    pub feed: &'static [Entry],
-}
-
 fn tree_author() -> &'static tree::Sel<Author> {
     tree::Sel::new().sync("id", |a: &Author| Value::Int(a.id)).sync("name", |a: &Author| owned(&a.name)).leak()
 }
@@ -149,16 +96,7 @@ fn direct_author() -> &'static direct::Sel<Author> {
 }
 
 pub fn mixed(n: usize) -> Vec<Case> {
-    build(0); // Fills the store of authors.
-    let entry = |i: usize| {
-        let (id, owner) = (i as i64, (i % 1000) as i64);
-        match i % 3 {
-            0 => Entry::Post(PostEntry { id, title: format!("Post title {i}"), owner }),
-            1 => Entry::Photo(PhotoEntry { id, caption: format!("Photo caption {i}"), owner }),
-            _ => Entry::Event(EventEntry { id, venue: format!("Event venue {i}"), owner }),
-        }
-    };
-    let root = FeedRoot { feed: (0..n).map(entry).collect::<Vec<_>>().leak() };
+    let root = feed(n);
 
     let t_author = tree_author();
     let t_entry = tree::Sel::new()
@@ -185,22 +123,8 @@ pub fn mixed(n: usize) -> Vec<Case> {
 
 // ---- load-two ---------------------------------------------------------------------------
 
-pub struct Comment {
-    pub id: i64,
-    pub author: i64,
-}
-
-#[derive(Clone, Copy)]
-pub struct TwoRoot {
-    pub posts: &'static [Post],
-    pub comments: &'static [Comment],
-}
-
 pub fn load_two(n: usize) -> Vec<Case> {
-    // Half of the comments' authors are also authors of posts (up to 1,000 rows, after which
-    // every author has written both).
-    let comments: Vec<_> = (0..n).map(|i| Comment { id: i as i64, author: ((i + n / 2) % 1000) as i64 }).collect();
-    let root = TwoRoot { posts: build(n).posts, comments: comments.leak() };
+    let root = two(n);
 
     let t_author = tree_author();
     let t_post =

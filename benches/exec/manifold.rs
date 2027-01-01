@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 use manifold::{At, Context, EffectKernel, FieldCx, Frame, List, Loaded, Loader, Lookup, Object, ObjectId, Operation, OperationBuilder, Request, Resolver, RowType, Ty, by_ref};
 
 use crate::data::*;
-use crate::driver_scenarios::{Comment, Entry, EventEntry, FeedRoot, PhotoEntry, PostEntry, Timed, TimedRoot, TwoRoot, timed_score};
 use crate::{Case, case, clock};
 
 /// An operation and its root position, whose rows are `R`.
@@ -104,7 +103,7 @@ pub fn async_list_yield(root: Root) -> Vec<Case> {
 
 // ---- load -------------------------------------------------------------------------------
 
-struct AuthorById;
+pub struct AuthorById;
 
 impl Loader for AuthorById {
     type Key = i64;
@@ -136,7 +135,7 @@ impl Loader for NodeById {
 }
 
 /// A context with every loader of this benchmark.
-fn loaders() -> &'static Context {
+pub fn loaders() -> &'static Context {
     static LOADERS: OnceLock<Context> = OnceLock::new();
     LOADERS.get_or_init(|| Context::new().with(AuthorById).with(AuthorByIdUnshared).with(NodeById))
 }
@@ -234,8 +233,13 @@ const POST: ObjectId = ObjectId(0);
 const PHOTO: ObjectId = ObjectId(1);
 const EVENT: ObjectId = ObjectId(2);
 
-/// The root's `feed`: a list that mixes concrete types, reported item by item.
-struct Feed;
+/// The root's `feed`: a list that mixes concrete types, reported item by item, each as the
+/// object type that it is of.
+pub struct Feed {
+    pub post: ObjectId,
+    pub photo: ObjectId,
+    pub event: ObjectId,
+}
 
 impl EffectKernel for Feed {
     // Checked against the position's row type when the plan is built.
@@ -248,9 +252,9 @@ impl EffectKernel for Feed {
             let root = frame.row(row).get::<FeedRoot>();
             let _ = frame.at(row).list(|list| {
                 root.feed.iter().try_for_each(|entry| match entry {
-                    Entry::Post(e) => list.item().one(manifold_engine::Object::from(e).of(POST)),
-                    Entry::Photo(e) => list.item().one(manifold_engine::Object::from(e).of(PHOTO)),
-                    Entry::Event(e) => list.item().one(manifold_engine::Object::from(e).of(EVENT)),
+                    Entry::Post(e) => list.item().one(manifold_engine::Object::from(e).of(self.post)),
+                    Entry::Photo(e) => list.item().one(manifold_engine::Object::from(e).of(self.photo)),
+                    Entry::Event(e) => list.item().one(manifold_engine::Object::from(e).of(self.event)),
                 })
             });
         }
@@ -262,7 +266,7 @@ pub fn mixed(root: FeedRoot) -> Case {
     let query = b.position();
     let (post, photo, event) = (b.position_of(POST), b.position_of(PHOTO), b.position_of(EVENT));
     let author = b.position();
-    b.field(query, "feed", Ty::OBJECT.list(), Feed).child(post.pos()).child(photo.pos()).child(event.pos());
+    b.field(query, "feed", Ty::OBJECT.list(), Feed { post: POST, photo: PHOTO, event: EVENT }).child(post.pos()).child(photo.pos()).child(event.pos());
     b.field(post, "id", Ty::INT, |e: &PostEntry| e.id);
     b.field(post, "label", Ty::STRING, by_ref(|e: &PostEntry| &e.title));
     b.field(post, "owner", author.object(), |e: &PostEntry, a: Lookup<AuthorById>| a.one(e.owner));

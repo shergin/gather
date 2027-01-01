@@ -420,6 +420,7 @@ dependencies = [
  "compact_str",
  "manifold",
  "manifold-engine",
+ "manifold-syntax",
  "mimalloc",
 ]
 

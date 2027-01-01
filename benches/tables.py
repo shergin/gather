@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Prints Markdown tables from the samples that run.sh writes.
+"""Prints Markdown tables from the samples that run.sh writes, for either benchmark.
 
 usage: benches/tables.py <directory with system-1.tsv .. mimalloc-3.tsv>
 
@@ -13,7 +13,8 @@ import statistics
 import sys
 
 ALLOCATORS = ["system", "mimalloc"]
-CONTROL, SUBJECT = "direct-depth", "manifold"
+# What each benchmark is about, and what it is measured against: exec, pipeline.
+PAIRS = [("manifold", "direct-depth"), ("cached", "(engine)")]
 
 
 class Cell:
@@ -97,29 +98,30 @@ def results(cells):
         table(["executor"] + size_headers(sizes), rows)
 
 
-def to_control(data):
+def to_control(data, subject, control):
     """Subject time over control time, for every allocator."""
     merged = {}
     for cells in data.values():
         merged.update(cells)
-    print(f"## `{SUBJECT}` against the control\n")
-    print(f"Each cell is `{SUBJECT}` time divided by `{CONTROL}` time, **{' / '.join(data)}**. Above 1, `{SUBJECT}` is slower.\n")
+    print(f"## `{subject}` against the control\n")
+    print(f"Each cell is `{subject}` time divided by `{control}` time, **{' / '.join(data)}**. Above 1, `{subject}` is slower.\n")
     sizes, rows = sizes_of(merged), []
     for scenario in unique(s for s, _, _ in merged):
         row = []
         for n in sizes:
-            found = [ratio(cells, scenario, n, SUBJECT, CONTROL) for cells in data.values()]
+            found = [ratio(cells, scenario, n, subject, control) for cells in data.values()]
             row.append("" if not any(found) else " / ".join(f"{r:.2f}" if r else "-" for r in found))
-        rows.append([f"`{scenario}`"] + row)
+        # A scenario of documents has no control.
+        if any(row):
+            rows.append([f"`{scenario}`"] + row)
     table(["scenario"] + size_headers(sizes), rows)
 
 
-def ratios(data):
+def ratios(data, reference):
     """Baseline time over subject time, for every baseline and allocator."""
     merged = {}
     for cells in data.values():
         merged.update(cells)
-    reference = SUBJECT
     print(f"## Ratios to `{reference}`\n")
     print(f"Each cell is baseline time divided by `{reference}` time, **{' / '.join(data)}**. Above 1, `{reference}` is faster.\n")
     sizes, rows = sizes_of(merged), []
@@ -142,8 +144,10 @@ def main():
     data = {a: cells for a, cells in data.items() if cells}
     if not data:
         sys.exit(f"no samples in {sys.argv[1]}")
-    to_control(data)
-    ratios(data)
+    executors = {executor for cells in data.values() for _, _, executor in cells}
+    subject, control = next((pair for pair in PAIRS if pair[0] in executors), PAIRS[0])
+    to_control(data, subject, control)
+    ratios(data, subject)
     for allocator, cells in data.items():
         print(f"## Results ({allocator})\n")
         results(cells)

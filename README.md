@@ -769,6 +769,17 @@ samples there. `benches/icount.sh` counts instructions instead of time, on macOS
 are hand-written executors that imitate designs. They are not published libraries, and the results
 say nothing about any published library's speed.
 
+A second benchmark takes the same scenarios the whole way, from the text of a document to the bytes
+of a reply: with the plan in the cache, with no cache, and each step alone, from parsing to writing.
+It has documents of several sizes too, and prints the same rows:
+
+```sh
+cargo bench -p manifold-benches --bench pipeline -- flat
+```
+
+`benches/run.sh pipeline` runs all of it, and `benches/icount.sh -b pipeline` counts its
+instructions.
+
 ## Not there yet
 
 - Incremental delivery: `@defer` and `@stream`.

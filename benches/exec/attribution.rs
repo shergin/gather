@@ -10,6 +10,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::hint::black_box;
 use std::sync::Mutex;
 
+use crate::harness::{Scenario, env, select};
+
 static RECORDS: Mutex<Vec<(usize, Backtrace)>> = Mutex::new(Vec::new());
 
 /// Called by the counting allocator, with counting off, for each allocation it counts.
@@ -40,9 +42,9 @@ fn tracer(path: &str) -> [extern "C" fn(); 2] {
 /// Prints the allocations of one request. With `STEP_LIB` set, traces `STEP_REQUESTS` requests
 /// in a row instead (default 1), after `STEP_WARMUP` more (default 1000): in a process of its
 /// own, because the records would leave the heap in another state than the benchmark does.
-pub fn attribute(executor: &str, scenario: Option<&str>) {
-    let number = |name, default| crate::env(name, default) as usize;
-    let case = crate::select(scenario, number("COUNT_N", 1), executor).unwrap_or_else(|e| panic!("{e}"));
+pub fn attribute(scenarios: &[Scenario], executor: &str, scenario: Option<&str>) {
+    let number = |name, default| env(name, default) as usize;
+    let case = select(scenarios, scenario, number("COUNT_N", 1), executor).unwrap_or_else(|e| panic!("{e}"));
     let Ok(library) = std::env::var("STEP_LIB") else {
         // `count` runs the case twice, and counts the second time only.
         let (calls, bytes) = crate::alloc::count(|| drop(black_box((case.run)())));

@@ -7,6 +7,8 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
+use crate::clock;
+
 pub struct Item {
     pub id: i64,
     pub a: i64,
@@ -128,4 +130,101 @@ impl Future for YieldOnce {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
+}
+
+// ---- What the scenarios in `driver_scenarios.rs` read -----------------------------------
+
+pub struct Timed {
+    pub id: i64,
+    pub name: String,
+    pub score: i64,
+    /// The step of the clock at which `score` is known.
+    pub due: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct TimedRoot {
+    pub items: &'static [Timed],
+}
+
+pub async fn timed_score(item: &Timed) -> i64 {
+    clock::sleep(item.due).await;
+    item.score
+}
+
+fn timed(n: usize, due: fn(usize) -> u64) -> TimedRoot {
+    let items: Vec<_> = (0..n).map(|i| Timed { id: i as i64, name: format!("item-{i}"), score: (i * 138) as i64, due: due(i) }).collect();
+    TimedRoot { items: items.leak() }
+}
+
+/// 64 waves: row `i` finishes at step `1 + i % 64`, so every row suspends at least once.
+pub fn waves(n: usize) -> TimedRoot {
+    timed(n, |i| 1 + i as u64 % 64)
+}
+
+/// Every row at its own time: row `i` finishes at step `1 + i`, so every row suspends.
+pub fn one_by_one(n: usize) -> TimedRoot {
+    timed(n, |i| 1 + i as u64)
+}
+
+pub struct PostEntry {
+    pub id: i64,
+    pub title: String,
+    pub owner: i64,
+}
+
+pub struct PhotoEntry {
+    pub id: i64,
+    pub caption: String,
+    pub owner: i64,
+}
+
+pub struct EventEntry {
+    pub id: i64,
+    pub venue: String,
+    pub owner: i64,
+}
+
+/// The feed as the application stores it. The baselines have one selection over this enum;
+/// `manifold` has a position per concrete type.
+pub enum Entry {
+    Post(PostEntry),
+    Photo(PhotoEntry),
+    Event(EventEntry),
+}
+
+#[derive(Clone, Copy)]
+pub struct FeedRoot {
+    pub feed: &'static [Entry],
+}
+
+pub fn feed(n: usize) -> FeedRoot {
+    build(0); // Fills the store of authors.
+    let entry = |i: usize| {
+        let (id, owner) = (i as i64, (i % 1000) as i64);
+        match i % 3 {
+            0 => Entry::Post(PostEntry { id, title: format!("Post title {i}"), owner }),
+            1 => Entry::Photo(PhotoEntry { id, caption: format!("Photo caption {i}"), owner }),
+            _ => Entry::Event(EventEntry { id, venue: format!("Event venue {i}"), owner }),
+        }
+    };
+    FeedRoot { feed: (0..n).map(entry).collect::<Vec<_>>().leak() }
+}
+
+pub struct Comment {
+    pub id: i64,
+    pub author: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct TwoRoot {
+    pub posts: &'static [Post],
+    pub comments: &'static [Comment],
+}
+
+/// Half of the comments' authors are also authors of posts (up to 1,000 rows, after which
+/// every author has written both).
+pub fn two(n: usize) -> TwoRoot {
+    let comments: Vec<_> = (0..n).map(|i| Comment { id: i as i64, author: ((i + n / 2) % 1000) as i64 }).collect();
+    TwoRoot { posts: build(n).posts, comments: comments.leak() }
 }
