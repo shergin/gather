@@ -554,10 +554,8 @@ struct Calls {
     /// The effects of objects that have no result and are right not to, by object and field: their kernel had
     /// not the points to go on, or what they waited for was not started.
     excused: HashSet<(usize, usize)>,
-    /// How often a batcher was told that what it holds will not start, and how many kernels had been called
-    /// and futures polled when that happened last.
+    /// How often a batcher was told that what it holds will not start.
     refusals: usize,
-    refused_at: usize,
     /// Whether the response is being written, or what the scope's root field comes to: nothing is resolved any
     /// more, and what kernels report then is no row.
     writing: bool,
@@ -2426,23 +2424,13 @@ impl Run {
     /// `asked`. It lets go of all but `held` of them.
     pub fn refuses(&self, rows: usize, asked: usize, held: usize) {
         self.acts(|| Act::Refuses(rows));
-        let too_late = {
-            let calls = lock(&self.calls);
-            calls.meter.is_over() && calls.refusals > 0 && calls.refused_at == calls.steps
-        };
-        if too_late {
-            // What another batcher answered when it was told ended the request, just before.
-            hit(Point::RefusedTooLate);
-        } else {
-            self.is_told("a batcher was told that what it holds will not start", asked);
-        }
+        self.is_told("a batcher was told that what it holds will not start", asked);
         self.released(asked);
         if rows == 0 {
             self.fault(Class::Closed, "a batcher that held nothing was told that it will not start".to_owned());
         }
         let calls = &mut *lock(&self.calls);
         calls.refusals += 1;
-        calls.refused_at = calls.steps;
         if calls.refusals == 3 {
             // There are two batchers.
             hit(Point::RefusedAgain);

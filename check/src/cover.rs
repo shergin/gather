@@ -204,7 +204,6 @@ points! {
     RefusedFails = "closed: a batcher that fails its rows",
     RefusedAnswers = "closed: a batcher that answers its rows itself",
     RefusedAgain = "closed: a batcher was told again, of other rows",
-    RefusedTooLate = "closed: a batcher was told after another one had ended the request",
     RefusedHolds = "closed: a batcher that holds its rows",
     RefusedHoldsSome = "closed: a batcher that holds some of its rows",
     RefusedInFlight = "closed: a batcher held its rows while futures were in flight",

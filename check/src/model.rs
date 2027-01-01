@@ -744,10 +744,13 @@ impl Model {
     }
 
     /// Whether two fields, each by position and field, can share what a loader found: they are declared as the
-    /// same type, but for whether the whole may be null, and their objects go to the same positions.
+    /// same type, but for whether the whole may be null, and their objects go to the same positions, in
+    /// whatever order the plan is given them.
     pub fn is_alike(&self, one: (usize, usize), other: (usize, usize)) -> bool {
         let [one, other] = [one, other].map(|(position, field)| &self.positions[position].fields[field]);
-        one.ty.kind == other.ty.kind && one.ty.non_null[1..] == other.ty.non_null[1..] && one.children == other.children
+        // No field has a position twice.
+        let same_positions = one.children.len() == other.children.len() && one.children.iter().all(|child| other.children.contains(child));
+        one.ty.kind == other.ty.kind && one.ty.non_null[1..] == other.ty.non_null[1..] && same_positions
     }
 
     /// What the plan says that `field` of `position` is called, if it says so: for every other field.

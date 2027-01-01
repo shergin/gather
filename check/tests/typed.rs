@@ -160,7 +160,6 @@ impl Typed for Item {
 /// `{ one { id } other { id } }` again, with one item of an abstract type under the key of both fields. That they
 /// name the positions of its object types in another order makes no difference to where the item goes.
 #[test]
-#[ignore = "`Frame::alike` compares the positions of two fields in the order in which they were given to the plan"]
 fn the_order_of_object_types_does_not_keep_fields_from_sharing() {
     fn item(_: &Root, items: Lookup<Items>) -> Load<Items> {
         items.load(1)

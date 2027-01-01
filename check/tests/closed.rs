@@ -73,7 +73,6 @@ fn every_batcher_is_told_when_the_points_run_out() {
 
 /// There is no room for the object that the first batcher brings, so the request is over.
 #[test]
-#[ignore = "`Driver::refuse` goes on to the next batcher when what one was told has ended the request, where `release` stops"]
 fn no_batcher_is_told_once_the_request_is_over() {
     let (told, response) = told(0);
     assert_eq!(response.cut, Some(Cut::Objects));
