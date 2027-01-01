@@ -57,7 +57,7 @@ async fn what_the_endpoint_answers_is_passed_on_unchanged() {
     for (method, query, content_type, accept, body) in requests {
         let context = manifold::Context::new();
         let http = HttpRequest { method, query, content_type, accept, body: body.as_bytes() };
-        let wanted = handler.endpoint().answer(http, EngineRequest::new(&context)).await;
+        let (wanted, _) = handler.endpoint().answer(http, EngineRequest::new(&context)).await;
 
         let mut request = Request::builder().method(method).uri(format!("/graphql{}{query}", if query.is_empty() { "" } else { "?" }));
         for (name, value) in [("content-type", content_type), ("accept", accept)] {

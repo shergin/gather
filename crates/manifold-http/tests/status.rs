@@ -108,7 +108,7 @@ fn the_status_of_a_partial_response_is_one_of_success() {
     for status in [200, 201, 294, 299] {
         let kit = with(status).unwrap_or_else(|_| panic!("{status} is refused"));
         let body = asking(r#"{ fail(with: "no") }"#);
-        assert_eq!(block_on(kit.endpoint.answer(post(&body), Request::default())).status, status);
+        assert_eq!(block_on(kit.endpoint.answer(post(&body), Request::default())).0.status, status);
     }
     for status in [0, 100, 199, 300, 304, 400, 500, u16::MAX] {
         let Err(panic) = with(status) else { panic!("{status} is taken") };

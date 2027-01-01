@@ -187,7 +187,7 @@ fn a_subscription_that_is_stopped_before_it_is_polled() {
             } else {
                 stop.now()
             }
-            let (frame, reply) = block_on(socket.next_with_reply());
+            let (frame, reply) = block_on(socket.next());
             assert_eq!(line(frame), not_opened("1"), "{document}");
             assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
             assert_eq!((said(&mut socket), socket.operations(), kit.hub.all_listeners()), (Vec::new(), 0, 0), "{document}");
@@ -220,7 +220,7 @@ fn an_operation_that_is_stopped_answers_with_what_it_has() {
     socket.expire(later());
     let mut replies = Vec::new();
     while socket.operations() > 0 {
-        let (frame, reply) = block_on(socket.next_with_reply());
+        let (frame, reply) = block_on(socket.next());
         replies.push((line(frame), reply));
     }
     let said: Vec<String> = replies.iter().map(|(text, _)| text.clone()).collect();
@@ -479,7 +479,7 @@ fn a_connection_that_runs_no_operations() {
     for id in ["1", "1", "\"é"] {
         socket.receive(&subscribe(id, "{ hello }"));
         assert_eq!((socket.operations(), socket.deadline()), (0, None));
-        let (frame, reply) = block_on(socket.next_with_reply());
+        let (frame, reply) = block_on(socket.next());
         // No service was asked, so there is no reply.
         assert_eq!((line(frame), reply.is_none()), (too_many(id, 0), true));
         socket.receive(&complete(id));
@@ -535,13 +535,13 @@ fn the_replies_of_what_was_stopped() {
     socket.receive(&subscribe("1", &wait("a")));
     assert_eq!(said(&mut socket), [""; 0]);
     socket.expire(later());
-    let (_, reply) = block_on(socket.next_with_reply());
+    let (_, reply) = block_on(socket.next());
     assert!(matches!(reply, Some(Reply::Answered(response)) if response.cut == Some(Cut::Stop)));
-    assert!(matches!(block_on(socket.next_with_reply()), (Frame::Text(text), None) if text == complete("1")));
+    assert!(matches!(block_on(socket.next()), (Frame::Text(text), None) if text == complete("1")));
     socket.receive(&subscribe("2", &opens("b")));
     assert_eq!(said(&mut socket), [""; 0]);
     socket.expire(later());
-    let (frame, reply) = block_on(socket.next_with_reply());
+    let (frame, reply) = block_on(socket.next());
     assert_eq!(line(frame), not_opened("2"));
     assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source));
 }
@@ -598,7 +598,7 @@ fn operations_in_every_order() {
                     Ends(name) => kit.hub.end(name),
                 }
                 if waits & (1 << at) != 0
-                    && let Poll::Ready(frame) = woken.poll_once(pin!(socket.next()))
+                    && let Poll::Ready((frame, _)) = woken.poll_once(pin!(socket.next()))
                 {
                     all.push(line(frame));
                 }
@@ -634,7 +634,7 @@ fn a_time_that_is_over_at_any_moment() {
             if poll == 5 {
                 kit.hub.send("a", 1);
             }
-            if let Poll::Ready(frame) = woken.poll_once(pin!(socket.next())) {
+            if let Poll::Ready((frame, _)) = woken.poll_once(pin!(socket.next())) {
                 all.push(line(frame));
             }
         }
@@ -673,7 +673,7 @@ fn many_operations_at_once() {
                 let full = socket.operations() == 40;
                 socket.receive(&subscribe(&id, &document));
                 expected.push((id.clone(), if full { vec![too_many(&id, 40)] } else { answers.into_iter().chain([complete(&id)]).collect() }));
-            } else if let Poll::Ready(frame) = woken.poll_once(pin!(socket.next())) {
+            } else if let Poll::Ready((frame, _)) = woken.poll_once(pin!(socket.next())) {
                 all.push(line(frame));
             }
         }

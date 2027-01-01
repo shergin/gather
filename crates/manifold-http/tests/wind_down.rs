@@ -110,7 +110,7 @@ fn the_answer_to_an_event_that_is_being_made() {
     (1..3).for_each(|number| kit.hub.send("a", number));
     assert_eq!(said(&mut socket), [""; 0]);
     socket.wind_down();
-    let (frame, reply) = block_on(socket.next_with_reply());
+    let (frame, reply) = block_on(socket.next());
     let answer = format!(r#"{{"errors":{},"data":{{"listen":{{"number":1,"held":null}}}}}}"#, cut("held", 41, r#""listen","held""#));
     assert_eq!(line(frame), next("1", &answer));
     assert!(matches!(reply, Some(Reply::Answered(response)) if response.cut == Some(Cut::Stop)));
@@ -151,9 +151,9 @@ fn a_connection_that_winds_down_at_any_moment() {
     assert!(ends.iter().all(|count| *count > 0), "{ends:?}");
 }
 
-fn ready(polled: Poll<Frame>) -> Option<String> {
+fn ready(polled: Poll<(Frame, Option<Reply>)>) -> Option<String> {
     match polled {
-        Poll::Ready(frame) => Some(line(frame)),
+        Poll::Ready((frame, _)) => Some(line(frame)),
         Poll::Pending => None,
     }
 }
@@ -171,7 +171,7 @@ fn what_is_asked_for_afterwards() {
         for document in [listen("a"), opens("a"), "subscription { count(to: 2) }".to_owned(), r#"subscription { refuse(with: "no") }"#.to_owned()] {
             // The id is free again each time.
             socket.receive(&subscribe("1", &document));
-            let (frame, reply) = block_on(socket.next_with_reply());
+            let (frame, reply) = block_on(socket.next());
             assert_eq!(line(frame), not_opened("1"), "{document}");
             assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
             assert_eq!((said(&mut socket), socket.operations(), kit.hub.opened("a")), (Vec::new(), 0, 0), "{document}");
@@ -377,7 +377,7 @@ fn the_replies_of_the_ends() {
     kit.hub.send("c", 1);
     let mut found = Vec::new();
     while socket.operations() > 0 {
-        let (frame, reply) = block_on(socket.next_with_reply());
+        let (frame, reply) = block_on(socket.next());
         let kind = match reply {
             None => "none".to_owned(),
             Some(Reply::Refused(refusal)) => format!("{:?}", refusal.step),

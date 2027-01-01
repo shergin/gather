@@ -10,6 +10,7 @@ use std::future::Future;
 use http_kit::{Kit, Random, asking, block_on, encoded, post, quoted};
 use manifold_engine::Request;
 use manifold_http::{Endpoint, HttpRequest, HttpResponse};
+use manifold_plan::Reply;
 
 /// How many requests were answered with each status.
 type Statuses = BTreeMap<u16, usize>;
@@ -140,7 +141,7 @@ fn sent<T: Send>(value: T) -> T {
 }
 
 /// Starts an answer whose request is made here, all of it, and is gone when this returns.
-fn started<'a>(endpoint: &'a Endpoint, document: &str) -> impl Future<Output = HttpResponse> + Send + use<'a> {
+fn started<'a>(endpoint: &'a Endpoint, document: &str) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
     let (body, method, query) = (asking(document), String::from("POST"), String::from("other=1"));
     let (content_type, accept) = (String::from("application/json"), String::from("application/json"));
     let http = HttpRequest { method: &method, query: &query, content_type: Some(&content_type), accept: Some(&accept), body: body.as_bytes() };
@@ -154,10 +155,10 @@ fn an_answer_holds_on_to_nothing_of_the_request() {
     let kit = Kit::new();
     let answer = started(&kit.endpoint, "mutation { add(by: 1, turns: 3) }");
     assert_eq!(kit.count(), 0, "nothing runs before the answer is waited for");
-    let response = block_on(sent(answer));
+    let (response, _) = block_on(sent(answer));
     assert_eq!((response.status, &*response.body), (200, &br#"{"data":{"add":1}}"#[..]));
     // One that is refused is no different.
-    assert_eq!(block_on(sent(started(&kit.endpoint, "{"))).status, 400);
+    assert_eq!(block_on(sent(started(&kit.endpoint, "{"))).0.status, 400);
 }
 
 #[test]
@@ -171,7 +172,7 @@ fn an_endpoint_is_shared_by_threads() {
                 for turn in 0..50 {
                     let name = format!("{thread}.{turn}");
                     let body = asking(&format!("{{ hello(name: \"{name}\") }}"));
-                    let response = block_on(endpoint.answer(post(&body), Request::default()));
+                    let (response, _) = block_on(endpoint.answer(post(&body), Request::default()));
                     assert_eq!(String::from_utf8(response.body).unwrap(), format!(r#"{{"data":{{"hello":"hello, {name}"}}}}"#));
                 }
             })

@@ -141,7 +141,7 @@ pub fn of(id: &str, said: &[String]) -> Vec<String> {
 #[track_caller]
 pub fn said(socket: &mut Socket<'_>) -> Vec<String> {
     let (woken, mut said) = (Arc::new(Woken::default()), Vec::new());
-    while let Poll::Ready(frame) = woken.poll(pin!(socket.next())) {
+    while let Poll::Ready((frame, _)) = woken.poll(pin!(socket.next())) {
         let closes = matches!(frame, Frame::Close(_));
         said.push(line(frame));
         if closes {
@@ -157,7 +157,7 @@ pub fn said(socket: &mut Socket<'_>) -> Vec<String> {
 pub fn said_first(socket: &mut Socket<'_>, count: usize) -> Vec<String> {
     let woken = Arc::new(Woken::default());
     let frame = |socket: &mut Socket<'_>| match woken.poll(pin!(socket.next())) {
-        Poll::Ready(frame) => line(frame),
+        Poll::Ready((frame, _)) => line(frame),
         Poll::Pending => panic!("there is nothing to say"),
     };
     (0..count).map(|_| frame(socket)).collect()

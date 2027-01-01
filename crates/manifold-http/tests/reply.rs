@@ -7,21 +7,22 @@ use std::fmt;
 
 use http_kit::{JSON, Kit, RESPONSE, TEXT, asking, block_on, encoded, get, post};
 use manifold::{Failure, Object, Schema, resolvers};
-use manifold_engine::{Budget, Cut, ErrorKind, Request, Response, Stop};
+use manifold_engine::{Budget, Cut, Error, ErrorKind, Request, Response, Stop};
 use manifold_http::{Answer, Endpoint, HttpRequest, HttpResponse};
 use manifold_plan::{Refusal, Reply, Step, Value};
 
 /// The `Accept` header of a client of each media type.
 const CLIENTS: [&str; 2] = ["application/graphql-response+json", "application/json, application/graphql-response+json;q=0.5"];
 
-/// The response to `http` and its reply. The response is, to the byte, the one that comes
-/// without a reply, and the one that is served to a client that does not take events, which
-/// comes with the same reply: each is asked for of an endpoint that `make` makes.
+/// The response to `http` and its reply. The response is, to the byte, what is written from the
+/// reply, if there is one. A client that does not take events is served the same response, and
+/// it comes with the same reply: each is asked for of an endpoint that `make` makes.
 #[track_caller]
 fn both(make: &dyn Fn() -> Endpoint, http: HttpRequest<'_>, request: &dyn Fn() -> Request<'static>) -> (HttpResponse, Option<Reply>) {
-    let alone = block_on(make().answer(http, request()));
-    let (response, reply) = block_on(make().answer_with_reply(http, request()));
-    assert_eq!(response, alone, "{http:?}");
+    let (response, reply) = block_on(make().answer(http, request()));
+    if let Some(reply) = &reply {
+        assert_eq!(response.body, reply.to_json_with(&code), "{http:?}");
+    }
     let Answer::Whole(served, told) = block_on(make().serve(http, request())) else { panic!("{http:?}\nis answered with events") };
     assert_eq!(response, served, "{http:?}");
     assert_eq!(format!("{reply:?}"), format!("{told:?}"), "{http:?}");
@@ -101,14 +102,17 @@ impl Query {
     }
 }
 
+/// What an error has as its `extensions`.
+fn code(error: &Error) -> Option<Value> {
+    let code = error.source::<Denied>()?.code;
+    Some(Value::Object(vec![("code".into(), code.into())]))
+}
+
 fn endpoint() -> Endpoint {
     let mut b = Schema::builder();
     b.register::<Query>();
     let service = b.build().unwrap_or_else(|error| panic!("{error}")).serve().query(Query).build().unwrap_or_else(|errors| panic!("{errors}"));
-    Endpoint::new(service).extensions(|error| {
-        let code = error.source::<Denied>()?.code;
-        Some(Value::Object(vec![("code".into(), code.into())]))
-    })
+    Endpoint::new(service).extensions(code)
 }
 
 const RAN: [(u16, &str); 4] = [(200, RESPONSE), (200, JSON), (200, RESPONSE), (200, JSON)];
@@ -154,7 +158,7 @@ fn a_request_that_was_cut_short() {
 #[test]
 fn a_request_that_was_stopped() {
     let (endpoint, body, stop) = (endpoint(), asking("{ free paid stuck }"), Stop::new());
-    let mut answer = Box::pin(endpoint.answer_with_reply(post(&body), Request::default().stop(&stop)));
+    let mut answer = Box::pin(endpoint.answer(post(&body), Request::default().stop(&stop)));
     let mut poll = || answer.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
     assert!(poll().is_pending());
     stop.now();
@@ -189,7 +193,7 @@ fn errors_with_what_they_kept() {
 #[test]
 fn a_mutation_has_a_reply() {
     let (kit, body) = (Kit::new(), asking("mutation { add(by: 2) count }"));
-    let (response, reply) = block_on(kit.endpoint.answer_with_reply(post(&body), Request::default()));
+    let (response, reply) = block_on(kit.endpoint.answer(post(&body), Request::default()));
     assert_eq!((response.status, answered(reply).data), (200, br#"{"add":2,"count":2}"#.to_vec()));
     assert_eq!(kit.count(), 2);
 }
@@ -247,7 +251,7 @@ fn a_subscription_that_is_asked_for_as_one_response() {
             assert!(reply.is_none(), "{reply:?}");
         }
         // It goes by the operation that is asked for, and not by what else the document has.
-        let (response, reply) = block_on(kit.endpoint.answer_with_reply(post(&asked("B")), Request::default()));
+        let (response, reply) = block_on(kit.endpoint.answer(post(&asked("B")), Request::default()));
         assert_eq!((response.status, answered(reply).data), (200, br#"{"hello":"hello, world"}"#.to_vec()));
     }
 }

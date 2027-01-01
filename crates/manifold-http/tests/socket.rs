@@ -237,7 +237,7 @@ fn an_operation_that_is_refused() {
         (http_kit::asking(r#"subscription { refuse(with: "not \"today\"") }"#), Step::Source, reason("not \"today\"", 16)),
     ] {
         socket.receive(&subscribe_with("1", &payload));
-        let (frame, reply) = block_on(socket.next_with_reply());
+        let (frame, reply) = block_on(socket.next());
         assert_eq!(line(frame), error("1", &errors), "{payload}");
         let Some(Reply::Refused(refusal)) = reply else { panic!("there is no refusal for {payload}") };
         assert_eq!(refusal.step, step, "{payload}");
@@ -609,7 +609,7 @@ fn nothing_follows_a_close() {
         assert!(socket.is_closed());
         assert_eq!((socket.operations(), ["a", "b", "c", "d", "e"].map(|name| kit.hub.listeners(name))), (0, [0; 5]), "{text}");
         for more in [Socket::PING, "!", INIT, &complete("1"), &subscribe("1", "{ hello }"), &subscribe("6", "{"), ""] {
-            let (frame, reply) = block_on(socket.next_with_reply());
+            let (frame, reply) = block_on(socket.next());
             assert_eq!((line(frame), reply.is_none()), (closed.to_owned(), true), "{text}");
             socket.receive(more);
             kit.hub.send("a", 2);
@@ -627,7 +627,7 @@ fn a_reason_fits_a_close_frame() {
     let closed = |texts: &[&str]| {
         let mut socket = kit.connect();
         texts.iter().for_each(|text| socket.receive(text));
-        match block_on(socket.next()) {
+        match block_on(socket.next()).0 {
             Frame::Close(close) => close,
             Frame::Text(text) => panic!("it is not closed: {text}"),
         }
@@ -880,7 +880,7 @@ fn said_impatiently(socket: &mut Socket<'_>) -> (Vec<String>, usize) {
     let (woken, mut said, mut given_up) = (Arc::new(Woken::default()), Vec::new(), 0);
     loop {
         match woken.poll_once(pin!(socket.next())) {
-            Poll::Ready(frame) => said.push(line(frame)),
+            Poll::Ready((frame, _)) => said.push(line(frame)),
             Poll::Pending if woken.is_woken() => given_up += 1,
             Poll::Pending => return (said, given_up),
         }
@@ -993,7 +993,7 @@ fn an_event_wakes_the_task_that_waits() {
             assert!(woken.poll(next.as_mut()).is_pending());
             change();
             assert!(woken.is_woken(), "nobody is woken for {said:?}");
-            assert_eq!(woken.poll(next.as_mut()).map(line), Poll::Ready(said[0].clone()));
+            assert_eq!(woken.poll(next.as_mut()).map(|(frame, _)| line(frame)), Poll::Ready(said[0].clone()));
         }
         assert_eq!(socket_kit::said(&mut socket), said[1..]);
     };
@@ -1043,7 +1043,7 @@ fn a_stop_completes_every_subscription() {
         stop.now();
         assert!(woken.is_woken(), "the stop wakes who waits for the next message");
         kit.hub.send("b", 1);
-        let Poll::Ready(frame) = woken.poll(next.as_mut()) else { panic!("nothing is said of the stop") };
+        let Poll::Ready((frame, _)) = woken.poll(next.as_mut()) else { panic!("nothing is said of the stop") };
         vec![line(frame)]
     };
     // The client may ask for more before it knows, and has it over at once.
@@ -1108,7 +1108,7 @@ fn the_replies_of_messages() {
     }
     let mut count = 0;
     while socket.operations() > 0 {
-        let (frame, reply) = block_on(socket.next_with_reply());
+        let (frame, reply) = block_on(socket.next());
         let text = line(frame);
         let message = Json::read(&text).unwrap();
         let (Some(Json::String(ty)), payload) = (message.get("type"), text.split_once(r#""payload":"#)) else { panic!("{text}") };
@@ -1123,7 +1123,7 @@ fn the_replies_of_messages() {
     }
     assert_eq!(count, 5);
     socket.receive(INIT);
-    let (frame, reply) = block_on(socket.next_with_reply());
+    let (frame, reply) = block_on(socket.next());
     assert!(matches!(frame, Frame::Close(_)) && reply.is_none());
 }
 
@@ -1136,9 +1136,7 @@ fn sent<T: Send>(value: T) -> T {
 fn a_connection_is_sent_between_threads() {
     let kit = Kit::new();
     let mut socket = sent(Socket::new(&kit.endpoint, Request::default()));
-    assert_eq!(line(block_on(sent(socket.next()))), ACK);
-    socket.receive(Socket::PING);
-    assert!(block_on(sent(socket.next_with_reply())).1.is_none());
+    assert_eq!(line(block_on(sent(socket.next())).0), ACK);
     socket.receive(&subscribe("1", r#"subscription { listen(to: "a") { slow(turns: 2) } }"#));
     assert_eq!(said(&mut socket), [""; 0]);
     let hub = &kit.hub;
@@ -1563,7 +1561,7 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
             // before, so that each operation has come as far as it does.
             turn @ (11 | 12) => {
                 while model.closed.is_none()
-                    && let Poll::Ready(frame) = woken.poll(pin!(socket.next()))
+                    && let Poll::Ready((frame, _)) = woken.poll(pin!(socket.next()))
                 {
                     model.says(frame);
                 }
@@ -1591,21 +1589,21 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
             3 => _ = event(&mut random, &mut model, channels),
             // A wait that is given up as soon as it is one, maybe in the middle of an answer.
             4..=6 => match woken.poll_once(pin!(socket.next())) {
-                Poll::Ready(frame) => model.says(frame),
+                Poll::Ready((frame, _)) => model.says(frame),
                 Poll::Pending => assert!(woken.is_woken() || model.is_quiet(), "nothing is sent: {model:#?}"),
             },
             // One that lasts until there is something, and an event comes while it does.
             _ => {
                 let mut next = pin!(socket.next());
                 match woken.poll(next.as_mut()) {
-                    Poll::Ready(frame) => model.says(frame),
+                    Poll::Ready((frame, _)) => model.says(frame),
                     Poll::Pending => {
                         assert!(model.is_quiet(), "nothing is sent: {model:#?}");
                         if event(&mut random, &mut model, channels) {
                             assert!(woken.is_woken(), "nobody is woken: {model:#?}");
                         }
                         match woken.poll(next.as_mut()) {
-                            Poll::Ready(frame) => model.says(frame),
+                            Poll::Ready((frame, _)) => model.says(frame),
                             Poll::Pending => assert!(model.is_quiet(), "nothing is sent: {model:#?}"),
                         }
                     }
@@ -1624,7 +1622,7 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
                 kit.hub.end(&name);
                 model.hears(&name, None);
             });
-            while let Poll::Ready(frame) = woken.poll(pin!(socket.next())) {
+            while let Poll::Ready((frame, _)) = woken.poll(pin!(socket.next())) {
                 model.says(frame);
                 if model.closed.is_some() {
                     break;
@@ -1697,7 +1695,7 @@ fn random_texts() {
 
         let mut socket = kit.connect();
         socket.receive(&text);
-        let first = Arc::new(Woken::default()).poll(pin!(socket.next())).map(line);
+        let first = Arc::new(Woken::default()).poll(pin!(socket.next())).map(|(frame, _)| line(frame));
         let (what, right) = match (&judged, &first) {
             (Judged::Init { .. }, Poll::Ready(line)) => ("init", line.starts_with("4429: ")),
             (Judged::Ping, Poll::Ready(line)) => ("ping", line == PONG),

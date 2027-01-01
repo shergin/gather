@@ -381,7 +381,7 @@ impl Kit {
     #[track_caller]
     pub fn ask_within<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Answer {
         let before = self.calls();
-        let answer = Answer::from(block_on(self.endpoint.answer(http, request)));
+        let answer = Answer::from(block_on(self.endpoint.answer(http, request)).0);
         answer.check();
         if answer.status >= 400 {
             assert_eq!(self.calls(), before, "something ran for {http:?}, which is refused: {answer:?}");
@@ -418,7 +418,7 @@ impl Kit {
                 }
                 manifold_http::Answer::Events(mut body) => {
                     assert!(takes_events && !matches!(answer.status, 405 | 415), "{http:?}\nis served events, and not {answer:?}");
-                    let stream: Vec<u8> = std::iter::from_fn(|| block_on(body.next())).flatten().collect();
+                    let stream: Vec<u8> = std::iter::from_fn(|| block_on(body.next())).flat_map(|(piece, _)| piece).collect();
                     let (answers, complete) = told(&stream);
                     assert!(complete && answers.len() == 1 && (another || answers[0] == answer.body), "{http:?}\nis told {answers:?}, and not {answer:?}");
                 }

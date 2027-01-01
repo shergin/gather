@@ -63,7 +63,7 @@ fn stream_within<'a>(kit: &'a Kit, document: &str, request: Request<'a>) -> Even
 #[track_caller]
 fn pieces(body: &mut EventBody<'_>) -> Vec<Vec<u8>> {
     let (woken, mut pieces) = (Arc::new(Woken::default()), Vec::new());
-    while let Poll::Ready(Some(piece)) = woken.poll(pin!(body.next())) {
+    while let Poll::Ready(Some((piece, _))) = woken.poll(pin!(body.next())) {
         pieces.push(piece);
         assert!(pieces.len() < 1_000, "there is no end to it");
     }
@@ -210,7 +210,7 @@ fn every_request() -> Vec<Asked> {
 /// what [`Endpoint::answer`] says: in one response, which is the same then, or in the stream.
 #[track_caller]
 fn chosen<'r>(kit: &Kit, accept: Option<&str>, choice: Choice, requests: impl IntoIterator<Item = &'r Asked>) {
-    let answer = |http: HttpRequest<'_>| block_on(kit.endpoint.answer(http, Request::default()));
+    let answer = |http: HttpRequest<'_>| block_on(kit.endpoint.answer(http, Request::default())).0;
     for asked in requests {
         let http = asked.http(accept);
         let (alike, taking_all) = (answer(http), answer(asked.http(None)));
@@ -456,7 +456,7 @@ fn a_service_that_keeps_no_plans_and_one_that_makes_none() {
         chosen(&kit, accept, choice, &requests);
     }
     for asked in &requests {
-        let (_, reply) = block_on(served(&kit, asked.http(Some(EVENTS)), Request::default()).next_with_reply()).unwrap();
+        let (_, reply) = block_on(served(&kit, asked.http(Some(EVENTS)), Request::default()).next()).unwrap();
         assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Planning), "{}", asked.body);
     }
     assert_eq!((kit.sum(), kit.hub.opened("a")), (0, 0));
@@ -801,7 +801,7 @@ fn answers_with_line_breaks() {
             let mut stream = served(&kit, HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default());
             let mut bytes = Vec::new();
             for value in values {
-                let (piece, reply) = block_on(stream.next_with_reply()).unwrap();
+                let (piece, reply) = block_on(stream.next()).unwrap();
                 let (answers, complete) = told(&piece);
                 assert!(answers.len() == 1 && !complete, "{:?}", String::from_utf8_lossy(&piece));
                 let expected = Json::Object(vec![("data".to_owned(), Json::Object(vec![(field.to_owned(), value.clone())]))]);
@@ -891,7 +891,7 @@ fn the_replies_of_events() {
     for (body, answers) in bodies().into_iter().chain([failing]) {
         let mut stream = served(&kit, HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default());
         let (mut replies, mut complete) = (0, false);
-        while let Some((piece, reply)) = block_on(stream.next_with_reply()) {
+        while let Some((piece, reply)) = block_on(stream.next()) {
             let (said, last) = told(&piece);
             complete |= last;
             let Some(reply) = reply else {
@@ -906,7 +906,7 @@ fn the_replies_of_events() {
                 Reply::Answered(response) => assert_eq!(response.errors.len(), usize::from(body.contains("fail"))),
             }
         }
-        assert!(complete && block_on(stream.next_with_reply()).is_none());
+        assert!(complete && block_on(stream.next()).is_none());
         assert_eq!(replies, if body == "{}" { 0 } else { answers.len() }, "{body}");
     }
 }
@@ -919,8 +919,7 @@ fn nothing_follows_complete() {
         let mut stream = served(&kit, HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default());
         assert!(sent(&mut stream).ends_with(COMPLETE), "{body}");
         for _ in 0..3 {
-            assert_eq!(block_on(stream.next()), None, "{body}");
-            assert!(block_on(stream.next_with_reply()).is_none(), "{body}");
+            assert!(block_on(stream.next()).is_none(), "{body}");
         }
     }
     // Nor is a source asked again that has ended, whatever is sent to it.
@@ -928,7 +927,7 @@ fn nothing_follows_complete() {
     kit.hub.end("a");
     assert_eq!((sent(&mut stream), kit.hub.listeners("a")), (COMPLETE.to_owned(), 0));
     kit.hub.send("a", 1);
-    assert_eq!((block_on(stream.next()), kit.hub.opened("a")), (None, 1));
+    assert_eq!((block_on(stream.next()).is_none(), kit.hub.opened("a")), (true, 1));
 }
 
 // ---- Waiting ----------------------------------------------------------------------------
@@ -950,7 +949,7 @@ fn a_wait_that_is_given_up_loses_nothing() {
         let (mut stream, mut given_up) = (Vec::new(), 0);
         loop {
             match woken.poll_once(pin!(body.next())) {
-                Poll::Ready(Some(piece)) => stream.extend(piece),
+                Poll::Ready(Some((piece, _))) => stream.extend(piece),
                 Poll::Ready(None) => break,
                 Poll::Pending => {
                     assert!(woken.is_woken(), "{document} is waited for, and nothing wakes who waits");
@@ -996,7 +995,7 @@ fn an_event_wakes_the_task_that_waits() {
         assert!(!woken.is_woken());
         change();
         assert!(woken.is_woken(), "nobody is woken for {piece:?}");
-        let polled = woken.poll(next).map(|piece| piece.map(|piece| String::from_utf8(piece).unwrap()));
+        let polled = woken.poll(next).map(|piece| piece.map(|(piece, _)| String::from_utf8(piece).unwrap()));
         assert_eq!(polled, piece.map_or(Poll::Pending, |piece| Poll::Ready(Some(piece.to_owned()))));
     };
     wakes(&|| kit.hub.send("a", 1), None);
@@ -1058,7 +1057,7 @@ fn a_stop_completes_the_stream() {
     let (kit, stop, woken) = (Kit::new(), Stop::new(), Arc::new(Woken::default()));
     let mut body = stream_within(&kit, r#"subscription { listen(to: "a") { number } }"#, Request::default().stop(&stop));
     kit.hub.send("a", 1);
-    assert_eq!(block_on(body.next()).unwrap(), data(r#"{"listen":{"number":1}}"#).into_bytes());
+    assert_eq!(block_on(body.next()).unwrap().0, data(r#"{"listen":{"number":1}}"#).into_bytes());
     {
         let mut next = pin!(body.next());
         assert!(woken.poll(next.as_mut()).is_pending());
@@ -1066,13 +1065,13 @@ fn a_stop_completes_the_stream() {
         assert!(woken.is_woken(), "the stop wakes who waits for the next piece");
         // What comes after it is not answered.
         kit.hub.send("a", 2);
-        assert_eq!(woken.poll(next.as_mut()), Poll::Ready(Some(COMPLETE.into())));
+        assert_eq!(woken.poll(next.as_mut()).map(|piece| piece.unwrap().0), Poll::Ready(COMPLETE.into()));
     }
-    assert_eq!((block_on(body.next()), kit.hub.listeners("a")), (None, 0));
+    assert_eq!((block_on(body.next()).is_none(), kit.hub.listeners("a")), (true, 0));
     // One that always has another event is ended too.
     let stop = Stop::new();
     let mut body = stream_within(&kit, "subscription { always(say: 1) }", Request::default().stop(&stop));
-    (0..3).for_each(|_| assert_eq!(block_on(body.next()).unwrap(), data(r#"{"always":1}"#).into_bytes()));
+    (0..3).for_each(|_| assert_eq!(block_on(body.next()).unwrap().0, data(r#"{"always":1}"#).into_bytes()));
     stop.now();
     assert_eq!(sent(&mut body), COMPLETE);
 }
@@ -1131,7 +1130,7 @@ fn a_stop_before_the_opening() {
             stop.now();
             let Answer::Events(mut body) = block_on(serving) else { panic!("{document} is answered with events") };
             assert!(!body.is_stream(), "{document}");
-            let (first, reply) = block_on(body.next_with_reply()).unwrap();
+            let (first, reply) = block_on(body.next()).unwrap();
             if document.starts_with("subscription") {
                 assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
             }
@@ -1173,14 +1172,12 @@ fn a_stream_is_sent_between_threads() {
     let Answer::Events(mut body) = block_on(answer) else { panic!("it is not answered with events") };
     kit.hub.send("a", 1);
     assert!(block_on(is_send(body.next())).is_some());
-    kit.hub.send("a", 2);
-    assert!(block_on(is_send(body.next_with_reply())).is_some());
     assert!(Arc::new(Woken::default()).poll(pin!(body.next())).is_pending());
     let hub = &kit.hub;
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            hub.send("a", 3);
-            assert_eq!(sent(&mut body), data(r#"{"listen":{"number":3,"slow":3}}"#));
+            hub.send("a", 2);
+            assert_eq!(sent(&mut body), data(r#"{"listen":{"number":2,"slow":2}}"#));
         });
     });
     assert_eq!(hub.listeners("a"), 0);
@@ -1269,7 +1266,7 @@ fn run(seed: u64, [kit, other]: [&Kit; 2]) -> &'static str {
                         let next = pin!(body.next());
                         let polled = if patient { woken.poll(next) } else { woken.poll_once(next) };
                         polled.map(|piece| match piece {
-                            Some(piece) => {
+                            Some((piece, _)) => {
                                 assert!(!over, "after the end there is {piece:?}");
                                 stream.extend(piece);
                             }
@@ -1294,7 +1291,7 @@ fn run(seed: u64, [kit, other]: [&Kit; 2]) -> &'static str {
             events = Some(body);
         }
         stream.extend(pieces(events.as_mut().unwrap()).concat());
-        assert_eq!(block_on(events.as_mut().unwrap().next()), None);
+        assert!(block_on(events.as_mut().unwrap().next()).is_none());
     };
     let end = ["ended", "stopped", "dropped"][random.below(3)];
     match end {
