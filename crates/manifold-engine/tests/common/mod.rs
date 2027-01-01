@@ -9,9 +9,10 @@ use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::Thread;
+use std::time::Duration;
 
 use manifold_engine::*;
 
@@ -45,6 +46,28 @@ pub fn block_on_woken<F: Future>(future: F) -> F::Output {
             return value;
         }
         std::thread::park();
+    }
+}
+
+/// How long a test may take that could spin. Under Miri time runs differently.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(miri) { 1_200 } else { 10 });
+
+/// Runs `test` on a thread of its own and fails if it takes too long: for a test whose request could
+/// spin inside one poll, which nothing ends from outside.
+#[track_caller]
+pub fn in_time(test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        done.send(()).unwrap();
+    });
+    match finished.recv_timeout(PATIENCE) {
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the test hangs"),
+        _ => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
     }
 }
 

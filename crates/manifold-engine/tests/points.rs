@@ -298,34 +298,36 @@ fn no_effect_starts_after_a_refusal() {
 /// the task goes on to its end, and the batcher is not released.
 #[test]
 fn a_task_goes_on_after_a_refusal_and_a_batcher_does_not() {
-    for (budget, releases) in [(1, 1), (0, 0)] {
-        let (polled, released) = (Log::default(), Log::default());
-        let mut schema = Schema::new();
-        let root = schema.position::<Node>();
-        let log = polled.clone();
-        let yielding = effect(move |frame, _| {
-            let (log, mut turns) = (log.clone(), 0);
-            let future = std::future::poll_fn(move |cx| {
-                log.push(1);
-                turns += 1;
-                cx.waker().wake_by_ref();
-                if turns < 3 { Poll::Pending } else { Poll::Ready(()) }
+    in_time(|| {
+        for (budget, releases) in [(1, 1), (0, 0)] {
+            let (polled, released) = (Log::default(), Log::default());
+            let mut schema = Schema::new();
+            let root = schema.position::<Node>();
+            let log = polled.clone();
+            let yielding = effect(move |frame, _| {
+                let (log, mut turns) = (log.clone(), 0);
+                let future = std::future::poll_fn(move |cx| {
+                    log.push(1);
+                    turns += 1;
+                    cx.waker().wake_by_ref();
+                    if turns < 3 { Poll::Pending } else { Poll::Ready(()) }
+                });
+                frame.once(future, |frame, ()| drop(frame.at(0).leaf(|s| s.int(1))));
             });
-            frame.once(future, |frame, ()| drop(frame.at(0).leaf(|s| s.int(1))));
-        });
-        schema.effect(root, "task", Ty::INT, yielding);
-        schema.effect(root, "batch", Ty::INT, priced_batch(&released, &[0]));
-        schema.effect(root, "last", Ty::INT, call(&Log::default(), 1)).cost(1);
-        let response = schema.build().run_with(root, &node(9, &[]), points(budget));
-        if budget == 1 {
-            answers(&response, r#"{"task":1,"batch":9,"last":9}"#, &[], None, 1);
-        } else {
-            answers(&response, r#"{"task":1,"batch":null,"last":null}"#, &["batch", "last"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
+            schema.effect(root, "task", Ty::INT, yielding);
+            schema.effect(root, "batch", Ty::INT, priced_batch(&released, &[0]));
+            schema.effect(root, "last", Ty::INT, call(&Log::default(), 1)).cost(1);
+            let response = schema.build().run_with(root, &node(9, &[]), points(budget));
+            if budget == 1 {
+                answers(&response, r#"{"task":1,"batch":9,"last":9}"#, &[], None, 1);
+            } else {
+                answers(&response, r#"{"task":1,"batch":null,"last":null}"#, &["batch", "last"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
+            }
+            // Where it was made it is polled by the frame and once more with its own waker.
+            assert_eq!(polled.get().len(), 3);
+            assert_eq!(released.get().len(), releases);
         }
-        // Where it was made it is polled by the frame and once more with its own waker.
-        assert_eq!(polled.get().len(), 3);
-        assert_eq!(released.get().len(), releases);
-    }
+    });
 }
 
 /// Two positions wait for their frames. Between them the points run out. Both open all the same:
@@ -462,46 +464,50 @@ fn priced_batch(log: &Log, charges: &'static [u64]) -> impl EffectKernel + use<>
 /// The second release waits for the first: its effect needs what the first one fills.
 #[test]
 fn a_batcher_charges_for_what_it_sends() {
-    for (budget, spent, releases) in [(9, 9, 2), (8, 4, 1), (3, 0, 0)] {
-        let log = Log::default();
-        let mut schema = Schema::new();
-        let root = schema.position::<Node>();
-        let a = schema.effect(root, "a", Ty::INT, priced_batch(&log, &[4, 5])).id();
-        let b = schema.effect(root, "b", Ty::INT, priced_batch(&log, &[4, 5])).id();
-        schema.plan.needs(b, a);
-        let response = schema.build().run_with(root, &node(9, &[]), points(budget));
-        assert_eq!(log.get().len(), releases, "budget {budget}");
-        match releases {
-            2 => answers(&response, r#"{"a":9,"b":9}"#, &[], None, spent),
-            1 => answers(&response, r#"{"a":9,"b":null}"#, &[root_cut("b", SPENT)], Some(Cut::Points), spent),
-            _ => answers(&response, r#"{"a":null,"b":null}"#, &["a", "b"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), spent),
+    in_time(|| {
+        for (budget, spent, releases) in [(9, 9, 2), (8, 4, 1), (3, 0, 0)] {
+            let log = Log::default();
+            let mut schema = Schema::new();
+            let root = schema.position::<Node>();
+            let a = schema.effect(root, "a", Ty::INT, priced_batch(&log, &[4, 5])).id();
+            let b = schema.effect(root, "b", Ty::INT, priced_batch(&log, &[4, 5])).id();
+            schema.plan.needs(b, a);
+            let response = schema.build().run_with(root, &node(9, &[]), points(budget));
+            assert_eq!(log.get().len(), releases, "budget {budget}");
+            match releases {
+                2 => answers(&response, r#"{"a":9,"b":9}"#, &[], None, spent),
+                1 => answers(&response, r#"{"a":9,"b":null}"#, &[root_cut("b", SPENT)], Some(Cut::Points), spent),
+                _ => answers(&response, r#"{"a":null,"b":null}"#, &["a", "b"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), spent),
+            }
         }
-    }
+    });
 }
 
 /// A batcher is refused while a task waits for something that never comes. The request answers
 /// all the same, in the same poll.
 #[test]
 fn a_refused_batcher_ends_a_request_that_waits() {
-    let (gate, log, one) = (Gate::new(), Log::default(), node(9, &[]));
-    let mut schema = Schema::new();
-    let root = schema.position::<Node>();
-    let waits = gate.clone();
-    schema.effect(
-        root,
-        "never",
-        Ty::INT,
-        effect(move |frame, _| {
-            let gate = waits.clone();
-            frame.once(async move { gate.wait(1).await }, |frame, ()| drop(frame.at(0).null()));
-        }),
-    );
-    schema.effect(root, "batch", Ty::INT, priced_batch(&log, &[1]));
-    let ready = schema.build();
-    let mut request = Stepped::new(ready.execute(root, &one, points(0)));
-    let Poll::Ready(response) = request.poll() else { panic!("a request that is cut short answers at once") };
-    answers(&response, r#"{"never":null,"batch":null}"#, &["never", "batch"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
-    assert_eq!(log.get(), [0i64; 0]);
+    in_time(|| {
+        let (gate, log, one) = (Gate::new(), Log::default(), node(9, &[]));
+        let mut schema = Schema::new();
+        let root = schema.position::<Node>();
+        let waits = gate.clone();
+        schema.effect(
+            root,
+            "never",
+            Ty::INT,
+            effect(move |frame, _| {
+                let gate = waits.clone();
+                frame.once(async move { gate.wait(1).await }, |frame, ()| drop(frame.at(0).null()));
+            }),
+        );
+        schema.effect(root, "batch", Ty::INT, priced_batch(&log, &[1]));
+        let ready = schema.build();
+        let mut request = Stepped::new(ready.execute(root, &one, points(0)));
+        let Poll::Ready(response) = request.poll() else { panic!("a request that is cut short answers at once") };
+        answers(&response, r#"{"never":null,"batch":null}"#, &["never", "batch"].map(|key| root_cut(key, SPENT)), Some(Cut::Points), 0);
+        assert_eq!(log.get(), [0i64; 0]);
+    });
 }
 
 /// What a callback charges when its future is done. One that is refused ends neither the request

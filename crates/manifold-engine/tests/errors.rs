@@ -337,6 +337,43 @@ fn a_kept_value_is_read_as_its_own_type_only() {
     }
 }
 
+/// Whatever can be displayed is kept as it is, by `into()` or by `?`. A box and an `Arc` are kept
+/// themselves, and what is in them is found through them.
+#[test]
+fn a_failure_keeps_what_it_was_made_of() {
+    /// The failure as an error of a response, with its value.
+    fn error(failure: Failure) -> Error {
+        let failure = std::sync::Mutex::new(Some(failure));
+        let mut schema = Schema::new();
+        let query = schema.position::<Root>();
+        schema.effect(query, "v", Ty::INT, effect(move |frame, _| _ = frame.at(0).fail(failure.lock().unwrap().take().unwrap())));
+        let mut response = schema.build().run(query, &root());
+        assert_eq!((response.errors.len(), &response.data[..]), (1, &br#"{"v":null}"#[..]));
+        response.errors.pop().unwrap()
+    }
+    let parses = |text: &str| -> Result<i32, Failure> { Ok(text.parse::<i32>()?) };
+    let parsed = error(parses("x").unwrap_err());
+    assert_eq!(parsed.message, "invalid digit found in string");
+    assert_eq!(parsed.source::<std::num::ParseIntError>(), "x".parse::<i32>().err().as_ref());
+
+    let shared = error(Arc::new(7_u8).into());
+    assert_eq!((&*shared.message, shared.source::<Arc<u8>>(), shared.source::<u8>()), ("7", Some(&Arc::new(7)), None));
+
+    type Boxed = Box<dyn std::error::Error + Send + Sync>;
+    let boxed = error(Boxed::from("y".parse::<i32>().unwrap_err()).into());
+    assert_eq!(boxed.message, "invalid digit found in string");
+    assert!(boxed.source::<Boxed>().unwrap().downcast_ref::<std::num::ParseIntError>().is_some());
+
+    // Texts of other types than the two that are only a message.
+    let cow = error(std::borrow::Cow::Borrowed("text").into());
+    assert_eq!((&*cow.message, cow.source::<std::borrow::Cow<'static, str>>().map(|text| &**text)), ("text", Some("text")));
+    let boxed = error(Box::<str>::from("text").into());
+    assert_eq!((&*boxed.message, boxed.source::<Box<str>>().map(|text| &**text)), ("text", Some("text")));
+    for text in [error("text".into()), error(String::from("text").into())] {
+        assert_eq!((&*text.message, text.source.is_none(), text.kind), ("text", true, ErrorKind::Failed));
+    }
+}
+
 /// `{ v { x } }` with an effect for `x` that sees all the items of `v`.
 fn over_items(v: Ty, x: Ty, start: impl for<'d, 's> Fn(&mut Frame<'d, 's>) + Send + Sync + 'static) -> (Ready, Pos) {
     let mut schema = Schema::new();
