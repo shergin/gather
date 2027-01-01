@@ -183,7 +183,11 @@ fn a_body_that_is_refused() {
         (r#"{"query": "query ($id: ID!) { user(id: $id) { name } }", "variables": {"id": [true]}}"#, 422, "`$id`"),
         (r#"{"query": "mutation ($by: Int!) { add(by: $by) }", "variables": {"by": "1"}}"#, 422, "`$by`"),
         // A subscription is not answered once.
-        (r#"{"query": "subscription { ticks }"}"#, 422, "a subscription is answered once for each event: it is started with `subscribe`, and not executed"),
+        (
+            r#"{"query": "subscription { ticks }"}"#,
+            422,
+            "a subscription is answered with a stream of events, which one response has no room for: ask for it with `Accept: text/event-stream`, or over a WebSocket",
+        ),
     ] {
         refused(&kit, post(body), status, says);
     }

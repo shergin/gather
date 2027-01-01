@@ -73,9 +73,19 @@ pub fn cut(field: &str, column: usize, path: &str) -> String {
     format!(r#"[{{"message":"field `{field}` was not resolved: the request was stopped","locations":[{{"line":1,"column":{column}}}],"path":[{path}]}}]"#)
 }
 
+/// A subscription was stopped before it was asked to open. Its field is where that is in every
+/// document of one line that has nothing before it.
+pub fn not_opened(id: &str) -> String {
+    error(id, &reason("the subscription was not opened: the request was stopped", 16))
+}
+
 /// An operation is not started, for there are `most` already.
 pub fn too_many(id: &str, most: usize) -> String {
-    error(id, &format!(r#"[{{"message":"this connection runs {most} operations, which is as many as it may: one of them is to end first"}}]"#))
+    let full = match most {
+        0 => "this connection runs no operations".to_owned(),
+        most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
+    };
+    error(id, &format!(r#"[{{"message":"{full}"}}]"#))
 }
 
 // ---- Listening --------------------------------------------------------------------------

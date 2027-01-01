@@ -207,6 +207,29 @@ fn a_time_of_nothing_is_over_at_once() {
     assert_eq!((of("1", &said), of("2", &said), said.len()), (wait_stopped("1").to_vec(), vec![opening_stopped("2")], 3));
 }
 
+/// A subscription that was not asked to open yet is refused as one is whose opening waits. What
+/// it listens to is let go of.
+#[test]
+fn a_subscription_that_is_stopped_before_it_is_polled() {
+    for document in [listen("a"), "subscription { count(to: 2) }".to_owned(), "subscription { always(say: 1) }".to_owned()] {
+        for by_time in [true, false] {
+            let (kit, stop) = (Kit::new(), Stop::new());
+            let mut socket = kit.connect_with(Request::default().stop(&stop)).time(HOUR);
+            socket.receive(&subscribe("1", &document));
+            kit.hub.send("a", 1);
+            if by_time {
+                socket.expire(later())
+            } else {
+                stop.now()
+            }
+            let (frame, reply) = block_on(socket.next_with_reply());
+            assert_eq!(line(frame), not_opened("1"), "{document}");
+            assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
+            assert_eq!((said(&mut socket), socket.operations(), kit.hub.all_listeners()), (Vec::new(), 0, 0), "{document}");
+        }
+    }
+}
+
 /// The socket has no timer: what nobody calls over is not.
 #[test]
 fn a_time_that_passed_and_was_not_told() {
@@ -307,13 +330,21 @@ fn a_subscription_that_opened_is_not_stopped_by_its_time() {
     assert_eq!((of("1", &ends), of("2", &ends), ends.len()), (vec![complete("1")], vec![complete("2")], 2));
 }
 
-/// It was answered, and its `complete` is all that it has to say.
+/// It was answered, and its `complete` is all that it has to say: its time bounds nothing more,
+/// while that of another does.
 #[test]
 fn an_answer_that_was_sent_is_not_stopped() {
     let kit = Kit::new();
     let mut socket = kit.connect().time(HOUR);
     socket.receive(&subscribe("1", "{ hello }"));
+    let first = socket.deadline().unwrap();
+    socket.receive(&subscribe("2", &wait("a")));
     assert_eq!(said_first(&mut socket, 1), [data("1", HELLO)]);
+    assert_eq!(socket.operations(), 2);
+    let second = socket.deadline().unwrap();
+    assert!(second >= first);
+    socket.receive(&complete("2"));
+    assert_eq!((socket.operations(), socket.deadline()), (1, None));
     socket.expire(later());
     assert_eq!((said(&mut socket), socket.operations(), socket.deadline()), (vec![complete("1")], 0, None));
 }
@@ -380,10 +411,9 @@ fn the_stop_of_the_connection_ends_every_operation() {
         for id in ["2", "4"] {
             assert_eq!(ends(id), [opening_stopped(id)]);
         }
-        if polled {
-            assert_eq!((ends("5"), ends("6")), (vec![complete("5")], vec![complete("6")]));
-        }
-        assert!(["5", "6"].iter().all(|id| ends(id).len() == 1), "{all:?}");
+        // These had opened if they were asked to, and had not if they were not.
+        let expected = if polled { ["5", "6"].map(complete) } else { [not_opened("5"), opening_stopped("6")] };
+        assert_eq!((ends("5"), ends("6")), (vec![expected[0].clone()], vec![expected[1].clone()]));
         assert_eq!((all.len(), socket.operations(), socket.deadline(), kit.hub.all_listeners(), socket.is_closed()), (8, 0, None, 0, false));
     }
 }
@@ -644,15 +674,12 @@ fn a_time_that_is_over_at_any_moment() {
             }
         }
         socket.expire(later());
-        let bounded = polls > 0;
         all.extend(said(&mut socket));
         assert_eq!(answers(&of("1", &all)), [true, false], "after {polls}: {all:?}");
         stopped += usize::from(of("1", &all)[0].contains("the request was stopped"));
-        if bounded {
-            // It had opened by the end of the first wait that came to it.
-            let count = of("2", &all);
-            assert!(count.len() == 10 || count.len() == 1 && polls < 2, "after {polls}: {all:?}");
-        }
+        // The first wait comes to it, and it opens.
+        let count = of("2", &all);
+        assert!(if polls == 0 { count == [not_opened("2")] } else { count.len() == 10 }, "after {polls}: {all:?}");
         let opening = of("3", &all);
         assert!(opening.is_empty() || opening == [opening_stopped("3")], "after {polls}: {all:?}");
         assert_eq!(socket.operations(), usize::from(opening.is_empty()));

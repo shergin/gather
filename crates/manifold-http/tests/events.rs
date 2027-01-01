@@ -503,11 +503,11 @@ fn whether_events_go_on_and_what_a_response_was_written_from() {
     let variables = r#"{"query":"query ($name: String!) { hello(name: $name) }","variables":{"name":1}}"#;
     let to = r#"{"query":"subscription ($to: Int!) { count(to: $to) }"}"#;
     for (http, events, either, response) in [
-        (post(&count), Is::Stream, Is::Stream, Is::Refused),
-        (post(&empty), Is::Stream, Is::Stream, Is::Refused),
+        (post(&count), Is::Stream, Is::Stream, Is::Wrong),
+        (post(&empty), Is::Stream, Is::Stream, Is::Wrong),
         // Which steps refuse a subscription: its variables, and its opening.
-        (post(to), Is::OneAnswer, Is::OneAnswer, Is::Refused),
-        (post(&refused), Is::OneAnswer, Is::OneAnswer, Is::Refused),
+        (post(to), Is::OneAnswer, Is::OneAnswer, Is::Wrong),
+        (post(&refused), Is::OneAnswer, Is::OneAnswer, Is::Wrong),
         (post(&query), Is::OneAnswer, Is::Answered, Is::Answered),
         (get("query=%7Bhello%7D"), Is::OneAnswer, Is::Answered, Is::Answered),
         (post(&mutation), Is::OneAnswer, Is::Answered, Is::Answered),
@@ -1069,13 +1069,12 @@ fn a_stop_completes_the_stream() {
         assert_eq!(woken.poll(next.as_mut()), Poll::Ready(Some(COMPLETE.into())));
     }
     assert_eq!((block_on(body.next()), kit.hub.listeners("a")), (None, 0));
-    // One that always has another event is ended too, and one that starts after it at once.
+    // One that always has another event is ended too.
     let stop = Stop::new();
     let mut body = stream_within(&kit, "subscription { always(say: 1) }", Request::default().stop(&stop));
     (0..3).for_each(|_| assert_eq!(block_on(body.next()).unwrap(), data(r#"{"always":1}"#).into_bytes()));
     stop.now();
     assert_eq!(sent(&mut body), COMPLETE);
-    assert_eq!(sent(&mut stream_within(&kit, "subscription { always(say: 1) }", Request::default().stop(&stop))), COMPLETE);
 }
 
 /// What is being done when the stop comes is cut short, and the client has that and `complete`.
@@ -1105,6 +1104,48 @@ fn a_stop_of_what_is_being_done() {
     assert!(woken.is_woken());
     let Poll::Ready(Answer::Events(mut body)) = woken.poll(serving.as_mut()) else { panic!("it is refused with events") };
     assert_eq!(sent(&mut body), next(&refusal("field `later` was not resolved: the request was stopped", 16)) + COMPLETE);
+}
+
+/// A stop that comes before the subscription has opened refuses it, whether its opening waits or
+/// not: a stream without an event would look like a subscription that had none. What one that has
+/// opened says is an end, and a query has its answer.
+#[test]
+fn a_stop_before_the_opening() {
+    let refused = |message: &str| next(&refusal(message, 16)) + COMPLETE;
+    let not_opened = refused("the subscription was not opened: the request was stopped");
+    let given_up = refused("field `later` was not resolved: the request was stopped");
+    for (document, expected) in [
+        ("subscription { count(to: 2) }", &not_opened),
+        ("subscription { always(say: 1) }", &not_opened),
+        (r#"subscription { listen(to: "a") { number } }"#, &not_opened),
+        (r#"subscription { later(to: "a") }"#, &given_up),
+        // That is why it was not opened, stopped or not.
+        (r#"subscription { refuse(with: "no") }"#, &refused("no")),
+        ("{ hello }", &(data(r#"{"hello":"hello, world"}"#) + COMPLETE)),
+    ] {
+        for stopped_first in [true, false] {
+            let (kit, stop, body) = (Kit::new(), Stop::new(), asking(document));
+            let http = HttpRequest { accept: Some(EVENTS), ..post(&body) };
+            if stopped_first {
+                stop.now();
+            }
+            let serving = kit.endpoint.serve(http, Request::default().stop(&stop));
+            stop.now();
+            let Answer::Events(mut body) = block_on(serving) else { panic!("{document} is answered with events") };
+            assert!(!body.is_stream(), "{document}");
+            let (first, reply) = block_on(body.next_with_reply()).unwrap();
+            if document.starts_with("subscription") {
+                assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
+            }
+            assert_eq!(String::from_utf8(first).unwrap() + &sent(&mut body), *expected, "{document}");
+            assert_eq!(kit.hub.all_listeners(), 0, "{document}");
+        }
+    }
+    let (kit, stop) = (Kit::new(), Stop::new());
+    let mut body = stream_within(&kit, "subscription { count(to: 2) }", Request::default().stop(&stop));
+    stop.now();
+    assert!(body.is_stream());
+    assert_eq!(sent(&mut body), COMPLETE);
 }
 
 // ---- Threads and lifetimes --------------------------------------------------------------

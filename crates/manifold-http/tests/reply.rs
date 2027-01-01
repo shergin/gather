@@ -231,12 +231,34 @@ fn a_request_whose_variables_the_service_refused() {
     }
 }
 
+/// There is no place in the document to point at, and what else is wrong with the request is not
+/// looked for: the same is said whatever its variables are.
+#[test]
+fn a_subscription_that_is_asked_for_as_one_response() {
+    let document = "subscription A($to: Int!) { ticks(to: $to) } query B { hello }";
+    let said = "a subscription is answered with a stream of events, which one response has no room for: ask for it with `Accept: text/event-stream`, or over a WebSocket";
+    let kit = Kit::new();
+    for variables in ["null", "{}", r#"{"to":1}"#, r#"{"to":"no"}"#] {
+        let asked = |name: &str| format!(r#"{{"query":{},"operationName":"{name}","variables":{variables}}}"#, http_kit::quoted(document));
+        for (accept, media) in CLIENTS.into_iter().zip([RESPONSE, JSON]) {
+            let (response, reply) = both(&|| Kit::new().endpoint, HttpRequest { accept: Some(accept), ..post(&asked("A")) }, &Request::default);
+            assert_eq!((response.status, response.content_type, response.allow), (422, media, None));
+            assert_eq!(String::from_utf8(response.body).unwrap(), format!(r#"{{"errors":[{{"message":"{said}"}}]}}"#));
+            assert!(reply.is_none(), "{reply:?}");
+        }
+        // It goes by the operation that is asked for, and not by what else the document has.
+        let (response, reply) = block_on(kit.endpoint.answer_with_reply(post(&asked("B")), Request::default()));
+        assert_eq!((response.status, answered(reply).data), (200, br#"{"hello":"hello, world"}"#.to_vec()));
+    }
+}
+
 /// The method, the headers and the parameters are the endpoint's to refuse, and the service
-/// was not asked. So is a mutation by `GET`, whose document is all right.
+/// was not asked. So is a mutation by `GET`, and a subscription, whose documents are all right.
 #[test]
 fn a_request_that_never_got_to_the_service() {
     let asked = asking("{ hello }");
     let mutation = format!("query={}", encoded("mutation { count }"));
+    let subscription = asking("subscription { ticks }");
     let kit = || Kit::new().endpoint;
     for (status, http) in [
         (405, HttpRequest { method: "PUT", ..post(&asked) }),
@@ -250,6 +272,8 @@ fn a_request_that_never_got_to_the_service() {
         (422, post("[]")),
         (422, post(r#"{"query":1}"#)),
         (422, get("")),
+        (422, post(&subscription)),
+        (422, get("query=subscription%7Bticks%7D")),
     ] {
         for (accept, media) in CLIENTS.into_iter().zip([RESPONSE, JSON]) {
             let (http, media) = if status == 406 { (http, TEXT) } else { (HttpRequest { accept: Some(accept), ..http }, media) };

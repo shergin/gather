@@ -152,7 +152,7 @@ pub const SCHEMA: &str = r#"
         fail(with: String!): String
         must(with: String!): String!
     }
-    type Subscription { ticks: Int }
+    type Subscription { ticks(to: Int): Int }
     type User { id: ID! name: String }
 "#;
 
@@ -398,7 +398,7 @@ impl Kit {
     fn check_served<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>, answer: &Answer, called: usize) {
         // A client that takes events as well may take more than the one of the answer does, and
         // for a subscription there is more than one answer.
-        let another = answer.status == 406 || answer.body.contains("a subscription is answered once for each event");
+        let another = answer.status == 406 || answer.body.contains("a subscription is answered with a stream of events");
         let more = http.accept.map_or(EVENTS.to_owned(), |accept| format!("{accept}, {EVENTS}"));
         for (accept, (endpoint, root)) in [http.accept, Some(&more), Some(EVENTS)].into_iter().zip(&self.served) {
             let http = HttpRequest { accept, ..http };

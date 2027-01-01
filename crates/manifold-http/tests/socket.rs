@@ -22,20 +22,48 @@ const INIT: &str = r#"{"type":"connection_init"}"#;
 
 // ---- The start of a connection ----------------------------------------------------------
 
-/// The payload is handed over as it was written, and null is none.
+/// The payload is handed over as a value, and null if there is none.
 #[test]
 fn a_connection_starts_with_connection_init() {
+    let object = |members: Vec<(&str, Value)>| Value::Object(members.into_iter().map(|(name, value)| (name.into(), value)).collect());
     for (text, payload) in [
-        (INIT, None),
-        (r#"{"type":"connection_init","payload":null}"#, None),
-        (r#"{"payload":{},"type":"connection_init"}"#, Some("{}")),
-        (" {\n\"payload\" : { \"token\":\t[1, \"}\\\"é\"] } , \"type\" : \"connection_init\" } ", Some("{ \"token\":\t[1, \"}\\\"é\"] }")),
-        (r#"{"t\u0079pe":"connection\u005finit","p\u0061yload":{"a":"\u0041"}}"#, Some(r#"{"a":"\u0041"}"#)),
+        (INIT, Value::Null),
+        (r#"{"type":"connection_init","payload":null}"#, Value::Null),
+        (r#"{"payload":{},"type":"connection_init"}"#, object(vec![])),
+        (
+            " {\n\"payload\" : { \"token\":\t[1, \"}\\\"é\"] } , \"type\" : \"connection_init\" } ",
+            object(vec![("token", Value::List(vec![Value::Int("1".into()), Value::String("}\"é".into())]))]),
+        ),
+        (r#"{"t\u0079pe":"connection\u005finit","p\u0061yload":{"\u0061":"\u0041"}}"#, object(vec![("a", Value::String("A".into()))])),
+        // It is the server's to say what comes of a name that is there twice.
+        (r#"{"type":"connection_init","payload":{"a":1.50,"a":null}}"#, object(vec![("a", Value::Float("1.50".into())), ("a", Value::Null)])),
         // A member that the protocol does not have is passed over.
-        (r#"{"type":"connection_init","at":[{"type":"ping","payload":1}]}"#, None),
+        (r#"{"type":"connection_init","at":[{"type":"ping","payload":1}]}"#, Value::Null),
     ] {
         assert_eq!(Socket::hello(text), Ok(Hello::Init(payload)), "{text}");
     }
+}
+
+/// A value nests less deep than a message may. One that is too deep is not a payload, and any
+/// other message does not look at its own.
+#[test]
+fn a_payload_that_nests_deep() {
+    let message = |ty: &str, depth: usize| format!(r#"{{"type":"{ty}","payload":{}1{}}}"#, r#"{"a":"#.repeat(depth), "}".repeat(depth));
+    for depth in [1, Value::MAX_DEPTH - 1, Value::MAX_DEPTH] {
+        let Ok(Hello::Init(mut payload)) = Socket::hello(&message("connection_init", depth)) else { panic!("{depth} levels are refused") };
+        for _ in 0..depth {
+            payload = payload.get("a").unwrap().clone();
+        }
+        assert_eq!(payload, Value::Int("1".into()));
+    }
+    for depth in [Value::MAX_DEPTH + 1, 200] {
+        let close = Socket::hello(&message("connection_init", depth)).unwrap_err();
+        // The place is one of the payload.
+        assert_eq!(line_of(close), "4400: in the `payload` of `connection_init`, the text nests deeper than 128 levels, at line 1, column 641");
+        assert_eq!(Socket::hello(&message("ping", depth)), Ok(Hello::Ping));
+    }
+    // The message as a whole is looked at first.
+    assert_eq!(Socket::hello(&message("connection_init", 300)).map_err(line_of), Err("4400: the message nests deeper than 256 levels".to_owned()));
 }
 
 /// Either side may send them at any time within the socket.
@@ -922,8 +950,10 @@ fn a_stop_completes_every_subscription() {
     socket.receive(Socket::PING);
     said.extend(socket_kit::said(&mut socket));
     said.sort();
-    let mut expected = ["a", "b", "c", "d"].map(complete).to_vec();
-    expected.push(PONG.to_owned());
+    let mut expected = ["a", "b", "c"].map(complete).to_vec();
+    // It never opened, which is not the same as to end.
+    expected.extend([not_opened("d"), PONG.to_owned()]);
+    expected.sort();
     assert_eq!(said, expected);
     assert_eq!((socket.operations(), ["a", "b", "c"].map(|name| kit.hub.listeners(name)), socket.is_closed()), (0, [0; 3], false));
 }
@@ -1513,7 +1543,7 @@ fn random_texts() {
         let judged = judge(&text);
         let hello = Socket::hello(&text);
         let right = match (&judged, &hello) {
-            (Judged::Init { payload }, Ok(Hello::Init(given))) => given.is_some() == *payload,
+            (Judged::Init { payload }, Ok(Hello::Init(given))) => given.is_null() != *payload && matches!(given, Value::Object(_) | Value::Null),
             (Judged::Ping, Ok(Hello::Ping)) | (Judged::Pong, Ok(Hello::Pong)) => true,
             (Judged::Subscribe { .. }, Err(close)) => close.code == 4401,
             // What is wrong with an operation does not matter before one may be asked for.
