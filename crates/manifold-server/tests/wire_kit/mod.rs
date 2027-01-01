@@ -155,6 +155,10 @@ pub const INIT: &str = r#"{"type":"connection_init"}"#;
 pub const ACK: &str = r#"{"type":"connection_ack"}"#;
 pub const PING: &str = r#"{"type":"ping"}"#;
 pub const PONG: &str = r#"{"type":"pong"}"#;
+/// The close of a server that leaves.
+pub const AWAY: &str = "1001: Going away";
+/// The close of a connection on which something panicked that is no operation's.
+pub const PANICKED: &str = "1011: Internal error";
 /// What is heard of a connection that the server has closed without a close frame.
 pub const GONE: &str = "gone";
 

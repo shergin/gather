@@ -114,6 +114,11 @@ impl Hub {
         soon(waiting).await;
     }
 
+    /// Waits for the next number of a channel, as an operation that listens to it does.
+    pub async fn number(&self, name: &str) -> Option<i32> {
+        self.listen(name.to_owned()).next().await
+    }
+
     fn listen(&self, name: String) -> Listener {
         self.change(&name, |channel| channel.opened += 1);
         Listener { hub: self.clone(), name }
@@ -221,9 +226,34 @@ impl Query {
         Ok(squares.get(of).await?.copied())
     }
 
-    async fn panics(&self) -> Option<i32> {
+    /// Panics, as soon as it is asked or when a channel has a number.
+    async fn panics(&self, after: Option<String>) -> Option<i32> {
+        if let Some(name) = after {
+            self.hub.listen(name).next().await;
+        }
         panic!("a resolver of the tests panics")
     }
+
+    fn items(&self, count: i32) -> Vec<Item> {
+        items(count)
+    }
+}
+
+/// One of a list, whose field fails.
+#[derive(Object)]
+struct Item {
+    number: i32,
+}
+
+#[resolvers]
+impl Item {
+    fn fail(&self) -> Result<Option<i32>, String> {
+        Err(format!("failure {}", self.number))
+    }
+}
+
+fn items(count: i32) -> Vec<Item> {
+    (1..=count).map(|number| Item { number }).collect()
 }
 
 #[derive(Object)]
@@ -257,6 +287,10 @@ impl Tick {
     async fn lucky(&self) -> i32 {
         assert_ne!(self.number, 13, "a resolver of the tests panics");
         self.number
+    }
+
+    fn items(&self, count: i32) -> Vec<Item> {
+        items(count)
     }
 
     /// The next number of another channel, which the answer to this event waits for.
@@ -294,6 +328,14 @@ impl Subscription {
         let mut listener = self.hub.listen(to);
         listener.next().await;
         EventStream::poll_fn(move |cx| listener.poll(cx))
+    }
+
+    /// Panics in the place of opening, as soon as it is asked or when a channel has a number.
+    async fn panics(&self, after: Option<String>) -> EventStream<i32> {
+        if let Some(name) = after {
+            self.hub.listen(name).next().await;
+        }
+        panic!("a resolver of the tests panics")
     }
 }
 

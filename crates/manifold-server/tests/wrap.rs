@@ -11,9 +11,9 @@ use std::task::{Context as TaskContext, Poll};
 
 use http::{Request, Response};
 use manifold_server::{Peer, Server};
-use serve_kit::{COMPLETE, Kit, Pieces, events, listen, post, tick};
+use serve_kit::{Kit, Pieces, events, listen, post, tick};
 use tower_service::Service;
-use wire_kit::{ACK, INIT, handshake, heard, one, open_with, serve_with, subscribe, two};
+use wire_kit::{ACK, AWAY, GONE, INIT, handshake, heard, one, open_with, serve_with, subscribe, two};
 
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
 
@@ -119,8 +119,8 @@ async fn events_and_websockets_go_through_a_layer() {
     }
     // And the server winds down as it does without one.
     served.stop();
-    assert_eq!(pieces.rest().await, [COMPLETE]);
-    assert_eq!(client.hear_all(2).await[1], "1001: Going away");
+    assert_eq!(pieces.rest().await, [""; 0]);
+    assert_eq!(client.hear_all(2).await, [AWAY, GONE]);
     drop(client);
     served.ended().await;
 }

@@ -1,5 +1,6 @@
 //! How a server winds down, and how a WebSocket ends that has to: the closes of the server, what
-//! they wait for, and for how long.
+//! they wait for, and for how long. A subscription is let go without a word: its client takes a
+//! `complete` or an `error` for the end of it, and a connection that closes for a reason to ask again.
 
 mod serve_kit;
 mod wire_kit;
@@ -7,17 +8,14 @@ mod wire_kit;
 use futures_util::FutureExt;
 use std::time::Duration;
 
-use manifold_server::Admission;
-use serve_kit::{COMPLETE, Door, Kit, Pieces, Whole, events, listen, ms, post, tick, viewer};
+use serve_kit::{COMPLETE, Door, Kit, Pieces, Whole, events, listen, ms, next, post, tick, viewer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, pause, resume, sleep};
-use wire_kit::{ACK, Client, GONE, INIT, PING, PONG, complete, connect, data, handshake, heard, one, open, serve_with, soon, subscribe, two};
+use wire_kit::{AWAY, Client, GONE, INIT, PING, PONG, complete, connect, data, handshake, heard, one, open, serve_with, soon, subscribe, two};
 
-const AWAY: &str = "1001: Going away";
-const PANICKED: &str = "1011: Internal error";
-/// The refusal of a subscription that was stopped before it had opened.
-fn refused(id: &str) -> String {
-    format!(r#"{{"id":"{id}","type":"error","payload":[{{"message":"the subscription was not opened: the request was stopped","locations":[{{"line":1,"column":16}}]}}]}}"#)
+/// A subscription whose answer to an event of `to` waits for a number of `by`.
+fn held(to: &str, by: &str) -> String {
+    format!(r#"subscription {{ listen(to: "{to}") {{ number held(by: "{by}") }} }}"#)
 }
 
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
@@ -25,7 +23,7 @@ const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
 // ---- A WebSocket ------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_websocket_ends_its_operations_and_is_closed() {
+async fn a_websocket_lets_its_subscriptions_go_and_is_closed() {
     let kit = Kit::new();
     let mut served = kit.serve().await;
     let mut client = connect(served.address).await;
@@ -37,23 +35,20 @@ async fn a_websocket_ends_its_operations_and_is_closed() {
     assert_eq!(kit.handler.idle().now_or_never(), None);
 
     served.stop();
-    let mut last = client.hear_all(4).await;
-    last[..2].sort();
-    assert_eq!(last, [complete("a"), complete("b"), AWAY.to_owned(), GONE.to_owned()]);
+    assert_eq!(client.hear_all(2).await, [AWAY, GONE]);
     soon(kit.handler.idle()).await;
     served.ended().await;
     assert_eq!((kit.hub.dropped("a"), kit.hub.dropped("b")), (1, 1));
 }
 
-/// A connection that winds down with this query running on it, and a subscription that has
-/// ended, so that the client knows.
+/// A connection that winds down with this query running on it, and that has let a subscription go.
 async fn winding_down(kit: &Kit, client: &mut Client) {
     client.say(&subscribe("q", r#"{ hello wait(on: "q") }"#)).await;
     client.say(&subscribe("s", &listen("s"))).await;
     kit.hub.until("q", |channel| channel.opened == 1).await;
     kit.hub.until("s", |channel| channel.opened == 1).await;
     kit.handler.shutdown();
-    assert_eq!(client.hear().await, complete("s"));
+    kit.hub.until("s", |channel| channel.dropped == 1).await;
 }
 
 #[tokio::test]
@@ -90,7 +85,7 @@ async fn a_query_on_a_websocket_that_winds_down_has_its_time_and_no_more() {
 }
 
 #[tokio::test]
-async fn a_websocket_that_winds_down_takes_queries_and_refuses_subscriptions() {
+async fn a_websocket_that_winds_down_takes_queries_and_starts_no_subscription() {
     let kit = Kit::new();
     let served = kit.serve().await;
     let mut client = connect(served.address).await;
@@ -100,23 +95,69 @@ async fn a_websocket_that_winds_down_takes_queries_and_refuses_subscriptions() {
     client.say(&subscribe("2", "mutation { add(by: 4) }")).await;
     assert_eq!(client.hear_all(2).await, [data("2", r#"{"add":4}"#), complete("2")]);
     client.say(&subscribe("3", &listen("late"))).await;
-    assert_eq!(client.hear().await, refused("3"));
     client.say(PING).await;
+    // Nothing is said of it: what follows is the answer to what came behind it.
     assert_eq!(client.hear().await, PONG);
-    assert_eq!(kit.hub.taken("late"), 0);
+    assert_eq!(kit.hub.opened("late"), 0);
     kit.hub.send("q", 5);
     assert_eq!(client.hear_all(3).await[2], AWAY);
 }
 
+/// A handler that is told twice, or a server that is told after its handler was, does nothing more.
 #[tokio::test]
-async fn a_subscription_on_a_websocket_that_has_not_opened_is_refused() {
+async fn winding_down_twice_is_winding_down_once() {
+    let kit = Kit::new();
+    let mut served = kit.serve().await;
+    let (mut client, mut idle) = (connect(served.address).await, connect(served.address).await);
+    winding_down(&kit, &mut client).await;
+    kit.handler.shutdown();
+    assert_eq!(idle.hear_all(2).await, [AWAY, GONE]);
+    served.stop();
+    kit.hub.send("q", 5);
+    let answer = data("q", r#"{"hello":"hello, world","wait":5}"#);
+    assert_eq!(client.hear_all(4).await, [answer, complete("q"), AWAY.to_owned(), GONE.to_owned()]);
+    served.ended().await;
+}
+
+#[tokio::test]
+async fn an_event_that_is_being_answered_on_a_websocket_has_its_whole_answer() {
+    for through_server in [true, false] {
+        // No ping wakes the connection in the meantime.
+        let kit = Kit::built(|handler| handler.keep_alive(ms(3_600_000)));
+        let mut served = kit.serve().await;
+        let mut client = connect(served.address).await;
+        client.say(&subscribe("1", &held("a", "b"))).await;
+        client.say(&subscribe("idle", &listen("c"))).await;
+        [1, 2].iter().for_each(|number| kit.hub.send("a", *number));
+        kit.hub.until("b", |channel| channel.opened == 1).await;
+        if through_server {
+            served.stop()
+        } else {
+            kit.handler.shutdown()
+        }
+        // The other is let go, and this one is waited for.
+        kit.hub.until("c", |channel| channel.dropped == 1).await;
+        client.say(PING).await;
+        assert_eq!(client.hear().await, PONG);
+        kit.hub.send("b", 7);
+        assert_eq!(client.hear_all(3).await, [&data("1", r#"{"listen":{"number":1,"held":7}}"#), AWAY, GONE]);
+        // The second event was there, and was not taken.
+        assert_eq!((kit.hub.taken("a"), kit.hub.dropped("a")), (1, 1));
+        soon(kit.handler.idle()).await;
+        assert_eq!(kit.replies(), [r#"nobody: {"data":{"listen":{"number":1,"held":7}}}"#]);
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_on_a_websocket_that_has_not_opened_is_let_go() {
     let kit = Kit::new();
     let served = kit.serve().await;
     let mut client = connect(served.address).await;
     client.say(&subscribe("1", r#"subscription { later(to: "a") }"#)).await;
     kit.hub.until("a", |channel| channel.opened == 1).await;
     kit.handler.shutdown();
-    assert_eq!(client.hear_all(2).await, [refused("1"), AWAY.to_owned()]);
+    assert_eq!(client.hear_all(2).await, [AWAY, GONE]);
+    assert_eq!((kit.hub.dropped("a"), kit.replies()), (1, vec![]));
 }
 
 #[tokio::test]
@@ -136,7 +177,7 @@ async fn a_websocket_whose_source_always_has_an_event_ends_too() {
         }
     })
     .await;
-    assert_eq!((last, client.hear().await), (complete("1"), AWAY.to_owned()));
+    assert_eq!((last, client.hear().await), (AWAY.to_owned(), GONE.to_owned()));
 }
 
 #[tokio::test]
@@ -202,41 +243,17 @@ async fn a_client_that_does_not_answer_a_close_is_waited_for_a_little() {
     assert!(start.elapsed() > ms(1_000) && start.elapsed() <= ms(5_010), "{:?}", start.elapsed());
 }
 
-// ---- A panic ----------------------------------------------------------------------------
-
+/// A gate that is being asked has nothing more to say for a server that leaves.
 #[tokio::test]
-async fn a_resolver_that_panics_closes_its_websocket_and_no_other() {
-    let kit = Kit::new();
-    let served = kit.serve().await;
-    let (mut client, mut other) = (connect(served.address).await, connect(served.address).await);
-    client.say(&subscribe("1", &listen("a"))).await;
-    kit.hub.until("a", |channel| channel.opened == 1).await;
-    client.say(&subscribe("2", "{ panics }")).await;
-    assert_eq!(client.hear_all(2).await, [PANICKED, GONE]);
-    kit.hub.until("a", |channel| channel.dropped == 1).await;
-    other.say(&subscribe("1", "{ hello }")).await;
-    assert_eq!(other.hear().await, data("1", r#"{"hello":"hello, world"}"#));
-    drop(other);
-    soon(kit.handler.idle()).await;
-}
-
-#[tokio::test]
-async fn a_gate_that_panics_closes_the_websocket() {
-    let greeting = Door::new().greeting(|_, _| async { panic!("a gate of the tests panics") });
-    let kit = Kit::with(greeting, |handler| handler);
+async fn a_websocket_whose_gate_is_being_asked_is_closed() {
+    let kit = Kit::with(Door::new().greeting(|_, _| std::future::pending()), |handler| handler.hello(ms(3_600_000)));
     let served = kit.serve().await;
     let mut client = open(served.address).await;
     client.say(INIT).await;
-    assert_eq!(client.hear_all(2).await, [PANICKED, GONE]);
-    soon(kit.handler.idle()).await;
-
-    let replying = Door::new().greeting(|_, _| async { Ok(Admission::default()) }).replying(|| panic!("a gate of the tests panics"));
-    let kit = Kit::with(replying, |handler| handler);
-    let served = kit.serve().await;
-    let mut client = open(served.address).await;
-    client.say(INIT).await;
-    client.say(&subscribe("1", "{ hello }")).await;
-    assert_eq!(client.hear_all(3).await, [ACK, PANICKED, GONE]);
+    client.say(PING).await;
+    assert_eq!(client.hear().await, PONG);
+    kit.handler.shutdown();
+    assert_eq!(client.hear_all(2).await, [AWAY, GONE]);
     soon(kit.handler.idle()).await;
 }
 
@@ -299,11 +316,87 @@ async fn streams_of_events_end_with_their_server() {
         assert_eq!(stream.next().await, tick(1));
     }
     served.stop();
+    // The response comes to its end as it does when a stream is over, and says no more.
     for mut stream in streams {
-        assert_eq!(stream.rest().await.concat(), COMPLETE);
+        assert_eq!(stream.rest().await.concat(), "");
     }
     served.ended().await;
     first.closed().await;
+}
+
+#[tokio::test]
+async fn an_event_that_is_being_answered_as_a_stream_has_its_whole_answer() {
+    let kit = Kit::new();
+    let mut served = kit.serve().await;
+    let (mut first, second) = (one(served.address).await, two(served.address).await);
+    let streams = [("a", "b", first.send(events(&held("a", "b"))).await), ("c", "d", second.send(events(&held("c", "d"))).await)];
+    for (to, by, _) in &streams {
+        [1, 2].iter().for_each(|number| kit.hub.send(to, *number));
+        kit.hub.until(by, |channel| channel.opened == 1).await;
+    }
+    served.stop();
+    sleep(ms(50)).await;
+    assert!(!served.serving.is_finished());
+    for (to, by, response) in streams {
+        kit.hub.send(by, 7);
+        assert_eq!(Pieces(response.into_body()).rest().await.concat(), next(r#"{"data":{"listen":{"number":1,"held":7}}}"#));
+        assert_eq!((kit.hub.taken(to), kit.hub.dropped(to)), (1, 1));
+    }
+    served.ended().await;
+}
+
+/// The answer to an event has no time of its own, and the grace is what bounds it.
+#[tokio::test]
+async fn a_server_waits_no_longer_than_its_grace_for_the_answer_to_an_event() {
+    let kit = Kit::built(|handler| handler.time(ms(100)).keep_alive(ms(3_600_000)));
+    let mut served = serve_with(&kit.handler, |server| server.grace(ms(2_000))).await;
+    let (mut first, mut client) = (one(served.address).await, connect(served.address).await);
+    let response = first.send(events(&held("a", "never"))).await;
+    client.say(&subscribe("1", &held("b", "neither"))).await;
+    for (to, by) in [("a", "never"), ("b", "neither")] {
+        kit.hub.send(to, 1);
+        kit.hub.until(by, |channel| channel.opened == 1).await;
+    }
+    pause();
+    let start = Instant::now();
+    served.stop();
+    served.ended().await;
+    assert!(start.elapsed() >= ms(2_000) && start.elapsed() < ms(2_100), "{:?}", start.elapsed());
+    // Neither was cut short. Both go on for as long as the runtime does.
+    resume();
+    assert_eq!((kit.hub.dropped("never"), kit.hub.dropped("neither")), (0, 0));
+    ["never", "neither"].iter().for_each(|name| kit.hub.send(name, 7));
+    assert_eq!(Pieces(response.into_body()).rest().await.concat(), next(r#"{"data":{"listen":{"number":1,"held":7}}}"#));
+    assert_eq!(client.hear_all(2).await, [&data("1", r#"{"listen":{"number":1,"held":7}}"#), AWAY]);
+}
+
+/// A server that leaves has the same to say to each of them at once, and waits for the last.
+#[tokio::test]
+async fn a_server_with_everything_at_once_goes_on_to_every_answer() {
+    let kit = Kit::new();
+    let mut served = kit.serve().await;
+    let address = served.address;
+    let asking = tokio::spawn(async move { one(address).await.ask(post(r#"{ wait(on: "a") }"#)).await });
+    let second = two(address).await;
+    let query = Pieces(second.send(events(r#"{ wait(on: "b") }"#)).await.into_body());
+    let quiet = Pieces(second.send(events(&listen("c"))).await.into_body());
+    let mut client = connect(address).await;
+    client.say(&subscribe("1", r#"{ wait(on: "d") }"#)).await;
+    client.say(&subscribe("2", &listen("e"))).await;
+    for name in ["a", "b", "c", "d", "e"] {
+        kit.hub.until(name, |channel| channel.opened == 1).await;
+    }
+    served.stop();
+    let (mut query, mut quiet) = (query, quiet);
+    assert_eq!(quiet.rest().await.concat(), "");
+    for (number, name) in (1..).zip(["a", "b", "d"]) {
+        assert!(!served.serving.is_finished());
+        kit.hub.send(name, number);
+    }
+    asking.await.unwrap().is(200, r#"{"data":{"wait":1}}"#);
+    assert_eq!(query.rest().await.concat(), next(r#"{"data":{"wait":2}}"#) + COMPLETE);
+    assert_eq!(client.hear_all(4).await, [&data("1", r#"{"wait":3}"#), &complete("1"), AWAY, GONE]);
+    served.ended().await;
 }
 
 #[tokio::test]
@@ -383,6 +476,6 @@ async fn a_server_that_is_told_at_once_serves_nothing() {
     soon(manifold_server::Server::new(kit.handler.clone()).serve(listener, async {})).await;
     assert!(TcpStream::connect(address).await.is_err());
     // The handler was told to wind down too.
-    assert_eq!(kit.stream(&listen("a")).await.rest().await, [COMPLETE]);
+    assert_eq!(kit.stream(&listen("a")).await.rest().await, [""; 0]);
     Whole::of(soon(kit.handler.handle(post("{ hello }"))).await).await.is(200, HELLO);
 }
