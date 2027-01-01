@@ -254,7 +254,8 @@ returns the context that the connection's operations run with.
 - Bound how long a message may be where you read it. `Socket::operations` says how many operations
   run on a connection, for a server that bounds that.
 - To end a connection from the server's side, give the `Request` a `Stop` and call `now`. Every
-  subscription then ends with a `complete`, after which the connection can be closed.
+  operation then ends, a subscription that has started with a `complete`. When `Socket::operations`
+  is 0 the connection can be closed.
 - `Socket::next_with_reply` gives the `Reply` of a message as well, for a server that logs or bills
   by it. `EventBody` has the same.
 

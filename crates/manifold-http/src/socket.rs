@@ -22,7 +22,7 @@ use manifold_engine::json::write_json_str;
 use manifold_plan::{Refusal, Reply, Subscription};
 
 use crate::endpoint::Endpoint;
-use crate::params::{self, Params};
+use crate::params::{self, Params, Unread};
 
 /// Why a connection is to be closed: the code and the reason of a WebSocket close frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +100,8 @@ struct Operation<'a> {
 /// `next` may be given up at any time, to take a message say: what was being waited for is
 /// kept, and the next call waits for it again. Dropping the socket ends every operation on
 /// it. A server that is to end them itself, and go on to close the connection, stops the
-/// request ([`Stop`](manifold_engine::Stop)): each subscription then ends with a `complete`.
+/// request ([`Stop`](manifold_engine::Stop)): every operation then ends with the messages
+/// that it has still to send, which for a subscription that has started is a `complete`.
 ///
 /// ```
 /// use manifold::{EventStream, Object, Request, Schema, resolvers};
@@ -157,8 +158,9 @@ pub struct Socket<'a> {
     endpoint: &'a Endpoint,
     request: Request<'a>,
     operations: Vec<Operation<'a>>,
-    /// Which operation is asked first, so that none waits behind one that always has
-    /// something.
+    /// Where the next round of asking begins: behind the operation that had something last,
+    /// so that none waits behind one that always has something. It is at most the number of
+    /// operations.
     turn: usize,
     outbox: VecDeque<String>,
     closed: Option<Close>,
@@ -214,9 +216,24 @@ impl<'a> Socket<'a> {
         self.closed.is_some()
     }
 
+    /// Adds an operation as the last of the round, behind those that wait for their turn.
+    fn start(&mut self, operation: Operation<'a>) {
+        self.operations.insert(self.turn, operation);
+        self.turn += 1;
+    }
+
+    /// Drops the operation of this id, if there is one, and leaves the others their turns.
+    fn end(&mut self, id: &str) {
+        if let Some(at) = self.operations.iter().position(|operation| operation.id == id) {
+            self.operations.remove(at);
+            self.turn -= usize::from(at < self.turn);
+        }
+    }
+
     fn close(&mut self, code: u16, reason: impl Into<String>) {
         // Nothing runs on a connection that is closed.
         self.operations.clear();
+        self.turn = 0;
         self.outbox.clear();
         self.closed = Some(Close::new(code, reason));
     }
@@ -254,7 +271,8 @@ impl<'a> Socket<'a> {
                 let asked = match message.payload.map(params::from_json) {
                     Some(Ok(params)) if params.document.is_some() => params,
                     Some(Ok(_)) => return self.close(4400, "the `payload` of a `subscribe` has no `query`, which is the document it asks for"),
-                    Some(Err(params::Unread::Syntax(wrong) | params::Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
+                    Some(Err(Unread::Syntax(wrong))) => return self.close(4400, format!("the `payload` {wrong}")),
+                    Some(Err(Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
                     None => return self.close(4400, "a `subscribe` has no `payload`"),
                 };
                 let Params { document, operation, variables } = asked;
@@ -265,11 +283,11 @@ impl<'a> Socket<'a> {
                         Err(refusal) => Step::Refused(refusal),
                     }
                 });
-                self.operations.push(Operation { id: id.into_owned(), waiting });
+                self.start(Operation { id: id.into_owned(), waiting });
             }
             "complete" => match message.id {
                 // An id that no operation runs under is one that ended already.
-                Some(id) => self.operations.retain(|operation| operation.id != *id),
+                Some(id) => self.end(&id),
                 None => self.close(4400, "a `complete` has no `id`, which is a string"),
             },
             other => self.close(4400, format!("`{}` is not a message that a client sends", brief(other))),

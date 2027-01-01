@@ -23,7 +23,8 @@ pub(crate) struct Params<'a> {
 /// Why the parameters of a request could not be read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unread {
-    /// The body is not JSON.
+    /// The text is not JSON. What is wrong is said of the text, whose name goes before it:
+    /// `is not JSON: a value is expected`.
     Syntax(String),
     /// The parameters are there to be read and are not what a request has: one is of the
     /// wrong kind, or given twice.
@@ -105,8 +106,8 @@ pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
         let at = Location::of(text, u32::try_from(offset(&lexer)).unwrap_or(u32::MAX));
         let (line, column) = (at.line, at.column);
         return Err(Unread::Syntax(match problem(&error) {
-            Some(problem) => format!("the body of the request is not JSON: {problem}, at line {line}, column {column}"),
-            None => format!("the body of the request nests deeper than {MAX_DEPTH} levels, at line {line}, column {column}"),
+            Some(problem) => format!("is not JSON: {problem}, at line {line}, column {column}"),
+            None => format!("nests deeper than {MAX_DEPTH} levels, at line {line}, column {column}"),
         }));
     }
     match shape {

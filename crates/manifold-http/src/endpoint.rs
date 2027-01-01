@@ -317,7 +317,7 @@ impl Endpoint {
             "POST" => match http.content_type {
                 Some(content_type) if media::is_json(content_type) => match std::str::from_utf8(http.body) {
                     Ok(text) => params::from_json(text),
-                    Err(_) => Err(Unread::Syntax("the body of the request is not UTF-8".to_owned())),
+                    Err(_) => Err(Unread::Syntax("is not UTF-8".to_owned())),
                 },
                 Some(_) => return Err(wrong(415, "the body of a request is to be JSON, with the content type application/json")),
                 None => return Err(wrong(415, "the request does not say what its body is: it is to have the content type application/json")),
@@ -327,7 +327,7 @@ impl Endpoint {
         match params {
             Ok(params) if params.document.is_some() => Ok(params),
             Ok(_) => Err(wrong(422, "the request has no `query`, which is the document it asks for")),
-            Err(Unread::Syntax(message)) => Err(Wrong { status: 400, message }),
+            Err(Unread::Syntax(wrong)) => Err(Wrong { status: 400, message: format!("the body of the request {wrong}") }),
             Err(Unread::Shape(message)) => Err(Wrong { status: 422, message }),
         }
     }
