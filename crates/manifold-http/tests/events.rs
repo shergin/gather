@@ -1103,7 +1103,7 @@ fn a_stop_of_what_is_being_done() {
     stop.now();
     assert!(woken.is_woken());
     let Poll::Ready(Answer::Events(mut body)) = woken.poll(serving.as_mut()) else { panic!("it is refused with events") };
-    assert_eq!(sent(&mut body), next(&refusal("field `later` was not resolved: the request was stopped", 16)) + COMPLETE);
+    assert_eq!(sent(&mut body), next(&refusal("the subscription was not opened: the request was stopped", 16)) + COMPLETE);
 }
 
 /// A stop that comes before the subscription has opened refuses it, whether its opening waits or
@@ -1111,16 +1111,14 @@ fn a_stop_of_what_is_being_done() {
 /// opened says is an end, and a query has its answer.
 #[test]
 fn a_stop_before_the_opening() {
-    let refused = |message: &str| next(&refusal(message, 16)) + COMPLETE;
-    let not_opened = refused("the subscription was not opened: the request was stopped");
-    let given_up = refused("field `later` was not resolved: the request was stopped");
+    let not_opened = next(&refusal("the subscription was not opened: the request was stopped", 16)) + COMPLETE;
     for (document, expected) in [
         ("subscription { count(to: 2) }", &not_opened),
         ("subscription { always(say: 1) }", &not_opened),
         (r#"subscription { listen(to: "a") { number } }"#, &not_opened),
-        (r#"subscription { later(to: "a") }"#, &given_up),
-        // That is why it was not opened, stopped or not.
-        (r#"subscription { refuse(with: "no") }"#, &refused("no")),
+        (r#"subscription { later(to: "a") }"#, &not_opened),
+        // It is not asked whether it would.
+        (r#"subscription { refuse(with: "no") }"#, &not_opened),
         ("{ hello }", &(data(r#"{"hello":"hello, world"}"#) + COMPLETE)),
     ] {
         for stopped_first in [true, false] {
@@ -1138,7 +1136,7 @@ fn a_stop_before_the_opening() {
                 assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source), "{document}");
             }
             assert_eq!(String::from_utf8(first).unwrap() + &sent(&mut body), *expected, "{document}");
-            assert_eq!(kit.hub.all_listeners(), 0, "{document}");
+            assert_eq!(kit.hub.opened("a"), 0, "{document}");
         }
     }
     let (kit, stop) = (Kit::new(), Stop::new());

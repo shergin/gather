@@ -17,41 +17,6 @@ use manifold_http::{Frame, Socket};
 use manifold_plan::{Reply, Step};
 use socket_kit::*;
 
-const HOUR: Duration = Duration::from_secs(3600);
-
-const HELLO: &str = r#"{"hello":"hello, world"}"#;
-
-/// A time at which everything is over that has an hour or less.
-fn later() -> Instant {
-    Instant::now() + 2 * HOUR
-}
-
-fn wait(on: &str) -> String {
-    format!(r#"{{ wait(on: "{on}") }}"#)
-}
-
-fn listen(to: &str) -> String {
-    format!(r#"subscription {{ listen(to: "{to}") {{ number }} }}"#)
-}
-
-fn opens(to: &str) -> String {
-    format!(r#"subscription {{ later(to: "{to}") }}"#)
-}
-
-fn number(id: &str, number: i32) -> String {
-    data(id, &format!(r#"{{"listen":{{"number":{number}}}}}"#))
-}
-
-/// What is said for a `wait` that was stopped.
-fn wait_stopped(id: &str) -> [String; 2] {
-    [next(id, &format!(r#"{{"errors":{},"data":{{"wait":null}}}}"#, cut("wait", 3, r#""wait""#))), complete(id)]
-}
-
-/// What is said for a subscription that was stopped before it opened.
-fn opening_stopped(id: &str) -> String {
-    error(id, &reason("field `later` was not resolved: the request was stopped", 16))
-}
-
 // ---- The deadline -----------------------------------------------------------------------
 
 #[test]
@@ -192,7 +157,7 @@ fn an_operation_is_stopped_at_its_deadline() {
         socket.expire(deadline);
     }
     let said = said(&mut socket);
-    assert_eq!((of("1", &said), of("2", &said), said.len()), (wait_stopped("1").to_vec(), vec![opening_stopped("2")], 3));
+    assert_eq!((of("1", &said), of("2", &said), said.len()), (wait_stopped("1").to_vec(), vec![not_opened("2")], 3));
     assert_eq!((socket.operations(), kit.hub.all_listeners()), (0, 0));
 }
 
@@ -204,7 +169,7 @@ fn a_time_of_nothing_is_over_at_once() {
     socket.receive(&subscribe("2", &opens("b")));
     socket.expire(Instant::now());
     let said = said(&mut socket);
-    assert_eq!((of("1", &said), of("2", &said), said.len()), (wait_stopped("1").to_vec(), vec![opening_stopped("2")], 3));
+    assert_eq!((of("1", &said), of("2", &said), said.len()), (wait_stopped("1").to_vec(), vec![not_opened("2")], 3));
 }
 
 /// A subscription that was not asked to open yet is refused as one is whose opening waits. What
@@ -292,7 +257,7 @@ fn an_operation_that_is_stopped_takes_no_other_with_it() {
         assert!(socket.deadline().is_some_and(|deadline| deadline > long));
     }
     let stopped = said(&mut socket);
-    assert_eq!((of("short", &stopped), of("short, opens", &stopped), stopped.len()), (wait_stopped("short").to_vec(), vec![opening_stopped("short, opens")], 3));
+    assert_eq!((of("short", &stopped), of("short, opens", &stopped), stopped.len()), (wait_stopped("short").to_vec(), vec![not_opened("short, opens")], 3));
     socket.expire(long);
     assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 4));
     assert_eq!(["a", "b", "c", "d", "e", "f"].map(|name| kit.hub.listeners(name)), [1, 1, 1, 1, 0, 0]);
@@ -409,10 +374,10 @@ fn the_stop_of_the_connection_ends_every_operation() {
             assert_eq!(ends(id), wait_stopped(id));
         }
         for id in ["2", "4"] {
-            assert_eq!(ends(id), [opening_stopped(id)]);
+            assert_eq!(ends(id), [not_opened(id)]);
         }
         // These had opened if they were asked to, and had not if they were not.
-        let expected = if polled { ["5", "6"].map(complete) } else { [not_opened("5"), opening_stopped("6")] };
+        let expected = if polled { ["5", "6"].map(complete) } else { [not_opened("5"), not_opened("6")] };
         assert_eq!((ends("5"), ends("6")), (vec![expected[0].clone()], vec![expected[1].clone()]));
         assert_eq!((all.len(), socket.operations(), socket.deadline(), kit.hub.all_listeners(), socket.is_closed()), (8, 0, None, 0, false));
     }
@@ -577,7 +542,7 @@ fn the_replies_of_what_was_stopped() {
     assert_eq!(said(&mut socket), [""; 0]);
     socket.expire(later());
     let (frame, reply) = block_on(socket.next_with_reply());
-    assert_eq!(line(frame), opening_stopped("2"));
+    assert_eq!(line(frame), not_opened("2"));
     assert!(matches!(reply, Some(Reply::Refused(refusal)) if refusal.step == Step::Source));
 }
 
@@ -681,7 +646,7 @@ fn a_time_that_is_over_at_any_moment() {
         let count = of("2", &all);
         assert!(if polls == 0 { count == [not_opened("2")] } else { count.len() == 10 }, "after {polls}: {all:?}");
         let opening = of("3", &all);
-        assert!(opening.is_empty() || opening == [opening_stopped("3")], "after {polls}: {all:?}");
+        assert!(opening.is_empty() || opening == [not_opened("3")], "after {polls}: {all:?}");
         assert_eq!(socket.operations(), usize::from(opening.is_empty()));
         drop(socket);
         kit.clear();

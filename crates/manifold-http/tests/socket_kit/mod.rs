@@ -6,6 +6,7 @@
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use manifold_engine::Request;
 use manifold_http::{Frame, Socket};
@@ -73,7 +74,7 @@ pub fn cut(field: &str, column: usize, path: &str) -> String {
     format!(r#"[{{"message":"field `{field}` was not resolved: the request was stopped","locations":[{{"line":1,"column":{column}}}],"path":[{path}]}}]"#)
 }
 
-/// A subscription was stopped before it was asked to open. Its field is where that is in every
+/// A subscription was stopped before it had opened. Its field is where that is in every
 /// document of one line that has nothing before it.
 pub fn not_opened(id: &str) -> String {
     error(id, &reason("the subscription was not opened: the request was stopped", 16))
@@ -86,6 +87,38 @@ pub fn too_many(id: &str, most: usize) -> String {
         most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
     };
     error(id, &format!(r#"[{{"message":"{full}"}}]"#))
+}
+
+// ---- Operations that wait ---------------------------------------------------------------
+
+pub const HOUR: Duration = Duration::from_secs(3600);
+
+pub const HELLO: &str = r#"{"hello":"hello, world"}"#;
+
+/// A time at which everything is over that has an hour or less.
+pub fn later() -> Instant {
+    Instant::now() + 2 * HOUR
+}
+
+pub fn wait(on: &str) -> String {
+    format!(r#"{{ wait(on: "{on}") }}"#)
+}
+
+pub fn listen(to: &str) -> String {
+    format!(r#"subscription {{ listen(to: "{to}") {{ number }} }}"#)
+}
+
+pub fn opens(to: &str) -> String {
+    format!(r#"subscription {{ later(to: "{to}") }}"#)
+}
+
+pub fn number(id: &str, number: i32) -> String {
+    data(id, &format!(r#"{{"listen":{{"number":{number}}}}}"#))
+}
+
+/// What is said for a `wait` that was stopped.
+pub fn wait_stopped(id: &str) -> [String; 2] {
+    [next(id, &format!(r#"{{"errors":{},"data":{{"wait":null}}}}"#, cut("wait", 3, r#""wait""#))), complete(id)]
 }
 
 // ---- Listening --------------------------------------------------------------------------
