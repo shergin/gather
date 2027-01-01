@@ -1,15 +1,18 @@
 # An example server
 
 A library that lends books, served as GraphQL over HTTP with
-[Manifold](https://github.com/shergin/manifold). It depends on `manifold`, `manifold-http` and the
-standard library. The data is in memory and is gone when the server stops.
+[Manifold](https://github.com/shergin/manifold): queries, mutations, and a subscription as
+server-sent events or over a WebSocket. It is `manifold` for the schema and `manifold-server` for
+everything between the schema and the network. The data is in memory and is gone when the server
+stops.
 
 ```sh
 cargo run -p manifold-example
 ```
 
 It serves `http://127.0.0.1:8080/graphql`. The environment variable `ADDRESS` gives another address,
-such as `127.0.0.1:3000`.
+such as `127.0.0.1:3000`. Ctrl-C ends it: requests that run are finished, streams of events and
+WebSockets are ended, and the process exits when that is done, or after 10 seconds.
 
 ## Where to look
 
@@ -18,19 +21,19 @@ such as `127.0.0.1:3000`.
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
 | `src/loaders.rs` | lookups by key, one call for all the objects that ask |
 | `src/date.rs` | `Date`, a scalar of the schema's own |
-| `src/app.rs` | the endpoint, the context of a request and what it may lack, its limits, and the codes of errors |
-| `src/store.rs` | the data, each row in an `Arc` that the answers share |
-| `src/server.rs` | HTTP on `std::net` and a small `block_on` |
+| `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log, and the codes of errors |
+| `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
+| `src/main.rs` | the address, and the server until Ctrl-C |
 | `tests/schema.graphql` | the schema that all this makes, held to by a test |
 
-`src/server.rs` is there so that the example needs nothing else. It takes one request on each
-connection and starts a thread for it. Use a real HTTP server in a real service. It calls
-`Endpoint::answer_with_reply` as `App::answer` does here, or `Endpoint::answer` if it has no use for
-what a request was charged.
+`App` in `src/app.rs` is the application as `manifold-server` sees it, a `Gate`. Its `admit` is asked
+about each request before the body is read, and answers with the context that resolvers read, with the
+reader who is asking in it, or with the response that refuses the request. `admit_socket` is the same
+for a WebSocket. `replied` is told of each reply, and writes the log.
 
-`App::new` asks `Service::lacking` whether the context that requests are given has every context
-value and loader that a resolver takes, and fails with the list of what it lacks. The viewer is
-added for each request, so the check is made with a context that has one.
+`app::library` puts the handler together. It asks `Service::lacking` whether the context that requests
+are given has every context value and loader that a resolver takes, and fails with the list of what it
+lacks. The viewer is added for each request, so the check is made with a context that has one.
 
 ## Requests
 
@@ -101,27 +104,103 @@ curl -g 'http://127.0.0.1:8080/graphql?query={me{name}}'
 {"data":{"me":null}}
 ```
 
+An `Authorization` that names no reader is refused with status 401, and the body is not read:
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer nobody' \
+  -d '{ "query": "{ me { name } }" }'
+```
+
+```text
+no reader is known by this `Authorization`
+```
+
+## Events
+
+`reviewAdded` is a subscription to the reviews that are added, of one book or of any. A client that
+accepts `text/event-stream` is sent an event for each. `-N` has curl print them as they come:
+
+```sh
+curl -N http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+  -d '{ "query": "subscription { reviewAdded(book: \"book-2\") { rating text reader { name } book { title averageRating } } }" }'
+```
+
+It waits. Add a review from another terminal:
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer reader-3' \
+  -d '{ "query": "mutation { addReview(review: { book: \"book-2\", rating: 4, text: \"Lonely.\" }) { id } }" }'
+```
+
+The first one prints:
+
+```text
+event: next
+data: {"data":{"reviewAdded":{"rating":4,"text":"Lonely.","reader":{"name":"Cleo"},"book":{"title":"The Last Man","averageRating":4}}}}
+```
+
+It goes on until either side ends it. When the server is the one, the last event is `complete`.
+
+## A WebSocket
+
+The same address takes a WebSocket with the protocol `graphql-transport-ws`, which the client library
+`graphql-ws` speaks. This needs no library. Paste it into the console of a browser, or save it as
+`reviews.mjs` and run it with Node 22 or later:
+
+```js
+const socket = new WebSocket("ws://127.0.0.1:8080/graphql", "graphql-transport-ws");
+const send = (message) => socket.send(JSON.stringify(message));
+const ask = (id, query) => send({ id, type: "subscribe", payload: { query } });
+socket.onopen = () => send({ type: "connection_init", payload: { authorization: "Bearer reader-2" } });
+socket.onclose = ({ code, reason }) => console.log(code, reason);
+socket.onmessage = ({ data }) => {
+  console.log(data);
+  if (JSON.parse(data).type === "connection_ack") {
+    ask("1", "subscription { reviewAdded { rating reader { name } } }");
+    ask("2", 'mutation { addReview(review: { book: "book-4", rating: 5 }) { id } }');
+  }
+};
+```
+
+```text
+{"type":"connection_ack"}
+{"id":"2","type":"next","payload":{"data":{"addReview":{"id":"review-6"}}}}
+{"id":"1","type":"next","payload":{"data":{"reviewAdded":{"rating":5,"reader":{"name":"Bob"}}}}}
+{"id":"2","type":"complete"}
+```
+
+Operation 1 goes on, and prints each review that is added. A browser sets no headers on a WebSocket,
+so a page says who it is in the payload of `connection_init`. A client that can set headers may send
+`Authorization` with the handshake, and leave the payload out. If either names no reader, the
+connection is closed with the code 4403.
+
 ## Limits
 
-`Limits` in `src/app.rs` has what one request may use: 1,000 points, 10,000 objects, 1 MiB of data,
-50 errors, 2 seconds, and a body of 64 KiB. `copiesOnShelf` costs 10 points for each book, and a
-request that asks for more than it can pay is cut short. After 2 seconds a request answers with what
-it has. In both cases the fields that are missing have an error with the code `CUT_SHORT`.
+`app::library` says what one request may use: 1,000 points, 10,000 objects, 1 MiB of data, 50 errors,
+2 seconds, and a body of 64 KiB. `copiesOnShelf` costs 10 points for each book, and a request that
+asks for more than it can pay is cut short. After 2 seconds a request answers with what it has. In
+both cases the fields that are missing have an error with the code `CUT_SHORT`.
+
+A subscription lasts for longer than 2 seconds: the time is for it to begin. Each of its events is
+answered with the whole budget.
 
 ## The log
 
-The server writes a line to standard error for each request to `/graphql` that it hands to the
-endpoint: what it was charged, how many errors there were, and why it was cut short, if it was. Two
-requests like the ones above, the one that is refused, a body that is not said to be JSON, and a
-request for more copies than 1,000 points pay for:
+The server writes a line to standard error for each reply: who asked, what it was charged, how many
+errors there were, and why it was cut short, if it was. Each event of a subscription is a reply.
+These are the first five requests above, and one for more copies than 1,000 points pay for:
 
 ```text
-POST 200: points: 20, errors: 0
-POST 294: points: 0, errors: 1
-POST 422: refused at Validation, errors: 1
-POST 415: no request of GraphQL
-POST 294: points: 1000, errors: 120, cut short: Points
+nobody: points: 20, errors: 0
+nobody: points: 0, errors: 0
+reader-2: points: 2, errors: 0
+reader-2: points: 0, errors: 1
+nobody: refused at Validation, errors: 1
+nobody: points: 1000, errors: 120, cut short: Points
 ```
+
+What is turned away before it gets to the schema has no line: a reader nobody knows, a body that is
+not JSON.
 
 ## Tests
 
@@ -129,6 +208,6 @@ POST 294: points: 1000, errors: 120, cut short: Points
 cargo test -p manifold-example
 ```
 
-`tests/http.rs` starts servers on free ports and speaks HTTP to them. `tests/service.rs` runs
-requests without a connection. It counts the calls of the loaders, and checks what the server is
+`tests/http.rs` starts servers on free ports and speaks HTTP and WebSockets to them. `tests/service.rs`
+runs requests without a connection. It counts the calls of the loaders, and checks what the server is
 told of a request: its points, whether it was cut short, and why a field failed.
