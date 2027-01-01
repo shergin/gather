@@ -1,49 +1,50 @@
 //! The example without a connection: its schema, how often it asks the store, and what the
 //! server is told of a request besides the response.
 
-use std::time::Duration;
-
-use manifold::{Budget, Context, Cut, Reply, Request, Response, Stop};
-use manifold_example::app::{App, Limits, Shelf};
+use manifold::{Budget, Context, Cut, Reply, Request, Response};
+use manifold_example::app::{self, App};
 use manifold_example::schema::Problem;
-use manifold_example::server::block_on;
-use manifold_example::store::{Store, Tables};
 use manifold_http::HttpRequest;
+use manifold_server::Handler;
 
-fn run(app: &App, document: &str) -> String {
-    let context = app.context(None);
-    let reply = block_on(app.endpoint.service().execute(document, None, None, Request::new(&context)), Duration::from_secs(20), &Stop::new());
+fn sample() -> Handler<App> {
+    app::sample().unwrap().build()
+}
+
+async fn run(library: &Handler<App>, document: &str) -> String {
+    let context = library.gate().context(None);
+    let reply = library.endpoint().service().execute(document, None, None, Request::new(&context)).await;
     String::from_utf8(reply.to_json()).unwrap()
 }
 
-#[test]
-fn a_list_asks_a_loader_once() {
-    let app = App::sample().unwrap();
-    let answer = run(&app, "{ books { author { name } } }");
+#[tokio::test]
+async fn a_list_asks_a_loader_once() {
+    let library = sample();
+    let answer = run(&library, "{ books { author { name } } }").await;
     let names = ["Mary Shelley", "Jules Verne", "Ada Lovelace", "Mary Shelley"].map(|name| format!(r#"{{"author":{{"name":"{name}"}}}}"#));
     assert_eq!(answer, format!(r#"{{"data":{{"books":[{}]}}}}"#, names.join(",")));
-    assert_eq!(app.store.lookups(), 1);
+    assert_eq!(library.gate().store.lookups(), 1);
 }
 
-#[test]
-fn two_fields_share_the_call_of_a_loader() {
-    let app = App::sample().unwrap();
-    let answer = run(&app, "{ books(first: 2) { averageRating reviews { rating } } }");
+#[tokio::test]
+async fn two_fields_share_the_call_of_a_loader() {
+    let library = sample();
+    let answer = run(&library, "{ books(first: 2) { averageRating reviews { rating } } }").await;
     let books = r#"{"averageRating":4.5,"reviews":[{"rating":5},{"rating":4}]},{"averageRating":3,"reviews":[{"rating":3}]}"#;
     assert_eq!(answer, format!(r#"{{"data":{{"books":[{books}]}}}}"#));
-    assert_eq!(app.store.lookups(), 1);
+    assert_eq!(library.gate().store.lookups(), 1);
 }
 
 /// What the server gets for a body: the status, and the reply if there is one.
-fn answer(app: &App, body: &str) -> (u16, Option<Reply>) {
+async fn answer(library: &Handler<App>, budget: Budget, body: &str) -> (u16, Option<Reply>) {
     let request = HttpRequest { method: "POST", query: "", content_type: Some("application/json"), accept: None, body: body.as_bytes() };
-    let (response, reply) = app.answer(request, None);
+    let context = library.gate().context(None);
+    let (response, reply) = library.endpoint().answer_with_reply(request, Request::new(&context).budget(budget)).await;
     (response.status, reply)
 }
 
-#[track_caller]
-fn answered(app: &App, body: &str) -> Response {
-    match answer(app, body) {
+async fn answered(library: &Handler<App>, budget: Budget, body: &str) -> Response {
+    match answer(library, budget, body).await {
         (_, Some(Reply::Answered(response))) => response,
         (status, reply) => panic!("it ran, and is answered with {status} and {reply:?}"),
     }
@@ -51,46 +52,45 @@ fn answered(app: &App, body: &str) -> Response {
 
 /// Ten points for each book that someone goes to the shelf for, and one for each that the
 /// reviews are asked of, with one more for the key that the loader is given.
-#[test]
-fn the_server_is_told_what_a_request_was_charged() {
-    let app = App::sample().unwrap();
+#[tokio::test]
+async fn the_server_is_told_what_a_request_was_charged() {
+    let library = sample();
     for (body, spent) in
         [(r#"{"query":"{ books { title } }"}"#, 0), (r#"{"query":"{ books(first: 3) { copiesOnShelf } }"}"#, 30), (r#"{"query":"{ books(first: 3) { reviews { rating } } }"}"#, 6)]
     {
-        let response = answered(&app, body);
+        let response = answered(&library, Budget::UNLIMITED, body).await;
         assert_eq!((response.spent, response.cut, response.errors.len()), (spent, None, 0), "{body}");
     }
 }
 
-#[test]
-fn the_server_is_told_that_a_request_was_cut_short() {
-    let limits = Limits { budget: Budget { points: 20, ..Budget::UNLIMITED }, ..Limits::default() };
-    let app = App::new(Store::new(Tables::sample()), Shelf::new(Tables::sample_shelf(), Duration::ZERO), limits).unwrap();
-    let response = answered(&app, r#"{"query":"{ books(first: 3) { copiesOnShelf } }"}"#);
+#[tokio::test]
+async fn the_server_is_told_that_a_request_was_cut_short() {
+    let budget = Budget { points: 20, ..Budget::UNLIMITED };
+    let response = answered(&sample(), budget, r#"{"query":"{ books(first: 3) { copiesOnShelf } }"}"#).await;
     assert_eq!((response.spent, response.cut, response.errors.len()), (0, Some(Cut::Points), 3));
 }
 
-#[test]
-fn the_server_is_told_why_a_field_failed() {
-    let app = App::sample().unwrap();
-    let response = answered(&app, r#"{"query":"{ node(id: \"reader-2\") { ... on Reader { email } } }"}"#);
+#[tokio::test]
+async fn the_server_is_told_why_a_field_failed() {
+    let library = sample();
+    let response = answered(&library, Budget::UNLIMITED, r#"{"query":"{ node(id: \"reader-2\") { ... on Reader { email } } }"}"#).await;
     assert!(matches!(response.errors[0].source::<Problem>(), Some(Problem::Unauthenticated)), "{:?}", response.errors);
 }
 
-#[test]
-fn the_server_is_told_of_a_request_that_did_not_run() {
-    let app = App::sample().unwrap();
-    assert!(matches!(answer(&app, r#"{"query":"{ price }"}"#), (422, Some(Reply::Refused(_)))));
-    assert!(matches!(answer(&app, "{}"), (422, None)));
+#[tokio::test]
+async fn the_server_is_told_of_a_request_that_did_not_run() {
+    let library = sample();
+    assert!(matches!(answer(&library, Budget::UNLIMITED, r#"{"query":"{ price }"}"#).await, (422, Some(Reply::Refused(_)))));
+    assert!(matches!(answer(&library, Budget::UNLIMITED, "{}").await, (422, None)));
 }
 
-/// `App::new` fails if a request would lack something. This one does not, and it is the viewer,
+/// `app::library` fails if a request would lack something. This one does not, and it is the viewer,
 /// whom each request brings, that makes the context whole.
 #[test]
 fn a_request_lacks_nothing() {
-    let app = App::sample().unwrap();
-    let service = app.endpoint.service();
-    assert_eq!(service.lacking(&app.context(None)), [""; 0]);
+    let library = sample();
+    let service = library.endpoint().service();
+    assert_eq!(service.lacking(&library.gate().context(None)), [""; 0]);
     let lacking = service.lacking(&Context::new());
     assert_eq!(lacking.len(), 7, "{lacking:#?}");
     assert!(lacking.contains(&"the context has no context value of type `manifold_example::schema::Viewer`".to_owned()), "{lacking:#?}");
@@ -99,6 +99,6 @@ fn a_request_lacks_nothing() {
 
 #[test]
 fn the_schema_is_what_the_types_say() {
-    let app = App::sample().unwrap();
-    assert_eq!(app.endpoint.service().schema().to_string(), include_str!("schema.graphql").trim_end());
+    let library = sample();
+    assert_eq!(library.endpoint().service().schema().to_string(), include_str!("schema.graphql").trim_end());
 }
