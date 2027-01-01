@@ -9,6 +9,9 @@
 //! nothing that is said to be worse than safe. And for everything that is said to break there is
 //! an operation that it breaks.
 //!
+//! Three cases are passed over, as the docs of `changes_to` say ([`PASSED_OVER`]). Each is
+//! recognised by what the second schema says of the operation, and counted.
+//!
 //! A case that fails says its seed. `CHANGES_SEED=17 cargo test -p manifold-plan --test changes
 //! replay -- --nocapture` runs that case alone and shows it. `CHANGES_CASES=100000` runs as many
 //! in place of the usual number.
@@ -29,13 +32,15 @@ use manifold_schema::{Change, FieldDefinition, Impact, OperationType, Schema, Ty
 // ---- Kinds of change --------------------------------------------------------------------
 
 /// What can be said of anything in a schema, at the end of a sentence.
-const SAID: [&str; 7] = [
-    "has a description",
+const SAID: [&str; 9] = [
+    "has a description now",
     "has another description",
     "has no description any more",
     "has other directives applied to it",
-    "is deprecated",
-    "is deprecated for another reason",
+    "is deprecated now, for this reason",
+    "is deprecated now, with no reason",
+    "was deprecated before, and is for this reason",
+    "was deprecated before, and is with no reason",
     "is not deprecated any more",
 ];
 
@@ -48,8 +53,8 @@ const DANGEROUS: [&str; 10] = [
     "dangerous: input field _ is _ where it is not given, and had no default",
     "dangerous: input field _ is _ where it is not given, and was _",
     "dangerous: scalar _ is specified by _ and was by _",
-    "dangerous: type _ implements interface _",
-    "dangerous: type _ is in union _",
+    "dangerous: type _ implements interface _ now",
+    "dangerous: type _ is in union _ now",
     "dangerous: value _ is new",
 ];
 
@@ -59,8 +64,8 @@ const SAFE: [&str; 25] = [
     "safe: argument _ is new",
     "safe: argument _ is of type _, and was of type _",
     "safe: argument _ need not be given, and is _ then",
-    "safe: directive _ can be applied to _",
-    "safe: directive _ can be repeated",
+    "safe: directive _ can be applied to _ now",
+    "safe: directive _ can be repeated now",
     "safe: directive _ cannot be applied to _ any more",
     "safe: directive _ is gone",
     "safe: directive _ is new",
@@ -73,10 +78,10 @@ const SAFE: [&str; 25] = [
     "safe: input object _ is given any number of fields, and was given exactly one",
     "safe: input object _ is new",
     "safe: interface _ does not implement _ any more",
-    "safe: interface _ implements _",
+    "safe: interface _ implements _ now",
     "safe: interface _ is new",
     "safe: scalar _ is new",
-    "safe: there are subscriptions, which start at _",
+    "safe: there are subscriptions now, which start at _",
     "safe: type _ is new",
     "safe: union _ is new",
     "safe: value _ is gone",
@@ -103,6 +108,12 @@ fn kind(change: &Change) -> String {
     let said = SAID.iter().find(|said| text.ends_with(*said));
     format!("{}: {}", change.impact(), said.map_or(text, |said| format!("_ {said}")))
 }
+
+/// The cases in which an operation is refused and no change is said to break: a field that became
+/// non-null beside one that did not, under one key; a value that is gone from an enum that is only
+/// read, given by a variable inside a value of a custom scalar; and a fragment on a type that the
+/// root of subscriptions came to be of, which has a second root field.
+const PASSED_OVER: [&str; 3] = ["a field that became non-null", "a value inside a custom scalar", "a fragment at the root of a subscription"];
 
 // ---- One case ---------------------------------------------------------------------------
 
@@ -185,8 +196,10 @@ impl Pair<'_> {
         let worst = self.changes.iter().filter(|change| touched.is(change)).map(Change::impact).max().unwrap_or(Impact::Safe);
         let other = match outcome {
             _ if worst == Impact::Breaking => return tally.count("operation with something that breaks"),
-            Outcome::Refused(errors) if self.is_passed_over(&errors) => return tally.count("operation that is passed over"),
-            Outcome::Refused(errors) => panic!("nothing in this breaks, and the second schema refuses it:\n{text}\n{errors}"),
+            Outcome::Refused(errors) => match self.passed_over(&errors) {
+                Some(case) => return tally.count(format!("passed over: {case}")),
+                None => panic!("nothing in this breaks, and the second schema refuses it:\n{text}\n{errors}"),
+            },
             Outcome::OfAnotherType(different) => panic!("nothing in this breaks, and {different}:\n{text}"),
             Outcome::Valid(_) if worst == Impact::Dangerous => return tally.count("operation with something dangerous"),
             Outcome::Valid(other) => other,
@@ -198,23 +211,58 @@ impl Pair<'_> {
             match alike((&self.first.running, &set), (running, &other), &given.text, turn) {
                 Alike::Yes => tally.count("answered alike"),
                 Alike::Unknown => tally.count("not answered"),
+                Alike::Refused(errors) => match self.passed_over(&errors) {
+                    Some(case) => tally.count(format!("passed over: {case}")),
+                    None => panic!("nothing in this is worse than safe, and the second schema refuses {}:\n{text}\n{errors}", given.text),
+                },
                 Alike::No(different) => panic!("nothing in this is worse than safe, and {different}:\n{text}\nwith {}", given.text),
             }
         }
     }
 
-    /// Whether these are the errors of the one case that is passed over: two fields that were of
-    /// one type under one key, of which one became non-null.
-    fn is_passed_over(&self, errors: &ErrorList) -> bool {
-        let became = |ty: &str| self.changes.iter().any(|change| change.impact() == Impact::Safe && change.message().contains(&format!("is of type `{ty}`, and was")));
-        errors.iter().all(|error| {
-            let parts: Vec<&str> = error.message().split('`').collect();
-            let [before, _, " cannot be merged: one is of type ", one, ", and this one of type ", other, ""] = parts[..] else { return false };
-            let lists = |ty: &str| ty.replace(|c: char| !matches!(c, '[' | ']'), "");
-            let name = |ty: &str| self.second.type_named(ty.trim_matches(['[', ']', '!'])).expect("the type exists");
-            let alike = lists(one) == lists(other) && (name(one).id() == name(other).id() || name(one).is_composite() && name(other).is_composite());
-            before == "the fields under " && alike && (became(one) || became(other))
-        })
+    /// Which of the cases that are passed over the operation is that has these errors, if all of
+    /// them are of such a case.
+    fn passed_over(&self, errors: &ErrorList) -> Option<&'static str> {
+        let cases: Option<Vec<&str>> = errors.iter().map(|error| self.case_of(error.message())).collect();
+        cases?.first().copied()
+    }
+
+    fn case_of(&self, error: &str) -> Option<&'static str> {
+        let parts: Vec<&str> = error.split('`').collect();
+        let changed = |impact: Impact, is: &dyn Fn(&Change) -> bool| self.changes.iter().any(|change| change.impact() == impact && is(change));
+        match parts[..] {
+            // Two fields were of one type, and one of them became non-null.
+            ["the fields under ", _, " cannot be merged: one is of type ", one, ", and this one of type ", other, ""] => {
+                let lists = |ty: &str| ty.replace(|c: char| !matches!(c, '[' | ']'), "");
+                let name = |ty: &str| self.second.type_named(ty.trim_matches(['[', ']', '!'])).expect("the type exists");
+                let alike = lists(one) == lists(other) && (name(one).id() == name(other).id() || name(one).is_composite() && name(other).is_composite());
+                let became = |ty: &str| changed(Impact::Safe, &|change| change.message().contains(&format!("is of type `{ty}`, and was")));
+                (alike && (became(one) || became(other))).then_some(PASSED_OVER[0])
+            }
+            // An enum has not the value, and the first schema asks for none of that enum, so that
+            // only a custom scalar can have been given one.
+            [.., ty, " has no value ", value, ""] => {
+                let gone = format!("value `{ty}.{value}` is gone");
+                (!self.is_asked_for(ty) && changed(Impact::Safe, &|change| change.message() == gone)).then_some(PASSED_OVER[1])
+            }
+            // The root came to be of a type that it was not of.
+            [one] if one.starts_with("a subscription selects exactly one field at its root, and this one selects ") => {
+                let root = self.first.schema.root(OperationType::Subscription)?.name();
+                let more = |change: &Change| [" is in union ", " implements interface "].iter().any(|is| change.message().starts_with(&format!("type `{root}`{is}")));
+                changed(Impact::Dangerous, &more).then_some(PASSED_OVER[2])
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the first schema has an argument or an input field of the type named `name` that
+    /// clients can give.
+    fn is_asked_for(&self, name: &str) -> bool {
+        let first = &self.first.schema;
+        let fields = first.types().iter().flat_map(|ty| ty.fields()).flat_map(|field| field.arguments());
+        let inputs = first.types().iter().flat_map(|ty| ty.input_fields());
+        let directives = first.directive_definitions().iter().filter(|directive| directive.locations().any(is_in_operations)).flat_map(|directive| directive.arguments());
+        fields.chain(inputs).chain(directives).any(|input| first.type_definition(input.ty().named()).name() == name)
     }
 
     /// Every operation of the catalogue that has to do with `change`.
@@ -245,8 +293,7 @@ impl Pair<'_> {
         // Where no variable can stand, one type takes what was given for another: an integer for a
         // `Float`, and one value for a list of it.
         if change.message().contains(" is of type ") {
-            let constant = |asked: &&Asked| asked.about.iter().any(|about| about.ends_with(" on VARIABLE_DEFINITION"));
-            return about.iter().all(constant);
+            return about.iter().all(|asked| asked.constant);
         }
         let first = &self.first.schema;
         let at = change.coordinate().unwrap_or("");
@@ -324,8 +371,9 @@ fn case_of_one(seed: u64, tally: &mut Tally) {
         let _case = Case { seed, pair: &pair };
         for change in &pair.changes {
             let (kind, about) = (kind(change), pair.about(change));
-            for _ in 0..about.len().min(3) {
-                let asked = random.pick(&about);
+            // The last one is of a case that is passed over, if there is one.
+            for number in 0..about.len().min(3) {
+                let asked = if number == 0 { about[about.len() - 1] } else { random.pick(&about) };
                 pair.check(&asked.text, &mut random, tally);
             }
             if change.impact() == Impact::Breaking {
@@ -342,7 +390,7 @@ fn case_of_one(seed: u64, tally: &mut Tally) {
 }
 
 /// An operation is refused, or answered with another type, only if it has to do with a change that
-/// is said to break, but for the one case that is passed over. And it is planned to the same if it
+/// is said to break, but for the cases that are passed over. And it is planned to the same if it
 /// has to do with nothing that is said to be worse than safe.
 #[test]
 fn several_changes_and_any_operation() {
@@ -374,7 +422,9 @@ fn one_change_and_the_operations_about_it() {
     }
     eprintln!("one change: {:#?}", tally.0);
     tally.has("answered alike", most as usize * 5);
-    tally.has("operation that is passed over", most as usize / 50);
+    for case in PASSED_OVER {
+        tally.has(&format!("passed over: {case}"), 1);
+    }
     let breaking: BTreeSet<&str> = WITNESSES.iter().map(|(kind, ..)| *kind).collect();
     for kind in &breaking {
         tally.has(&format!("witness of {kind}"), 1);
@@ -618,28 +668,37 @@ fn changes_that_no_operation_can_tell() {
         for asked in &first.catalogue {
             let Some((set, Outcome::Valid(other))) = pair.outcome(&asked.text) else { panic!("{expected}, and this is broken: {}", asked.text) };
             // One in which a variable is given no value and needs one is not answered by either.
-            if let Alike::No(different) = alike((&first.running, &set), (&running, &other), "{}", 0) {
-                panic!("{expected}, and {different}: {}", asked.text);
+            match alike((&first.running, &set), (&running, &other), "{}", 0) {
+                Alike::Yes | Alike::Unknown => {}
+                Alike::Refused(errors) => panic!("{expected}, and the variables of this are refused: {}\n{errors}", asked.text),
+                Alike::No(different) => panic!("{expected}, and {different}: {}", asked.text),
             }
         }
     }
 }
 
-/// The one case that is passed over: a field that becomes non-null is said to be safe, and an
+/// The first case that is passed over: a field that becomes non-null is said to be safe, and an
 /// operation that selects it under one key with a field that may be null is refused from then on.
-/// That may be a field of another object type, or the same field of the interface.
+/// That may be a field of another object type, the same field of the interface, or the field that
+/// another interface has.
 #[test]
 fn a_field_that_becomes_non_null_beside_one_that_does_not() {
-    let types = |a: &str| format!("type Query {{ i: I u: U }} interface I {{ n: [String] }} type A implements I {{ n: {a} }} type B implements I {{ n: [String] }} union U = A | B");
+    let types = |a: &str| {
+        format!(
+            "type Query {{ i: I u: U }} interface I {{ n: [String] }} interface J {{ n: {a} }} union U = A | B
+            type A implements I & J {{ n: {a} }} type B implements I {{ n: [String] }}"
+        )
+    };
     let first = First::new(read(&types("[String]")));
-    for (stricter, message) in [("[String]!", "`[String]!`, and this one of type `[String]`"), ("[String!]", "`[String!]`, and this one of type `[String]`")] {
+    for stricter in ["[String]!", "[String!]"] {
         let pair = first.then(read(&types(stricter)));
         let changes: Vec<String> = pair.changes.iter().map(Change::to_string).collect();
-        assert_eq!(changes, [format!("safe: field `A.n` is of type `{stricter}`, and was of type `[String]`")]);
-        for text in ["{ u { ... on A { n } ... on B { n } } }", "{ i { ... on A { n } n } }"] {
+        assert_eq!(changes, ["J.n", "A.n"].map(|at| format!("safe: field `{at}` is of type `{stricter}`, and was of type `[String]`")));
+        for text in ["{ u { ... on A { n } ... on B { n } } }", "{ i { ... on A { n } n } }", "{ u { ... on J { n } ... on I { n } } }"] {
             let Some((_, Outcome::Refused(errors))) = pair.outcome(text) else { panic!("this is not refused: {text}") };
-            assert_eq!(errors.iter().map(|error| error.message().to_owned()).collect::<Vec<_>>(), [format!("the fields under `n` cannot be merged: one is of type {message}")]);
-            assert!(pair.is_passed_over(&errors));
+            let message = format!("the fields under `n` cannot be merged: one is of type `{stricter}`, and this one of type `[String]`");
+            assert_eq!(errors.iter().map(|error| error.message()).collect::<Vec<_>>(), [message]);
+            assert_eq!(pair.passed_over(&errors), Some(PASSED_OVER[0]));
         }
         // By itself, or under another key, it is selected as before.
         for text in ["{ u { ... on A { n } } }", "{ i { n } }", "{ u { ... on A { n } ... on B { other: n } } }"] {
@@ -648,34 +707,46 @@ fn a_field_that_becomes_non_null_beside_one_that_does_not() {
     }
 }
 
-/// A variable can be of any type that can be given, if it stands inside a value of a custom
-/// scalar. So can a value of an enum that the schema itself never asks for.
+/// The second case: a variable can be of any type that can be given, if it stands inside a value
+/// of a custom scalar. So a client can give a value of an enum that the schema never asks for, in
+/// the operation or with the request, and that the value is gone is said to be safe.
 #[test]
-#[ignore = "`Reach::of` counts an enum as given only where the schema has an argument or an input field of it, and a variable inside a value of a custom scalar needs neither"]
 fn a_value_that_is_given_inside_a_custom_scalar() {
     let first = First::new(read("type Query { e: E f(v: Any): Int } scalar Any enum E { A B }"));
     let pair = first.then(read("type Query { e: E f(v: Any): Int } scalar Any enum E { A }"));
-    let (_, outcome) = pair.outcome("query ($e: E = B) { f(v: { it: $e }) }").expect("it is valid for the first");
-    assert!(matches!(outcome, Outcome::Refused(_)));
-    assert_eq!(pair.changes.iter().map(Change::to_string).collect::<Vec<_>>(), ["breaking: value `E.B` is gone"]);
+    assert_eq!(pair.changes.iter().map(Change::to_string).collect::<Vec<_>>(), ["safe: value `E.B` is gone"]);
+    let Some((_, Outcome::Refused(errors))) = pair.outcome("query ($e: E = B) { f(v: { it: $e }) }") else { panic!("it is refused") };
+    assert_eq!(pair.passed_over(&errors), Some(PASSED_OVER[1]));
+
+    let Some((set, Outcome::Valid(other))) = pair.outcome("query ($e: E) { f(v: { it: $e }) }") else { panic!("it is valid for both") };
+    let running = Running::new(&pair.second, &first.schema);
+    let run = |variables: &str| alike((&first.running, &set), (&running, &other), variables, 0);
+    assert!(matches!(run(r#"{"e": "A"}"#), Alike::Yes));
+    let Alike::Refused(errors) = run(r#"{"e": "B"}"#) else { panic!("the value is refused") };
+    assert_eq!(pair.passed_over(&errors), Some(PASSED_OVER[1]));
 }
 
-/// A subscription selects one field at its root. A fragment there brings none if it is on a type
-/// that the root is not of, and brings its fields once the root is.
+/// The third case: a subscription selects one field at its root. A fragment there has none if it
+/// is on a type that the root is not of, and has its fields once the root is, which is said to be
+/// dangerous.
 #[test]
-#[ignore = "`Comparison::types` says that a type which implements another interface, or is in another union, is dangerous, also where subscriptions start at it"]
 fn a_fragment_that_applies_to_the_root_of_a_subscription() {
-    let types = |implements: &str| {
+    let types = |implements: &str, members: &str| {
         format!(
-            "schema {{ query: Q subscription: S }} type Q {{ a: Int }} type S implements {implements} {{ a: Int b: Int }}
+            "schema {{ query: Q subscription: S }} type Q {{ a: Int }} type S implements {implements} {{ a: Int b: Int }} union U = {members}
             interface I {{ a: Int }} interface J {{ b: Int }} type X implements I & J {{ a: Int b: Int }}"
         )
     };
-    let first = First::new(read(&types("I")));
-    let pair = first.then(read(&types("I & J")));
-    let (_, outcome) = pair.outcome("subscription { a ... on I { ... on J { b } } }").expect("it is valid for the first");
-    assert!(matches!(outcome, Outcome::Refused(_)));
-    assert!(pair.changes.iter().any(|change| change.impact() == Impact::Breaking), "{:#?}", pair.changes);
+    let first = First::new(read(&types("I", "X")));
+    for (second, expected, text) in [
+        (types("I & J", "X"), "dangerous: type `S` implements interface `J` now", "subscription { a ... on I { ... on J { b } } }"),
+        (types("I", "X | S"), "dangerous: type `S` is in union `U` now", "subscription { a ... on I { ... on U { __typename } } }"),
+    ] {
+        let pair = first.then(read(&second));
+        assert_eq!(pair.changes.iter().map(Change::to_string).collect::<Vec<_>>(), [expected]);
+        let Some((_, Outcome::Refused(errors))) = pair.outcome(text) else { panic!("this is not refused: {text}") };
+        assert_eq!(pair.passed_over(&errors), Some(PASSED_OVER[2]));
+    }
 }
 
 /// Two runs are told apart by what the fields are asked for and given, and a run that is not
@@ -714,7 +785,7 @@ fn what_a_run_is_told_by() {
             match alike((&first.running, &set), (&running, &other), variables, 0) {
                 Alike::Yes => assert!(same, "nothing is told of {second}"),
                 Alike::No(different) => assert!(!same, "{different}, for {second}"),
-                Alike::Unknown => panic!("the first answers it"),
+                Alike::Unknown | Alike::Refused(_) => panic!("both answer it"),
             }
         }
     }

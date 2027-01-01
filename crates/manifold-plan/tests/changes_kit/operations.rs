@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use manifold_plan::{Operation, OperationSet, Selection, SelectionSet};
-use manifold_schema::{Change, DirectiveDefinition, DirectiveLocation, InputValueDefinition, List, OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef};
+use manifold_schema::{Change, DirectiveDefinition, DirectiveLocation, FieldDefinition, InputValueDefinition, List, OperationType, Schema, TypeDefinition, TypeId, TypeKind, TypeRef};
 use manifold_syntax as syntax;
 
 use super::schemas::constant;
@@ -22,6 +22,8 @@ pub struct Asked {
     /// or `subscriptions`, and a directive is used where it is applied, as `@tag on FIELD`.
     pub about: Vec<String>,
     pub text: String,
+    /// Whether what it gives is a constant because no variable can stand there.
+    pub constant: bool,
 }
 
 /// An operation for each thing that one can use of `schema`: each root type, each field where it
@@ -29,9 +31,11 @@ pub struct Asked {
 /// spread, each directive at every location. So what none of them is about, no operation uses.
 /// And each field of an interface beside the same field of an object type, under one key.
 ///
-/// What is left out is that a variable of any type can stand inside a value of a custom scalar.
+/// The last ones are those of the other two cases that are passed over: a variable of each type
+/// that can be given, inside a value of a custom scalar, and at the root of a subscription a
+/// fragment on each type that the root is not of.
 pub fn catalogue(schema: &Schema) -> Vec<Asked> {
-    let mut catalogue = Catalogue { schema, asked: Vec::new(), expanded: HashSet::new() };
+    let mut catalogue = Catalogue { schema, asked: Vec::new(), expanded: HashSet::new(), any: None };
     for place in catalogue.places() {
         catalogue.at(&place);
     }
@@ -43,6 +47,8 @@ pub fn catalogue(schema: &Schema) -> Vec<Asked> {
             }
         }
     }
+    catalogue.inside_custom_scalars();
+    catalogue.beside_the_root_of_subscriptions();
     catalogue.asked
 }
 
@@ -69,6 +75,9 @@ struct Catalogue<'a> {
     asked: Vec<Asked>,
     /// The input objects that were given with each of their fields already: once is enough.
     expanded: HashSet<TypeId>,
+    /// An operation that gives a custom scalar with the variable `$v` inside, and `%v` where that
+    /// is defined, if there is one.
+    any: Option<String>,
 }
 
 fn braced(variable: &str) -> String {
@@ -82,7 +91,7 @@ fn overlap(schema: &Schema, a: TypeDefinition<'_>, b: TypeDefinition<'_>) -> boo
 
 impl<'a> Catalogue<'a> {
     fn ask(&mut self, about: Vec<String>, text: String) {
-        self.asked.push(Asked { about, text });
+        self.asked.push(Asked { about, text, constant: false });
     }
 
     /// Every type whose fields can be selected, each by a shortest way.
@@ -244,6 +253,9 @@ impl<'a> Catalogue<'a> {
             about.extend([&called, name, &at, returns.name()].map(str::to_owned));
             self.ask(about, text("", &select(self.arguments(field.arguments(), "", ""))));
             for argument in field.arguments() {
+                if let Some(inside) = self.inside(argument).filter(|_| self.any.is_none()) {
+                    self.any = Some(text("%v", &select(self.arguments(field.arguments(), argument.name(), &inside))));
+                }
                 for value in self.values(argument.ty(), argument.default_value().is_some(), false) {
                     let about = [vec![format!("{at}({}:)", argument.name())], value.about].concat();
                     self.ask(about, text(&value.variable, &select(self.arguments(field.arguments(), argument.name(), &value.text))));
@@ -273,6 +285,7 @@ impl<'a> Catalogue<'a> {
         let asked = |about: Vec<String>, variable: &str, applied: &str| Asked {
             about: [about, vec![format!("{at} on {location}")]].concat(),
             text: place.replace("%v", &braced(variable)).replace("%d", applied),
+            constant: !place.contains("%v"),
         };
         let once = format!("{at}{}", self.arguments(directive.arguments(), "", ""));
         let mut about = self.left_out(directive.arguments(), |argument| format!("{at}({argument}:)"));
@@ -282,6 +295,9 @@ impl<'a> Catalogue<'a> {
             self.asked.push(asked(vec![at.clone()], "", &format!("{once} {once}")));
         }
         for argument in directive.arguments() {
+            if let Some(inside) = self.inside(argument).filter(|_| self.any.is_none() && place.contains("%v")) {
+                self.any = Some(asked(Vec::new(), "%v", &format!("{at}{}", self.arguments(directive.arguments(), argument.name(), &inside))).text);
+            }
             for value in self.values(argument.ty(), argument.default_value().is_some(), false) {
                 if value.variable.is_empty() || place.contains("%v") {
                     let about = [vec![format!("{at}({}:)", argument.name())], value.about].concat();
@@ -289,6 +305,46 @@ impl<'a> Catalogue<'a> {
                 }
             }
         }
+    }
+
+    /// A value for `argument` with the variable `$v` inside, if it is of a custom scalar.
+    fn inside(&self, argument: InputValueDefinition<'a>) -> Option<String> {
+        let ty = self.schema.type_definition(argument.ty().named());
+        let depth = argument.ty().depth().into();
+        (ty.kind() == TypeKind::Scalar && !ty.is_built_in()).then(|| format!("{}{{it: $v}}{}", "[".repeat(depth), "]".repeat(depth)))
+    }
+
+    /// A variable of each type that can be given, inside a value of a custom scalar, where any
+    /// can stand. Each value of the type is given as its default, in which no variable can be.
+    fn inside_custom_scalars(&mut self) {
+        let Some(any) = self.any.take() else { return };
+        for ty in self.schema.types().iter().filter(|ty| ty.is_input() && !ty.is_built_in()) {
+            let about = vec![ty.name().to_owned()];
+            self.asked.push(Asked { about, text: any.replace("%v", &format!("$v: {}", ty.name())), constant: true });
+            for value in self.values(TypeRef::new(ty.id()), false, false).into_iter().filter(|value| value.variable.is_empty()) {
+                let text = any.replace("%v", &format!("$v: {} = {}", ty.name(), value.text));
+                self.asked.push(Asked { about: value.about, text, constant: true });
+            }
+        }
+    }
+
+    /// For each type that subscriptions do not start at an object of: a fragment on it beside the
+    /// one field of a subscription, in one on a type that they do. It applies to nothing.
+    fn beside_the_root_of_subscriptions(&mut self) {
+        let schema = self.schema;
+        let Some((root, field)) = schema.root(OperationType::Subscription).and_then(|root| Some((root, root.fields().get(0)?))) else { return };
+        let selected = |field: FieldDefinition<'a>| {
+            let inside = if schema.type_definition(field.ty().named()).is_composite() { " { __typename }" } else { "" };
+            format!("{}{}{inside}", field.name(), self.arguments(field.arguments(), "", ""))
+        };
+        let (of, others): (Vec<_>, Vec<_>) = schema.types().iter().filter(|ty| ty.is_abstract()).partition(|ty| ty.is_possible(root.id()));
+        let mut asked = Vec::new();
+        for other in others {
+            let Some(of) = of.iter().find(|of| overlap(schema, **of, other)) else { continue };
+            let inside = other.fields().get(0).map_or("__typename".to_owned(), selected);
+            asked.push((other.name().to_owned(), format!("subscription {{ {} ... on {} {{ ... on {} {{ other: {inside} }} }} }}", selected(field), of.name(), other.name())));
+        }
+        asked.into_iter().for_each(|(about, text)| self.ask(vec![about], text));
     }
 
     /// A document with a place for a directive at `location`, which is `%d` in it, and one for the

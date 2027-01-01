@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use manifold_engine::{Context, FieldCx, Flow, Kernel, Object, ObjectId, PureKernel, Request, Response, Row, RowType, Yield};
-use manifold_plan::{ArgumentSet, Budget, KernelMap, OperationSet, VariableSet, object_id};
+use manifold_plan::{ArgumentSet, Budget, ErrorList, KernelMap, OperationSet, VariableSet, object_id};
 use manifold_schema::{OperationType, Schema, TypeId, TypeKind, TypeRef, Value};
 
 /// An object of the data. What it is of is said where it is given.
@@ -139,12 +139,12 @@ impl Running {
         Running { schema: schema.clone(), kernels, shared }
     }
 
-    /// Runs the one operation of `set`, or says why it cannot be: `None` if it has too many
-    /// conditions to plan, and the errors of its variables.
-    fn run(&self, set: &OperationSet, variables: &str, turn: usize) -> Result<Ran, Option<String>> {
+    /// Runs the one operation of `set`, or says why it cannot be: the errors of its variables, or
+    /// `None` if it has too many conditions to plan.
+    fn run(&self, set: &OperationSet, variables: &str, turn: usize) -> Result<Ran, Option<ErrorList>> {
         let operation = set.operation(None).expect("there is one operation");
         let plan = self.kernels.plan(operation, Budget::UNLIMITED).map_err(|_| None)?;
-        let variables = VariableSet::read(&self.schema, plan.variables(), variables).map_err(|errors| Some(errors.to_string()))?;
+        let variables = VariableSet::read(&self.schema, plan.variables(), variables).map_err(Some)?;
         self.shared.turn.store(turn, Relaxed);
         let context = Context::new();
         let response = block_on(plan.execute(&self.kernels, &THING, variables, Request::new(&context)));
@@ -157,6 +157,8 @@ pub enum Alike {
     Yes,
     /// The first has no answer to hold the second to: its variables are wrong, or a field fails.
     Unknown,
+    /// The second refuses the values of the variables.
+    Refused(ErrorList),
     No(String),
 }
 
@@ -169,7 +171,8 @@ pub fn alike(first: (&Running, &OperationSet), second: (&Running, &OperationSet)
     };
     let is = match second.0.run(second.1, variables, turn) {
         Ok(ran) => ran,
-        Err(error) => return Alike::No(format!("the second does not run it: {error:?}")),
+        Err(Some(errors)) => return Alike::Refused(errors),
+        Err(None) => return Alike::No("the second does not plan it".to_owned()),
     };
     let text = |ran: &Ran| String::from_utf8_lossy(&ran.response.data).into_owned();
     if !is.response.errors.is_empty() || was.response.data != is.response.data {

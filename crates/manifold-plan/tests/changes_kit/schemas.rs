@@ -408,7 +408,7 @@ enum Used {
 }
 
 /// Whether who writes an operation applies a directive there.
-fn is_in_operations(location: DirectiveLocation) -> bool {
+pub fn is_in_operations(location: DirectiveLocation) -> bool {
     use DirectiveLocation::*;
     [Query, Mutation, Subscription, Field, FragmentDefinition, FragmentSpread, InlineFragment, VariableDefinition].contains(&location)
 }
@@ -435,7 +435,7 @@ impl Outline {
     /// Changes one thing, or the same thing of every type that has it. What is left need not be a
     /// schema. `schema` is what the outline says before.
     fn change(&mut self, schema: &Schema, random: &mut Random) {
-        match random.below(30) {
+        match random.below(32) {
             0 => self.change_root(random),
             1 | 2 => self.remove_type(random),
             3 | 4 => self.add_type(random),
@@ -451,7 +451,7 @@ impl Outline {
                 let url = random.pick(&urls);
                 self.types.iter_mut().filter(|ty| ty.kind == TypeKind::Scalar).for_each(|ty| ty.url = url);
             }
-            28 => self.change_what_is_said(random),
+            28..=30 => self.change_what_is_said(random),
             _ => self.shuffle(random),
         }
     }
@@ -731,7 +731,7 @@ impl Outline {
             let (said, deprecable) = &mut all[random.below(count)];
             match random.below(3) {
                 0 => said.description = random.pick(&[None, Some("one"), Some("other")]),
-                1 if *deprecable => said.deprecated = random.pick(&[None, Some("old"), Some("bad")]),
+                1 if *deprecable => said.deprecated = random.pick(&[None, Some("old"), Some("bad"), Some("")]),
                 _ => said.marks = random.pick(&[&[][..], &["@mark"], &["@note(text: \"a\")"], &["@note", "@mark"]]).to_vec(),
             }
         }
