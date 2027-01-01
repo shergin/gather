@@ -337,6 +337,35 @@ impl<const EVENT: i64> Batcher for Batch<EVENT> {
     }
 }
 
+/// Collects rows, and answers each at once with an object, whose id is below 0.
+#[derive(Default)]
+struct Leads(Mutex<Vec<(Target, usize, i64)>>);
+
+impl Batcher for Leads {
+    fn waiting(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn name(&self) -> &str {
+        "leads"
+    }
+
+    fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
+        let rows = std::mem::take(&mut *self.0.lock().unwrap());
+        if rows.is_empty() {
+            return false;
+        }
+        let world: &World = scope.context();
+        world.at("leads", "a batcher");
+        world.starts("leads", rows.iter().map(|(.., id)| *id));
+        for (target, row, id) in rows {
+            let item = scope.keep(Item { id: -id });
+            let _ = scope.frame(target).at(row).one(item);
+        }
+        true
+    }
+}
+
 /// Asks the batcher for the id of every row at once.
 fn ask<const EVENT: i64>(name: &'static str) -> impl EffectKernel {
     effect(move |frame, cx| {
@@ -925,9 +954,9 @@ fn an_observer_may_leave_out_what_it_does_not_want() {
 const EVENTS: [i64; 16] = [2, 102, 100, 200, 1, 3, 101, -2, 4, 300, -1, 103, 104, -3, -4, 301];
 
 /// `left` is a pure list and `right` an effect, and both lead to one position. Of its fields one
-/// reports at once, two wait for a batcher each, one waits for each row and then for a batcher, one
-/// leads to another position, and one needs another. There is a batcher that answers at once and
-/// one that does not.
+/// reports at once, three wait for a batcher each, one waits for each row and then for a batcher, one
+/// leads to another position, as one of the batchers does, and one needs another. The batcher that
+/// leads there is the first to be released.
 fn everything() -> (Ready, Pos) {
     let mut schema = Schema::new();
     schema.plan.name("query Everything");
@@ -947,6 +976,12 @@ fn everything() -> (Ready, Pos) {
     });
     schema.effect(query, "right", Ty::OBJECT.list(), right).name("Query.right").child(item);
     schema.effect(item, "now", Ty::INT, now("now")).cost(1);
+    let lead = effect(|frame, cx| {
+        let world = cx.context::<World>();
+        world.starts("lead", ids(frame));
+        cx.batcher(Leads::default).0.lock().unwrap().extend(ids(frame).into_iter().enumerate().map(|(row, id)| (frame.target(), row, id)));
+    });
+    schema.effect(item, "lead", Ty::OBJECT, lead).child(below);
     schema.effect(item, "early", Ty::INT, ask::<0>("early"));
     schema.effect(item, "late", Ty::INT, ask::<200>("late"));
     schema.effect(item, "slow", Ty::INT, ask_after::<200>("slow", 1));
