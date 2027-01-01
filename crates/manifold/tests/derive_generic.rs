@@ -720,6 +720,57 @@ fn two_types_of_one_name() {
     assert_eq!(mistake::<Three>(), two_rust_types::<Page<Review>, ReviewPage>("ReviewPage"));
 }
 
+/// Types of one name are registered and asked for like any other, each as often as it is met,
+/// and every one that comes after another is said once. A constant that tells two apart is
+/// in what is said.
+#[test]
+fn types_of_one_name_are_said_when_the_schema_is_built() {
+    #[derive(Object)]
+    #[allow(dead_code)]
+    struct Some<T: ObjectType, const N: usize> {
+        items: Vec<T>,
+        next: Option<Box<Self>>,
+    }
+
+    #[resolvers]
+    impl<T: ObjectType, const N: usize> Some<T, N> {
+        fn first(&self, n: i32) -> Option<&T> {
+            self.items.get(n as usize)
+        }
+    }
+
+    #[derive(Object)]
+    #[allow(dead_code)]
+    struct Query {
+        one: Some<Review, 1>,
+        two: Option<Vec<Some<Review, 2>>>,
+        again: Some<Review, 1>,
+        and_again: Vec<Some<Review, 2>>,
+    }
+
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let (one, two) = (b.register::<Some<Review, 1>>(), b.register::<Some<Review, 2>>());
+    assert_eq!(one.id(), b.register::<Some<Review, 1>>().id());
+    assert_eq!(two.id(), object_type::<Some<Review, 2>>(&mut b).id());
+    b.describe(two, "Said of it all the same.");
+    assert_eq!(
+        b.build().unwrap_err().to_string(),
+        "object type `ReviewSome` is two Rust types, \
+        `derive_generic::types_of_one_name_are_said_when_the_schema_is_built::Some<derive_generic::Review, 1>` and \
+        `derive_generic::types_of_one_name_are_said_when_the_schema_is_built::Some<derive_generic::Review, 2>`: one of them has to have another name"
+    );
+
+    // Two others of the name are two errors.
+    let mut b = Schema::builder();
+    b.register::<Some<Review, 1>>();
+    b.register::<Some<Review, 2>>();
+    b.register::<Some<Review, 3>>();
+    b.register::<Query>();
+    let (second, third) = (two_rust_types::<Some<Review, 1>, Some<Review, 2>>("ReviewSome"), two_rust_types::<Some<Review, 2>, Some<Review, 3>>("ReviewSome"));
+    assert_eq!(b.build().unwrap_err().to_string(), format!("{second}\n{third}"));
+}
+
 // ---- Types in one another ---------------------------------------------------------------
 
 // An edge of a connection, and the connection: a type with a parameter in another that has
