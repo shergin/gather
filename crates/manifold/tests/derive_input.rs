@@ -454,6 +454,73 @@ fn two_fields_of_one_name() {
     assert_eq!(mistake_of::<Filter>(), "input field `Filter.minLength` is defined twice");
 }
 
+/// Two input objects of one name are said to be two Rust types, and nothing of the fields that
+/// they have in common. So are an input object and a type of another kind.
+#[test]
+fn two_types_of_one_name() {
+    #[derive(InputObject, Clone)]
+    #[allow(dead_code)]
+    struct Filter {
+        size: i32,
+        word: Option<String>,
+    }
+    #[derive(InputObject, Clone)]
+    #[graphql(name = "Filter")]
+    #[allow(dead_code)]
+    struct Sieve {
+        size: i32,
+        word: Option<String>,
+    }
+    #[derive(Object)]
+    #[graphql(name = "Filter")]
+    #[allow(dead_code)]
+    struct Tool {
+        size: i32,
+    }
+
+    #[derive(Object)]
+    struct Query;
+
+    #[resolvers]
+    impl Query {
+        fn a(&self, filter: Filter, again: Option<Filter>) -> i32 {
+            filter.size + again.map_or(0, |filter| filter.size)
+        }
+
+        fn b(&self, sieve: Sieve, sieves: Vec<Sieve>) -> i32 {
+            sieve.size + sieves.len() as i32
+        }
+    }
+    assert_eq!(mistake::<Query>(), two_rust_types::<Filter, Sieve>("Filter"));
+
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    b.register::<Tool>();
+    let (sieve, tool) = (two_rust_types::<Filter, Sieve>("Filter"), two_rust_types::<Filter, Tool>("Filter"));
+    assert_eq!(b.build().unwrap_err().to_string(), format!("{sieve}\n{tool}"));
+}
+
+/// One Rust type may be an object type and an input object, each under a name of its own. Under
+/// one name the two are a type that is defined twice: there is no second Rust type to name.
+#[test]
+fn a_type_that_is_an_object_type_too() {
+    #[derive(Object, InputObject)]
+    #[allow(dead_code)]
+    struct Size {
+        width: i32,
+        height: i32,
+    }
+    #[derive(Object)]
+    #[allow(dead_code)]
+    struct Query {
+        size: Size,
+    }
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    b.register_input_object::<Size>();
+    assert_eq!(b.build().unwrap_err().to_string(), "type `Size` is defined twice\ntype `Size` is an object type, and cannot have input fields");
+}
+
 /// A field that has to be given cannot be deprecated: no request could do without it.
 #[test]
 fn a_required_field_that_is_deprecated() {

@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+use std::any::type_name;
+
 use futures::executor::block_on;
 use manifold::*;
 
@@ -21,6 +23,12 @@ pub fn mistake<T: ObjectType>() -> String {
     let mut b = Schema::builder();
     b.register::<T>();
     b.build().expect_err("the schema is wrong").to_string()
+}
+
+/// What is wrong with a schema that has the Rust types `A` and `B`, in that order, as its
+/// type `name`.
+pub fn two_rust_types<A, B>(name: &str) -> String {
+    format!("type `{name}` is two Rust types, `{}` and `{}`: one of them has to have another name", type_name::<A>(), type_name::<B>())
 }
 
 #[track_caller]
