@@ -349,7 +349,7 @@ fn a_field_by_hand() {
     impl Arguments for Hand {
         fn declare(_: &mut SchemaBuilder, arguments: &mut ArgumentList) {
             arguments.argument("first", INT).argument_or("after", INT, 1);
-            arguments.apply("first", [tag("first")]).apply("after", vec![tag("after"), tag("last")]).describe("first", "How many.");
+            arguments.apply("first", [tag("first")]).apply("after", vec![tag("after")]).apply("after", [tag("last")]).describe("first", "How many.");
         }
 
         fn read(_: &ArgumentSet) -> Result<Hand, String> {
