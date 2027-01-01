@@ -1,15 +1,15 @@
 //! What stands between the server and the schema: who is let in, the context of a request,
-//! what a request may use, and what an error says besides its message.
+//! what a request may use, what the log says of it, and what an error says besides its message.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use manifold::server::http::request::Parts;
 use manifold::server::http::{HeaderValue, Response, StatusCode, header};
 use manifold::server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
-use manifold::{Budget, Context, ErrorKind, Id, Reply, Resource, Schema, Value};
+use manifold::{Budget, Context, ErrorKind, Id, Observer, Reply, Resource, Schema, Span, Value, Work, WorkKind};
 
 use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
 use crate::schema::{Mutation, Problem, Query, Reader, Subscription, Viewer};
@@ -73,8 +73,14 @@ impl App {
             Some(authorization) => Some(self.store.read().reader(&authorization.strip_prefix("Bearer ")?.into())?.clone()),
             None => None,
         };
-        Some(Admission::new(self.context(viewer)))
+        let times = Times { reader: called(viewer.as_deref()).to_owned() };
+        Some(Admission::new(self.context(viewer)).observer(Arc::new(times)))
     }
+}
+
+/// What the log calls whoever is asking.
+fn called(viewer: Option<&Reader>) -> &str {
+    viewer.map_or("nobody", |reader| &reader.id.0)
 }
 
 impl Gate for App {
@@ -99,7 +105,7 @@ impl Gate for App {
 
     /// Writes a line of the log. Who is asking is read back from the context of the request.
     fn replied(&self, context: &Context, reply: &Reply) {
-        let reader = context.get::<Viewer>().and_then(|viewer| viewer.0.as_deref()).map_or("nobody", |reader| &reader.id.0);
+        let reader = called(context.get::<Viewer>().and_then(|viewer| viewer.0.as_deref()));
         match reply {
             Reply::Answered(response) => {
                 let cut = response.cut.map(|cut| format!(", cut short: {cut:?}")).unwrap_or_default();
@@ -107,6 +113,39 @@ impl Gate for App {
             }
             Reply::Refused(refusal) => eprintln!("{reader}: refused at {:?}, errors: {}", refusal.step, refusal.errors.len()),
         }
+    }
+}
+
+/// Writes a line of the log for each operation of a reader and for each call of a loader, when it has
+/// ended: how long it took.
+struct Times {
+    reader: String,
+}
+
+impl Observer for Times {
+    fn work(&self, work: Work<'_>) -> Option<Arc<dyn Span + '_>> {
+        let what = match work.kind {
+            WorkKind::Operation => work.name.to_owned(),
+            WorkKind::Batch => format!("{}, keys: {}", work.name, work.size),
+            // A resolver that waits is told of as well, and is not followed here.
+            _ => return None,
+        };
+        Some(Arc::new(Timed { reader: &self.reader, what, start: Instant::now() }))
+    }
+}
+
+/// Work that goes on. It is dropped when it has ended.
+struct Timed<'a> {
+    reader: &'a str,
+    what: String,
+    start: Instant,
+}
+
+impl Span for Timed<'_> {}
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        eprintln!("{}: {}, time: {:.1?}", self.reader, self.what, self.start.elapsed());
     }
 }
 

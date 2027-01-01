@@ -23,7 +23,7 @@ which is the time that a request has.
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
 | `src/loaders.rs` | lookups by key, one call for all the objects that ask |
 | `src/date.rs` | `Date`, a scalar of the schema's own |
-| `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log, and the codes of errors |
+| `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
 | `src/main.rs` | the address, and the server until Ctrl-C |
 | `tests/schema.graphql` | the schema that all this makes, held to by a test |
@@ -31,7 +31,9 @@ which is the time that a request has.
 `App` in `src/app.rs` is the application as `manifold::server` sees it, a `Gate`. Its `admit` is
 asked about each request before the body is read, and answers with the context that resolvers read,
 with the reader who is asking in it, or with the response that refuses the request. `admit_socket`
-is the same for a WebSocket. `replied` is told of each reply, and writes the log.
+is the same for a WebSocket. `replied` is told of each reply, and writes the log. Each request has
+an observer as well, `Times` in the same file, which is told of its work and writes how long that
+took.
 
 `app::library` puts the handler together. It asks `Service::lacking` whether the context that requests
 are given has every context value and loader that a resolver takes, and fails with the list of what it
@@ -141,7 +143,9 @@ event: next
 data: {"data":{"reviewAdded":{"rating":4,"text":"Lonely.","reader":{"name":"Cleo"},"book":{"title":"The Last Man","averageRating":4}}}}
 ```
 
-It goes on until either side ends it. When the server is the one, the last event is `complete`.
+It goes on until either side ends it. When the server is the one, the last event is `complete`. A
+subscription to a book that is not there is refused, with an event that has the error and its code,
+`NOT_FOUND`.
 
 ## A WebSocket
 
@@ -188,18 +192,33 @@ answered with the whole budget.
 
 ## The log
 
-The server writes a line to standard error for each reply: who asked, what it was charged, how many
-errors there were, and why it was cut short, if it was. Each event of a subscription is a reply.
-These are the first five requests above, and one for more copies than 1,000 points pay for:
+The server writes its log to standard error, which is the terminal that `cargo run` was started in.
+There is a line for each reply: who asked, what it was charged, how many errors there were, and why
+it was cut short, if it was. Before it there is one for each call of a loader and one for the
+operation, as each ends, with how long it took. These are the first five requests above, and one for
+more copies than 1,000 points pay for:
 
 ```text
+nobody: manifold_example::loaders::AuthorById, keys: 1, time: 13.9µs
+nobody: query, time: 6.3ms
 nobody: points: 20, errors: 0
+nobody: query, time: 34.4µs
 nobody: points: 0, errors: 0
+reader-2: manifold_example::loaders::BookById, keys: 1, time: 11.5µs
+reader-2: manifold_example::loaders::ReviewsByBook, keys: 1, time: 7.8µs
+reader-2: mutation, time: 169.2µs
 reader-2: points: 2, errors: 0
+reader-2: query, time: 24.0µs
 reader-2: points: 0, errors: 1
 nobody: refused at Validation, errors: 1
+nobody: query, time: 358.6µs
 nobody: points: 1000, errors: 120, cut short: Points
 ```
+
+The first query has two books of one author, and goes to the shelf, which takes 5 ms. An operation
+that has a name is called by it, `query Books`. A document that is refused is not run, and has no
+time. Each event of a subscription is a reply, and has both lines. The opening of a subscription has
+a line of its time before the first event comes.
 
 What is turned away before it gets to the schema has no line: a reader nobody knows, a body that is
 not JSON. A log of every request is a layer of tower around the handler, which `Server::wrap` puts
