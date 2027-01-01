@@ -264,9 +264,11 @@ subscription type has two kernels. The one that every field has resolves it for 
 finds in the context as an `Event`. The other is its source (`KernelMapBuilder::source`): it is run
 once, when a subscription starts, with the field's arguments, and hands an `EventSource` to the
 `Opening` that it finds in the context. If it fails instead, the subscription is refused, at
-`Step::Source`. `Subscription::next` then asks the source for an event, runs the operation for it,
-and gives the reply, until the source has ended. Each event is a run of its own, with the whole
-budget of the `Request`. A query or a mutation is taken by `subscribe` as well, and has one reply.
+`Step::Source`. So is one whose request was stopped before it had opened, whether or not its opening
+waited for anything. One that has opened ends when the request is stopped. `Subscription::next` then
+asks the source for an event, runs the operation for it, and gives the reply, until the source has
+ended. Each event is a run of its own, with the whole budget of the `Request`. A query or a mutation
+is taken by `subscribe` as well, and has one reply.
 
 A reply is `Refused`, with the step that refused the request and every error found there, or
 `Answered`, with the engine's `Response`. `Service::prepare` and `Service::run` are the two halves
@@ -293,6 +295,10 @@ fn respond(reply: &Reply) -> Vec<u8> {
     })
 }
 ```
+
+`json::parse` reads any other JSON that a client sends, such as the payload that a WebSocket starts
+with, as a `Value`. `Value::get` finds a member of an object by its name, and `Value::as_str` reads
+a string. How long the text may be is the caller's to bound.
 
 A service bounds what a document may cost before it runs: the length and the tokens of its text, and
 the work of checking and of planning it. The defaults are for documents that come from outside, and
