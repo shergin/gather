@@ -249,7 +249,8 @@ engine's `Request`.
 
 ## What it does not do
 
-- Subscriptions: an operation that is one is refused with 422.
+- Subscriptions over a WebSocket. `Endpoint::serve` answers one with server-sent events, for a client
+  that asks for them. Any other request for one is refused with 422.
 - Multipart requests, and with them file uploads.
 - Several requests in one body. A JSON array is refused with 422.
 - Persisted documents: a request has to bring its document.

@@ -702,8 +702,8 @@ say nothing about any published library's speed.
 
 ## Not there yet
 
-- Subscriptions over HTTP. An `Endpoint` refuses one. A service runs them
-  ([Subscriptions](#subscriptions)).
+- Subscriptions over a WebSocket. An `Endpoint` answers one with server-sent events, for a client
+  that asks for them.
 - Incremental delivery: `@defer` and `@stream`.
 - Arguments by name for a batch in a `#[resolvers]` block, and loads of anything but objects.
 - Loads for a field of an interface or a union whose object types are different Rust types.
