@@ -1936,9 +1936,9 @@ fn ask(run: &Run, cx: FieldCx<'_>, spec: &Spec, target: Target, row: usize) {
 }
 
 impl<const N: usize> Batcher for Queue<N> {
-    fn waiting(&self) -> bool {
+    fn waiting(&self) -> usize {
         hit(Point::BatcherWaiting);
-        !self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

@@ -104,8 +104,8 @@ fn write_all<'s>(frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
 struct Queue(Mutex<Vec<Target>>);
 
 impl Batcher for Queue {
-    fn waiting(&self) -> bool {
-        !self.0.lock().unwrap().is_empty()
+    fn waiting(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

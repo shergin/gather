@@ -466,8 +466,8 @@ struct Claimed {
 }
 
 impl Batcher for Merge {
-    fn waiting(&self) -> bool {
-        !self.0.lock().unwrap().is_empty()
+    fn waiting(&self) -> usize {
+        self.0.lock().unwrap().iter().map(|claimed| claimed.keys.len()).sum()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

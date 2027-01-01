@@ -50,8 +50,8 @@ impl<const N: i64> Numbered<N> {
 }
 
 impl<const N: i64> Batcher for Numbered<N> {
-    fn waiting(&self) -> bool {
-        self.held.load(SeqCst)
+    fn waiting(&self) -> usize {
+        usize::from(self.held.load(SeqCst))
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
@@ -146,8 +146,8 @@ fn batchers_are_released_in_the_order_they_were_made() {
 struct Maker(Record, AtomicBool);
 
 impl Batcher for Maker {
-    fn waiting(&self) -> bool {
-        !self.1.load(SeqCst)
+    fn waiting(&self) -> usize {
+        usize::from(!self.1.load(SeqCst))
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

@@ -236,8 +236,8 @@ struct Made(Arc<Mutex<Vec<&'static str>>>);
 struct Queue(Made, Mutex<Vec<Target>>);
 
 impl Batcher for Queue {
-    fn waiting(&self) -> bool {
-        !self.1.lock().unwrap().is_empty()
+    fn waiting(&self) -> usize {
+        self.1.lock().unwrap().len()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

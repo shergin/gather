@@ -363,8 +363,8 @@ fn a_stop_ends_a_task_that_yields() {
 struct Stopping(Arc<Stop>);
 
 impl Batcher for Stopping {
-    fn waiting(&self) -> bool {
-        false
+    fn waiting(&self) -> usize {
+        0
     }
 
     fn release(&self, _: &mut Scope<'_, '_>) -> bool {
@@ -785,8 +785,8 @@ struct Filler<const N: i64> {
 }
 
 impl<const N: i64> Batcher for Filler<N> {
-    fn waiting(&self) -> bool {
-        self.waiting.lock().unwrap().is_some()
+    fn waiting(&self) -> usize {
+        usize::from(self.waiting.lock().unwrap().is_some())
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

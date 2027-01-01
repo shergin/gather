@@ -151,8 +151,8 @@ struct Calls(Arc<Mutex<Vec<Vec<i64>>>>);
 struct Loads(Mutex<Vec<(i64, Target, usize)>>);
 
 impl Batcher for Loads {
-    fn waiting(&self) -> bool {
-        !self.0.lock().unwrap().is_empty()
+    fn waiting(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {

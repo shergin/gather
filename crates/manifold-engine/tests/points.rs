@@ -426,12 +426,12 @@ struct PricedBatch {
 }
 
 impl Batcher for PricedBatch {
-    fn waiting(&self) -> bool {
-        !self.waiting.lock().unwrap().is_empty()
+    fn waiting(&self) -> usize {
+        self.waiting.lock().unwrap().len()
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
-        if !self.waiting() {
+        if self.waiting() == 0 {
             return false;
         }
         let points = *self.charges.lock().unwrap().next().unwrap();
