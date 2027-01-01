@@ -396,10 +396,10 @@ client libraries ask for each of them again, with the same request.
   that argument when it asks again, so the application turns its retries off and subscribes itself,
   with the last that it saw.
 - **An event that panics breaks its stream**, which to a client of events is a connection like any
-  other that broke, and it asks again. If the event panics each time, some clients ask without end: an
-  `EventSource` always, and `graphql-sse` if other events come before that one, since it counts its
-  tries from the last event that came. Over a WebSocket, where the server catches it, a panic is an
-  `error`, and `graphql-ws` does not ask again after that.
+  other that broke, and it asks again. If the event panics each time, a client may ask without end: an
+  `EventSource` does, and so does one that counts its tries from the last event that came. Over a
+  WebSocket, where the server catches it, a panic is an `error`, and a client does not ask again after
+  that.
 
 ## Requests
 
