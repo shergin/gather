@@ -2,6 +2,7 @@
 
 use proc_macro::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 
+use crate::generic::Generics;
 use crate::parse::{Attributes, Cursor, Error, ErrorList, camel, closed, peel, splice, without_self};
 
 /// What a parameter of a method is to the field.
@@ -380,7 +381,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         token
     };
     parts.push((format!("__RowAt{number}"), row.clone().into_iter().map(at_method).collect()));
-    let (mut resolver, mut arguments) = (format!("__RowAt{number}::__Method{number}"), String::new());
+    let (mut resolver, mut arguments) = (format!("<__RowAt{number}>::__Method{number}"), String::new());
     if by_name {
         if *generic == Generic::Types {
             return Err(Error::new(name.span(), "a method with a type or a constant as a parameter of its own cannot also take arguments by name yet: take them as one value, `Args<A>`"));
@@ -452,25 +453,25 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         }
         let (asyncness, awaited) = if *is_async { ("async ", ".await") } else { ("", "") };
         arguments = format!(
-            "struct __Arguments {{ {members_of} }}
+            "struct __Arguments<__Declared> __Where {{ __of: ::core::marker::PhantomData<fn() -> __Row>, {members_of} }}
 
-            impl ::manifold::Arguments for __Arguments {{
+            impl<__Declared> ::manifold::Arguments for __Arguments<__Given> __Where {{
                 fn declare(__schema: &mut ::manifold::SchemaBuilder, __list: &mut ::manifold::ArgumentList) {{
                     let _ = &*__schema;
                     {declared}
                 }}
 
                 fn read(__set: &::manifold::ArgumentSet) -> ::core::result::Result<Self, ::std::string::String> {{
-                    ::core::result::Result::Ok(__Arguments {{ {read} }})
+                    ::core::result::Result::Ok(__Arguments {{ __of: ::core::marker::PhantomData, {read} }})
                 }}
             }}
 
-            {asyncness}fn __resolve<'__row>(__row: {parent}, {taken_as} ::manifold::Args(__arguments): ::manifold::Args<'__row, __Arguments>) -> __Lent{number} {{
-                __Row::__Method{number}(__row, {passed}){awaited}
+            {asyncness}fn __resolve<'__row, __Declared>(__row: {parent}, {taken_as} ::manifold::Args(__arguments): ::manifold::Args<'__row, __Arguments<__Given>>) -> __Lent{number} __Where {{
+                <__Row>::__Method{number}(__row, {passed}){awaited}
             }}\n"
         );
-        resolver = "__resolve".to_owned();
-        said.push_str(".args::<__Arguments>()");
+        resolver = "__resolve::<__Given>".to_owned();
+        said.push_str(".args::<__Arguments<__Given>>()");
     }
     // A resolver's future has to be `Send`, and one that is not is refused by the trait that
     // resolvers have, which cannot say why. Asked for by itself, the compiler names what the
@@ -487,9 +488,9 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         let parent = if batch { "::std::vec::Vec<&'__row __Row>" } else { "&'__row __Row" };
         sends = format!(
             "#[allow(dead_code)]
-            fn __is_send<'__row>(__row: {parent}{taken_as}) {{
+            fn __is_send<'__row, __Declared>(__row: {parent}{taken_as}) __Where {{
                 fn __send<T: ::core::marker::Send>(_: T) {{}}
-                __send(__RowAt{number}::__Method{number}(__row{passed}));
+                __send(<__RowAt{number}>::__Method{number}(__row{passed}));
             }}\n"
         );
     }
@@ -535,27 +536,28 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
         return Err(Error::new(item.span(), no_block).into());
     }
     out.extend(item.bump());
-    if item.is_punct('<') {
-        return Err(Error::new(item.span(), "`resolvers` is not for an `impl` block with parameters: an object type is one Rust type").into());
-    }
-    // The type, by its name or by a path to it.
+    let mut generics = Generics::read(&mut item)?;
+    out.extend(generics.written.0.iter().cloned());
+    // The type, by its name or by a path to it, with its parameters.
     let mut row = Vec::new();
-    while !item.is_empty() && !item.is_group(Delimiter::Brace) {
+    while !item.is_empty() && !item.is_group(Delimiter::Brace) && !item.is_ident("where") {
         if item.is_ident("for") {
             return Err(Error::new(item.span(), "`resolvers` is for an `impl` block of a type itself, not of a trait for it").into());
         }
-        if item.is_ident("where") || item.is_punct('<') {
-            return Err(Error::new(item.span(), no_block).into());
+        match item.is_punct('<') {
+            true => row.extend(item.angles()),
+            false => row.extend(item.bump()),
         }
-        row.extend(item.bump());
     }
+    generics.read_where(&mut item);
     let (Some(body), false) = (item.group(Delimiter::Brace), row.is_empty()) else {
         return Err(Error::new(item.span(), no_block).into());
     };
     out.extend(row.iter().cloned());
+    out.extend(generics.written.1.iter().cloned());
     let row: TokenStream = row.into_iter().collect();
 
-    let mut parts = vec![("__Row".to_owned(), row.clone())];
+    let mut parts = generics.parts(&row);
     let mut fields = String::new();
     let mut errors = Vec::new();
     // The block as it is given back: itself, less what was written for this macro.
@@ -686,7 +688,7 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
         }
     }
     if !errors.is_empty() {
-        return Err(ErrorList { errors, of: Some(row) });
+        return Err(ErrorList { errors, of: Some(generics.parts(&row)) });
     }
     let mut block = Group::new(Delimiter::Brace, kept.into_iter().collect());
     block.set_span(body.span());
@@ -695,7 +697,7 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
     let text = format!(
         "#[automatically_derived]
         #[allow(deprecated, clippy::all)]
-        impl ::manifold::Resolvers for __Row {{
+        impl<__Declared> ::manifold::Resolvers for __Row __Where {{
             fn resolvers(__schema: &mut ::manifold::SchemaBuilder, __this: ::manifold::Type<::manifold::Object<Self>>) {{
                 let _ = (&*__schema, __this);
                 {fields}

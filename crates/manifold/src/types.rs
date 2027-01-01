@@ -408,6 +408,42 @@ pub mod __private {
     use super::{Object, ObjectType, Resolvers, SchemaBuilder, Type};
     use crate::resolve::how;
 
+    /// The name of an object type that has parameters, put together from its parts while the
+    /// program is compiled: the names of the parameters are constants of their types, which
+    /// no literal can be written with.
+    pub struct Name {
+        text: [u8; Name::LONGEST],
+        length: usize,
+    }
+
+    impl Name {
+        const LONGEST: usize = 256;
+
+        pub const fn of<const N: usize>(parts: [&str; N]) -> Name {
+            let mut name = Name { text: [0; Name::LONGEST], length: 0 };
+            let mut at = 0;
+            while at < N {
+                let part = parts[at].as_bytes();
+                let mut from = 0;
+                while from < part.len() {
+                    assert!(name.length < Name::LONGEST, "the name of this object type, with those of its parameters, is longer than 256 bytes");
+                    name.text[name.length] = part[from];
+                    name.length += 1;
+                    from += 1;
+                }
+                at += 1;
+            }
+            name
+        }
+
+        pub const fn text(&'static self) -> &'static str {
+            match std::str::from_utf8(self.text.split_at(self.length).0) {
+                Ok(text) => text,
+                Err(_) => panic!("the parts of a name are text, and so is the name"),
+            }
+        }
+    }
+
     /// What a value of a union or an interface may hold: a row of an object type, by
     /// reference, by value, or in an `Arc` or a `Box`, and nothing else around it. An
     /// `Option` or a list has a GraphQL type too, and is no one row.

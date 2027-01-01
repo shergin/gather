@@ -19,6 +19,7 @@ use manifold_plan::{ArgumentSet, KernelMap, KernelMapBuilder, OperationType, Ser
 use manifold_schema::{self as data, TypeId, TypeKind, TypeRef, Value};
 
 use crate::resolve::{Leaf, List, Member, Object, OneOf, Resolver, Typed};
+use crate::types::OutputType;
 
 /// The kind of an input object, as a type that a value is given for: an argument, or a
 /// field of another input object.
@@ -161,11 +162,16 @@ pub const ID: Type<Leaf> = built_in(TypeId::ID);
 /// its fields with what resolves them. A derive writes this for a struct; by hand it is a
 /// name and a list of [`SchemaBuilder::field`] calls.
 ///
+/// Such a type is the type of a field that returns it, by reference or by value
+/// ([`OutputType`]). So `T: ObjectType` is all that a type with parameters asks of one:
+/// a `Vec<T>` is then a list of objects, and derived, the type is a type of the schema for
+/// each `T`, with the name of that in front of its own.
+///
 /// A builder is told of such a type by [`SchemaBuilder::register`], once, however many
 /// fields are of it.
 ///
 /// ```
-/// use manifold::{Object, ObjectType, STRING, Schema, SchemaBuilder, Type, by_ref};
+/// use manifold::{Object, ObjectType, OutputType, STRING, Schema, SchemaBuilder, Type, by_ref, object_type};
 ///
 /// struct User { name: String }
 ///
@@ -177,12 +183,24 @@ pub const ID: Type<Leaf> = built_in(TypeId::ID);
 ///     }
 /// }
 ///
+/// impl OutputType for User {
+///     type Kind = Object<User>;
+///
+///     fn ty(schema: &mut SchemaBuilder) -> Type<Object<User>> {
+///         object_type::<User>(schema)
+///     }
+/// }
+///
+/// #[derive(Object)]
+/// struct Page<T: ObjectType> { items: Vec<T>, next: Option<String> }
+///
 /// let mut b = Schema::builder();
 /// let user = b.register::<User>();
 /// assert_eq!(user.id(), b.register::<User>().id());
+/// assert_eq!(Page::<User>::NAME, "UserPage");
 /// ```
 #[diagnostic::on_unimplemented(message = "`{Self}` is not the rows of an object type", note = "a struct that is an object type derives `Object`")]
-pub trait ObjectType: AnyRow + Sized {
+pub trait ObjectType: AnyRow + Sized + OutputType<Kind = Object<Self>> {
     /// The name of the object type in a schema.
     const NAME: &'static str;
 
@@ -444,7 +462,7 @@ pub trait ScalarType: Sized + 'static {
 /// #     }
 /// # }
 /// ```
-pub trait UnionType: Sized {
+pub trait UnionType: Sized + OutputType<Kind = Member> {
     /// The name of the union in a schema.
     const NAME: &'static str;
 
@@ -536,7 +554,7 @@ pub trait UnionType: Sized {
 /// #     }
 /// # }
 /// ```
-pub trait InterfaceType: Sized {
+pub trait InterfaceType: Sized + OutputType<Kind = Member> {
     /// The name of the interface in a schema.
     const NAME: &'static str;
 

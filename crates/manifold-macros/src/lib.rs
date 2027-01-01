@@ -15,6 +15,7 @@
 
 use proc_macro::TokenStream;
 
+mod generic;
 mod input;
 mod leaf;
 mod member;
@@ -41,6 +42,20 @@ mod resolvers;
 ///
 /// If an `impl` block of the type is marked `#[resolvers]`, its methods are fields of the
 /// type too, after the struct's own. Nothing on the struct has to say so.
+///
+/// A struct may have types and constants as parameters, and is then an object type for each
+/// that it is used with. A parameter that is a type of the schema says so in its bound,
+/// `struct Page<T: ObjectType> { items: Vec<T> }`, or `T: UnionType`, or `T: InterfaceType`.
+///
+/// - The type is named as its type parameters are in the schema, in their order, and then as
+///   the struct: `Page<Review>` is `ReviewPage`. `#[graphql(name = "PageOf{T}")]` says where
+///   else a parameter's name goes. A name with no braces is the name as it is: for a
+///   parameter that is no type of the schema, `Query<S: Store>`, or a struct that the schema
+///   has with one type only. Two types that come to one name are an error of the schema.
+/// - Its `#[resolvers]` block is for every type that the struct is for:
+///   `impl<T: ObjectType> Page<T>`.
+/// - It has no lifetimes. An object is kept for as long as a request needs it; what a
+///   resolver returns may be borrowed.
 #[proc_macro_derive(Object, attributes(graphql))]
 pub fn object(input: TokenStream) -> TokenStream {
     object::derive(input).unwrap_or_else(parse::Error::into_tokens)
@@ -151,7 +166,8 @@ pub fn arguments(input: TokenStream) -> TokenStream {
 
 /// Makes the methods of an `impl` block fields of the object type that the block's type
 /// derives (`Object`): every method that takes `&self`, and every `async` function that
-/// takes `Vec<&Self>` first. A type has one such block.
+/// takes `Vec<&Self>` first. A type has one such block. That of a struct with parameters has
+/// them too, with the bounds that the struct has: `impl<T: ObjectType> Page<T>`.
 ///
 /// A method is a resolver as `manifold` takes one. With `&self` it is called for one object:
 /// pure, `async`, or a load, which returns `Load<L>` and resolves the field with what the
@@ -193,8 +209,8 @@ pub fn resolvers(arguments: TokenStream, input: TokenStream) -> TokenStream {
             let mut out = parse::strip(block, parse::Part::Item);
             // Whoever calls the fields of the block still finds them, and finds none.
             if let Some(of) = errors.of {
-                let none = "impl ::manifold::Resolvers for __Row { fn resolvers(_: &mut ::manifold::SchemaBuilder, _: ::manifold::Type<::manifold::Object<Self>>) {} }";
-                out.extend(parse::splice(none, &[("__Row".to_owned(), of)]));
+                let none = "impl<__Declared> ::manifold::Resolvers for __Row __Where { fn resolvers(_: &mut ::manifold::SchemaBuilder, _: ::manifold::Type<::manifold::Object<Self>>) {} }";
+                out.extend(parse::splice(none, &of));
             }
             out.extend(errors.errors.into_iter().map(parse::Error::into_tokens));
             out

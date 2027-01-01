@@ -287,6 +287,40 @@ An argument may be read as a Rust type that takes less than its GraphQL type doe
 `Int`. The request is checked against the GraphQL type. The Rust type is read when the arguments of
 the field are, so `first: -1` for a `u32` is an error of that field, and the request is not refused.
 
+**A struct with type parameters** is an object type for each type that it is used with. GraphQL has
+no parameters, so each has a name of its own, which starts with the parameter's:
+
+```rust
+use manifold::{Object, ObjectType, Schema, resolvers};
+
+#[derive(Object)]
+struct Review { stars: i32 }
+
+#[derive(Object)]
+struct Page<T: ObjectType> { items: Vec<T>, next: Option<String> }
+
+#[resolvers]
+impl<T: ObjectType> Page<T> {
+    fn count(&self) -> i32 { self.items.len() as i32 }
+}
+
+#[derive(Object)]
+struct Query { reviews: Page<Review> }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let schema = b.build()?;
+    let page = "type ReviewPage {\n  items: [Review!]!\n  next: String\n  count: Int!\n}";
+    assert!(schema.definition().to_string().contains(page));
+    Ok(())
+}
+```
+
+`#[graphql(name = "PageOf{T}")]` on the struct puts the parameter's name elsewhere. A parameter that
+is no type of the schema, such as the store in `struct Query<S: Store>`, is left out of a name that
+is given without braces.
+
 **A cost** is what a field takes from a request's budget for each object. Only a field that is not
 pure can have one. See [Limits](#limits).
 
@@ -865,7 +899,6 @@ all of them against all three servers, three times.
 
 - Incremental delivery: `@defer` and `@stream`.
 - A load that always finds something, for a field such as `author: User!`.
-- Object types with type parameters or lifetimes, in the derive.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
 - TLS in `manifold::server`, and WebSockets over HTTP/2. A proxy before it ends TLS.

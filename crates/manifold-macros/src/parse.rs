@@ -42,8 +42,8 @@ impl Error {
 /// Everything a macro could not read of an item that it reads part by part.
 pub(crate) struct ErrorList {
     pub(crate) errors: Vec<Error>,
-    /// The type whose block it is, if that much could be read.
-    pub(crate) of: Option<TokenStream>,
+    /// What to write for the type whose block it is, if that much could be read.
+    pub(crate) of: Option<Vec<(String, TokenStream)>>,
 }
 
 impl From<Error> for ErrorList {
@@ -201,6 +201,41 @@ impl Cursor {
                 arrow = false;
             }
             found.push(token);
+        }
+        found
+    }
+
+    /// The tokens from the `<` that comes next to the `>` that closes it, with both.
+    pub(crate) fn angles(&mut self) -> Vec<TokenTree> {
+        let (mut found, mut depth, mut arrow) = (Vec::new(), 0usize, false);
+        while let Some(token) = self.bump() {
+            let punct = match &token {
+                TokenTree::Punct(punct) => punct.as_char(),
+                _ => ' ',
+            };
+            match punct {
+                '<' => depth += 1,
+                // The arrow of a function's type is no bracket.
+                '>' if !arrow => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            arrow = punct == '-' && matches!(&token, TokenTree::Punct(punct) if punct.spacing() == Spacing::Joint);
+            found.push(token);
+            if depth == 0 {
+                break;
+            }
+        }
+        found
+    }
+
+    /// The tokens up to the next `punct` that is in no angle brackets, or to the end.
+    pub(crate) fn up_to(&mut self, punct: char) -> Vec<TokenTree> {
+        let mut found = Vec::new();
+        while !self.is_empty() && !self.is_punct(punct) {
+            match self.is_punct('<') {
+                true => found.extend(self.angles()),
+                false => found.extend(self.bump()),
+            }
         }
         found
     }
@@ -411,18 +446,30 @@ impl Attributes {
 /// `ty` with the tokens `row` wherever it says `Self`: what is written outside of an `impl`
 /// of a type cannot call the type that.
 pub(crate) fn without_self(ty: TokenStream, row: &TokenStream) -> TokenStream {
-    let one = |token: TokenTree| -> TokenStream {
+    let mut out = TokenStream::new();
+    let mut tokens = ty.into_iter().peekable();
+    while let Some(token) = tokens.next() {
         match token {
-            TokenTree::Ident(word) if word.to_string() == "Self" => row.clone(),
+            // What a type with parameters has is asked of it in angle brackets.
+            TokenTree::Ident(word) if word.to_string() == "Self" => match tokens.peek() {
+                Some(TokenTree::Punct(colon)) if colon.as_char() == ':' && colon.spacing() == Spacing::Joint => out.extend(bracketed(row.clone())),
+                _ => out.extend(row.clone()),
+            },
             TokenTree::Group(group) => {
                 let mut inner = Group::new(group.delimiter(), without_self(group.stream(), row));
                 inner.set_span(group.span());
-                TokenTree::from(inner).into()
+                out.extend([TokenTree::from(inner)]);
             }
-            other => other.into(),
+            other => out.extend([other]),
         }
-    };
-    ty.into_iter().map(one).collect()
+    }
+    out
+}
+
+/// `tokens` in angle brackets.
+pub(crate) fn bracketed(tokens: TokenStream) -> TokenStream {
+    let bracket = |bracket| TokenStream::from(TokenTree::Punct(Punct::new(bracket, Spacing::Alone)));
+    [bracket('<'), tokens, bracket('>')].into_iter().collect()
 }
 
 /// `tokens` with parentheses in place of each group that is not to be seen, where leaving

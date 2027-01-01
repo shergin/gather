@@ -2,6 +2,7 @@
 
 use proc_macro::{Delimiter, Span, TokenStream, TokenTree};
 
+use crate::generic::Generics;
 use crate::parse::{Cursor, Error, camel, closed, peel, splice, without_self};
 
 pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
@@ -15,15 +16,8 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         return Err(Error::new(item.span(), no_struct));
     }
     let name = item.ident("the name of the struct")?;
-    if item.is_punct('<') {
-        return Err(Error::new(item.span(), "`Object` is not derived for a struct with parameters: an object type is one Rust type"));
-    }
-    // What a struct without parameters is bound by says nothing of its fields.
-    if item.is_ident("where") {
-        while !item.is_empty() && !item.is_group(Delimiter::Brace) && !item.is_punct(';') {
-            item.bump();
-        }
-    }
+    let mut generics = Generics::read(&mut item)?;
+    generics.read_where(&mut item);
     // A struct with nothing in it has no fields of its own: those of its `#[resolvers]`
     // block are its fields.
     let body = match item.group(Delimiter::Brace) {
@@ -32,8 +26,8 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         None => return Err(Error::new(item.span(), no_struct)),
     };
 
-    let row = TokenStream::from(TokenTree::Ident(name.clone()));
-    let mut parts = vec![("__Row".to_owned(), row.clone())];
+    let row = generics.applied(&name);
+    let mut parts = generics.parts_of(&name);
     let mut fields = String::new();
     if let Some(description) = attributes.description() {
         fields.push_str(&format!("__schema.describe(__this, {description:?});\n"));
@@ -70,35 +64,38 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         }
         fields.push_str(&format!(
             "{{
-                fn __resolve(__row: &__Row) -> &__Ty{number} {{ &__row.__Member{number} }}
+                fn __resolve<__Declared>(__row: &__Row) -> &__Ty{number} __Where {{ &__row.__Member{number} }}
                 let __ty = <__Ty{number} as ::manifold::OutputType>::ty(__schema);
-                let _ = __schema.field(__this, {field:?}, __ty, __resolve){said};
+                let _ = __schema.field(__this, {field:?}, __ty, __resolve::<__Given>){said};
             }}\n"
         ));
         number += 1;
     }
-    // A raw name is the name without what makes it raw.
-    let object = attributes.text("name")?.unwrap_or_else(|| name.to_string().trim_start_matches("r#").to_owned());
+    let said = attributes.option("name").map(|option| option.name.span());
+    let said = attributes.text("name")?.zip(said);
+    parts.push(("__Name".to_owned(), generics.name(&name, said)?));
     // The fields of the type's `#[resolvers]` block come after its own, if it has one: the
     // call finds the block's fields where there is a block, and nothing where there is none.
+    // It asks for a block of the type with whatever parameters: one that is for some of them
+    // only is then an error, and not fields that are missing.
     let text = format!(
         "#[automatically_derived]
         #[allow(deprecated, clippy::all)]
-        impl ::manifold::ObjectType for __Row {{
-            const NAME: &'static str = {object:?};
+        impl<__Declared> ::manifold::ObjectType for __Row __Where {{
+            const NAME: &'static str = __Name;
 
             fn fields(__schema: &mut ::manifold::SchemaBuilder, __this: ::manifold::Type<::manifold::Object<Self>>) {{
                 {fields}
                 {{
                     use ::manifold::__private::{{WithBlock as _, WithoutBlock as _}};
-                    (&::manifold::__private::Block::<__Row>::new()).add(__schema, __this);
+                    (&::manifold::__private::Block::<__Hole>::new()).add(__schema, __this);
                 }}
             }}
         }}
 
         #[automatically_derived]
         #[allow(deprecated, clippy::all)]
-        impl ::manifold::OutputType for __Row {{
+        impl<__Declared> ::manifold::OutputType for __Row __Where {{
             type Kind = ::manifold::Object<__Row>;
 
             fn ty(__schema: &mut ::manifold::SchemaBuilder) -> ::manifold::Type<Self::Kind> {{
