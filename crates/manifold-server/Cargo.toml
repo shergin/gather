@@ -32,8 +32,13 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 [dev-dependencies]
 # The examples of the documentation, and the tests, have a schema that is derived.
 manifold = { version = "=0.2.2", path = "../manifold" }
-# What a program that serves has of the runtime, besides what this crate needs of it.
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
+# What a program that serves has of the runtime, besides what this crate needs of it, and for the
+# tests a clock that stands still until nothing else is to be done.
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "test-util"] }
+# Makes the bodies of the tests' requests, and reads those of the responses.
+http-body-util = "0.1.5"
+# The client of the tests, over HTTP/1.1 and HTTP/2.
+hyper = { version = "1.13", features = ["client"] }
 
 [lints]
 workspace = true
