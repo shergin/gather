@@ -68,7 +68,7 @@ fn set<'a>(slot: &mut Option<Cow<'a, str>>, name: &str, value: Option<Cow<'a, st
 
 /// Reads the parameters from the JSON of a body: an object that may have `query`,
 /// `operationName`, `variables`, `extensions` and `documentId`. A member of another name is
-/// passed over, and null for one is the same as leaving it out.
+/// passed over. Null for one is the same as leaving it out, and so is an empty `query`.
 pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
     let mut lexer = SliceLexer::new(text.as_bytes());
     let offset = |lexer: &SliceLexer<'_>| text.len() - lexer.as_slice().len();
@@ -109,7 +109,9 @@ pub(crate) fn from_json(text: &str) -> Result<Params<'_>, Unread> {
             };
             let set = match (known, wrong) {
                 (_, Some(wrong)) => Err(Unread::Shape(wrong.to_owned())),
-                (Some(0), None) => set(&mut params.document, "query", value, &mut seen[0]),
+                // No document is empty, and a client that names one may have to send a `query` all
+                // the same.
+                (Some(0), None) => set(&mut params.document, "query", value.filter(|text| !text.is_empty()), &mut seen[0]),
                 (Some(1), None) => set(&mut params.operation, "operationName", value, &mut seen[1]),
                 (Some(2), None) => set(&mut params.id, "documentId", value, &mut seen[2]),
                 (Some(3), None) => set(&mut params.variables, "variables", value, &mut seen[3]),
