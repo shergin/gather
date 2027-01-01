@@ -3,11 +3,15 @@
 mod serve_kit;
 mod wire_kit;
 
+use std::sync::{Arc, Mutex};
+
 use http::Request;
-use serve_kit::{COMPLETE, Kit, Pieces, RESPONSE, by, events, listen, post, tick};
+use http::request::Parts;
+use manifold_server::Peer;
+use serve_kit::{COMPLETE, Door, Kit, Pieces, RESPONSE, by, events, listen, post, tick, viewer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use wire_kit::{one, serve_with, soon, two};
+use wire_kit::{connect, one, serve_with, soon, two};
 
 const HELLO: &str = r#"{"data":{"hello":"hello, world"}}"#;
 
@@ -166,6 +170,8 @@ async fn a_client_that_is_gone_ends_its_query() {
     }
     drop(two);
     kit.hub.until("a", |channel| channel.dropped == 1).await;
+    // There was no answer, and the gate is told of none.
+    assert!(kit.replies().is_empty());
 }
 
 #[tokio::test]
@@ -179,4 +185,27 @@ async fn a_stream_that_panics_is_broken_off_and_not_ended() {
         assert!(soon(response.into_body().collect()).await.is_err());
     }
     two.ask(post("{ hello }")).await.is(200, HELLO);
+}
+
+#[tokio::test]
+async fn the_gate_sees_who_a_connection_is_from() {
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let note = |peers: &Arc<Mutex<Vec<Peer>>>, head: &Parts| peers.lock().unwrap().push(*head.extensions.get::<Peer>().unwrap());
+    let (admitted, greeted) = (peers.clone(), peers.clone());
+    let door = Door::new()
+        .admitting(move |head| {
+            note(&admitted, head);
+            async { Ok(viewer("Ada")) }
+        })
+        .greeting(move |head, _| {
+            note(&greeted, head);
+            async { Ok(viewer("Ada")) }
+        });
+    let served = Kit::with(door, |handler| handler).serve().await;
+    let (mut one, two, client) = (one(served.address).await, two(served.address).await, connect(served.address).await);
+    one.ask(post("{ hello }")).await.is(200, HELLO);
+    one.ask(post("{ hello }")).await.is(200, HELLO);
+    two.ask(post("{ hello }")).await.is(200, HELLO);
+    let socket = client.0.get_ref().local_addr().unwrap();
+    assert_eq!(*peers.lock().unwrap(), [socket, one.address, one.address, two.address].map(Peer));
 }
