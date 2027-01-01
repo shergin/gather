@@ -111,7 +111,7 @@ fn users(b: &mut OperationBuilder) -> At<User> {
 }
 
 fn author<L: Loader<Key = i64>>(post: &Post, loads: Lookup<L>) -> Load<L> {
-    loads.one(post.author)
+    loads.load(post.author)
 }
 
 async fn author_name(post: &Post, users: Lookup<'_, UserById>) -> Result<Option<String>, Failure> {
@@ -228,7 +228,7 @@ fn a_key_that_is_awaited_is_in_the_call_with_loads_as_data() {
         let user = users(b);
         b.field(post, "author", user.object(), author::<UserById>);
         b.field(post, "name", Ty::STRING, author_name);
-        b.field(post, "next", user.object(), |post: &Post, users: Lookup<UserById>| users.one(post.author + 1));
+        b.field(post, "next", user.object(), |post: &Post, users: Lookup<UserById>| users.load(post.author + 1));
     });
     let gate = Arc::<Gate>::default();
     let loader = UserById { gate: Some(gate.clone()), ..UserById::default() };
@@ -389,7 +389,7 @@ fn the_fields_of_a_schema_are_called_as_it_calls_them() {
     #[resolvers]
     impl Text {
         fn written_by(&self, people: Lookup<People>) -> Load<People> {
-            people.one(self.by)
+            people.load(self.by)
         }
 
         async fn length(&self) -> i32 {
