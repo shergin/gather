@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/manifold-syntax", "crates/manifold-schema", "crates/manifold-plan", "crates/manifold-http", "crates/manifold-engine", "crates/manifold-macros", "crates/manifold", "benches", "check", "examples/server"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 # Trait upcasting, for reading a row back as its type.
 rust-version = "1.86"

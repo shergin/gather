@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "manifold"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures",
  "manifold-engine",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "manifold-benches"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "compact_str",
  "manifold",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "manifold-check"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "manifold",
  "manifold-engine",
@@ -188,11 +188,11 @@ dependencies = [
 
 [[package]]
 name = "manifold-engine"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "manifold-example"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "manifold",
  "manifold-http",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "manifold-http"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hifijson",
  "manifold",
@@ -212,11 +212,11 @@ dependencies = [
 
 [[package]]
 name = "manifold-macros"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "manifold-plan"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hifijson",
  "manifold-engine",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "manifold-schema"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "manifold-syntax",
 ]
 
 [[package]]
 name = "manifold-syntax"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "memchr"

@@ -13,7 +13,7 @@ readme = "README.md"
 [dependencies]
 # The schema reads and writes the type system's language through the syntax crate, whose
 # interface still changes with every release: the two are published together.
-manifold-syntax = { version = "=0.2.1", path = "../manifold-syntax" }
+manifold-syntax = { version = "=0.2.2", path = "../manifold-syntax" }
 
 [lints]
 workspace = true

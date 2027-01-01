@@ -12,9 +12,9 @@ readme = "README.md"
 
 [dependencies]
 # Published together with the crates below it, whose interfaces still change.
-manifold-syntax = { version = "=0.2.1", path = "../manifold-syntax" }
-manifold-schema = { version = "=0.2.1", path = "../manifold-schema" }
-manifold-engine = { version = "=0.2.1", path = "../manifold-engine" }
+manifold-syntax = { version = "=0.2.2", path = "../manifold-syntax" }
+manifold-schema = { version = "=0.2.2", path = "../manifold-schema" }
+manifold-engine = { version = "=0.2.2", path = "../manifold-engine" }
 # Reads the JSON of a request's variables: a lexer that this crate drives, with numbers left
 # as text.
 hifijson = { version = "0.5", default-features = false, features = ["alloc"] }
