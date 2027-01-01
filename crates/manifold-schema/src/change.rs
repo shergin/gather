@@ -77,7 +77,8 @@ impl fmt::Display for Change {
 impl Schema {
     /// Every difference between this schema and `next`, each with what it does to a client
     /// of this one: none if the two say the same. The order of types, of fields and of
-    /// anything else that has a name is no difference.
+    /// anything else that has a name is no difference; that of the directives applied to one
+    /// thing is.
     ///
     /// For a server that takes the place of another, or the next version of one: the schema
     /// that clients depend on is kept as a text, and a test says that the schema of the code
@@ -112,9 +113,21 @@ impl Schema {
     /// What a change does is judged by the type system, and by nothing that is known of the
     /// clients. A value taken out of an enum breaks them only if they can give one, and a new
     /// one is dangerous only if they can get it: an enum may be read only, or written only.
-    /// One case is passed over: a field that becomes non-null is said to be safe, and an
-    /// operation that selects it together with a nullable field of another object type under
-    /// one name is refused from then on.
+    /// Where it cannot be told whether an operation minds, as with a type that nothing leads
+    /// to, the change is said to do more than it does. What introspection answers does not
+    /// count.
+    ///
+    /// Three cases are passed over, in which an operation that was valid is refused and the
+    /// change is not said to be breaking. To say so of them would be to say it of changes that
+    /// hardly ever break anything:
+    ///
+    /// - A field becomes non-null, which is safe, and an operation selects it beside a nullable
+    ///   field of the same name of its interface, or of another object type, under one name.
+    /// - A value is gone from an enum that is only read, which is safe, and an operation gives it
+    ///   all the same: as a variable inside a value of a custom scalar, which takes any.
+    /// - The type that subscriptions start at is of an interface or a union that it was not of,
+    ///   which is dangerous, and a fragment on that one, which applied to nothing, has a second
+    ///   root field.
     pub fn changes_to(&self, next: &Schema) -> Vec<Change> {
         let mut comparison = Comparison { old: self, new: next, reach: Reach::of(self), changes: Vec::new() };
         comparison.schemas();
@@ -200,7 +213,7 @@ impl<'a> Comparison<'a> {
             let (impact, message) = match (old.root(operation), new.root(operation)) {
                 (Some(was), Some(is)) if was.name() != is.name() => (Impact::Breaking, format!("{called} start at `{}`, and started at `{}`", is.name(), was.name())),
                 (Some(_), None) => (Impact::Breaking, format!("there are no {called} any more")),
-                (None, Some(is)) => (Impact::Safe, format!("there are {called}, which start at `{}`", is.name())),
+                (None, Some(is)) => (Impact::Safe, format!("there are {called} now, which start at `{}`", is.name())),
                 _ => continue,
             };
             self.changes.push(Change { impact, coordinate: None, message });
@@ -210,6 +223,16 @@ impl<'a> Comparison<'a> {
         }
         if !are_applied_alike(old.directives(), new.directives()) {
             self.changes.push(Change { impact: Impact::Safe, coordinate: None, message: "the schema has other directives applied to it".to_owned() });
+        }
+
+        // What the specification defines is the same in both, but for what is applied to it.
+        for was in old.types().iter().filter(|ty| ty.is_built_in()) {
+            let Some(is) = new.type_named(was.name()) else { continue };
+            self.applied(was.name(), &format!("{} `{}`", called(was), was.name()), was.directives(), is.directives());
+        }
+        for was in old.directive_definitions().iter().filter(|directive| directive.is_built_in()) {
+            let (name, Some(is)) = (format!("@{}", was.name()), new.directive_named(was.name())) else { continue };
+            self.applied(&name, &format!("directive `{name}`"), was.directives(), is.directives());
         }
 
         for was in old.types().iter().filter(|ty| !ty.is_built_in()) {
@@ -271,7 +294,7 @@ impl<'a> Comparison<'a> {
             }
             for object in is.possible_types() {
                 if !was.possible_types().iter().any(|known| known.name() == object.name()) {
-                    self.change(Impact::Dangerous, name, format!("type `{}` {} {what}", object.name(), if union { "is in" } else { "implements" }));
+                    self.change(Impact::Dangerous, name, format!("type `{}` {} {what} now", object.name(), if union { "is in" } else { "implements" }));
                 }
             }
         }
@@ -283,7 +306,7 @@ impl<'a> Comparison<'a> {
                 self.changes.push(Change { impact: Impact::Safe, coordinate: Some(name.to_owned()), message: format!("{what} does not implement `{interface}` any more") });
             }
             for interface in after.difference(&before).filter(|interface| self.old.type_named(interface).is_some()) {
-                self.changes.push(Change { impact: Impact::Safe, coordinate: Some(name.to_owned()), message: format!("{what} implements `{interface}`") });
+                self.changes.push(Change { impact: Impact::Safe, coordinate: Some(name.to_owned()), message: format!("{what} implements `{interface}` now") });
             }
         }
 
@@ -331,7 +354,7 @@ impl<'a> Comparison<'a> {
         match (was.specified_by_url(), is.specified_by_url()) {
             (Some(was), Some(is)) if was != is => self.change(Impact::Dangerous, name, format!("{what} is specified by {is:?}, and was by {was:?}")),
             (Some(_), None) => self.change(Impact::Safe, name, format!("{what} does not say any more where it is specified")),
-            (None, Some(is)) => self.change(Impact::Safe, name, format!("{what} is specified by {is:?}")),
+            (None, Some(is)) => self.change(Impact::Safe, name, format!("{what} is specified by {is:?} now")),
             _ => {}
         }
     }
@@ -361,10 +384,8 @@ impl<'a> Comparison<'a> {
     fn inputs(&mut self, was: InputValueDefinition<'a>, is: InputValueDefinition<'a>, at: &str, called: &str, breaking: Impact) {
         let what = format!("{called} `{at}`");
         // What is given may be taken by a type that asks less.
-        let takes = self.typed(at, &what, was.ty(), is.ty(), breaking, |was, is| was.non_null_where(is));
-        if takes {
-            self.defaults(was, is, at, &what, breaking);
-        }
+        self.typed(at, &what, was.ty(), is.ty(), breaking, |was, is| was.non_null_where(is));
+        self.defaults(was, is, at, &what, breaking);
         self.said(at, &what, said!(was), said!(is));
     }
 
@@ -374,10 +395,13 @@ impl<'a> Comparison<'a> {
         let (impact, message) = match (was.default_value(), is.default_value()) {
             (None, None) => return,
             (Some(before), Some(after)) => {
-                // One value can be written in several ways. What a default leaves out of an
-                // input object is a change of that, where it is one.
-                let made = |schema: &Schema, value, ty| schema.coerce(value, ty, &|_| None).ok().flatten();
-                if before == after || made(self.old, before, was.ty()).is_some_and(|before| Some(before) == made(self.new, after, is.ty())) {
+                // One value can be written in several ways, and its fields be in another order in
+                // the schema that is new. So what the first schema made of its default is given to
+                // the second, and compared there. Two that are written the same are the same: what
+                // they leave out of an input object is a change of that, where it is one.
+                let made = |schema: &Schema, value: &Value, ty| schema.coerce(value, ty, &|_| None).ok().flatten();
+                let given = made(self.old, before, was.ty()).and_then(|before| made(self.new, &before, is.ty()));
+                if before == after || given.is_some_and(|given| Some(given) == made(self.new, after, is.ty())) {
                     return;
                 }
                 (other, format!("{what} is `{after}` where it is not given, and was `{before}`"))
@@ -399,16 +423,15 @@ impl<'a> Comparison<'a> {
 
     /// The types of two things of one name, which are of the same named type under the same
     /// lists, or else every client is broken; `holds` says whether one that differs in where
-    /// it is null is good for what the other was good for. Returns whether it is.
-    fn typed(&mut self, at: &str, what: &str, was: TypeRef, is: TypeRef, breaking: Impact, holds: impl Fn(Levels, Levels) -> bool) -> bool {
+    /// it is null is good for what the other was good for.
+    fn typed(&mut self, at: &str, what: &str, was: TypeRef, is: TypeRef, breaking: Impact, holds: impl Fn(Levels, Levels) -> bool) {
         let (before, after) = (self.old.written(was).to_string(), self.new.written(is).to_string());
         if before == after {
-            return true;
+            return;
         }
         let named = |schema: &'a Schema, ty: TypeRef| schema.type_definition(ty.named()).name();
         let alike = named(self.old, was) == named(self.new, is) && was.depth() == is.depth() && holds(Levels(was), Levels(is));
         self.change(if alike { Impact::Safe } else { breaking }, at, format!("{what} is of type `{after}`, and was of type `{before}`"));
-        alike
     }
 
     /// Two directives of one name, called `name`.
@@ -419,11 +442,11 @@ impl<'a> Comparison<'a> {
             self.change(impact, name, format!("{what} cannot be applied to {location} any more"));
         }
         for location in is.locations().filter(|location| !was.allows(*location)) {
-            self.change(Impact::Safe, name, format!("{what} can be applied to {location}"));
+            self.change(Impact::Safe, name, format!("{what} can be applied to {location} now"));
         }
         match (was.is_repeatable(), is.is_repeatable()) {
             (true, false) => self.change(for_clients(was, Impact::Breaking), name, format!("{what} cannot be repeated any more")),
-            (false, true) => self.change(Impact::Safe, name, format!("{what} can be repeated")),
+            (false, true) => self.change(Impact::Safe, name, format!("{what} can be repeated now")),
             _ => {}
         }
         let breaking = for_clients(was, Impact::Breaking);
@@ -442,16 +465,21 @@ impl<'a> Comparison<'a> {
 
     /// What is said of a thing and changes nothing for an operation.
     fn said(&mut self, at: &str, what: &str, was: Said<'a>, is: Said<'a>) {
+        let because = |reason: &str| if reason.is_empty() { "with no reason".to_owned() } else { format!("for this reason: {reason}") };
         match (was.deprecation, is.deprecation) {
-            (None, Some(reason)) => self.change(Impact::Safe, at, format!("{what} is deprecated: {reason}")),
+            (None, Some(reason)) => self.change(Impact::Safe, at, format!("{what} is deprecated now, {}", because(reason))),
             (Some(_), None) => self.change(Impact::Safe, at, format!("{what} is not deprecated any more")),
-            (Some(was), Some(is)) if was != is => self.change(Impact::Safe, at, format!("{what} is deprecated for another reason: {is}")),
+            (Some(was), Some(is)) if was != is => self.change(Impact::Safe, at, format!("{what} was deprecated before, and is {}", because(is))),
             _ => {}
         }
         if let Some(message) = described(what, was.description, is.description) {
             self.change(Impact::Safe, at, message);
         }
-        if !are_applied_alike(was.directives, is.directives) {
+        self.applied(at, what, was.directives, is.directives);
+    }
+
+    fn applied(&mut self, at: &str, what: &str, was: List<'a, Directive<'a>>, is: List<'a, Directive<'a>>) {
+        if !are_applied_alike(was, is) {
             self.change(Impact::Safe, at, format!("{what} has other directives applied to it"));
         }
     }
@@ -466,7 +494,7 @@ fn for_clients(directive: DirectiveDefinition<'_>, breaking: Impact) -> Impact {
 /// What is different between two descriptions of `what`, if anything is.
 fn described(what: &str, was: Option<&str>, is: Option<&str>) -> Option<String> {
     match (was, is) {
-        (None, Some(_)) => Some(format!("{what} has a description")),
+        (None, Some(_)) => Some(format!("{what} has a description now")),
         (Some(_), None) => Some(format!("{what} has no description any more")),
         (was, is) => (was != is).then(|| format!("{what} has another description")),
     }
