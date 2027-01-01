@@ -57,14 +57,46 @@ impl Generics {
     pub(crate) fn read_where(&mut self, item: &mut Cursor) {
         if item.is_ident("where") {
             while !item.is_empty() && !item.is_group(Delimiter::Brace) && !item.is_punct(';') {
-                self.written.1.extend(item.bump());
+                match item.is_punct('<') {
+                    true => self.written.1.extend(item.angles()),
+                    false => self.written.1.extend(item.bump()),
+                }
             }
         }
     }
 
+    /// Refuses a type of which nothing is said, here or after `where`. An object is kept and
+    /// sent between threads, so none can be a parameter of its type, and what the compiler
+    /// says of one is that, and not what the author left out.
+    pub(crate) fn bounded(&self) -> Result<(), Error> {
+        let mut declared = Cursor::new(self.declared.iter().cloned().collect(), Span::call_site());
+        while !declared.is_empty() {
+            let one = declared.until_comma();
+            let [TokenTree::Ident(name)] = &one[..] else { continue };
+            let named = |token: &TokenTree| matches!(token, TokenTree::Ident(word) if word.to_string() == name.to_string());
+            if !self.written.1.iter().any(named) {
+                let wrong = format!(
+                    "a parameter says what it is to the schema: `{name}: ObjectType`, `{name}: UnionType` or `{name}: InterfaceType`, or a trait of your own that has `Send + Sync + 'static`"
+                );
+                return Err(Error::new(name.span(), wrong));
+            }
+        }
+        Ok(())
+    }
+
     /// The type `name` with these parameters: `Page<T>`.
     pub(crate) fn applied(&self, name: &Ident) -> TokenStream {
-        self.given(name, |name| name.clone().into())
+        self.given(name, |name| self.argument(name))
+    }
+
+    /// A parameter as it is passed on. A constant goes in braces: a name alone is read as a
+    /// type, if there is one of that name.
+    fn argument(&self, name: &Ident) -> TokenTree {
+        let token = TokenTree::Ident(name.clone());
+        match self.types.iter().any(|ty| ty.to_string() == name.to_string()) {
+            true => token,
+            false => Group::new(Delimiter::Brace, token.into()).into(),
+        }
     }
 
     /// The type `name` with each parameter left for the compiler to find: `Page<_>`.
@@ -85,11 +117,37 @@ impl Generics {
     pub(crate) fn parts(&self, row: &TokenStream) -> Vec<(String, TokenStream)> {
         vec![
             ("__Row".to_owned(), row.clone()),
-            ("__Declared".to_owned(), self.declared.iter().cloned().collect()),
-            ("__Given".to_owned(), listed(self.names.iter().map(|name| name.clone().into()))),
+            ("__Declared".to_owned(), without_self(self.declared.iter().cloned().collect(), row)),
+            ("__Given".to_owned(), listed(self.names.iter().map(|name| self.argument(name)))),
             // An item inside of another has no `Self` of it.
             ("__Where".to_owned(), without_self(self.written.1.iter().cloned().collect(), row)),
+            ("__Later".to_owned(), self.later(without_self(self.written.1.iter().cloned().collect(), row))),
         ]
+    }
+
+    /// The `where` with what each of its bounds is on, `Page<T>` in `Page<T>: Clone`, written
+    /// as a type that is the same one once `T` is known: `<T as Pick<Page<T>>>::It`. The
+    /// derive asks whether `Page<_>` has a block, and a bound that holds for no `T` would be
+    /// answered with no before the type is known, and the block be missing without a word.
+    fn later(&self, written: TokenStream) -> TokenStream {
+        let Some(first) = self.types.first() else { return written };
+        let mut list = Cursor::new(written, Span::call_site());
+        let mut out: Vec<TokenTree> = list.bump().into_iter().collect();
+        while !list.is_empty() {
+            let mut one = Cursor::new(list.until_comma().into_iter().collect(), list.span());
+            if one.is_ident("for") {
+                out.extend(one.bump());
+                out.extend(one.angles());
+            }
+            if !one.is_punct('\'') {
+                let on = one.up_to_colon();
+                let parts = [("__T".to_owned(), TokenStream::from(TokenTree::Ident(first.clone()))), ("__On".to_owned(), on.into_iter().collect())];
+                out.extend(crate::parse::splice("<__T as ::manifold::__private::Pick<__On>>::It", &parts));
+            }
+            out.extend(one.rest());
+            out.push(Punct::new(',', Spacing::Alone).into());
+        }
+        out.into_iter().collect()
     }
 
     /// The same, and `__Hole` for the type with holes.
@@ -119,7 +177,7 @@ impl Generics {
                 return Err(Error::new(span, format!("`{named}` is no type parameter of `{name}`, and a name has one of those in braces")));
             };
             parts.push(text(before));
-            parts.push(crate::parse::splice("<__T>::NAME", &[("__T".to_owned(), TokenTree::Ident(parameter.clone()).into())]));
+            parts.push(crate::parse::splice("<__T as ::manifold::__private::Named<_>>::NAME", &[("__T".to_owned(), TokenTree::Ident(parameter.clone()).into())]));
             rest = after;
         }
         if parts.is_empty() {

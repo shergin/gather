@@ -149,27 +149,45 @@ impl Parameter {
 }
 
 /// Whether `ty` is the type of the block, which is written `row`: `Self`, or the type by
-/// its name, with as much of its path as either has.
-fn is_row(ty: &[TokenTree], row: &[TokenTree]) -> bool {
-    let words = |tokens: &[TokenTree]| peel(tokens.iter().cloned().collect()).into_iter().map(|token| token.to_string()).filter(|word| word != ":").collect::<Vec<_>>();
-    let (ty, row) = (words(ty), words(row));
-    ty == ["Self"] || !ty.is_empty() && (row.ends_with(&ty) || ty.ends_with(&row))
+/// its name, with as much of its path as either has. `None` if it is that type with other
+/// parameters than the block's.
+fn is_row(ty: &[TokenTree], row: &[TokenTree]) -> Option<bool> {
+    // The path, and after it the parameters, without a comma after the last.
+    let words = |tokens: &[TokenTree]| {
+        let words: Vec<String> = peel(tokens.iter().cloned().collect()).into_iter().map(|token| token.to_string()).filter(|word| word != ":").collect();
+        let (path, given) = words.split_at(words.iter().position(|word| word == "<").unwrap_or(words.len()));
+        let last = given.len().checked_sub(2).filter(|last| given[*last] == ",");
+        let given: Vec<String> = given.iter().enumerate().filter(|(at, _)| Some(*at) != last).map(|(_, word)| word.clone()).collect();
+        (path.to_vec(), given)
+    };
+    let ((ty, given), (row, own)) = (words(ty), words(row));
+    if ty == ["Self"] {
+        return Some(true);
+    }
+    match !ty.is_empty() && (row.ends_with(&ty) || ty.ends_with(&row)) {
+        true if given != own => None,
+        alike => Some(alike),
+    }
 }
 
-/// Whether a first parameter is the parents of a batch, `posts: Vec<&Self>`, and if it is,
-/// whether it asks for them as `&mut`, which a batch is not given. The `Vec` may be written
-/// with its path, the type of the block by its name, and either may come from a
-/// `macro_rules!` in a group of its own.
-fn takes_rows(first: &[TokenTree], row: &[TokenTree]) -> Option<bool> {
+/// What a first parameter that is the parents of a batch takes, `posts: Vec<&Self>`, or as
+/// good as that. The `Vec` may be written with its path, the type of the block by its name,
+/// and either may come from a `macro_rules!` in a group of its own.
+fn takes_rows(first: &[TokenTree], row: &[TokenTree]) -> Option<Parent> {
     let colon = first.iter().position(|token| is_punct(Some(token), ':'))?;
     let ty: Vec<TokenTree> = peel(first[colon + 1..].iter().cloned().collect()).into_iter().collect();
     let (Some(vec), inside) = named(&ty) else { return None };
     let mut inside = Cursor::new(inside.iter().cloned().collect(), Span::call_site());
     let of: Vec<TokenTree> = peel(inside.until_comma().into_iter().collect()).into_iter().collect();
-    if vec != "Vec" || !inside.is_empty() || !is_row(&referent(&of)?, row) {
+    if vec != "Vec" || !inside.is_empty() {
         return None;
     }
-    Some(of.iter().any(|token| is_word(Some(token), "mut")))
+    match is_row(&referent(&of)?, row) {
+        Some(false) => None,
+        None => Some(Parent::EveryOther),
+        Some(true) if of.iter().any(|token| is_word(Some(token), "mut")) => Some(Parent::EveryMutably),
+        Some(true) => Some(Parent::Every),
+    }
 }
 
 /// Whether a method returns the events of a subscription: an `EventStream`, by that name,
@@ -207,6 +225,9 @@ enum Parent {
     Every,
     /// `Vec<&mut Self>`: what a batch would take, but for the `mut`.
     EveryMutably,
+    /// `Vec<&Page<Review>>` in a block of `Page<T>`: what a batch would take, but for the
+    /// parameters.
+    EveryOther,
     /// Anything else: it resolves no field.
     None,
 }
@@ -226,25 +247,13 @@ fn parameters(group: &Group, row: &[TokenTree]) -> Result<(Parent, Vec<Parameter
     };
     let parent = match (by_reference, takes_rows(&first, row)) {
         (true, _) => Parent::One,
-        (false, Some(false)) => Parent::Every,
-        (false, Some(true)) => return Ok((Parent::EveryMutably, Vec::new())),
-        (false, None) => return Ok((Parent::None, Vec::new())),
+        (false, Some(Parent::Every)) => Parent::Every,
+        (false, other) => return Ok((other.unwrap_or(Parent::None), Vec::new())),
     };
     let mut found = Vec::new();
     while !list.is_empty() {
         let attributes = list.attributes();
-        // The pattern ends at a colon that is no half of a path's `::`.
-        let mut pattern = Vec::new();
-        while let Some(token) = list.peek() {
-            if is_punct(Some(token), ':') {
-                let path = matches!(token, TokenTree::Punct(colon) if colon.spacing() == Spacing::Joint) && list.then_punct(':');
-                if !path {
-                    break;
-                }
-                pattern.extend(list.bump());
-            }
-            pattern.extend(list.bump());
-        }
+        let pattern = list.up_to_colon();
         if !list.eat_punct(':') {
             return Err(Error::new(list.span(), "a parameter is written with its type"));
         }
@@ -317,10 +326,16 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     if *parent == Parent::EveryMutably && *is_async && !skipped {
         return Err(Error::new(name.span(), "a batch is lent its objects, and does not change them: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`"));
     }
+    if *parent == Parent::EveryOther && *is_async && !skipped {
+        return Err(Error::new(
+            name.span(),
+            "a batch is given the objects of its block, which are for every parameter: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`",
+        ));
+    }
     if !takes_self {
         // What does not take `&self` is no field, and may say that it is none.
         let why = match parent {
-            Parent::Every | Parent::EveryMutably => "a function that takes `Vec<&Self>` is one only if it is `async`",
+            Parent::Every | Parent::EveryMutably | Parent::EveryOther => "a function that takes `Vec<&Self>` is one only if it is `async`",
             _ => "a function that does not take `&self` is none",
         };
         return match attributes.options.iter().find(|option| option.name.to_string() != "skip") {
@@ -704,7 +719,7 @@ pub(crate) fn resolvers(arguments: TokenStream, input: TokenStream) -> Result<To
     let text = format!(
         "#[automatically_derived]
         #[allow(deprecated, clippy::all)]
-        impl<__Declared> ::manifold::Resolvers for __Row __Where {{
+        impl<__Declared> ::manifold::Resolvers for __Row __Later {{
             fn resolvers(__schema: &mut ::manifold::SchemaBuilder, __this: ::manifold::Type<::manifold::Object<Self>>) {{
                 let _ = (&*__schema, __this);
                 {fields}

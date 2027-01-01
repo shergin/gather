@@ -385,6 +385,11 @@ impl OutputRef for Id {
 /// #     }
 /// # }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no `#[resolvers]` block that is for every type it is derived for",
+    label = "a block for some of them is not enough",
+    note = "a block has the parameters of its struct, with their bounds: `impl<T: ObjectType> Page<T>`"
+)]
 pub trait Resolvers: ObjectType {
     /// Adds the fields to `schema`, on the object type `this`.
     fn resolvers(schema: &mut SchemaBuilder, this: Type<Object<Self>>);
@@ -408,6 +413,32 @@ pub mod __private {
     use super::{Object, ObjectType, Resolvers, SchemaBuilder, Type};
     use crate::directive::{Directive, Known};
     use crate::resolve::how;
+
+    /// What has a name in a schema, for the name of a type that it is a parameter of.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` has no name in a schema, and the name of a type with parameters has those of its parameters",
+        note = "a parameter that is a type of the schema says so: `T: ObjectType`, `T: UnionType` or `T: InterfaceType`",
+        note = "for one that is none, the struct is given a name without it: `#[graphql(name = \"Query\")]`"
+    )]
+    pub trait Named<Kind> {
+        const NAME: &'static str;
+    }
+
+    pub struct OfObject;
+    pub struct OfUnion;
+    pub struct OfInterface;
+
+    impl<T: ObjectType> Named<OfObject> for T {
+        const NAME: &'static str = T::NAME;
+    }
+
+    impl<T: crate::UnionType> Named<OfUnion> for T {
+        const NAME: &'static str = T::NAME;
+    }
+
+    impl<T: crate::InterfaceType> Named<OfInterface> for T {
+        const NAME: &'static str = T::NAME;
+    }
 
     /// The name of an object type that has parameters, put together from its parts while the
     /// program is compiled: the names of the parameters are constants of their types, which
@@ -504,6 +535,15 @@ pub mod __private {
     /// Yields the row that a lent value holds.
     pub fn lend_row<'a, T: Held<How>, How>(held: &'a T, out: Yield<'_, 'a>) -> Flow {
         out.one(held.row())
+    }
+
+    /// `It` is `U`, whatever `Self` is, and is not known to be before `Self` is.
+    pub trait Pick<U: ?Sized> {
+        type It: ?Sized;
+    }
+
+    impl<T: ?Sized, U: ?Sized> Pick<U> for T {
+        type It = U;
     }
 
     pub struct Block<T>(PhantomData<fn() -> T>);

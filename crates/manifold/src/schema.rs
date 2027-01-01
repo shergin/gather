@@ -847,6 +847,8 @@ pub struct SchemaBuilder {
     /// registered as: an object type, an enum, a scalar or an input object. One Rust type
     /// may be an object type and an input object.
     registered: HashMap<(std::any::TypeId, TypeKind), TypeId>,
+    /// The Rust type that each object type was registered as, by the name of the object type.
+    named: HashMap<&'static str, &'static str>,
     /// The union or the interface of each Rust type that was registered as one, by its name
     /// in the schema and its own name: such a type may borrow, and then has no identity to
     /// be known by. Two types that come to one name in the schema are two types of it, and
@@ -874,6 +876,7 @@ impl SchemaBuilder {
             rows: Vec::new(),
             fields: Vec::new(),
             registered: HashMap::new(),
+            named: HashMap::new(),
             unions: HashMap::new(),
             alike: Vec::new(),
             introspection: true,
@@ -902,6 +905,14 @@ impl SchemaBuilder {
     /// that, the same type is returned.
     pub fn register<T: ObjectType>(&mut self) -> Type<Object<T>> {
         if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Object)) {
+            return self.handle(id);
+        }
+        // Two Rust types of one name are said to be that, and the second adds no fields: what
+        // is wrong is said once, and not of each of them.
+        if let Some(other) = self.named.insert(T::NAME, std::any::type_name::<T>()) {
+            self.data.refuse(format!("object type `{}` is two Rust types, `{other}` and `{}`: one of them has to have another name", T::NAME, std::any::type_name::<T>()));
+            let id = self.data.named(T::NAME);
+            self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Object), id);
             return self.handle(id);
         }
         let this = self.object::<T>(T::NAME);

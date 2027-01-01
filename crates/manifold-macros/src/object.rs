@@ -18,6 +18,7 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     let name = item.ident("the name of the struct")?;
     let mut generics = Generics::read(&mut item)?;
     generics.read_where(&mut item);
+    generics.bounded()?;
     // A struct with nothing in it has no fields of its own: those of its `#[resolvers]`
     // block are its fields.
     let body = match item.group(Delimiter::Brace) {

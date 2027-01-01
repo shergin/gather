@@ -240,6 +240,30 @@ impl Cursor {
         found
     }
 
+    /// The tokens up to a colon that is no half of a path's `::` and in no angle brackets: a
+    /// pattern before its type, or what a bound is on.
+    pub(crate) fn up_to_colon(&mut self) -> Vec<TokenTree> {
+        let mut found = Vec::new();
+        while let Some(token) = self.peek() {
+            match token {
+                TokenTree::Punct(colon) if colon.as_char() == ':' => {
+                    if colon.spacing() != Spacing::Joint || !self.then_punct(':') {
+                        break;
+                    }
+                    found.extend([self.bump(), self.bump()].into_iter().flatten());
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '<' => found.extend(self.angles()),
+                _ => found.extend(self.bump()),
+            }
+        }
+        found
+    }
+
+    /// Everything that is left.
+    pub(crate) fn rest(&mut self) -> Vec<TokenTree> {
+        std::iter::from_fn(|| self.bump()).collect()
+    }
+
     /// Opens the groups that are not to be seen where an item is to be read next: a
     /// `macro_rules!` passes an item on in one. A visibility stays in its own.
     pub(crate) fn open(&mut self) {
