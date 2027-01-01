@@ -203,7 +203,9 @@ struct Sent {
     events: VecDeque<Given>,
     closed: bool,
     waker: Option<Waker>,
-    /// How many times a source was asked for an event, and how many sources were dropped.
+    /// How many sources there were, how many times one was asked for an event, and how many
+    /// were dropped.
+    opened: usize,
     asked: usize,
     dropped: usize,
 }
@@ -233,7 +235,12 @@ impl Channel {
         self.0.lock().unwrap().dropped
     }
 
+    fn opened(&self) -> usize {
+        self.0.lock().unwrap().opened
+    }
+
     fn receiver(&self) -> Receiver {
+        self.0.lock().unwrap().opened += 1;
         Receiver(self.clone())
     }
 }
@@ -361,8 +368,13 @@ fn giving(way: Way, given: fn() -> Vec<Given>) -> Service {
 /// A service whose sources all listen to `channel`.
 #[track_caller]
 fn listening(channel: &Channel) -> Service {
+    listening_by(Way::Pure, channel)
+}
+
+#[track_caller]
+fn listening_by(way: Way, channel: &Channel) -> Service {
     let channel = channel.clone();
-    service(Way::Pure, move |_, cx, out| {
+    service(way, move |_, cx, out| {
         cx.context::<Opening>().open(channel.receiver());
         out.null()
     })
@@ -1162,6 +1174,162 @@ fn a_stop_of_an_opening() {
         let request = Request::default().stop(&stop);
         assert_eq!(refused(&service, "subscription { number }", None, request), at_source("field `number` was not resolved: the request was stopped", 16));
     }
+}
+
+const NOT_OPENED: &str = "the subscription was not opened: the request was stopped";
+const NOT_RESOLVED: &str = "field `number` was not resolved: the request was stopped";
+
+/// A request that is stopped by the time its subscription would start is refused, whether the
+/// opening waits or not: a subscription that ends without an event is one that had none. It makes
+/// no difference that the stop comes before `subscribe` or after it, and what was handed over is
+/// dropped without being asked for anything.
+#[test]
+fn a_stop_before_a_subscription_has_opened() {
+    for (way, message) in [(Way::Pure, NOT_OPENED), (Way::Effect, NOT_RESOLVED), (Way::Waits, NOT_RESOLVED)] {
+        for stopped_first in [true, false] {
+            let (channel, stop) = (Channel::default(), Stop::new());
+            let service = listening_by(way, &channel);
+            channel.send(Int(1));
+            let request = Request::default().stop(&stop);
+            let plan = service.prepare("subscription { number }", None).unwrap();
+            if stopped_first {
+                stop.now();
+            }
+            let (starting, prepared) = (service.subscribe("subscription { number }", None, None, request), service.subscribe_to(plan, None, request));
+            stop.now();
+            for refusal in [block_on(starting).map(drop), block_on(prepared).map(drop)] {
+                let refusal = refusal.expect_err("it is stopped");
+                assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(message, 16), "{way:?}");
+            }
+            assert_eq!((channel.opened(), channel.dropped(), channel.asked()), if matches!(way, Way::Pure) { (2, 2, 0) } else { (0, 0, 0) }, "{way:?}");
+        }
+    }
+}
+
+/// Opens a source that it has already, and waits for what never comes before it hands it over.
+struct Held(Channel);
+
+impl EffectKernel for Held {
+    fn parent(&self) -> Option<RowType> {
+        Some(RowType::of::<Root>())
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        let channel = self.0.clone();
+        frame.each(
+            move |_| {
+                let receiver = channel.receiver();
+                async move {
+                    std::future::pending::<()>().await;
+                    receiver
+                }
+            },
+            move |frame, row, receiver| {
+                cx.context::<Opening>().open(receiver);
+                let _ = frame.at(row).null();
+            },
+        );
+    }
+}
+
+/// The stop comes while the opening waits: whoever waits for it is woken, it is given up, and what
+/// it held is let go of.
+#[test]
+fn a_stop_while_an_opening_waits() {
+    let (channel, stop, woken) = (Channel::default(), Stop::new(), Arc::new(Woken::default()));
+    let mut map = without(&["number"]);
+    let number = field(map.schema(), "Subscription.number");
+    map.source(number, Kernel::Effect(Box::new(Held(channel.clone()))));
+    let service = served(map);
+    let mut starting = pin!(service.subscribe("subscription { number }", None, None, Request::default().stop(&stop)));
+    for _ in 0..2 {
+        assert!(woken.poll(starting.as_mut()).is_pending());
+        assert!(!woken.0.load(SeqCst));
+        assert_eq!((channel.opened(), channel.dropped()), (1, 0));
+    }
+    stop.now();
+    assert!(woken.0.load(SeqCst), "the stop wakes who waits for the opening");
+    let Poll::Ready(Err(refusal)) = woken.poll(starting.as_mut()) else { panic!("it is not given up") };
+    assert_eq!((refusal.step, refusal.errors.iter().map(ToString::to_string).collect()), at_source(NOT_RESOLVED, 16));
+    assert_eq!((channel.opened(), channel.dropped(), channel.asked()), (1, 1, 0));
+}
+
+/// The stop comes from within the kernel, before the source is handed over and after it: what
+/// was opened is let go of, and no one is told that the subscription started.
+#[test]
+fn a_stop_in_the_middle_of_an_opening() {
+    for way in WAYS {
+        for before in [true, false] {
+            let (channel, stop) = (Channel::default(), Arc::new(Stop::new()));
+            let service = service(way, {
+                let (channel, stop) = (channel.clone(), stop.clone());
+                move |_, cx, out| {
+                    if before {
+                        stop.now();
+                    }
+                    cx.context::<Opening>().open(channel.receiver());
+                    stop.now();
+                    out.null()
+                }
+            });
+            channel.send(Int(1));
+            assert_eq!(refused(&service, "subscription { number }", None, Request::default().stop(&stop)), at_source(NOT_OPENED, 16), "{way:?}");
+            assert_eq!((channel.opened(), channel.dropped(), channel.asked()), (1, 1, 0), "{way:?}");
+        }
+    }
+}
+
+/// From the moment that it has opened, a stop ends it, and what ends is not refused.
+#[test]
+fn a_stop_after_a_subscription_has_opened() {
+    for way in WAYS {
+        let (channel, stop) = (Channel::default(), Stop::new());
+        let service = listening_by(way, &channel);
+        let mut subscription = subscribed(&service, "subscription { number }", None, Request::default().stop(&stop));
+        channel.send(Int(1));
+        stop.now();
+        for _ in 0..2 {
+            assert!(block_on(subscription.next()).is_none(), "{way:?}");
+            assert_eq!((channel.opened(), channel.dropped(), channel.asked()), (1, 1, 0), "{way:?}");
+        }
+    }
+}
+
+/// An opening that fails is refused in its own words if it got as far as to say them.
+#[test]
+fn a_stop_of_an_opening_that_fails() {
+    for (way, message) in [(Way::Pure, "there is nothing to hear"), (Way::Effect, NOT_RESOLVED), (Way::Waits, NOT_RESOLVED)] {
+        let (channel, stop) = (Channel::default(), Stop::new());
+        let service = service(way, {
+            let channel = channel.clone();
+            move |_, cx, out| {
+                cx.context::<Opening>().open(channel.receiver());
+                out.fail("there is nothing to hear")
+            }
+        });
+        stop.now();
+        assert_eq!(refused(&service, "subscription { number }", None, Request::default().stop(&stop)), at_source(message, 16), "{way:?}");
+        assert_eq!(channel.opened(), channel.dropped(), "{way:?}");
+    }
+}
+
+/// The refusal is at the field wherever the document has it, whatever its alias is and however
+/// few errors the request lists. What is wrong with the request itself is said before.
+#[test]
+fn the_place_of_a_subscription_that_was_stopped() {
+    let (service, stop) = (giving(Way::Pure, || vec![Int(1)]), Stop::new());
+    stop.now();
+    let request = Request::default().stop(&stop).budget(Points { errors: 0, ..Points::UNLIMITED });
+    for (document, column) in [("subscription { a: number }", 16), ("subscription { ... { number } }", 22), ("subscription { ...F } fragment F on Subscription { number }", 52)] {
+        assert_eq!(refused(&service, document, None, request), at_source(NOT_OPENED, column), "{document}");
+    }
+    let refusal = block_on(service.subscribe("subscription { number }", None, None, request)).unwrap_err();
+    assert_eq!(written(&Reply::Refused(refusal)), format!(r#"{{"errors":[{{"message":"{NOT_OPENED}","locations":[{{"line":1,"column":16}}]}}]}}"#));
+    assert_eq!(refused(&service, "subscription { nothing }", None, request).0, Step::Validation);
+    assert_eq!(refused(&service, "subscription ($n: Int!) { number(from: $n) }", None, request).0, Step::Variables);
+    // A request that has a stop which nobody sets is like any other.
+    let stop = Stop::new();
+    assert_eq!(rest(&mut subscribed(&service, "subscription { number }", None, Request::default().stop(&stop))), [r#"{"data":{"number":1}}"#]);
 }
 
 // ---- Operations with one answer ---------------------------------------------------------
