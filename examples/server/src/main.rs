@@ -3,8 +3,8 @@
 use std::env;
 use std::error::Error;
 
+use manifold::server::Server;
 use manifold_example::app;
-use manifold_server::Server;
 use tokio::net::TcpListener;
 use tokio::signal;
 

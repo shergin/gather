@@ -1,11 +1,11 @@
 //! The example without a connection: its schema, how often it asks the store, and what the
 //! server is told of a request besides the response.
 
+use manifold::http::HttpRequest;
+use manifold::server::Handler;
 use manifold::{Budget, Context, Cut, Reply, Request, Response};
 use manifold_example::app::{self, App};
 use manifold_example::schema::Problem;
-use manifold_http::HttpRequest;
-use manifold_server::Handler;
 
 fn sample() -> Handler<App> {
     app::sample().unwrap().build()
@@ -39,7 +39,7 @@ async fn two_fields_share_the_call_of_a_loader() {
 async fn answer(library: &Handler<App>, budget: Budget, body: &str) -> (u16, Option<Reply>) {
     let request = HttpRequest { method: "POST", query: "", content_type: Some("application/json"), accept: None, body: body.as_bytes() };
     let context = library.gate().context(None);
-    let (response, reply) = library.endpoint().answer_with_reply(request, Request::new(&context).budget(budget)).await;
+    let (response, reply) = library.endpoint().answer(request, Request::new(&context).budget(budget)).await;
     (response.status, reply)
 }
 

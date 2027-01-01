@@ -2,7 +2,8 @@
 
 A library that lends books, served as GraphQL over HTTP with
 [Manifold](https://github.com/shergin/manifold): queries, mutations, and a subscription as
-server-sent events or over a WebSocket. It is `manifold` for the schema and `manifold-server` for
+server-sent events or over a WebSocket. It depends on `manifold`, with the feature `server`, and on
+no other crate of Manifold: the schema is written with `manifold`, and `manifold::server` is
 everything between the schema and the network. The data is in memory and is gone when the server
 stops.
 
@@ -27,10 +28,10 @@ which is the time that a request has.
 | `src/main.rs` | the address, and the server until Ctrl-C |
 | `tests/schema.graphql` | the schema that all this makes, held to by a test |
 
-`App` in `src/app.rs` is the application as `manifold-server` sees it, a `Gate`. Its `admit` is asked
-about each request before the body is read, and answers with the context that resolvers read, with the
-reader who is asking in it, or with the response that refuses the request. `admit_socket` is the same
-for a WebSocket. `replied` is told of each reply, and writes the log.
+`App` in `src/app.rs` is the application as `manifold::server` sees it, a `Gate`. Its `admit` is
+asked about each request before the body is read, and answers with the context that resolvers read,
+with the reader who is asking in it, or with the response that refuses the request. `admit_socket`
+is the same for a WebSocket. `replied` is told of each reply, and writes the log.
 
 `app::library` puts the handler together. It asks `Service::lacking` whether the context that requests
 are given has every context value and loader that a resolver takes, and fails with the list of what it

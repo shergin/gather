@@ -1,5 +1,5 @@
 //! A library that lends books, as a GraphQL server: its schema, its data, and what it tells
-//! `manifold-server` to serve them.
+//! `manifold::server` to serve them.
 //!
 //! | Module | What it is |
 //! |---|---|

@@ -442,8 +442,6 @@ version = "0.2.2"
 dependencies = [
  "futures-util",
  "manifold",
- "manifold-http",
- "manifold-server",
  "tokio",
  "tokio-tungstenite",
 ]

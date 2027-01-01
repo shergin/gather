@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
+use manifold::server::{Handler, HandlerBuilder, Server};
 use manifold::{Budget, Id};
 use manifold_example::app::{self, App, Shelf};
 use manifold_example::store::{Store, Tables};
-use manifold_server::{Handler, HandlerBuilder, Server};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;

@@ -6,10 +6,10 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+use manifold::server::http::request::Parts;
+use manifold::server::http::{HeaderValue, Response, StatusCode, header};
+use manifold::server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
 use manifold::{Budget, Context, ErrorKind, Id, Reply, Resource, Schema, Value};
-use manifold_server::http::request::Parts;
-use manifold_server::http::{HeaderValue, Response, StatusCode, header};
-use manifold_server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
 
 use crate::loaders::{AuthorById, BookById, ReaderById, ReviewsByBook};
 use crate::schema::{Mutation, Problem, Query, Reader, Subscription, Viewer};

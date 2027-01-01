@@ -6,13 +6,10 @@ publish = false
 description = "A GraphQL server with Manifold: queries, mutations and subscriptions over HTTP and WebSockets."
 
 [dependencies]
-manifold = { path = "../../crates/manifold" }
-manifold-server = { path = "../../crates/manifold-server" }
+manifold = { path = "../../crates/manifold", features = ["server"] }
 tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-# The tests that run without a connection hand the endpoint a request themselves.
-manifold-http = { path = "../../crates/manifold-http" }
 tokio = { version = "1.55", features = ["io-util"] }
 # A client for WebSockets.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
