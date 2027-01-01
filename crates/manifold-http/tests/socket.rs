@@ -15,7 +15,7 @@ use http_kit::{Json, Random, Woken, block_on};
 use hub_kit::{Viewer, nothing_else_ran};
 use manifold_engine::{Budget, Context, Error, Request, Stop};
 use manifold_http::{Close, Frame, Hello, Socket};
-use manifold_plan::{Reply, Step, Value};
+use manifold_plan::{OperationType, Reply, Step, Value};
 use socket_kit::*;
 
 const INIT: &str = r#"{"type":"connection_init"}"#;
@@ -1321,9 +1321,14 @@ impl Model {
         self.running.iter().any(|running| id == Some(&Json::String(running.id.clone())))
     }
 
-    /// Whether nothing is due.
+    /// Whether nothing is due: not the close either of a connection that winds down.
     fn is_quiet(&self) -> bool {
-        self.closed.is_none() && self.due.is_empty() && self.running.iter().all(|running| running.due.is_empty())
+        self.closed.is_none() && !self.is_over() && self.due.is_empty() && self.running.iter().all(|running| running.due.is_empty())
+    }
+
+    /// Whether it winds down, and everything was said and nothing is to come.
+    fn is_over(&self) -> bool {
+        self.closed.is_none() && self.leaves && self.due.is_empty() && self.running.is_empty()
     }
 
     /// The client sends `text`. If it asks for an operation on a channel, `channel` says which.
@@ -1345,11 +1350,8 @@ impl Model {
                 self.count("too many");
             }
             Judged::Subscribe { id, payload } => {
-                if self.leaves
-                    && let Some(refused) = not_started(kit, &id, &payload)
-                {
-                    self.running.push(Running { id, due: [refused].into(), ends: true, channel: None, hours: None, passed: 0 });
-                    self.count("wound down");
+                if self.leaves && is_subscription(kit, &payload) {
+                    self.count("not started");
                     return;
                 }
                 let due = if channel.is_some() { VecDeque::new() } else { alone(kit, &id, &payload, Request::default()) };
@@ -1404,21 +1406,13 @@ impl Model {
         *self.counts.entry("stopped".to_owned()).or_default() += stopped;
     }
 
-    /// The connection winds down: its subscriptions end. Everything that was due was said.
+    /// The connection winds down: its subscriptions are let go, and nothing is said of them.
+    /// Everything that was due was said.
     fn winds_down(&mut self) {
         self.leaves = true;
-        let mut ended = 0;
-        for running in self.running.iter_mut().filter(|running| !running.ends) {
-            let last = match running.channel {
-                Some((How::Listens | How::Opened, _)) => complete(&running.id),
-                Some((How::Opens, _)) => not_opened(&running.id),
-                _ => continue,
-            };
-            (running.ends, running.hours) = (true, None);
-            running.due.push_back(last);
-            ended += 1;
-        }
-        *self.counts.entry("wound down".to_owned()).or_default() += ended;
+        let before = self.running.len();
+        self.running.retain(|running| matches!(running.channel, Some((How::Waits, _))));
+        *self.counts.entry("let go".to_owned()).or_default() += before - self.running.len();
     }
 
     /// The server sends `frame`, which has to be something that is due.
@@ -1427,6 +1421,9 @@ impl Model {
         let text = match frame {
             Frame::Text(text) => text,
             Frame::Close(close) => {
+                if self.is_over() {
+                    self.closed = Some(&[1001]);
+                }
                 assert!(self.closed.is_some_and(|codes| codes.contains(&close.code)), "{close:?}, and not {:?}", self.closed);
                 assert!(!close.reason.is_empty() && close.reason.len() <= 123, "{close:?}");
                 match &self.close {
@@ -1484,12 +1481,9 @@ fn alone(kit: &Kit, id: &str, asked: &Asked, request: Request<'_>) -> VecDeque<S
     }
 }
 
-/// What is said for a subscription that is asked for when none is started any more. `None` if it is
-/// another operation, or is refused before that.
-fn not_started(kit: &Kit, id: &str, asked: &Asked) -> Option<String> {
-    let stop = Stop::new();
-    stop.now();
-    alone(kit, id, asked, Request::default().stop(&stop)).pop_front().filter(|text| text.contains("the subscription was not opened"))
+/// Whether the operation is a subscription, if the service takes its document.
+fn is_subscription(kit: &Kit, asked: &Asked) -> bool {
+    kit.endpoint.service().prepare(&asked.document, asked.operation.as_deref()).is_ok_and(|plan| plan.operation_type() == OperationType::Subscription)
 }
 
 /// A message of a client: mostly one that is right at this time. One that asks for an operation
@@ -1574,10 +1568,16 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
                 let hours_until = |deadline: Instant| deadline.duration_since(begun).as_secs() / 3600;
                 assert_eq!(socket.deadline().map(hours_until), model.first_hours(), "{model:#?}");
                 if turn == 12 {
-                    if random.below(5) == 0 {
+                    if model.closed.is_none() && random.below(5) == 0 {
                         socket.wind_down();
                         model.winds_down();
+                        // Those that it lets go are gone when it was asked what it has.
+                        match woken.poll(pin!(socket.next())) {
+                            Poll::Ready((frame, _)) => model.says(frame),
+                            Poll::Pending => assert!(model.is_quiet(), "the connection is not closed: {model:#?}"),
+                        }
                     }
+                    assert_eq!((socket.operations(), socket.is_closed()), (model.running.len(), model.closed.is_some()), "{model:#?}");
                     continue;
                 }
                 let hours = random.below(20) as u64;
@@ -1655,12 +1655,12 @@ fn connection(seed: u64) -> BTreeMap<String, usize> {
 #[test]
 fn random_connections() {
     let mut counts = BTreeMap::new();
-    for seed in 0..250 {
+    for seed in 0..600 {
         for (what, count) in connection(seed) {
             *counts.entry(what).or_insert(0) += count;
         }
     }
-    for what in ["connection_ack", "pong", "next", "error", "complete", "4400", "4409", "4429", "stopped", "too many", "wound down"] {
+    for what in ["connection_ack", "pong", "next", "error", "complete", "1001", "4400", "4409", "4429", "stopped", "too many", "let go", "not started"] {
         assert!(counts.get(what).is_some_and(|count| *count >= 5), "{counts:?}, and not enough of {what}");
     }
 }
