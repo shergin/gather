@@ -15,20 +15,25 @@ readme = "README.md"
 manifold-http = { version = "=0.2.2", path = "../manifold-http" }
 manifold-plan = { version = "=0.2.2", path = "../manifold-plan" }
 manifold-engine = { version = "=0.2.2", path = "../manifold-engine" }
-# The runtime: tasks, timers and sockets.
-tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "sync"] }
+# The runtime: tasks, timers and sockets, and `select!`.
+tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 # HTTP/1.1 and HTTP/2, and the types that a request and a response are handed over in.
 hyper = { version = "1.13", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.23", default-features = false, features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
 http = "1"
 http-body = "1"
-http-body-util = "0.1"
 bytes = "1"
 # What a handler is mounted by, in whatever is built on tower.
 tower-service = "0.3"
-# The frames of a WebSocket.
+# The frames of a WebSocket, and the key of its handshake.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[dev-dependencies]
+# The examples of the documentation, and the tests, have a schema that is derived.
+manifold = { version = "=0.2.2", path = "../manifold" }
+# What a program that serves has of the runtime, besides what this crate needs of it.
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
 
 [lints]
 workspace = true
