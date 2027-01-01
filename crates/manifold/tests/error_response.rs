@@ -132,3 +132,68 @@ fn an_argument_that_is_refused() {
     let message = "argument `first`: it is not an integer of 32 bits that is not negative";
     check("{ a: page(first: 1)\n b: page(first: -1) }", &[&format!(r#"{{"message":"{message}","locations":[{{"line":2,"column":2}}],"path":["b"]}}"#)], r#"{"a":1,"b":null}"#);
 }
+
+// ---- A subscription that could not be opened --------------------------------------------
+
+/// Two posts at most, for 5 points each.
+struct PostById;
+
+impl Loader for PostById {
+    type Key = i32;
+    type Value = i32;
+    const COST: u32 = 5;
+
+    async fn load(&self, ids: &[i32]) -> Vec<Loaded<i32>> {
+        ids.iter().map(|id| if *id < 3 { Loaded::Found(*id) } else { Loaded::Missing }).collect()
+    }
+}
+
+#[derive(Object)]
+struct Subscription;
+
+#[resolvers]
+impl Subscription {
+    fn comments(&self, first: u32) -> Result<EventStream<i32>, Failure> {
+        if first > 9 { denied("TOO_MANY") } else { Ok(EventStream::of([1])) }
+    }
+
+    async fn edits(&self, post: i32, posts: Lookup<'_, PostById>) -> Result<EventStream<i32>, Failure> {
+        match posts.get(post).await? {
+            Some(post) => Ok(EventStream::of([*post])),
+            None => denied("NOT_FOUND"),
+        }
+    }
+}
+
+/// What a resolver fails with has its code here as well. So has what stood in its way: a host is
+/// told of every error that its own code, its types or its budget made, and not of a stop.
+#[test]
+fn what_a_subscription_could_not_be_opened_for() {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    b.register::<Subscription>();
+    let service = b.build().unwrap().serve().query(Query { users: Vec::new() }).subscription(Subscription).build().unwrap();
+    let context = Context::new().with(PostById);
+    let request = Request::new(&context).budget(Budget { points: 5, ..Budget::UNLIMITED });
+    let code = |error: &Error| {
+        let code = match error.kind {
+            ErrorKind::Cut => "CUT_SHORT",
+            _ => error.source::<MyError>().map_or("UNKNOWN", |error| error.code),
+        };
+        Some(Value::Object(vec![("code".into(), code.into())]))
+    };
+    for (field, message, code_of_it) in [
+        ("comments(first: 10)", "it is TOO_MANY", "TOO_MANY"),
+        ("edits(post: 3)", "it is NOT_FOUND", "NOT_FOUND"),
+        ("comments(first: -1)", "argument `first`: it is not an integer of 32 bits that is not negative", "UNKNOWN"),
+    ] {
+        let refusal = block_on(service.subscribe(&format!("subscription {{ {field} }}"), None, None, request)).unwrap_err();
+        let expected = format!(r#"[{{"message":"{message}","locations":[{{"line":1,"column":16}}],"extensions":{{"code":"{code_of_it}"}}}}]"#);
+        assert_eq!(String::from_utf8(refusal.errors_json_with(&code)).unwrap(), expected);
+    }
+    let refusal = block_on(service.subscribe("subscription { edits(post: 1) }", None, None, request.budget(Budget { points: 4, ..Budget::UNLIMITED }))).unwrap_err();
+    let expected = r#"[{"message":"field `edits` was not resolved: the request had not enough points left","locations":[{"line":1,"column":16}],"extensions":{"code":"CUT_SHORT"}}]"#;
+    assert_eq!(String::from_utf8(refusal.errors_json_with(&code)).unwrap(), expected);
+    // With 5 points it is opened.
+    assert!(block_on(service.subscribe("subscription { edits(post: 1) }", None, None, request)).is_ok());
+}

@@ -4,11 +4,12 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use manifold::{Error, ErrorKind, EventStream, Flow, Object, Resource, Scalar, ScalarType, Schema, ServiceBuilder, Sink, Value, resolvers};
+use manifold::{Error, ErrorKind, EventStream, Failure, Flow, Object, Resource, Scalar, ScalarType, Schema, ServiceBuilder, Sink, Value, resolvers};
 use manifold_http::Endpoint;
 
 use crate::http_kit::Turns;
@@ -110,6 +111,18 @@ pub struct Viewer(pub &'static str);
 
 impl Resource for Viewer {}
 
+/// What a resolver fails with that keeps more than its message.
+#[derive(Debug, PartialEq)]
+pub struct Denied {
+    pub code: String,
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not for you")
+    }
+}
+
 /// A value that is JSON text already, which a resolver hands over as it is.
 #[derive(Scalar, Clone)]
 struct Raw(String);
@@ -150,6 +163,16 @@ impl Query {
 
     fn must(&self, with: String) -> Result<i32, String> {
         Err(with)
+    }
+
+    fn deny(&self, code: String) -> Result<Option<i32>, Failure> {
+        Err(Failure::of(Denied { code }))
+    }
+
+    /// The number it is given, for 5 points.
+    #[graphql(cost = 5)]
+    async fn paid(&self, number: i32) -> i32 {
+        number
     }
 
     fn raw(&self, json: Raw) -> Option<Raw> {
@@ -201,6 +224,12 @@ impl Tick {
         self.number
     }
 
+    /// The number, for 3 points.
+    #[graphql(cost = 3)]
+    async fn paid(&self) -> i32 {
+        self.number
+    }
+
     /// The next number of another channel, which the answer to this event waits for.
     async fn held(&self, by: String) -> Option<i32> {
         self.hub.listen(by).next().await
@@ -246,6 +275,14 @@ impl Subscription {
 
     fn refuse(&self, with: String) -> Result<EventStream<i32>, String> {
         Err(with)
+    }
+
+    /// Refused when the channel has a number, which the opening waits for.
+    async fn deny(&self, code: String, after: Option<String>) -> Result<EventStream<i32>, Failure> {
+        if let Some(name) = after {
+            self.hub.listen(name).next().await;
+        }
+        Err(Failure::of(Denied { code }))
     }
 
     /// Each of these, as it is written.

@@ -1,12 +1,21 @@
-//! The `extensions` that a host gives the errors of fields: they are in every answer, whichever
-//! way the request came and whichever media type it is answered in.
+//! The `extensions` that a host gives the errors of resolvers, those of fields and the one that a
+//! subscription could not be opened for: they are in every answer, whichever way the request came
+//! and whichever media type it is answered in.
 
 mod http_kit;
+mod hub_kit;
+mod socket_kit;
 
-use http_kit::{JSON, Kit, RESPONSE, asking, encoded, get, post};
-use manifold_engine::{Budget, Error, ErrorKind, Request};
-use manifold_http::HttpRequest;
-use manifold_plan::Value;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+
+use http_kit::{EVENTS, JSON, Kit, RESPONSE, Woken, asking, block_on, encoded, get, post, told};
+use hub_kit::{Denied, Kit as Hub};
+use manifold_engine::{Budget, Error, ErrorKind, Request, Stop};
+use manifold_http::{Answer, HttpRequest};
+use manifold_plan::{Refusal, Reply, Step, Value};
+use socket_kit::{error, line, not_opened, opens, reason, said, subscribe};
 
 /// The message of the error as a code, if the error is a kernel's.
 fn code(error: &Error) -> Option<Value> {
@@ -87,4 +96,151 @@ fn a_request_that_is_refused_has_none() {
     }
     // And where nothing is wrong there is nothing to ask of.
     assert_eq!(kit.data(post(&asking("{ hello }"))), r#"{"hello":"hello, world"}"#);
+}
+
+// ---- A subscription that could not be opened --------------------------------------------
+
+/// The code that the error's failure kept, if it kept one.
+fn kept(error: &Error) -> Option<Value> {
+    Some(Value::Object(vec![("code".into(), error.source::<Denied>()?.code.clone().into())]))
+}
+
+#[track_caller]
+fn refusal(reply: Option<Reply>) -> Refusal {
+    match reply {
+        Some(Reply::Refused(refusal)) => refusal,
+        other => panic!("it is refused, and the reply is {other:?}"),
+    }
+}
+
+/// What `document` is refused with, over each of the ways to ask for a subscription: a stream of
+/// events by `POST` and by `GET`, and a WebSocket. They give the same errors, as JSON, and the same
+/// refusal.
+#[track_caller]
+fn refused(kit: &Hub, document: &str) -> (String, Refusal) {
+    let (body, query) = (asking(document), format!("query={}", encoded(document)));
+    let mut answers = Vec::new();
+    for http in [post(&body), get(&query)] {
+        let Answer::Events(mut stream) = block_on(kit.endpoint.serve(HttpRequest { accept: Some(EVENTS), ..http }, Request::default())) else { panic!("{http:?}\nhas no stream") };
+        let (piece, reply) = block_on(stream.next()).unwrap();
+        let (answer, _) = told(&piece);
+        let errors = answer[0].strip_prefix(r#"{"errors":"#).and_then(|rest| rest.strip_suffix('}')).unwrap_or_else(|| panic!("{answer:?}"));
+        answers.push((errors.to_owned(), refusal(reply)));
+    }
+    let mut socket = kit.connect();
+    socket.receive(&subscribe("1", document));
+    let (frame, reply) = block_on(socket.next());
+    let text = line(frame);
+    let errors = text.strip_prefix(r#"{"id":"1","type":"error","payload":"#).and_then(|rest| rest.strip_suffix('}')).unwrap_or_else(|| panic!("{text}"));
+    answers.push((errors.to_owned(), refusal(reply)));
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:#?}");
+    answers.swap_remove(0)
+}
+
+/// What opens a subscription fails as a field does, and its error has what the endpoint gives it.
+#[test]
+fn a_source_that_fails() {
+    let plain = reason("not for you", 16);
+    let coded = plain.replace("}]}]", r#"}],"extensions":{"code":"FORBIDDEN"}}]"#);
+    let document = r#"subscription { deny(code: "FORBIDDEN") }"#;
+    for (kit, errors) in [
+        (Hub::with(|endpoint| endpoint.error_extensions(kept)), &coded),
+        (Hub::new(), &plain),
+        // Nothing, and what is not an object, is not written.
+        (Hub::with(|endpoint| endpoint.error_extensions(|_| None)), &plain),
+        (Hub::with(|endpoint| endpoint.error_extensions(|_| Some("no object".into()))), &plain),
+    ] {
+        let (found, refusal) = refused(&kit, document);
+        assert_eq!((&found, refusal.step), (errors, Step::Source));
+        // Whoever is handed the reply has the value as well, whatever the client is told.
+        let failure = refusal.errors[0].failure().expect("a resolver failed");
+        assert_eq!((failure.kind, failure.source::<Denied>()), (ErrorKind::Failed, Some(&Denied { code: "FORBIDDEN".to_owned() })));
+    }
+}
+
+/// The function is asked about an error that has kept nothing, and may say something of its words.
+#[test]
+fn a_source_that_fails_with_words_alone() {
+    let document = r#"subscription { refuse(with: "gone") }"#;
+    let (found, refusal) = refused(&Hub::with(|endpoint| endpoint.error_extensions(kept)), document);
+    assert_eq!(found, reason("gone", 16));
+    let failure = refusal.errors[0].failure().expect("a resolver failed");
+    assert_eq!((&*failure.message, failure.source::<Denied>()), ("gone", None));
+
+    let (found, _) = refused(&Hub::with(|endpoint| endpoint.error_extensions(code)), document);
+    assert_eq!(found, reason("gone", 16).replace("}]}]", r#"}],"extensions":{"code":"GONE"}}]"#));
+}
+
+/// An opening that waits fails when what it waits for has come.
+#[test]
+fn a_source_that_fails_later() {
+    let kit = Hub::with(|endpoint| endpoint.error_extensions(kept));
+    let mut socket = kit.connect();
+    socket.receive(&subscribe("1", r#"subscription { deny(code: "LATE", after: "a") }"#));
+    assert_eq!(said(&mut socket), [""; 0]);
+    kit.hub.send("a", 1);
+    assert_eq!(said(&mut socket), [error("1", &reason("not for you", 16).replace("}]}]", r#"}],"extensions":{"code":"LATE"}}]"#))]);
+}
+
+/// It is asked once about that error, and about no other that a subscription is refused for.
+#[test]
+fn a_refused_subscription_is_asked_about_once() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let kit = Hub::with(move |endpoint| {
+        endpoint.error_extensions(move |error| {
+            log.lock().unwrap().push(error.message.clone());
+            None
+        })
+    });
+    for (document, step, times) in [
+        ("subscription { count(to: ", Step::Syntax, 0),
+        ("subscription { nothing }", Step::Validation, 0),
+        ("subscription { count }", Step::Validation, 0),
+        ("subscription A { count(to: 1) } subscription B { count(to: 1) }", Step::Operation, 0),
+        ("subscription ($to: Int!) { count(to: $to) }", Step::Variables, 0),
+        (r#"subscription { refuse(with: "no") }"#, Step::Source, 1),
+    ] {
+        let (_, refusal) = refused(&kit, document);
+        assert_eq!(refusal.step, step, "{document}");
+        assert_eq!(refusal.errors.iter().filter(|error| error.failure().is_some()).count(), times, "{document}");
+        // By each of the three ways.
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), vec!["no"; 3 * times], "{document}");
+    }
+    // One response has no room for a subscription: it is not opened, and so it does not fail.
+    let (response, reply) = block_on(kit.endpoint.answer(post(&asking(r#"subscription { refuse(with: "no") }"#)), Request::default()));
+    assert_eq!((response.status, reply.is_none(), asked.lock().unwrap().len()), (422, true, 0));
+}
+
+/// Nothing failed where a stop was first, whether it came before the opening or while that waited:
+/// the words are the library's, and nobody is asked about them.
+#[test]
+fn a_subscription_that_was_stopped_has_no_failure() {
+    let kit = Hub::with(|endpoint| endpoint.error_extensions(|error| panic!("nothing failed, and it is asked about {error:?}")));
+    let (document, stopped) = (opens("a"), reason("the subscription was not opened: the request was stopped", 16));
+    for waits in [false, true] {
+        let stop = Stop::new();
+        let body = asking(&document);
+        let mut serving = Box::pin(kit.endpoint.serve(HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default().stop(&stop)));
+        let woken = Arc::new(Woken::default());
+        if waits {
+            assert!(woken.poll(serving.as_mut()).is_pending());
+        }
+        stop.now();
+        let Poll::Ready(Answer::Events(mut stream)) = woken.poll(serving.as_mut()) else { panic!("it is refused in a stream") };
+        let (piece, reply) = block_on(stream.next()).unwrap();
+        assert_eq!(told(&piece).0, [format!(r#"{{"errors":{stopped}}}"#)], "{waits}");
+        assert!(refusal(reply).errors[0].failure().is_none(), "{waits}");
+
+        let stop = Stop::new();
+        let mut socket = kit.connect_with(Request::default().stop(&stop));
+        socket.receive(&subscribe("1", &document));
+        if waits {
+            assert!(woken.poll(pin!(socket.next())).is_pending());
+        }
+        stop.now();
+        let (frame, reply) = block_on(socket.next());
+        assert_eq!(line(frame), not_opened("1"), "{waits}");
+        assert!(refusal(reply).errors[0].failure().is_none(), "{waits}");
+    }
 }

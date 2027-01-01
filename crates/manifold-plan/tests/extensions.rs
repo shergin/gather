@@ -1,5 +1,6 @@
-//! The `extensions` of an error: what a host gives for it, written as JSON after what the
-//! error says of itself.
+//! The `extensions` of an error and those of a response: what a host gives for each, written as
+//! JSON after what it says of itself. And the error of a resolver that a refusal keeps, which is
+//! what the extensions of a subscription that could not be opened are made from.
 
 mod common;
 #[allow(unused_imports)]
@@ -9,12 +10,14 @@ mod service_kit;
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use manifold_engine::json::{MAX_DEPTH, is_json};
-use manifold_engine::{Budget as Points, Error, ErrorKind, Failure, FieldCx, Flow, PureKernel, Request, Row, RowType, Yield};
+use manifold_engine::{Budget as Points, EffectKernel, Error, ErrorKind, Failure, FieldCx, Flow, Frame, Kernel, PureKernel, Request, Row, RowType, Stop, Yield};
 use manifold_plan::*;
 use manifold_schema::Schema;
-use service_kit::{block_on, depth, written, written_with};
+use service_kit::{block_on, depth, written, written_beside, written_with};
 
 // ---- A service whose errors keep something ----------------------------------------------
 
@@ -64,15 +67,46 @@ impl PureKernel for Does {
     }
 }
 
+/// Opens a subscription by failing when its channel, a stop that stops nothing, is set.
+struct Waits(Arc<Stop>);
+
+impl EffectKernel for Waits {
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, _: FieldCx<'s>) {
+        frame.each(
+            |_| std::future::poll_fn(|cx| if self.0.listen(cx.waker()) { Poll::Ready(()) } else { Poll::Pending }),
+            |frame, row, ()| {
+                let _ = frame.at(row).fail("it waited for nothing");
+            },
+        );
+    }
+}
+
 fn service() -> Service {
-    let schema: Arc<Schema> = Arc::new("type Query { deny(code: Int): Int both(code: Int): [Int] fail: Int nothing: Int must: Int! }".parse().unwrap());
+    service_that_waits(Arc::new(Stop::new()))
+}
+
+/// The same, where the subscription `waits` is refused when `until` is set.
+fn service_that_waits(until: Arc<Stop>) -> Service {
+    let schema = "type Query { deny(code: Int): Int both(code: Int): [Int] fail: Int nothing: Int must: Int! }
+        type Subscription { deny(code: Int): Int fail: Int nothing: Int waits: Int }";
+    let schema: Arc<Schema> = Arc::new(schema.parse().unwrap());
     let mut map = KernelMap::builder(schema.clone());
+    let subscription = schema.type_named("Subscription").unwrap();
+    map.rows::<Root>(subscription.id());
+    for field in subscription.fields() {
+        map.pure(field.id(), Does::Nothing);
+    }
+    let source = |name: &str| subscription.field(name).unwrap().id();
+    for (name, does) in [("deny", Does::Deny), ("fail", Does::Fail), ("nothing", Does::Nothing)] {
+        map.source(source(name), Kernel::Pure(Box::new(does)));
+    }
+    map.source(source("waits"), Kernel::Effect(Box::new(Waits(until))));
     let query = schema.query_type();
     map.rows::<Root>(query.id());
     for (name, does) in [("deny", Does::Deny), ("both", Does::DenyBoth), ("fail", Does::Fail), ("nothing", Does::Nothing), ("must", Does::Nothing)] {
         map.pure(query.field(name).unwrap().id(), does);
     }
-    Service::builder(map.build().unwrap()).query(Root).build().unwrap()
+    Service::builder(map.build().unwrap()).query(Root).subscription(Root).build().unwrap()
 }
 
 #[track_caller]
@@ -329,4 +363,214 @@ fn a_reply_is_written_after_what_is_there() {
         reply.write_json_with(&mut out, &code, None);
         assert_eq!(out, [b"before", &once[..], &once[..]].concat(), "{document}");
     }
+}
+
+// ---- Those of a response ----------------------------------------------------------------
+
+/// A reply of every kind, and how it is written without extensions of its own.
+fn replies() -> Vec<(Reply, String)> {
+    let documents = ["{ nothing }", "{ deny(code: 1) fail }", "{ must }", "{", "{ unknown other }", "query A { fail } query B { fail }", "query ($code: Int!) { deny(code: $code) }"];
+    let source = Reply::Refused(opening("subscription { deny(code: 1) }"));
+    documents.map(reply).into_iter().chain([source]).map(|reply| (written_with(&reply, &code), reply)).map(|(text, reply)| (reply, text)).collect()
+}
+
+/// They come after everything else, and change nothing of it.
+#[test]
+fn a_response_has_its_own_at_the_end() {
+    for (reply, text) in replies() {
+        for (own, expected) in [(object([]), "{}"), (object([("b", 1.into()), ("a", object([("b", Value::Null)]))]), r#"{"b":1,"a":{"b":null}}"#)] {
+            let found = written_beside(&reply, &code, Some(&own));
+            assert_eq!(found, format!(r#"{},"extensions":{expected}}}"#, text.strip_suffix('}').unwrap()));
+        }
+    }
+}
+
+/// The specification has a map there too.
+#[test]
+fn what_a_response_has_is_an_object_or_nothing() {
+    for (reply, text) in replies() {
+        for own in [Value::Null, false.into(), 1.into(), 1.5.into(), "x".into(), Value::enumeration("X"), Value::List(vec![]), Value::List(vec![object([])])] {
+            assert_eq!(written_beside(&reply, &code, Some(&own)), text, "{own}");
+        }
+        assert_eq!(written_beside(&reply, &code, None), text);
+    }
+}
+
+/// They are written as those of an error are: as JSON whatever is in them, and no deeper.
+#[test]
+fn a_response_writes_its_own_as_an_error_does() {
+    let most = Value::MAX_DEPTH - 1;
+    let odd = [Value::Float("NaN".into()), Value::Int("01".into()), "\"\\\n".into(), listed(1.into(), most), listed(1.into(), most + 1), listed(object([]), most)];
+    for value in odd {
+        let own = object([("x", value), ("\"", 1.into())]);
+        let text = written_beside(&reply("{ nothing }"), &|_| None, Some(&own));
+        assert_eq!(text, format!(r#"{{"data":{{"nothing":null}},"extensions":{}}}"#, extensions(&own).unwrap()));
+    }
+}
+
+/// The two are told apart: what is an error's is not the response's, and the other way round.
+#[test]
+fn a_reply_with_both_is_written_after_what_is_there() {
+    let own = object([("spent", 0.into())]);
+    for (reply, _) in replies() {
+        let once = reply.to_json_with(&code, Some(&own));
+        let mut out = b"before".to_vec();
+        reply.write_json_with(&mut out, &code, Some(&own));
+        reply.write_json_with(&mut out, &code, Some(&own));
+        assert_eq!(out, [b"before", &once[..], &once[..]].concat());
+    }
+}
+
+// ---- What a refusal keeps ---------------------------------------------------------------
+
+/// The refusal of a subscription that cannot be opened.
+#[track_caller]
+fn opening_within(service: &Service, document: &str, request: Request<'_>) -> Refusal {
+    block_on(service.subscribe(document, None, None, request)).err().unwrap_or_else(|| panic!("`{document}` is opened"))
+}
+
+#[track_caller]
+fn opening(document: &str) -> Refusal {
+    opening_within(&service(), document, Request::default())
+}
+
+/// The errors of `refusal` as JSON with what `errors` gives them, which is how a reply has them too.
+#[track_caller]
+fn errors_of(refusal: &Refusal, errors: &dyn Fn(&Error) -> Option<Value>) -> String {
+    let text = String::from_utf8(refusal.errors_json_with(errors)).unwrap();
+    assert_eq!(written_with(&Reply::Refused(refusal.clone()), errors), format!(r#"{{"errors":{text}}}"#));
+    assert_eq!(refusal.errors_json(), refusal.errors_json_with(&|_| None));
+    text
+}
+
+/// What the resolver that opens a subscription fails with is an error of the engine's like a
+/// field's, with its path, its kind and what it kept.
+#[test]
+fn the_error_that_a_subscription_could_not_be_opened_for() {
+    let refusal = opening("subscription { deny(code: 7) }");
+    let plain = r#"{"message":"denied with 7","locations":[{"line":1,"column":16}]"#;
+    assert_eq!(errors_of(&refusal, &code), format!(r#"[{plain},"extensions":{{"code":7}}}}]"#));
+    assert_eq!(errors_of(&refusal, &|_| None), format!("[{plain}}}]"));
+    assert_eq!(errors_of(&refusal, &|_| Some("no object".into())), format!("[{plain}}}]"));
+    let failure = refusal.errors[0].failure().unwrap();
+    assert_eq!((&*failure.message, failure.kind, failure.path_json()), ("denied with 7", ErrorKind::Failed, r#"["deny"]"#.to_owned()));
+    assert_eq!(failure.source::<Denied>(), Some(&Denied { code: 7 }));
+
+    // One that kept nothing is there as well.
+    let refusal = opening("subscription { fail }");
+    assert_eq!(errors_of(&refusal, &code), r#"[{"message":"no","locations":[{"line":1,"column":16}]}]"#);
+    let failure = refusal.errors[0].failure().unwrap();
+    assert_eq!((&*failure.message, failure.source.is_none()), ("no", true));
+}
+
+/// Whoever makes extensions of an error reads from it where its field is written, and the error of
+/// an opening is at a field like any other.
+#[test]
+#[ignore = "the plan that opens a subscription is not told where its field is written"]
+fn the_error_of_an_opening_has_a_place() {
+    let place = |error: &Error| Some(object([("line", error.place.map(|place| place.line).into()), ("column", error.place.map(|place| place.column).into())]));
+    let expected = r#"[{"message":"no","locations":[{"line":2,"column":3}],"extensions":{"line":2,"column":3}}]"#;
+    assert_eq!(errors_of(&opening("subscription {\n  fail\n}"), &place), expected);
+}
+
+/// No resolver ran for any other refusal, and none of its errors is one.
+#[test]
+fn another_refusal_has_no_failure() {
+    let two = "subscription A { fail } subscription B { fail }";
+    for (document, step) in [
+        ("subscription {", Step::Syntax),
+        ("subscription { unknown other }", Step::Validation),
+        (two, Step::Operation),
+        ("subscription ($code: Int!) { deny(code: $code) }", Step::Variables),
+    ] {
+        let refusal = opening(document);
+        assert_eq!(refusal.step, step, "{document}");
+        assert!(refusal.errors.iter().all(|error| error.failure().is_none()), "{document}");
+        errors_of(&refusal, &|error| panic!("nothing ran, and it is asked about {error:?}"));
+    }
+    // Nor for one that is executed, which is not how a subscription is asked for.
+    let Reply::Refused(refusal) = reply("subscription { fail }") else { panic!("it has no one answer") };
+    assert!(refusal.step == Step::Operation && refusal.errors[0].failure().is_none());
+}
+
+/// A stop is no failure, whether it comes before the opening or while that waits. A resolver that
+/// fails by itself says why, and keeps it, if the stop comes when it has.
+#[test]
+fn a_subscription_that_was_stopped_has_no_failure() {
+    let (stop, until) = (Stop::new(), Arc::new(Stop::new()));
+    stop.now();
+    let before = opening_within(&service(), "subscription { deny }", Request::default().stop(&stop));
+
+    let service = service_that_waits(until.clone());
+    let stop = Stop::new();
+    let mut waiting = Box::pin(service.subscribe("subscription { waits }", None, None, Request::default().stop(&stop)));
+    let mut poll = || waiting.as_mut().poll(&mut TaskContext::from_waker(Waker::noop()));
+    assert!(poll().is_pending());
+    stop.now();
+    let Poll::Ready(Err(while_it_waits)) = poll() else { panic!("a stop ends the wait") };
+    for refusal in [before, while_it_waits] {
+        assert_eq!((refusal.step, refusal.errors[0].message()), (Step::Source, "the subscription was not opened: the request was stopped"));
+        assert!(refusal.errors[0].failure().is_none());
+        errors_of(&refusal, &|error| panic!("nothing failed, and it is asked about {error:?}"));
+    }
+
+    until.now();
+    let refusal = opening_within(&service, "subscription { waits }", Request::default());
+    assert_eq!(refusal.errors[0].failure().map(|failure| &*failure.message), Some("it waited for nothing"));
+}
+
+/// Two errors are equal if they say the same of the same place. What one has kept, which may be of
+/// any type, is not looked at, and nor is whether it has kept anything.
+#[test]
+fn errors_are_equal_if_what_they_say_is() {
+    /// What is said, and a number that is not.
+    struct Numbered(&'static str, i32);
+    impl fmt::Display for Numbered {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    /// Fails with these words, and keeps how many times it had by then.
+    struct Keeps(&'static str, AtomicI32);
+    impl PureKernel for Keeps {
+        fn row_type(&self) -> RowType {
+            RowType::of::<Root>()
+        }
+
+        fn resolve<'a>(&self, _: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+            match self.1.fetch_add(1, Relaxed) {
+                // The first has nothing but its words.
+                0 => out.fail(self.0),
+                number => out.fail(Failure::of(Numbered(self.0, number))),
+            }
+        }
+    }
+    let schema: Arc<Schema> = Arc::new("type Query { a: Int } type Subscription { same: Int other: Int }".parse().unwrap());
+    let mut map = KernelMap::builder(schema.clone());
+    let [query, subscription] = ["Query", "Subscription"].map(|name| schema.type_named(name).unwrap());
+    map.rows::<Root>(query.id()).rows::<Root>(subscription.id()).pure(query.field("a").unwrap().id(), Does::Nothing);
+    for (name, says) in [("same", "the subscription was not opened: the request was stopped"), ("other", "another")] {
+        let field = subscription.field(name).unwrap().id();
+        map.pure(field, Does::Nothing).source(field, Kernel::Pure(Box::new(Keeps(says, AtomicI32::new(0)))));
+    }
+    let service = Service::builder(map.build().unwrap()).query(Root).subscription(Root).build().unwrap();
+    let refused = |document: &str| opening_within(&service, document, Request::default());
+    let [words, one, two] = [(); 3].map(|()| refused("subscription { same }"));
+    let kept = [&words, &one, &two].map(|refusal| refusal.errors[0].failure().unwrap().source::<Numbered>().map(|kept| kept.1));
+    assert_eq!(kept, [None, Some(1), Some(2)]);
+    assert!(words == one && one == two && one.errors == two.errors && one.errors[0] == two.errors[0]);
+
+    // One that the library says in the same words has no failure at all.
+    let stop = Stop::new();
+    stop.now();
+    let stopped = opening_within(&service, "subscription { same }", Request::default().stop(&stop));
+    assert!(stopped.errors[0].failure().is_none() && stopped == one && one == stopped);
+
+    // Other words, and another place, are another error.
+    assert_ne!(refused("subscription { other }"), one);
+    let elsewhere = refused("subscription {  same }");
+    assert_eq!((elsewhere.errors[0].message(), elsewhere.errors[0].failure().is_some()), (one.errors[0].message(), true));
+    assert_ne!(elsewhere, one);
+    // And a copy has what the first has.
+    assert_eq!(one.clone().errors[0].failure().unwrap().source::<Numbered>().map(|kept| kept.1), Some(1));
 }
