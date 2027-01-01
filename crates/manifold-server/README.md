@@ -519,12 +519,16 @@ the pings of `keep_alive`, however many requests are on it or none, and a WebSoc
 closed or its client is gone. `Server::connections(0)` panics.
 
 A request may be answered without its body: refused by the gate, with 503 for a gate that is late,
-with 413, and with 404 at another path. Over HTTP/1.1 the rest of the body is read first, and thrown
-away. A connection that is closed while its client still sends is reset, and the client may see that
-and not the answer. At most 16 MiB are read so, for at most 5 seconds. Nothing is read if
-`Content-Length` says that there is more than that, nor for a client that sent
-`Expect: 100-continue` and was not asked for its body. A 408, for a body that did not come in time,
-is sent without that, and a client that still sends may miss it.
+with 500 for one that panicked, with 413, and with 404 at another path. Over HTTP/1.1 the rest of
+the body is read first, and thrown away. A connection that is closed while its client still sends is
+reset, and the client may see that and not the answer. At most 16 MiB are read so, for at most 5
+seconds. Nothing is read if `Content-Length` says that there is more than that, nor for a client
+that sent `Expect: 100-continue` and was not asked for its body. A 408, for a body that did not come
+in time, is sent without that, and a client that still sends may miss it.
+
+The requests of a connection of HTTP/2 share it. A body that is not read yet, because the gate takes
+its time, takes up 256 KiB at most, and all that are on their way on one connection 4 MiB together.
+So one that waits is not in the way of the others.
 
 What is asked of a document before it runs is set on the `Service`: how long its text may be, and
 the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
@@ -616,12 +620,13 @@ The engine catches no panic. The handler contains one, and the server goes on:
 |---|---|
 | a request that is answered with one response, or its gate | 500, in plain text |
 | a stream of events | the response breaks off, with no `complete` |
-| an operation of a WebSocket | an `error` that says that the server failed to answer it. The others go on, and its id may be used again |
+| an operation of a WebSocket, also where a function for `extensions` writes its answer | an `error` that says that the server failed to answer it. The others go on, and its id may be used again |
 | the gate of a WebSocket, also where it is told of a reply, and the function of `Endpoint::documents` | the connection is closed with 1011, and every operation on it ends |
 
-The gate is not told of a panic. The process's panic hook is, as of any other. A lock that was held
-is poisoned, as it is by a panic on a thread. A program that is built with `panic = "abort"` ends
-with the first one.
+A subscription that panics while the server [winds down](#shutdown) is let go without an `error`, as
+any subscription is then. The gate is not told of a panic. The process's panic hook is, as of any
+other. A lock that was held is poisoned, as it is by a panic on a thread. A program that is built
+with `panic = "abort"` ends with the first one.
 
 ## What it does not do
 

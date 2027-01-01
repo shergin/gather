@@ -242,8 +242,9 @@ is told to such a client as an event.
 - `EventBody::is_stream` says whether the events are those of a subscription that has opened. A
   server that holds its requests to a deadline holds to it what is not: a query, a mutation, a
   refusal. The deadline is also for `serve` itself, which waits until a subscription has opened.
-- A panic of a resolver comes out of `serve`, or of `EventBody::next`. The request is over then, and
-  the body is dropped: one that is asked again after a panic panics again.
+- A panic of a resolver, or of a function for [extensions](#extensions), comes out of `serve`, or of
+  `EventBody::next`. The request is over then, and the body is dropped: one that is asked again
+  after a panic panics again.
 - A browser's `EventSource` connects again when a response ends, and would ask again for what was
   complete. The page closes it when the event `complete` comes. It sends a `GET`, and cannot set a
   header, so a server knows who asks by a cookie, with the `Origin` header checked, or by a token in
@@ -372,10 +373,12 @@ others go on. Without `Socket::time` no operation is bounded by a time.
 - To end everything at once, give the `Request` a `Stop` and call `now`. Queries, mutations and the
   answers to events are cut short, and answer with what they have. Every operation is told that it
   is over: with a `complete`, or with an `error` for a subscription that has not opened.
-- A panic of a resolver comes out of `Socket::next`. A server that catches it, with `catch_unwind`
-  say, may call `next` again. The operation that panicked has ended, `next` gives the `error` that
-  tells its client so, and the other operations go on. The example catches none: there a panic ends
-  the task of the connection.
+- A panic of a resolver comes out of `Socket::next`, and so does one of a function for
+  [extensions](#extensions) where an answer is written. A server that catches it, with
+  `catch_unwind` say, may call `next` again. The operation that it came from has ended, `next` gives
+  the `error` that tells its client so, and the other operations go on. If the connection winds
+  down, a subscription that panics is let go without a word, as any is. The example catches none:
+  there a panic ends the task of the connection.
 - The example leaves out the pings that find out whether a client is still there, and a bound on how
   long a client may take to read what it is sent.
 - Beside the frame, `Socket::next` gives the `Reply` that its message was written from, for a server
