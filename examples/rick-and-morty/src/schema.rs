@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use manifold::{Enum, Id, Object, resolvers};
+use manifold::{Enum, Id, Object, ObjectType, resolvers};
 use serde::Deserialize;
 
 use crate::archive::Archive;
@@ -149,25 +149,12 @@ pub struct Info {
     pub prev: Option<u32>,
 }
 
+// A page of each table: `Page<Character>` is `Characters` in the schema.
 #[derive(Object)]
-#[graphql(name = "Characters")]
-pub struct CharacterPage {
-    info: Info,
-    results: Vec<Arc<Character>>,
-}
-
-#[derive(Object)]
-#[graphql(name = "Locations")]
-pub struct LocationPage {
-    info: Info,
-    results: Vec<Arc<Location>>,
-}
-
-#[derive(Object)]
-#[graphql(name = "Episodes")]
-pub struct EpisodePage {
-    info: Info,
-    results: Vec<Arc<Episode>>,
+#[graphql(name = "{T}s")]
+pub struct Page<T: ObjectType> {
+    pub info: Info,
+    pub results: Vec<Arc<T>>,
 }
 
 // ---- Queries ----------------------------------------------------------------------------
@@ -185,10 +172,9 @@ impl Query {
     }
 
     /// A page of the characters that the filter takes, or of all.
-    fn characters(&self, page: Option<i32>, filter: Option<CharacterFilter>, archive: &Archive) -> CharacterPage {
+    fn characters(&self, page: Option<i32>, filter: Option<CharacterFilter>, archive: &Archive) -> Page<Character> {
         let filter = filter.unwrap_or_default();
-        let (info, results) = archive.characters.page(page, |character| filter.takes(character));
-        CharacterPage { info, results }
+        archive.characters.page(page, |character| filter.takes(character))
     }
 
     /// The characters with these ids, by number. An id that is not there is left out.
@@ -201,10 +187,9 @@ impl Query {
     }
 
     /// A page of the locations that the filter takes, or of all.
-    fn locations(&self, page: Option<i32>, filter: Option<LocationFilter>, archive: &Archive) -> LocationPage {
+    fn locations(&self, page: Option<i32>, filter: Option<LocationFilter>, archive: &Archive) -> Page<Location> {
         let filter = filter.unwrap_or_default();
-        let (info, results) = archive.locations.page(page, |location| filter.takes(location));
-        LocationPage { info, results }
+        archive.locations.page(page, |location| filter.takes(location))
     }
 
     /// The locations with these ids, by number. An id that is not there is left out.
@@ -217,10 +202,9 @@ impl Query {
     }
 
     /// A page of the episodes that the filter takes, or of all.
-    fn episodes(&self, page: Option<i32>, filter: Option<EpisodeFilter>, archive: &Archive) -> EpisodePage {
+    fn episodes(&self, page: Option<i32>, filter: Option<EpisodeFilter>, archive: &Archive) -> Page<Episode> {
         let filter = filter.unwrap_or_default();
-        let (info, results) = archive.episodes.page(page, |episode| filter.takes(episode));
-        EpisodePage { info, results }
+        archive.episodes.page(page, |episode| filter.takes(episode))
     }
 
     /// The episodes with these ids, by number. An id that is not there is left out.

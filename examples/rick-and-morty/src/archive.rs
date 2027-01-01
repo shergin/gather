@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use manifold::{Id, Resource};
+use manifold::{Id, ObjectType, Resource};
 use serde::de::DeserializeOwned;
 
-use crate::schema::{Character, Episode, Info, Location};
+use crate::schema::{Character, Episode, Info, Location, Page};
 
 /// Everything that is known. Resolvers take it from the context, and lend rows from it.
 pub struct Archive {
@@ -45,7 +45,7 @@ impl<T: DeserializeOwned> Table<T> {
     }
 }
 
-impl<T> Table<T> {
+impl<T: ObjectType> Table<T> {
     /// How many rows a page has.
     const PAGE: usize = 20;
 
@@ -71,15 +71,17 @@ impl<T> Table<T> {
 
     /// A page of the rows that `takes` says yes to. Without a number, or with 0 or less, it is the
     /// first one. A page that has no rows has nothing in its `Info` either.
-    pub fn page(&self, number: Option<i32>, takes: impl Fn(&T) -> bool) -> (Info, Vec<Arc<T>>) {
+    pub fn page(&self, number: Option<i32>, takes: impl Fn(&T) -> bool) -> Page<T> {
         let number = number.unwrap_or(1).max(1) as u32;
         // Location 0 is a row with nothing in it. It is there to be found, and the original does not
         // list it.
         let rows: Vec<&Arc<T>> = self.0.range(1..).map(|(_, row)| row).filter(|row| takes(row)).collect();
-        let Some(page) = rows.chunks(Self::PAGE).nth(number as usize - 1) else { return Default::default() };
+        let Some(page) = rows.chunks(Self::PAGE).nth(number as usize - 1) else {
+            return Page { info: Info::default(), results: Vec::new() };
+        };
         let (count, pages) = (rows.len() as u32, rows.len().div_ceil(Self::PAGE) as u32);
         let (next, prev) = ((number < pages).then_some(number + 1), (number > 1).then_some(number - 1));
         let info = Info { count: Some(count), pages: Some(pages), next, prev };
-        (info, page.iter().copied().cloned().collect())
+        Page { info, results: page.iter().copied().cloned().collect() }
     }
 }
