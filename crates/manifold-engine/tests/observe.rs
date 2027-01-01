@@ -1057,14 +1057,18 @@ fn run(ready: &(Ready, Pos), world: &World, context: &Context, observer: Option<
 
 /// Every way to run it: to its end, and cut short or dropped at every point.
 fn settings() -> Vec<Setting> {
-    let steps = if cfg!(miri) { 7 } else { 1 };
-    let events = (0..EVENTS.len()).step_by(steps);
     let budget = |budget| Setting { budget, ..PLAIN };
+    if cfg!(miri) {
+        let (points, objects, bytes) = (Budget { points: 9, ..Budget::UNLIMITED }, Budget { objects: 5, ..Budget::UNLIMITED }, Budget { bytes: 100, ..Budget::UNLIMITED });
+        let patient = Setting { patient: true, ..PLAIN };
+        return vec![patient, budget(points), budget(objects), budget(bytes), Setting { stop: Some(5), ..PLAIN }, Setting { dropped: Some(6), ..patient }];
+    }
+    let events = 0..EVENTS.len();
     let plain = [
         vec![PLAIN],
-        (0..40).step_by(steps).map(|points| budget(Budget { points, ..Budget::UNLIMITED })).collect(),
-        (0..10).step_by(steps).map(|objects| budget(Budget { objects, ..Budget::UNLIMITED })).collect(),
-        (0..400).step_by(19 * steps).map(|bytes| budget(Budget { bytes, ..Budget::UNLIMITED })).collect(),
+        (0..40).map(|points| budget(Budget { points, ..Budget::UNLIMITED })).collect(),
+        (0..10).map(|objects| budget(Budget { objects, ..Budget::UNLIMITED })).collect(),
+        (0..400).step_by(19).map(|bytes| budget(Budget { bytes, ..Budget::UNLIMITED })).collect(),
         events.clone().map(|event| Setting { stop: Some(event), ..PLAIN }).collect(),
         events.map(|event| Setting { dropped: Some(event), ..PLAIN }).collect(),
     ]
@@ -1099,7 +1103,8 @@ fn an_observer_changes_nothing() {
             run(&ready, world(&context), &context, None, setting)
         };
         cuts.extend(unwatched.answer.as_ref().map(|answer| answer.cut));
-        for (which, observer) in &observers {
+        // Miri has no time for more of them.
+        for (which, observer) in &observers[..if cfg!(miri) { 2 } else { observers.len() }] {
             let context = context(None);
             let observer = observer(&world(&context).watch);
             let outcome = run(&ready, world(&context), &context, Some(&observer), setting);
@@ -1154,7 +1159,7 @@ fn every_span_ends_once_when_something_panics() {
         "a pure kernel that the writer calls",
     ];
     for place in places {
-        for patient in [false, true] {
+        for patient in if cfg!(miri) { vec![false] } else { vec![false, true] } {
             let context = context(Some(place));
             let world = world(&context);
             let observer = Follows::all(&world.watch);
