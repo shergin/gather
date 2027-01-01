@@ -10,11 +10,21 @@ pub(crate) const TEXT: &str = "text/plain; charset=utf-8";
 /// The media type of a response that is a stream of server-sent events.
 pub(crate) const EVENTS: &str = "text/event-stream";
 
-/// Whether a request with this `Accept` header asks for a stream of events: it lists
-/// `text/event-stream`, with a weight above none, and ranks neither media type of a whole
-/// response higher.
-pub(crate) fn wants_events(accept: Option<&str>) -> bool {
-    let Some(accept) = accept else { return false };
+/// Whether a client takes a response that is a stream of events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
+    /// It does not say that it does.
+    Untaken,
+    /// It does, and a whole response as well, which it ranks as high or higher.
+    Either,
+    /// It ranks one above a whole response, or names no media type that one is in.
+    Preferred,
+}
+
+/// What a request with this `Accept` header says of `text/event-stream`. A range with a `*`
+/// says nothing of it: a client that takes anything has not said that it reads events.
+pub(crate) fn stream(accept: Option<&str>) -> Stream {
+    let Some(accept) = accept else { return Stream::Untaken };
     let (mut events, mut whole) = (0.0_f32, 0.0_f32);
     for element in accept.split(',') {
         let Some((ty, subtype, parameters)) = parts(element) else { continue };
@@ -30,7 +40,11 @@ pub(crate) fn wants_events(accept: Option<&str>) -> bool {
             whole = whole.max(weight);
         }
     }
-    events > 0.0 && events >= whole
+    match events {
+        none if none <= 0.0 => Stream::Untaken,
+        events if events > whole => Stream::Preferred,
+        _ => Stream::Either,
+    }
 }
 
 /// What a client takes a response in.

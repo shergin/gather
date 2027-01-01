@@ -188,11 +188,25 @@ ways to ask for it. Either takes queries and mutations too.
 
 ### Server-sent events
 
-Call `Endpoint::serve` where the example above calls `answer`. For a client whose `Accept` header
-asks for `text/event-stream` it gives an `EventBody`: a body to send piece by piece, with an event
-`next` for each answer and then an event `complete`. This is the distinct connections mode of the
-[GraphQL over SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Any
-other request is answered as `answer` does it, which refuses a subscription with 422.
+Call `Endpoint::serve` where the example above calls `answer`. It gives one response, as `answer`
+does, or an `EventBody`: a body to send piece by piece, with an event `next` for each answer and then
+an event `complete`. This is the distinct connections mode of the
+[GraphQL over SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Which
+of the two it is goes by what the client's `Accept` header names:
+
+| `Accept` | A subscription | Anything else |
+|---|---|---|
+| `text/event-stream` alone, or above the others | events | events |
+| `text/event-stream` and a JSON media type, ranked as high or higher | events | one response |
+| no `text/event-stream` | refused with 422 | one response |
+
+- Send each piece at once, and send `Cache-Control: no-cache`. Something between you and the client
+  may hold the pieces back: nginx does, unless the response has `X-Accel-Buffering: no`.
+- Send `EventBody::KEEP_ALIVE` when there was nothing to send for a while, so that the connection is
+  not taken for dead.
+- Drop the `EventBody` when the client closes the connection. That is how it ends a subscription.
+- A browser's `EventSource` connects again when a response ends, and would ask again for what was
+  complete. The page closes it when the event `complete` comes.
 
 ### A WebSocket
 

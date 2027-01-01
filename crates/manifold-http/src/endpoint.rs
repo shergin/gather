@@ -1,12 +1,13 @@
 //! An endpoint: an HTTP request in, an HTTP response out.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use manifold_engine::json::write_json_str;
 use manifold_engine::{Error, Request};
-use manifold_plan::{OperationType, Reply, Service, Step, Subscription, Value};
+use manifold_plan::{OperationPlan, OperationType, Refusal, Reply, Service, Step, Subscription, Value};
 
-use crate::media::{self, Media};
+use crate::media::{self, Media, Stream};
 use crate::params::{self, Params, Unread};
 
 /// An HTTP request, as much of it as GraphQL over HTTP looks at. Whatever server received
@@ -69,15 +70,26 @@ type Extensions = Box<Extends>;
 /// The function that says what an error has as its `extensions`.
 type Extends = dyn Fn(&Error) -> Option<Value> + Send + Sync;
 
-/// A request that was answered without running anything: the response, and the service's
-/// refusal if it got as far as the service.
-type Unanswered = Box<(HttpResponse, Option<Reply>)>;
-
 /// What is wrong with a request before the service is asked: the status that says so in
 /// one response, and the words.
 struct Wrong {
     status: u16,
     message: String,
+    /// With status 405, the methods that are answered.
+    allow: Option<&'static str>,
+}
+
+/// What a request asks for, with the plan of its operation.
+struct Asked<'h> {
+    params: Params<'h>,
+    plan: Arc<OperationPlan>,
+}
+
+/// Why a request has no plan.
+enum Unplanned {
+    Wrong(Wrong),
+    /// The service refused its document.
+    Refused(Refusal),
 }
 
 /// What an endpoint answers a request with ([`Endpoint::serve`]).
@@ -136,7 +148,7 @@ impl<'a> EventBody<'a> {
         EventBody { state: Events::Said(bytes, None), extensions: None }
     }
 
-    fn refused(refusal: manifold_plan::Refusal) -> Self {
+    fn refused(refusal: Refusal) -> Self {
         let reply = Reply::Refused(refusal);
         let mut bytes = Self::event(&reply.to_json());
         bytes.extend_from_slice(Self::COMPLETE);
@@ -291,14 +303,32 @@ impl Endpoint {
     /// with what they kept. One that the service refused has the refusal. One that never
     /// got that far, for its method, its headers or its body, has none.
     pub fn answer_with_reply<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
-        let started = self.start(http, request);
+        let asked = media::accepted(http.accept).map(|media| (media, self.asked(&http)));
+        self.whole(asked, request)
+    }
+
+    /// Answers with one response what was asked for, in the media type that it is to be in, or
+    /// says that the client takes none.
+    fn whole<'a>(&'a self, asked: Option<(Media, Result<Asked<'_>, Unplanned>)>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
+        let started = match asked {
+            Some((media, Ok(Asked { params, plan }))) => Ok((media, self.service.run(plan, params.variables.as_deref(), request))),
+            Some((media, Err(Unplanned::Refused(refusal)))) => {
+                let reply = Reply::Refused(refusal);
+                Err((self.respond(media, &reply), Some(reply)))
+            }
+            Some((media, Err(Unplanned::Wrong(wrong)))) => Err((self.said(media, &wrong), None)),
+            None => {
+                let body = "this endpoint answers in application/graphql-response+json and in application/json, and the request accepts neither";
+                Err((HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() }, None))
+            }
+        };
         async move {
             match started {
                 Ok((media, running)) => {
                     let reply = running.await;
                     (self.respond(media, &reply), Some(reply))
                 }
-                Err(refused) => *refused,
+                Err(answered) => answered,
             }
         }
     }
@@ -310,8 +340,8 @@ impl Endpoint {
 
     /// Reads what a request asks for from where HTTP carries it, or says why that cannot be
     /// read.
-    fn asked<'h>(&self, http: &HttpRequest<'h>) -> Result<Params<'h>, Wrong> {
-        let wrong = |status: u16, message: &str| Wrong { status, message: message.to_owned() };
+    fn read<'h>(&self, http: &HttpRequest<'h>) -> Result<Params<'h>, Wrong> {
+        let wrong = |status: u16, message: &str| Wrong { status, message: message.to_owned(), allow: (status == 405).then_some(self.allow()) };
         let params = match http.method {
             "GET" if self.get => params::from_query(http.query),
             "POST" => match http.content_type {
@@ -327,43 +357,42 @@ impl Endpoint {
         match params {
             Ok(params) if params.document.is_some() => Ok(params),
             Ok(_) => Err(wrong(422, "the request has no `query`, which is the document it asks for")),
-            Err(Unread::Syntax(wrong)) => Err(Wrong { status: 400, message: format!("the body of the request {wrong}") }),
-            Err(Unread::Shape(message)) => Err(Wrong { status: 422, message }),
+            Err(Unread::Syntax(wrong)) => Err(Wrong { status: 400, message: format!("the body of the request {wrong}"), allow: None }),
+            Err(Unread::Shape(message)) => Err(Wrong { status: 422, message, allow: None }),
         }
+    }
+
+    /// Reads what a request asks for and finds the plan of its operation, or says why there
+    /// is none to run.
+    fn asked<'h>(&self, http: &HttpRequest<'h>) -> Result<Asked<'h>, Unplanned> {
+        let params = self.read(http).map_err(Unplanned::Wrong)?;
+        let document = params.document.as_deref().unwrap_or_default();
+        let plan = self.service.prepare(document, params.operation.as_deref()).map_err(Unplanned::Refused)?;
+        if http.method == "GET" && plan.operation_type() == OperationType::Mutation {
+            let message = "a mutation is to be asked for with POST".to_owned();
+            return Err(Unplanned::Wrong(Wrong { status: 405, message, allow: Some("POST") }));
+        }
+        Ok(Asked { params, plan })
     }
 
     /// The response that says what is wrong with a request, in `media`.
-    fn said(&self, media: Media, status: u16, message: &str) -> HttpResponse {
+    fn said(&self, media: Media, wrong: &Wrong) -> HttpResponse {
         let mut body = b"{\"errors\":[{\"message\":".to_vec();
-        write_json_str(&mut body, message);
+        write_json_str(&mut body, &wrong.message);
         body.extend_from_slice(b"}]}");
-        HttpResponse { status, content_type: media.content_type(status), allow: (status == 405).then_some(self.allow()), body }
+        HttpResponse { status: wrong.status, content_type: media.content_type(wrong.status), allow: wrong.allow, body }
     }
 
-    /// Reads the request and starts what it asks for, or says why not.
-    fn start<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> Result<(Media, impl Future<Output = Reply> + Send + use<'a>), Unanswered> {
-        let unanswered = |response: HttpResponse| Box::new((response, None));
-        let Some(media) = media::accepted(http.accept) else {
-            let body = "this endpoint answers in application/graphql-response+json and in application/json, and the request accepts neither";
-            return Err(unanswered(HttpResponse { status: 406, content_type: media::TEXT, allow: None, body: body.into() }));
-        };
-        let Params { document, operation, variables } = self.asked(&http).map_err(|wrong| unanswered(self.said(media, wrong.status, &wrong.message)))?;
-        let document = document.unwrap_or_default();
-        let plan = self.service.prepare(&document, operation.as_deref()).map_err(|refusal| {
-            let reply = Reply::Refused(refusal);
-            Box::new((self.respond(media, &reply), Some(reply)))
-        })?;
-        if http.method == "GET" && plan.operation_type() == OperationType::Mutation {
-            return Err(unanswered(HttpResponse { allow: Some("POST"), ..self.said(media, 405, "a mutation is to be asked for with POST") }));
-        }
-        Ok((media, self.service.run(plan, variables.as_deref(), request)))
-    }
-
-    /// Answers one HTTP request with one response, or with a stream of server-sent events
-    /// for a client that asks for one: a request whose `Accept` header lists
-    /// `text/event-stream`, and ranks no media type of a whole response above it. This is
+    /// Answers one HTTP request with one response, or with a stream of server-sent events:
     /// how a subscription is asked for over HTTP, in the way that the GraphQL over SSE
-    /// protocol calls distinct connections: one request, one stream.
+    /// protocol calls distinct connections, with one request and one stream.
+    ///
+    /// Which of the two it is goes by the `Accept` header. A client that names
+    /// `text/event-stream` and no media type of a whole response, or ranks it above those, is
+    /// answered with a stream whatever it asks for. One that takes either is answered with a
+    /// stream when it asks for a subscription, which no one response has room for, and as
+    /// [`answer`](Endpoint::answer) answers it otherwise. So is one that does not name
+    /// `text/event-stream`, and a subscription that it asks for is refused.
     ///
     /// The stream has an event `next` for each answer, with the answer as its data, and
     /// then an event `complete`: one answer for a query or a mutation, and one for each
@@ -375,9 +404,6 @@ impl Endpoint {
     ///
     /// What is wrong with the request as a request of HTTP is one response as ever: its
     /// method, the content type of its body, a mutation asked for with `GET`.
-    ///
-    /// A request that does not ask for events is answered as [`answer`](Endpoint::answer)
-    /// answers it.
     ///
     /// ```
     /// use manifold::{EventStream, Object, Request, Schema, resolvers};
@@ -443,30 +469,27 @@ impl Endpoint {
             Events(S),
             Said(Answer<'a>),
         }
-        let started = if !media::wants_events(http.accept) {
-            Started::Whole(self.answer(http, request))
-        } else {
-            // What is said of a request in one response is said in the media type of the
-            // specification: the client named none that a whole response is in.
-            let whole = |status: u16, message: &str| Answer::Whole(self.said(Media::Response, status, message));
-            match self.asked(&http) {
-                Err(wrong) if matches!(wrong.status, 405 | 415) => Started::Said(whole(wrong.status, &wrong.message)),
-                Err(wrong) => Started::Said(Answer::Events(EventBody::said(&wrong.message))),
-                Ok(Params { document, operation, variables }) => {
-                    let document = document.unwrap_or_default();
-                    match self.service.prepare(&document, operation.as_deref()) {
-                        Err(refusal) => Started::Said(Answer::Events(EventBody::refused(refusal))),
-                        Ok(plan) if http.method == "GET" && plan.operation_type() == OperationType::Mutation => {
-                            Started::Said(Answer::Whole(HttpResponse { allow: Some("POST"), ..self.said(Media::Response, 405, "a mutation is to be asked for with POST") }))
-                        }
-                        Ok(_) => Started::Events(self.service.subscribe(&document, operation.as_deref(), variables.as_deref(), request)),
-                    }
-                }
+        let asked = self.asked(&http);
+        let streams = match media::stream(http.accept) {
+            Stream::Untaken => false,
+            Stream::Either => matches!(&asked, Ok(asked) if asked.plan.operation_type() == OperationType::Subscription),
+            Stream::Preferred => true,
+        };
+        let started = match asked {
+            asked if !streams => Started::Whole(self.whole(media::accepted(http.accept).map(|media| (media, asked)), request)),
+            Ok(Asked { params: Params { document, operation, variables }, .. }) => {
+                Started::Events(self.service.subscribe(document.as_deref().unwrap_or_default(), operation.as_deref(), variables.as_deref(), request))
             }
+            Err(Unplanned::Refused(refusal)) => Started::Said(Answer::Events(EventBody::refused(refusal))),
+            Err(Unplanned::Wrong(wrong)) => Started::Said(match wrong.status {
+                // In the specification's media type, if the client takes no such response.
+                405 | 415 => Answer::Whole(self.said(media::accepted(http.accept).unwrap_or(Media::Response), &wrong)),
+                _ => Answer::Events(EventBody::said(&wrong.message)),
+            }),
         };
         async move {
             match started {
-                Started::Whole(answering) => Answer::Whole(answering.await),
+                Started::Whole(answering) => Answer::Whole(answering.await.0),
                 Started::Said(answer) => answer,
                 Started::Events(subscribing) => Answer::Events(match subscribing.await {
                     Ok(subscription) => EventBody::live(subscription, self.extensions.as_deref()),
@@ -497,11 +520,7 @@ impl Endpoint {
             Reply::Answered(_) if media == Media::Response => self.partial,
             Reply::Answered(_) => 200,
         };
-        let body = match &self.extensions {
-            Some(extensions) => reply.to_json_with(&**extensions),
-            None => reply.to_json(),
-        };
-        HttpResponse { status, content_type: media.content_type(status), allow: None, body }
+        HttpResponse { status, content_type: media.content_type(status), allow: None, body: self.written(reply) }
     }
 }
 
