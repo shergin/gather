@@ -72,6 +72,20 @@ async fn a_client_that_goes_on_sending_hears_the_close() {
 }
 
 #[tokio::test]
+async fn a_client_that_has_heard_the_close_sees_the_connection_end_at_once() {
+    let served = Kit::new().serve().await;
+    for (bytes, close) in [(NOT_TEXT, BAD_TEXT), (RESERVED, BAD_FRAME), (ENDLESS, TOO_BIG)] {
+        let mut client = connect(served.address).await;
+        let start = Instant::now();
+        client.write(bytes).await;
+        assert_eq!(client.hear().await, close);
+        // The client answers, and waits for the server to end the connection.
+        assert!(client.frame().await.is_none());
+        assert!(start.elapsed() < ms(4_000), "{close}: {:?}", start.elapsed());
+    }
+}
+
+#[tokio::test]
 async fn a_client_whose_frames_were_broken_is_waited_for_a_little() {
     let kit = Kit::new();
     let served = kit.serve().await;
