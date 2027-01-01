@@ -143,6 +143,9 @@ impl OperationPlan {
     /// kernel handed over. If the kernel failed, or the field's arguments could not be made,
     /// the errors are returned instead: the subscription does not start.
     ///
+    /// What the request's budget says of errors and bytes is for the answers to events. An
+    /// opening has no answer, and is not held to it.
+    ///
     /// # Panics
     ///
     /// If the operation is not a subscription, and as [`execute`](Self::execute) does.
@@ -156,7 +159,9 @@ impl OperationPlan {
         let (plan, at, _) = self.open.as_ref().expect("only a subscription is opened");
         let opening = Opening::default();
         let context = request.context.clone().with(variables).with(opening.clone());
-        let running = self.run(plan, *at, kernels, root.into(), context, 0, request);
+        // Every error is listed here: one that is not would be taken for none.
+        let budget = manifold_engine::Budget { bytes: usize::MAX, errors: usize::MAX, ..request.budget };
+        let running = self.run(plan, *at, kernels, root.into(), context, 0, request.budget(budget));
         async move {
             let response = running.await;
             match opening.take() {
