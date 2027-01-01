@@ -16,6 +16,7 @@ use manifold_schema::{DirectiveId, DirectiveLocation, InputValueDefinition, List
 use manifold_syntax::{self as syntax, Definition, Document, Location, Span, ValueKind};
 
 use crate::error::{Budget, Error, ErrorList, locate, locate_places};
+use crate::kernels::objects_of;
 use crate::merge;
 use crate::operation::*;
 
@@ -447,7 +448,7 @@ impl<'a> Binder<'a> {
         let (set, on) = (self.fragments[index].set, self.fragments[index].on?);
         let on = self.schema.type_definition(on);
         if !self.overlap(parent, on) {
-            let message = format!("fragment `{name}` is on `{}`, and is spread inside `{}`: no object is both", on.name(), parent.name());
+            let message = format!("fragment `{name}` is on `{}`, and is spread inside `{}`: {}", on.name(), parent.name(), why_apart(parent, on));
             self.wrong(node.span(), message);
             return None;
         }
@@ -466,7 +467,7 @@ impl<'a> Binder<'a> {
         };
         let set = self.selection_set(node.selection_set(), on, None);
         if let Some(name) = node.type_condition().filter(|_| !self.overlap(parent, on)) {
-            let message = format!("this fragment is on `{}`, inside `{}`: no object is both", on.name(), parent.name());
+            let message = format!("this fragment is on `{}`, inside `{}`: {}", on.name(), parent.name(), why_apart(parent, on));
             self.wrong(name.span(), message);
             return None;
         }
@@ -871,8 +872,21 @@ impl<'a> Binder<'a> {
     }
 }
 
+/// Why no object is of both types, for two that have none in common.
+fn why_apart(parent: TypeDefinition<'_>, on: TypeDefinition<'_>) -> String {
+    match [on, parent].into_iter().find(|ty| objects_of(*ty).next().is_none()) {
+        Some(empty) => format!("no object type implements `{}`", empty.name()),
+        None => "no object is both".to_owned(),
+    }
+}
+
 /// Whether a variable may stand where `usage` has it: whether its type fits the place, a
 /// default on either side counting for a null.
+///
+/// The field of a `@oneOf` input object takes no null, and takes a variable that may be null and
+/// has a default, as any place that takes no null does: so says the algorithm of the
+/// specification (`IsVariableUsageAllowed`). A sentence beside it says that such a variable is
+/// never allowed there.
 fn allowed(variable: &VariableDefinition, usage: &Usage<'_>) -> bool {
     let needs_value = !usage.ty.is_nullable() || usage.one_of;
     if needs_value && variable.ty().is_nullable() {
