@@ -472,6 +472,27 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
         resolver = "__resolve".to_owned();
         said.push_str(".args::<__Arguments>()");
     }
+    // A resolver's future has to be `Send`, and one that is not is refused by the trait that
+    // resolvers have, which cannot say why. Asked for by itself, the compiler names what the
+    // method holds over an `.await`.
+    let mut sends = String::new();
+    if *is_async && *generic != Generic::Types {
+        let (mut taken_as, mut passed) = (String::new(), String::new());
+        for (at, parameter) in taken.iter().enumerate() {
+            let ty = without_self(parameter.ty.iter().cloned().collect(), row);
+            parts.push((format!("__S{number}_{at}"), with_lifetime(ty, "__row", *generic == Generic::Lifetimes)));
+            taken_as.push_str(&format!(", __p{at}: __S{number}_{at}"));
+            passed.push_str(&format!(", __p{at}"));
+        }
+        let parent = if batch { "::std::vec::Vec<&'__row __Row>" } else { "&'__row __Row" };
+        sends = format!(
+            "#[allow(dead_code)]
+            fn __is_send<'__row>(__row: {parent}{taken_as}) {{
+                fn __send<T: ::core::marker::Send>(_: T) {{}}
+                __send(__RowAt{number}::__Method{number}(__row{passed}));
+            }}\n"
+        );
+    }
     if let Some(description) = attributes.description() {
         said.push_str(&format!(".description({description:?})"));
     }
@@ -489,6 +510,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     Ok(Some(format!(
         "__Cfg{number} {{
             {arguments}
+            {sends}
             let __ty = <__Returns{number} as ::manifold::OutputType>::ty(__schema);
             let _ = __schema.{adds}(__this, {field:?}, __ty, {resolver}){said};
         }}\n"

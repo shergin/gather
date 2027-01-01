@@ -81,7 +81,8 @@ use crate::load::{Loader, Lookup};
     message = "`{Self}` is not a context value",
     label = "a parameter `&{Self}` is looked up among the request's context values",
     note = "implement `Resource` for `{Self}` if it is one",
-    note = "if it is the field's arguments, take it as `Args<{Self}>` instead"
+    note = "if it is an argument, an input object say, take it by value: `{Self}` and not `&{Self}`",
+    note = "if it is all of the field's arguments, take it as `Args<{Self}>`"
 )]
 pub trait Resource: Any + Send + Sync {}
 
