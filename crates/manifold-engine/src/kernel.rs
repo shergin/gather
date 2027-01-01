@@ -89,7 +89,8 @@ pub trait EffectKernel: Send + Sync {
 pub trait Batcher: Any + Send + Sync {
     /// How many things are waiting to be started, and 0 if nothing is: for a loader's queue,
     /// keys. A [patient](crate::Request::patient) request asks, to know whether there is
-    /// anything to let company arrive for, and an observer is told
+    /// anything to let company arrive for. A request that is out of points asks, to know
+    /// whether there is anything to refuse. And an observer is told
     /// ([`WorkKind::Batch`](crate::WorkKind::Batch)).
     fn waiting(&self) -> usize;
 
