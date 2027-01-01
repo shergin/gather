@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use manifold_engine::json::write_json_str;
 use manifold_engine::{AnyRow, Error as ExecutionError, Request, Response, Row};
@@ -126,8 +127,16 @@ impl Service {
     /// A query or a mutation is taken too, and is a subscription with one reply: so that
     /// what carries subscriptions can carry every operation the same way.
     ///
-    /// `request` is each event's: its context, with the event on top; its budget, which
-    /// every event has whole; its stop.
+    /// `request` is each event's: its context, with the event on top; and its budget, which
+    /// every event has whole. Its stop is the subscription's: an opening that waits is
+    /// given up and refused, and a subscription that has started ends
+    /// ([`Subscription::next`]).
+    ///
+    /// # Panics
+    ///
+    /// If the request lacks a context value that a field of the operation needs. For a
+    /// subscription the future panics before anything is opened, and for a query or a
+    /// mutation its one reply does, before anything runs.
     pub fn subscribe<'a>(
         &'a self,
         document: &str,
@@ -144,6 +153,7 @@ impl Service {
             let rest = match plan.operation_type() {
                 OperationType::Subscription => {
                     let root = self.root(OperationType::Subscription);
+                    plan.check_event(&variables, request.context);
                     match plan.open(&self.kernels, Row::from(root), variables.clone(), request).await {
                         Ok(source) => Rest::Events(source),
                         Err(errors) => {
@@ -249,6 +259,10 @@ impl Subscription<'_> {
     /// for it, and gives what it comes to. `None` when the source has ended, after which
     /// there is nothing more.
     ///
+    /// A request that is stopped ([`Stop`](manifold_engine::Stop)) ends its subscription. An
+    /// event that is being answered has its reply, which is cut short. After that, or at
+    /// once if an event is waited for, this is `None`, and the source is dropped.
+    ///
     /// An event is asked for when this is called and not before, and the event before it
     /// has been answered by then: events are answered one at a time, in order. A reply is
     /// one the operation ran for ([`Reply::Answered`]), with the errors of the fields that
@@ -258,7 +272,13 @@ impl Subscription<'_> {
     pub async fn next(&mut self) -> Option<Reply> {
         let root = self.service.root(self.plan.operation_type());
         match &mut self.rest {
-            Rest::Events(source) => match std::future::poll_fn(|cx| source.poll_next(cx)).await {
+            Rest::Events(source) => match std::future::poll_fn(|cx| match self.request.stop {
+                // Looked at first: a source is asked for nothing that would not be answered.
+                Some(stop) if stop.listen(cx.waker()) => Poll::Ready(None),
+                _ => source.poll_next(cx),
+            })
+            .await
+            {
                 Some(event) => Some(Reply::Answered(self.plan.execute_event(&self.service.kernels, Row::from(root), self.variables.clone(), event, self.request).await)),
                 None => {
                     self.rest = Rest::Ended;

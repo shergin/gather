@@ -96,7 +96,8 @@ pub enum Answer<'a> {
 /// A server writes each piece as it comes, and ends the response when there are no more.
 /// Dropping the body ends what it is the answers of: a subscription stops, and its source
 /// is dropped. That is how a client ends a subscription, by closing the connection, which
-/// the server sees and drops the body for.
+/// the server sees and drops the body for. A server that is to end one itself stops the
+/// request ([`Stop`](manifold_engine::Stop)), and the body ends with `complete`.
 pub struct EventBody<'a> {
     state: Events<'a>,
     extensions: Option<&'a Extends>,

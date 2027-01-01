@@ -179,6 +179,21 @@ impl OperationPlan {
         }
     }
 
+    /// Checks that a request with this context brings every context value that an event is
+    /// run with: what [`execute_event`](Self::execute_event) checks with each, for a caller
+    /// that has to know before there is one.
+    ///
+    /// # Panics
+    ///
+    /// If it lacks one, as running the first event would.
+    pub(crate) fn check_event(&self, variables: &VariableSet, context: &Context) {
+        // What is asked is which types are there, so any event stands for the one to come.
+        let context = context.clone().with(variables.clone()).with(Event::new(()));
+        if let Some(lacking) = self.plan.lacking(&context) {
+            panic!("{lacking}");
+        }
+    }
+
     /// Where the root field of a subscription is written: where an error of opening it is.
     pub(crate) fn opens_at(&self) -> Option<(Span, Location)> {
         self.open.as_ref().map(|(_, _, at)| *at)

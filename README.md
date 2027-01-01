@@ -314,7 +314,8 @@ through a type alias. Without the macro, `SchemaBuilder::subscribe` adds such a 
 `next` asks for one event, runs the operation for it and gives the reply. Events are answered one at
 a time, in order. Each is a run of its own: loaders are called again, the whole budget of the
 `Request` is there again, and a field that fails for one event says nothing of the next. Dropping
-the `Subscription` drops the stream.
+the `Subscription` drops the stream. So does a stop of the request ([Limits](#limits)): `next` then
+returns `None`, at once if it was waiting for an event.
 
 `subscribe` takes a query or a mutation too, which has one reply. `execute` refuses a subscription.
 
