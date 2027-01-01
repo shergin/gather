@@ -593,6 +593,103 @@ fn what_is_a_list() {
     assert!(text(&schema).contains("\n  empty: Int!\n  emptyVec: Int!\n  none: Int!\n"));
 }
 
+/// One directive alone is a list of one, in every place that takes a list, and by hand.
+#[test]
+fn one_directive_alone() {
+    #[derive(Object)]
+    #[graphql(directives = tag("type"))]
+    struct Query {
+        #[graphql(directives = tag("field"), deprecated = "old")]
+        x: i32,
+        node: Option<Node>,
+        found: Option<Found>,
+    }
+
+    #[resolvers]
+    impl Query {
+        #[graphql(directives = Directive::new("tag").argument("name", "method"))]
+        fn y(&self, #[graphql(directives = tag("argument"), default = 1)] by: i32, filter: Option<Filter>, level: Option<Level>) -> i32 {
+            by + filter.map_or(0, |filter| filter.least) + level.map_or(0, |level| level as i32)
+        }
+
+        fn z(&self, Args(given): Args<Given>) -> i32 {
+            given.first
+        }
+    }
+
+    #[derive(Enum, Clone, Copy)]
+    #[graphql(directives = tag("enum"))]
+    enum Level {
+        #[graphql(directives = tag("value"))]
+        Low,
+    }
+
+    #[derive(InputObject, Clone)]
+    #[graphql(directives = tag("input"))]
+    struct Filter {
+        #[graphql(directives = tag("input_field"))]
+        least: i32,
+    }
+
+    #[derive(Arguments)]
+    struct Given {
+        #[graphql(directives = tag("first"))]
+        first: i32,
+    }
+
+    #[derive(Interface)]
+    #[graphql(directives = tag("interface"), fields = ["id"])]
+    enum Node {
+        #[allow(dead_code)]
+        Post(Arc<Post>),
+    }
+
+    #[derive(Union)]
+    #[graphql(directives = tag("union"))]
+    enum Found {
+        #[allow(dead_code)]
+        Post(Arc<Post>),
+    }
+
+    struct Hand;
+
+    impl Arguments for Hand {
+        fn declare(_: &mut SchemaBuilder, arguments: &mut ArgumentList) {
+            arguments.argument("b", INT).apply("b", tag("of_list"));
+        }
+
+        fn read(_: &ArgumentSet) -> Result<Hand, String> {
+            Ok(Hand)
+        }
+    }
+
+    let mut b = Schema::builder();
+    let query = b.register::<Query>();
+    b.apply(query, tag("more")).apply(query, tag("most"));
+    b.field(query, "hand", INT, |_: &Query, _: Args<Hand>| 1).apply(tag("by_hand")).args::<Hand>().argument("a", INT).apply_to_argument("a", tag("of_field"));
+    define_tag(&mut b);
+    let schema = built(b);
+    let found = applied(schema.definition());
+    let (x, rest) = (r#"@tag(name: "field") @deprecated(reason: "old")"#, |name: &str| format!("@tag(name: {name:?})"));
+    let expected = [
+        ("Query", [rest("type"), rest("more"), rest("most")].join(" ")),
+        ("Query.x", x.to_owned()),
+        ("Query.y", rest("method")),
+        ("Query.y(by:)", rest("argument")),
+        ("Query.z(first:)", rest("first")),
+        ("Query.hand", rest("by_hand")),
+        ("Query.hand(b:)", rest("of_list")),
+        ("Query.hand(a:)", rest("of_field")),
+        ("Node", rest("interface")),
+        ("Found", rest("union")),
+        ("Filter", rest("input")),
+        ("Filter.least", rest("input_field")),
+        ("Level", rest("enum")),
+        ("Level.LOW", rest("value")),
+    ];
+    assert_eq!(found, expected.map(|(at, directives)| (at.to_owned(), directives)));
+}
+
 /// The same lists on what is added to a schema as data: the values of an enum and the fields of
 /// an input object, and the arguments of a struct.
 #[test]
@@ -967,6 +1064,7 @@ fn a_directive_is_a_value() {
     assert_ne!(key, key.clone().argument("more", 1));
     assert_eq!(key, key.clone());
     assert!(format!("{key:?}").contains("key"));
+    assert_eq!(key.clone().into_iter().collect::<Vec<_>>(), [key]);
 }
 
 // ---- Beside what else is said ------------------------------------------------------------
