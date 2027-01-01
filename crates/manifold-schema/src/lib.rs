@@ -42,6 +42,7 @@
 //! | `sdl` | reading a schema from the language of a type system |
 //! | `validate` | the checks: what the specification asks of a schema |
 //! | `print` | writing a schema in the language of a type system |
+//! | `change` | what is different between two schemas, and what it does to a client |
 //! | `value` | constant values: defaults, and the arguments of applied directives |
 //! | `input` | the rules for input, once, for every form a value comes in |
 //! | `ty` | numbers for the things of a schema, and a type where it is referred to |
@@ -55,6 +56,7 @@ struct Readme;
 
 mod build;
 mod builtin;
+mod change;
 mod error;
 mod input;
 mod print;
@@ -65,6 +67,7 @@ mod validate;
 mod value;
 
 pub use build::{AppliedDraft, DirectiveDraft, EnumValueDraft, FieldDraft, InputValueDraft, SchemaBuilder, TypeDraft};
+pub use change::{Change, Impact};
 pub use error::{Error, ErrorList};
 // What of the syntax shows in this crate's own interface.
 pub use input::{Input, Json, Mismatch, Shape, Usage};

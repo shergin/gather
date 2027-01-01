@@ -53,6 +53,11 @@ fn main() -> Result<(), ErrorList> {
   for tables kept beside the schema.
 - **Print.** A schema is written with `{}`, in one fixed layout. What the specification defines is
   left out.
+- **Compare.** `contract.changes_to(&schema)` lists every difference between two schemas. Each has
+  the coordinate of what is different (`User.posts(first:)`), and what it does to a client of the
+  first schema: `Safe`, `Dangerous` if an operation may be answered with something new or mean
+  something else, `Breaking` if one is refused. So a server that is to take the place of another
+  has one test: the schema of its code breaks no client of the schema that was there.
 
 Every schema has the five built-in scalars, the five built-in directives and the types of
 introspection.
