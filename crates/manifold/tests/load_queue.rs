@@ -367,6 +367,220 @@ fn an_abstract_field_sends_objects_to_the_position_of_their_type() {
     }
 }
 
+// ---- Lists of them ----------------------------------------------------------------------
+
+/// Under key `k`, `k` users from `100 * k` on. Key 0 is missing, and a negative one fails.
+struct Members<const SHARED: bool>(Calls);
+
+impl<const SHARED: bool> Loader for Members<SHARED> {
+    type Key = i64;
+    type Value = Vec<User>;
+    const SHARED: bool = SHARED;
+    async fn load(&self, keys: &[i64]) -> Vec<Loaded<Vec<User>>> {
+        self.0.record(keys);
+        let find = |&key: &i64| match key {
+            0 => Loaded::Missing,
+            ..0 => Loaded::Failed(format!("no members of {key}").into()),
+            _ => Loaded::Found(members(key).map(|id| User { id, name: String::new() }).collect()),
+        };
+        keys.iter().map(find).collect()
+    }
+}
+
+fn members(key: i64) -> std::ops::Range<i64> {
+    100 * key..100 * key + key
+}
+
+/// The members of each row's key as JSON.
+fn members_json(name: &str, key: i64) -> String {
+    format!(r#""{name}":[{}]"#, members(key).map(|id| format!(r#"{{"hello":"hi {id}"}}"#)).collect::<Vec<_>>().join(","))
+}
+
+/// The members of these keys, each key once.
+fn members_of(keys: &[i64]) -> Vec<i64> {
+    let mut keys = sorted(keys.to_vec());
+    keys.dedup();
+    keys.into_iter().flat_map(members).collect()
+}
+
+/// Rows with one key share the list that was found for it, in one frame and in later ones. Two fields
+/// that send their objects to one position share it too, though one of them may be null and the other
+/// may not. So an effect below runs once for each object of the list. A third field has a position of
+/// its own, where it runs once more for each.
+#[test]
+fn a_list_is_shared_by_every_row_with_its_key() {
+    let mut positions = None;
+    let op = waves_plan(|b, row| {
+        let (user, own) = (user_position(b), user_position(b));
+        b.field(row, "a", user.object().non_null().list().non_null(), by_key::<Members<true>>);
+        b.field(row, "b", user.object().non_null().list(), by_key::<Members<true>>);
+        b.field(row, "c", own.object().non_null().list(), by_key::<Members<true>>);
+        positions = Some([user, own]);
+    });
+    let waves: [&[i64]; 3] = [&[2, 1, 2, 0], &[1, 3, 0], &[3, 2, 4, 4]];
+    let (calls, ran) = (Calls::default(), Ran::default());
+    let (response, frames) = run_waves(&op, &Context::new().with(Members::<true>(calls.clone())).with(ran.clone()), &waves);
+    check(&response, &waves_json(&waves, |key| ["a", "b", "c"].map(|name| members_json(name, key)).join(",")), &[]);
+    assert_eq!(calls.get(), [vec![2, 1, 0], vec![3], vec![4]]);
+    let once = members_of(&waves.concat());
+    assert_eq!(sorted(ran.0.flat()), sorted([&once[..], &once].concat()));
+    // The frames are of the objects that came with a wave, and of none that were there.
+    for position in positions.unwrap() {
+        assert_eq!(frames.at(position), [3, 3, 4]);
+    }
+}
+
+/// If the loader is not shared, neither is what it finds: each row has a list of its own.
+#[test]
+fn a_list_of_a_loader_that_is_not_shared_is_not_either() {
+    let op = waves_plan(|b, row| {
+        let user = user_position(b);
+        b.field(row, "a", user.list(), by_key::<Members<false>>);
+    });
+    let waves: [&[i64]; 2] = [&[2, 1, 2], &[2]];
+    let (calls, ran) = (Calls::default(), Ran::default());
+    let (response, _) = run_waves(&op, &Context::new().with(Members::<false>(calls.clone())).with(ran.clone()), &waves);
+    check(&response, &waves_json(&waves, |key| members_json("a", key)), &[]);
+    assert_eq!(calls.get(), [vec![2, 1, 2], vec![2]]);
+    assert_eq!(ran.0.flat(), [200, 201, 100, 200, 201, 200, 201]);
+}
+
+/// What was found stays shared whatever it is: nothing at all, and a failure, which each row has with
+/// its own path.
+#[test]
+fn a_list_that_is_not_found_is_shared_as_well() {
+    let op = waves_plan(|b, row| {
+        let user = user_position(b);
+        b.field(row, "a", user.list(), by_key::<Members<true>>);
+    });
+    let waves: [&[i64]; 2] = [&[-1, 0, -1], &[0, -1]];
+    let (calls, ran) = (Calls::default(), Ran::default());
+    let (response, _) = run_waves(&op, &Context::new().with(Members::<true>(calls.clone())).with(ran.clone()), &waves);
+    let error = |wave: usize, row: usize| format!(r#"no members of -1 @ ["waves",{wave},"rows",{row},"a"]"#);
+    let errors = [error(0, 0), error(0, 2), error(1, 1)];
+    check(&response, &waves_json(&waves, |key| if key == 0 { r#""a":[]"#.to_owned() } else { r#""a":null"#.to_owned() }), &errors.each_ref().map(String::as_str));
+    assert_eq!((calls.get(), ran.0.flat()), (vec![vec![-1, 0]], vec![]));
+}
+
+/// A list of an abstract type, whose objects lie at two positions, and lists of lists of them.
+#[test]
+fn lists_of_an_abstract_type_are_shared() {
+    async fn effect(number: &Number, cx: FieldCx<'_>) -> i64 {
+        cx.context::<Ran>().0.record(&[number.0]);
+        number.0
+    }
+    /// Under key `k`, the lists `[k]` and `[k + 1, k + 2]`.
+    struct Lists;
+    impl Loader for Lists {
+        type Key = i64;
+        type Value = Vec<Vec<Number>>;
+        async fn load(&self, keys: &[i64]) -> Vec<Loaded<Vec<Vec<Number>>>> {
+            keys.iter().map(|&key| Loaded::Found(vec![vec![Number(key)], vec![Number(key + 1), Number(key + 2)]])).collect()
+        }
+    }
+    let op = waves_plan(|b, row| {
+        let (even, odd) = (b.position_of::<Number>(EVEN), b.position_of::<Number>(ODD));
+        b.field(even, "even", Ty::INT, effect);
+        b.field(odd, "odd", Ty::INT, effect);
+        b.field(row, "lists", any_of([even, odd]).list().list(), by_key::<Lists>);
+    });
+    let waves: [&[i64]; 2] = [&[1, 10, 1], &[10, 1]];
+    let ran = Ran::default();
+    let (response, _) = run_waves(&op, &Context::new().with(Lists).with(ran.clone()), &waves);
+    let number = |id: i64| format!(r#"{{"{}":{id}}}"#, if id % 2 == 0 { "even" } else { "odd" });
+    check(&response, &waves_json(&waves, |key| format!(r#""lists":[[{}],[{},{}]]"#, number(key), number(key + 1), number(key + 2))), &[]);
+    assert_eq!(sorted(ran.0.flat()), [1, 2, 3, 10, 11, 12]);
+}
+
+// ---- Fields that are not alike ----------------------------------------------------------
+
+/// Finds the key itself, and nothing for a negative one.
+struct Itself(Calls);
+
+impl Loader for Itself {
+    type Key = i64;
+    type Value = i64;
+    async fn load(&self, keys: &[i64]) -> Vec<Loaded<i64>> {
+        self.0.record(keys);
+        keys.iter().map(|&key| if key < 0 { Loaded::Missing } else { Loaded::Found(key) }).collect()
+    }
+}
+
+/// One loader at fields of several types, each of which encodes what was found in its own way. None is
+/// given what another has, whichever is the first to ask, also in later frames.
+#[test]
+fn fields_of_several_types_with_one_loader() {
+    type Written = fn(i64) -> String;
+    let fields: [(&str, Ty, Written); 4] = [
+        ("int", Ty::INT, |key| if key < 0 { "null".into() } else { key.to_string() }),
+        ("id", Ty::ID, |key| if key < 0 { "null".into() } else { format!(r#""{key}""#) }),
+        ("float", Ty::FLOAT, |key| if key < 0 { "null".into() } else { key.to_string() }),
+        ("other", Ty::INT, |key| if key < 0 { "null".into() } else { key.to_string() }),
+    ];
+    for first in 0..fields.len() {
+        let mut order = fields;
+        order.rotate_left(first);
+        let op = waves_plan(|b, row| {
+            for (name, ty, _) in order {
+                b.field(row, name, ty, by_key::<Itself>);
+            }
+        });
+        let waves: [&[i64]; 3] = [&[5, 6, 5], &[-1, 5], &[7, -1, 6]];
+        let calls = Calls::default();
+        let (response, _) = run_waves(&op, &Context::new().with(Itself(calls.clone())), &waves);
+        check(&response, &waves_json(&waves, |key| order.map(|(name, _, written)| format!(r#""{name}":{}"#, written(key))).join(",")), &[]);
+        assert_eq!(calls.get(), [vec![5, 6], vec![-1], vec![7]]);
+    }
+}
+
+/// A leaf that may be null and one that may not: what is nothing for the one is an error for the other,
+/// whichever is first.
+#[test]
+fn a_leaf_that_may_not_be_null_beside_one_that_may() {
+    for must_first in [false, true] {
+        let op = waves_plan(|b, row| {
+            // Each row may be null, and is where `must` is.
+            let order = if must_first { ["must", "may"] } else { ["may", "must"] };
+            for name in order {
+                b.field(row, name, if name == "must" { Ty::INT.non_null() } else { Ty::INT }, by_key::<Itself>);
+            }
+        });
+        let (response, _) = run_waves(&op, &Context::new().with(Itself(Calls::default())), &[&[-1, 3], &[3, -1]]);
+        let three = if must_first { r#"{"must":3,"may":3}"# } else { r#"{"may":3,"must":3}"# };
+        let error = |wave: usize, row: usize| format!(r#"a non-null field resolved to null @ ["waves",{wave},"rows",{row},"must"]"#);
+        check(&response, &format!(r#"{{"waves":[{{"rows":[null,{three}]}},{{"rows":[{three},null]}}]}}"#), &[&error(0, 0), &error(1, 1)]);
+    }
+}
+
+// ---- Room for what is found -------------------------------------------------------------
+
+/// Five rows, and two lists that they share: the objects of a list are counted once, however many
+/// rows have it. With room for one fewer the second list is not taken, and its rows are fields that the
+/// request did not get to. The last row still has the first list, which takes no more room.
+#[test]
+fn a_shared_list_takes_room_once() {
+    let op = waves_plan(|b, row| {
+        let user = b.position::<User>();
+        b.field(user, "id", Ty::INT, user_id);
+        b.field(row, "a", user.list(), by_key::<Members<true>>);
+    });
+    let gate = Arc::<Gate>::default();
+    gate.open(0);
+    let root = Root::new(&gate, &[&[2, 2, 1, 1, 2]]);
+    let context = Context::new().with(Members::<true>(Calls::default()));
+    let list = |ids: &[i64]| format!(r#"{{"a":[{}]}}"#, ids.iter().map(|id| format!(r#"{{"id":{id}}}"#)).collect::<Vec<_>>().join(","));
+    let (two, one) = (list(&[200, 201]), list(&[100]));
+    // The wave, its five rows, and the three objects.
+    for (objects, fits) in [(9, true), (8, false)] {
+        let response = block_on(op.start(&root, Request::new(&context).budget(Budget { objects, ..Budget::UNLIMITED })));
+        let one = if fits { one.as_str() } else { r#"{"a":null}"# };
+        let error = |row: usize| format!(r#"field `a` was not resolved: the request had gathered as many objects as its budget allows @ ["waves",0,"rows",{row},"a"]"#);
+        let errors = if fits { vec![] } else { vec![error(2), error(3)] };
+        check(&response, &format!(r#"{{"waves":[{{"rows":[{two},{two},{one},{one},{two}]}}]}}"#), &errors.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(response.cut, (!fits).then_some(Cut::Objects));
+    }
+}
+
 // ---- A call that went wrong -------------------------------------------------------------
 
 /// The mistake is that of one call: the keys of the calls before and after it have their
