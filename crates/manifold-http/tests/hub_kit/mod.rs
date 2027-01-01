@@ -182,7 +182,21 @@ impl Query {
     fn viewer(&self, viewer: &Viewer) -> String {
         viewer.0.to_owned()
     }
+
+    /// Panics after so many turns.
+    async fn panics(&self, #[graphql(default = 0)] turns: i32) -> Option<i32> {
+        Turns(turns as usize).await;
+        panic!("{PANIC}")
+    }
+
+    /// Panics where nothing is waited for.
+    fn broken(&self) -> Option<i32> {
+        panic!("{PANIC}")
+    }
 }
+
+/// What the resolvers that panic say.
+const PANIC: &str = "a resolver of the tests panics";
 
 #[derive(Object)]
 struct Mutation {
@@ -221,6 +235,13 @@ impl Tick {
     /// The number, after so many turns.
     async fn slow(&self, turns: i32) -> i32 {
         Turns(turns as usize).await;
+        self.number
+    }
+
+    /// The number, after so many turns, which is not to be 13.
+    async fn lucky(&self, #[graphql(default = 0)] turns: i32) -> i32 {
+        Turns(turns as usize).await;
+        assert_ne!(self.number, 13, "{PANIC}");
         self.number
     }
 
@@ -275,6 +296,17 @@ impl Subscription {
 
     fn refuse(&self, with: String) -> Result<EventStream<i32>, String> {
         Err(with)
+    }
+
+    /// Panics after so many turns, in the place of opening.
+    async fn panics(&self, #[graphql(default = 0)] turns: i32) -> EventStream<i32> {
+        Turns(turns as usize).await;
+        panic!("{PANIC}")
+    }
+
+    /// Opens, and its source panics behind the numbers from 1 to `after`.
+    fn bursts(&self, after: i32) -> EventStream<i32> {
+        EventStream::of((1..).inspect(move |number| assert!(*number <= after, "{PANIC}")))
     }
 
     /// Refused when the channel has a number, which the opening waits for.
