@@ -1,5 +1,7 @@
 # Manifold
 
+**GraphQL engine for your Rust rewrite**
+
 Manifold is a GraphQL engine for Rust, at an early stage. A schema is written as Rust types. A
 document is checked against the schema and made into a plan, and the plan is run so that loads and
 batches for many objects go out together. The API will change.

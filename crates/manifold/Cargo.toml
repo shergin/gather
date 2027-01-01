@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Manifold, a GraphQL engine: resolvers as they are written, typed parameters, loads."
+description = "GraphQL engine for your Rust rewrite."
 readme = "../../README.md"
 
 [dependencies]

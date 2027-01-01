@@ -1,4 +1,4 @@
-//! Manifold, a GraphQL engine for Rust.
+//! Manifold, a GraphQL engine for your Rust rewrite.
 //!
 //! This crate is the typed side of the engine: a schema written as Rust types, resolvers as
 //! they are written, the parameters they take, the values they return, and loads. It lowers
