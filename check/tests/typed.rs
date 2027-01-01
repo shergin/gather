@@ -6,8 +6,8 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use manifold::engine::{Context, Cut, ErrorKind};
-use manifold::{Budget, Failure, FieldCx, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
+use manifold::engine::{Context, Cut, ErrorKind, ObjectId};
+use manifold::{Budget, Failure, FieldCx, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty, Typed, any_of};
 use manifold_check::choices::Rng;
 use manifold_check::json::{Value, parse};
 
@@ -147,5 +147,37 @@ fn a_list_is_shared_by_fields_that_are_alike() {
         let response = now(operation.execute(root, &Root(vec![]), Request::new(&context)));
         assert_eq!((std::str::from_utf8(&response.data).unwrap(), response.errors.len()), (&*data, usize::from(strict)));
         assert_eq!(*context.get::<Seen>().unwrap().0.lock().unwrap(), [seen]);
+    }
+}
+
+/// An item says of which object type it is.
+impl Typed for Item {
+    fn object(&self) -> ObjectId {
+        ObjectId(self.id as u32)
+    }
+}
+
+/// `{ one { id } other { id } }` again, with one item of an abstract type under the key of both fields. That they
+/// name the positions of its object types in another order makes no difference to where the item goes.
+#[test]
+#[ignore = "`Frame::alike` compares the positions of two fields in the order in which they were given to the plan"]
+fn the_order_of_object_types_does_not_keep_fields_from_sharing() {
+    fn item(_: &Root, items: Lookup<Items>) -> Load<Items> {
+        items.load(1)
+    }
+    async fn id(items: Vec<&Item>, cx: FieldCx<'_>) -> Vec<i64> {
+        cx.context::<Seen>().0.lock().unwrap().push(items.len());
+        items.iter().map(|item| item.id as i64).collect()
+    }
+    for swapped in [false, true] {
+        let mut b = Operation::builder();
+        let (root, [first, second]) = (b.position::<Root>(), [1, 2].map(|object| b.position_of::<Item>(ObjectId(object))));
+        b.field(root, "one", any_of([first, second]), item);
+        b.field(root, "other", any_of(if swapped { [second, first] } else { [first, second] }), item);
+        b.field(first, "id", Ty::INT, id);
+        let (operation, context) = (b.build(), Context::new().with(Items::default()).with(Seen::default()));
+        let response = now(operation.execute(root, &Root(vec![]), Request::new(&context)));
+        assert_eq!(std::str::from_utf8(&response.data).unwrap(), r#"{"one":{"id":1},"other":{"id":1}}"#);
+        assert_eq!(*context.get::<Seen>().unwrap().0.lock().unwrap(), [1], "in another order: {swapped}");
     }
 }
