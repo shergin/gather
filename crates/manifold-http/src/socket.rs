@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use manifold_engine::json::write_json_str;
 use manifold_engine::{Request, Stop};
-use manifold_plan::{OperationPlan, Refusal, Reply, Service, Value, json};
+use manifold_plan::{OperationPlan, OperationType, Refusal, Reply, Service, Value, json};
 
 use crate::endpoint::Endpoint;
 use crate::params::{self, Params, Unread};
@@ -123,6 +123,9 @@ struct Operation<'a> {
     id: String,
     running: Running<'a>,
     shared: Arc<Shared>,
+    /// Whether it is a subscription: what goes on until something ends it, and has no one
+    /// answer to go on to.
+    stream: bool,
     /// When its time is over, if it has a time and was not stopped for it yet.
     deadline: Option<Instant>,
 }
@@ -157,9 +160,11 @@ async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, v
 /// it gives ([`next`](Socket::next)), each as it comes, whichever comes first. Waiting for
 /// `next` may be given up at any time, to take a message say: what was being waited for is
 /// kept, and the next call waits for it again. Dropping the socket ends every operation on
-/// it. A server that is to end them itself, and go on to close the connection, stops the
-/// request ([`Stop`]): every operation then ends with the messages that it has still to
-/// send, which for a subscription that has started is a `complete`.
+/// it. A server that is to leave has the connection wind down
+/// ([`wind_down`](Socket::wind_down)): its subscriptions end, and what has one answer goes on
+/// to it. One that is to end everything at once stops the request ([`Stop`]): every operation
+/// then ends with the messages that it has still to send, an answer that is cut short among
+/// them.
 ///
 /// Each operation is a request of its own to the engine, with the context and the budget of
 /// the connection's and a stop of its own. So one of them can be stopped for the time it
@@ -230,6 +235,8 @@ pub struct Socket<'a> {
     time: Option<Duration>,
     /// How many operations may run at once.
     most: usize,
+    /// Whether the connection winds down: a subscription is not started any more.
+    leaving: bool,
 }
 
 impl<'a> Socket<'a> {
@@ -273,7 +280,7 @@ impl<'a> Socket<'a> {
     /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
         let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
-        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None, time: None, most: usize::MAX }
+        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None, time: None, most: usize::MAX, leaving: false }
     }
 
     /// Says how long an operation may take: a query or a mutation to its answer, and a
@@ -326,6 +333,26 @@ impl<'a> Socket<'a> {
                     operation.shared.stop.now();
                 }
             }
+        }
+    }
+
+    /// Has the connection wind down, for a server that is to leave and is to take from nobody
+    /// the one answer that they wait for. Every subscription ends: with its `complete` if it
+    /// had opened, and refused with an `error` if it had not. One that is asked for from now
+    /// on is refused the same way. An operation with one answer is not touched, and one that
+    /// is asked for from now on is run: each goes on to its answer, in the time that it has
+    /// ([`time`](Socket::time)). When no operation is left ([`operations`](Socket::operations))
+    /// the server closes the connection.
+    ///
+    /// A subscription is ended as a stop ends it. So if the answer to one of its events is
+    /// being made just then, that answer is cut short, and is sent as far as it has got
+    /// before the `complete`.
+    pub fn wind_down(&mut self) {
+        self.leaving = true;
+        for operation in self.operations.iter_mut().filter(|operation| operation.stream) {
+            operation.shared.stop.now();
+            // It is stopped already, and no time is over for it any more.
+            operation.deadline = None;
         }
     }
 
@@ -418,10 +445,15 @@ impl<'a> Socket<'a> {
                 // when the operation is first asked what it has.
                 let service = self.endpoint.service();
                 let prepared = service.prepare(&document.unwrap_or_default(), operation.as_deref());
+                let stream = prepared.as_ref().is_ok_and(|plan| plan.operation_type() == OperationType::Subscription);
                 let shared = Arc::new(Shared::default());
+                if stream && self.leaving {
+                    // Stopped before it has opened, which is to say refused.
+                    shared.stop.now();
+                }
                 let running = Box::pin(run(service, prepared, variables.map(Cow::into_owned), self.request, shared.clone()));
-                let deadline = self.time.and_then(|time| Instant::now().checked_add(time));
-                self.start(Operation { id: id.into_owned(), running, shared, deadline });
+                let deadline = self.time.filter(|_| !shared.stop.is_set()).and_then(|time| Instant::now().checked_add(time));
+                self.start(Operation { id: id.into_owned(), running, shared, stream, deadline });
             }
             "complete" => match message.id {
                 // An id that no operation runs under is one that ended already.
