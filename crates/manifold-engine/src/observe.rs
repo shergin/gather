@@ -57,6 +57,7 @@ pub trait Observer: Send + Sync {
 
 /// A piece of work, as it starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Work<'a> {
     pub kind: WorkKind,
     /// What it is called: see [`WorkKind`].
@@ -104,7 +105,8 @@ pub trait Span: Send + Sync {
     /// ```
     ///
     /// A part is run once, whatever this does: if it was not called it is run afterwards, and
-    /// calling it again does nothing.
+    /// calling it again does nothing. A panic in it is the request's, and comes out of `part`:
+    /// it is to be let through, and not caught here.
     fn run(&self, part: &mut dyn FnMut()) {
         part();
     }
@@ -132,5 +134,5 @@ fn surrounded<R>(span: &dyn Span, part: impl FnOnce() -> R) -> R {
     span.run(&mut once);
     // The work does not depend on who looks on.
     once();
-    result.expect("the part was run just now")
+    result.expect("a part of the work panicked, and its span did not let the panic through")
 }

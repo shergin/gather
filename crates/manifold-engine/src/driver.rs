@@ -344,7 +344,9 @@ impl<'s> Driver<'s> {
     fn admit(&mut self) {
         while !self.core.spawned.is_empty() {
             std::mem::swap(&mut self.core.spawned, &mut self.admitting);
-            for (mut task, span) in self.admitting.drain(..) {
+            for (task, span) in self.admitting.drain(..) {
+                // Dropped before the span: what a future holds goes before its work has ended.
+                let mut task = task;
                 // Spawned before the request was over, and dropped as it is.
                 if self.core.over {
                     continue;
