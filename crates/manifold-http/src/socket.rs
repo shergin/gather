@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use manifold_engine::json::write_json_str;
 use manifold_engine::{Request, Stop};
-use manifold_plan::{OperationPlan, Refusal, Reply, Service};
+use manifold_plan::{OperationPlan, Refusal, Reply, Service, Value, json};
 
 use crate::endpoint::Endpoint;
 use crate::params::{self, Params, Unread};
@@ -65,12 +65,14 @@ impl Close {
 }
 
 /// What a client says before its connection is acknowledged ([`Socket::hello`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hello<'t> {
-    /// `connection_init`, with its payload as the JSON it was given in, if it has one that
-    /// is not null: what a server decides by whether it takes the connection. One that it
-    /// takes becomes a [`Socket`]; one that it does not is closed ([`Close::forbidden`]).
-    Init(Option<&'t str>),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hello {
+    /// `connection_init`, with its payload: an object, or null if the message has none.
+    /// It is what a server decides by whether it takes the connection: a member is found by
+    /// its name ([`Value::get`]), as a token that a page cannot send in a header is. A
+    /// connection that the server takes becomes a [`Socket`]; one that it does not is closed
+    /// ([`Close::forbidden`]).
+    Init(Value),
     /// A `ping`: the server sends [`Socket::PONG`], and goes on waiting.
     Ping,
     /// A `pong`: nothing is to be done, and the server goes on waiting.
@@ -188,7 +190,7 @@ async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, v
 ///
 /// // The client speaks first, and the server decides by the payload whether it goes on.
 /// let Ok(Hello::Init(payload)) = Socket::hello(r#"{ "type": "connection_init" }"#) else { unreachable!() };
-/// assert_eq!(payload, None);
+/// assert!(payload.is_null());
 /// let mut socket = Socket::new(&endpoint, Request::default());
 /// assert_eq!(pollster(socket.next()), Frame::Text(r#"{"type":"connection_ack"}"#.into()));
 ///
@@ -248,10 +250,14 @@ impl<'a> Socket<'a> {
     ///
     /// How long a server waits for `connection_init` is the server's to say, and it closes
     /// a connection that says nothing in that time with [`Close::init_timeout`].
-    pub fn hello(text: &str) -> Result<Hello<'_>, Close> {
+    pub fn hello(text: &str) -> Result<Hello, Close> {
         let message = params::message(text).map_err(|wrong| Close::new(4400, wrong))?;
         match &*message.ty {
-            "connection_init" => Ok(Hello::Init(message.payload)),
+            "connection_init" => match message.payload.map(json::parse) {
+                Some(Ok(payload)) => Ok(Hello::Init(payload)),
+                Some(Err(wrong)) => Err(Close::new(4400, format!("in the `payload` of `connection_init`, {wrong}"))),
+                None => Ok(Hello::Init(Value::Null)),
+            },
             "ping" => Ok(Hello::Ping),
             "pong" => Ok(Hello::Pong),
             "subscribe" => Err(Close::new(4401, "Unauthorized")),
@@ -307,6 +313,10 @@ impl<'a> Socket<'a> {
 
     /// Stops the operations whose time was over by `now`. What comes of that is sent as
     /// anything is ([`next`](Socket::next)).
+    ///
+    /// An operation is stopped whether or not what it waited for has come in the meantime:
+    /// the socket learns of that only when it is asked what to send. A server that has
+    /// something to send and a deadline that is over at once sends first.
     pub fn expire(&mut self, now: Instant) {
         for operation in &mut self.operations {
             if operation.deadline.is_some_and(|deadline| deadline <= now) {
@@ -359,6 +369,12 @@ impl<'a> Socket<'a> {
     ///
     /// A message that is not one of the protocol's, or is not what its type has to be,
     /// closes the connection.
+    ///
+    /// A message adds at most one to what is to be sent at once: a `pong`, the refusal of an
+    /// operation too many. What is to be sent is kept until it is taken, and is not bounded.
+    /// So a server takes what [`next`](Socket::next) has between the messages that it feeds:
+    /// one that only reads, for as long as there is something to read, lets a client that
+    /// never stops sending fill its memory.
     pub fn receive(&mut self, text: &str) {
         if self.closed.is_some() {
             return;
@@ -387,7 +403,11 @@ impl<'a> Socket<'a> {
                     let mut text = b"{\"id\":".to_vec();
                     write_json_str(&mut text, &id);
                     text.extend_from_slice(b",\"type\":\"error\",\"payload\":[{\"message\":");
-                    write_json_str(&mut text, &format!("this connection runs {} operations, which is as many as it may: one of them is to end first", self.most));
+                    let full = match self.most {
+                        0 => "this connection runs no operations".to_owned(),
+                        most => format!("this connection runs as many operations at once as it may, which is {most}: it takes another when one of them has ended"),
+                    };
+                    write_json_str(&mut text, &full);
                     text.extend_from_slice(b"}]}");
                     // An id is a string that was read, and the rest is written here.
                     self.outbox.push_back(String::from_utf8(text).expect("a message is UTF-8"));
@@ -419,7 +439,10 @@ impl<'a> Socket<'a> {
     }
 
     /// [`next`](Self::next), with the reply that the message was written from, if it was
-    /// written from one, for a `next` and for an `error`: what a server logs and bills by.
+    /// written from one: what a server logs and bills by. A `next` has the reply that it
+    /// carries, and an `error` the refusal of the service. The `error` that turns an
+    /// operation away because the connection runs as many as it may ([`limit`](Socket::limit))
+    /// has none: the service was not asked.
     pub async fn next_with_reply(&mut self) -> (Frame, Option<Reply>) {
         std::future::poll_fn(|cx| self.poll_next(cx)).await
     }
@@ -455,6 +478,8 @@ impl<'a> Socket<'a> {
                 (Some(reply), _) => {
                     text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
                     text.extend_from_slice(&self.endpoint.written(&reply));
+                    // It has answered, or has opened: its time bounds nothing more.
+                    operation.deadline = None;
                     self.turn = at + 1;
                     Some(reply)
                 }
