@@ -384,6 +384,23 @@ others go on. Without `Socket::time` no operation is bounded by a time.
 - Beside the frame, `Socket::next` gives the `Reply` that its message was written from, for a server
   that logs or bills by it. A message that was written from none, such as a `complete`, has `None`.
 
+### When a stream or a connection ends early
+
+A connection breaks, or a server leaves, and the subscriptions that were on it are not over. The
+client libraries ask for each of them again, with the same request.
+
+- **It starts anew.** Its source is opened as it was the first time, and nothing says that there was a
+  gap, or what was missed in it: an event has no `id`, and `Last-Event-ID` is not looked at. Where
+  that matters it is the application's to tell. Let an event say where it stands, with a number or a
+  time, and let the field take an argument that says from where to go on. The library does not change
+  that argument when it asks again, so the application turns its retries off and subscribes itself,
+  with the last that it saw.
+- **An event that panics breaks its stream**, which to a client of events is a connection like any
+  other that broke, and it asks again. If the event panics each time, some clients ask without end: an
+  `EventSource` always, and `graphql-sse` if other events come before that one, since it counts its
+  tries from the last event that came. Over a WebSocket, where the server catches it, a panic is an
+  `error`, and `graphql-ws` does not ask again after that.
+
 ## Requests
 
 A `POST` carries a JSON object with `query`, the document, and optionally `operationName`,
@@ -391,8 +408,9 @@ A `POST` carries a JSON object with `query`, the document, and optionally `opera
 [persisted document](#persisted-documents). A `GET` carries the same in the query of its URL, with
 the variables and the extensions as JSON. A `GET` runs queries only.
 
-- `null` in a body, and an empty value in a URL, are the same as leaving the parameter out. An empty
-  `query` in a body is a document, and one that cannot be read.
+- `null` in a body, and an empty value in a URL, are the same as leaving the parameter out. So is an
+  empty `query` in a body: `graphql-ws` sends nothing without a `query`, and has an empty one beside
+  the name of a document. One of blanks or of a comment alone is a document, and cannot be read.
 - A parameter given twice is an error. Parameters of other names are passed over.
 - The `extensions` of a request have to be an object. They are looked at for the hash of a persisted
   document, and are not handed on.
