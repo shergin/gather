@@ -209,15 +209,18 @@ impl Client {
 
     /// The next message, or the code and the reason of a close. Pings are passed over.
     pub async fn hear(&mut self) -> String {
-        loop {
-            return match self.frame().await {
-                Some(Ok(Message::Text(text))) => text.to_string(),
-                Some(Ok(Message::Close(Some(close)))) => format!("{}: {}", u16::from(close.code), close.reason),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(message)) => panic!("the server does not send {message:?}"),
-                Some(Err(_)) | None => GONE.to_owned(),
-            };
-        }
+        let hearing = async {
+            loop {
+                return match self.0.next().await {
+                    Some(Ok(Message::Text(text))) => text.to_string(),
+                    Some(Ok(Message::Close(Some(close)))) => format!("{}: {}", u16::from(close.code), close.reason),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(message)) => panic!("the server does not send {message:?}"),
+                    Some(Err(_)) | None => GONE.to_owned(),
+                };
+            }
+        };
+        soon(hearing).await
     }
 
     /// The next so many messages.
