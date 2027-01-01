@@ -198,23 +198,15 @@ pub struct Raised {
     pub path: Vec<PathStep>,
     pub kind: ErrorKind,
     pub message: Message,
-    /// Where the field is written that the error is at.
-    pub place: Written,
+    /// Where the field is written that the error is at: the first of the selections that were
+    /// collected for it.
+    pub place: At,
+    /// Whether the variables of the request leave out a selection that would be that first one.
+    pub passes_over: bool,
 }
 
 /// Where a field is written: a line and a column, both from 1.
 pub type At = (u32, u32);
-
-/// The place of a field by two readings. They are the same unless the first selection of the
-/// field has a condition, or stands under one, that leaves it out for the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Written {
-    /// By the specification: the first of the selections that were collected for the request.
-    pub collected: At,
-    /// By the library, which finds places with the plan, for every request: the first of the
-    /// selections that some request can have.
-    pub planned: At,
-}
 
 /// The line and the column of the byte at `offset`, counted from what stands before it.
 fn at(source: &str, offset: u32) -> At {
@@ -243,7 +235,7 @@ impl Raised {
     }
 
     fn is(&self, error: &manifold_engine::Error) -> bool {
-        self.says(&error.message) && self.path == error.path && self.kind == error.kind && error.place.map(|place| (place.line, place.column)) == Some(self.place.planned)
+        self.says(&error.message) && self.path == error.path && self.kind == error.kind && error.place.map(|place| (place.line, place.column)) == Some(self.place)
     }
 }
 
@@ -261,8 +253,8 @@ pub struct Expected {
 /// if anything is.
 ///
 /// `data` is to be the same, the order of keys included. The errors are to be the same in the
-/// same order, which the specification leaves open and the engine promises. Their places are to
-/// be those the library promises ([`Written::planned`]).
+/// same order, which the specification leaves open and the engine promises, and at the same
+/// places.
 pub fn compare(response: &Response, expected: &Expected) -> Result<(), String> {
     let text = std::str::from_utf8(&response.data).map_err(|_| "the response is not UTF-8".to_owned())?;
     let data = Json::read(text);
@@ -371,25 +363,6 @@ impl<'a> Collected<'a> {
     }
 }
 
-/// What the conditions on the way to a selection ask: variables, each with whether it has to be
-/// true.
-type Asks<'a> = BTreeSet<(&'a str, bool)>;
-
-/// `asks` and what a selection's own `@skip` and `@include` ask. `None` if no request has the
-/// selection.
-fn asking<'a>(asks: &Asks<'a>, skip: Option<&'a Condition>, include: Option<&'a Condition>) -> Option<Asks<'a>> {
-    let mut asks = asks.clone();
-    for (condition, holds) in [(skip, false), (include, true)] {
-        match condition {
-            Some(Condition::Constant(value)) if *value != holds => return None,
-            Some(Condition::Variable(name)) => _ = asks.insert((name, holds)),
-            _ => {}
-        }
-    }
-    let both = asks.iter().any(|(name, holds)| asks.contains(&(name, !holds)));
-    (!both).then_some(asks)
-}
-
 /// A field of the response that is being executed.
 struct Entered<'a> {
     /// The type of the object it is a field of.
@@ -411,6 +384,8 @@ struct Executor<'a> {
     path: Vec<PathStep>,
     errors: Vec<Raised>,
     null_conditions: BTreeSet<(&'static str, String)>,
+    /// Whether what a variable leaves out is collected with the rest ([`Executor::first_of_all`]).
+    collects_all: bool,
 }
 
 /// `ExecuteRootSelectionSet`, against object `root` of `world`.
@@ -480,7 +455,7 @@ fn run_root(schema: &Schema, source: &str, operation: Operation<'_>, variables: 
 
 impl<'a> Executor<'a> {
     fn new(schema: &'a Schema, source: &'a str, operation: Operation<'a>, variables: &'a Variables, world: &'a World) -> Self {
-        Executor { operation, source, entered: Vec::new(), schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new() }
+        Executor { operation, source, entered: Vec::new(), schema, world, variables, path: Vec::new(), errors: Vec::new(), null_conditions: BTreeSet::new(), collects_all: false }
     }
 
     /// Whether the argument `if` of `directive` is true, or a variable with the value true.
@@ -506,6 +481,8 @@ impl<'a> Executor<'a> {
                 Selection::Field(field) => (field.skip(), field.include()),
                 Selection::Fragment(fragment) => (fragment.skip(), fragment.include()),
             };
+            let asked = |condition: &&Condition| !self.collects_all || matches!(condition, Condition::Constant(_));
+            let (skip, include) = (skip.filter(asked), include.filter(asked));
             if skip.is_some_and(|condition| self.is_true("skip", condition)) {
                 continue;
             }
@@ -523,6 +500,15 @@ impl<'a> Executor<'a> {
                     }
                 }
             }
+        }
+        collected
+    }
+
+    /// `CollectSubfields`.
+    fn collect_subfields(&mut self, object: TypeId, fields: &[Field<'a>]) -> Collected<'a> {
+        let mut collected = Collected::default();
+        for set in fields.iter().filter_map(|field| field.selection_set()) {
+            collected.append(self.collect_fields(object, set, &mut HashSet::new()));
         }
         collected
     }
@@ -606,67 +592,23 @@ impl<'a> Executor<'a> {
     }
 
     fn raise(&mut self, kind: ErrorKind, message: Message) {
-        let first = self.entered.last().expect("an error is at a field").first;
-        let place = Written { collected: at(self.source, first.span().start), planned: at(self.source, self.first_planned().span().start) };
-        self.errors.push(Raised { path: self.path.clone(), kind, message, place });
+        let place = at(self.source, self.entered.last().expect("an error is at a field").first.span().start);
+        let passes_over = at(self.source, self.first_of_all().span().start) != place;
+        self.errors.push(Raised { path: self.path.clone(), kind, message, place, passes_over });
     }
 
-    /// The first selection of the field that is executed among those that some request can have:
-    /// collects the fields on the way to it once more, with what each asks of the variables in
-    /// place of what they say.
-    ///
-    /// What all the selections of a field ask is no longer asked below it, where it is known to
-    /// hold. So a selection below that asks for the opposite counts as one that can be there.
-    /// That is what the library does, and no request has the selection.
-    fn first_planned(&self) -> Field<'a> {
-        let mut sets = vec![(self.operation.selection_set(), Asks::new())];
-        let mut first = None;
-        for entered in &self.entered {
-            let mut selections = Vec::new();
-            let mut visited = Vec::new();
-            for (set, asks) in &sets {
-                self.collect_planned(entered.object, *set, asks, &mut visited, &mut |field, asks| {
-                    if field.key() == entered.key {
-                        selections.push((field, asks));
-                    }
-                });
-            }
-            first = Some(selections.first().expect("what is collected for a request can be there").0);
-            sets = selections.into_iter().filter_map(|(field, asks)| Some((field.selection_set()?, asks))).collect();
-            let shared = sets.iter().map(|(_, asks)| asks.clone()).reduce(|shared, asks| &shared & &asks).unwrap_or_default();
-            for (_, asks) in &mut sets {
-                *asks = &*asks - &shared;
-            }
+    /// The first selection of the field that is executed if no variable left one out: the fields
+    /// on the way to it are collected once more.
+    fn first_of_all(&mut self) -> Field<'a> {
+        self.collects_all = true;
+        let mut fields = Vec::new();
+        for number in 0..self.entered.len() {
+            let Entered { object, key, .. } = self.entered[number];
+            let collected = if number == 0 { self.collect_fields(object, self.operation.selection_set(), &mut HashSet::new()) } else { self.collect_subfields(object, &fields) };
+            fields = collected.0.into_iter().find(|(name, _)| *name == key).expect("what is collected for a request is there").1;
         }
-        first.expect("an error is at a field")
-    }
-
-    /// Hands to `found` every field that is selected of an `object` in `set`, with what it asks.
-    /// `visited` has the fragments that were gone into for the same objects, and what was asked
-    /// there: a second time that asks as much or more brings nothing that is new.
-    fn collect_planned(&self, object: TypeId, set: SelectionSet<'a>, asks: &Asks<'a>, visited: &mut Vec<(&'a str, Asks<'a>)>, found: &mut dyn FnMut(Field<'a>, Asks<'a>)) {
-        for selection in set.selections() {
-            match selection {
-                Selection::Field(field) => {
-                    if let Some(asks) = asking(asks, field.skip(), field.include()) {
-                        found(field, asks);
-                    }
-                }
-                Selection::Fragment(fragment) => {
-                    let Some(asks) = asking(asks, fragment.skip(), fragment.include()) else { continue };
-                    if !self.applies(object, fragment.on()) {
-                        continue;
-                    }
-                    if let Some(name) = fragment.name() {
-                        if visited.iter().any(|(there, before)| *there == name && before.is_subset(&asks)) {
-                            continue;
-                        }
-                        visited.push((name, asks.clone()));
-                    }
-                    self.collect_planned(object, fragment.selection_set(), &asks, visited, found);
-                }
-            }
-        }
+        self.collects_all = false;
+        fields[0]
     }
 
     /// `CompleteValue`, with the handling of execution errors at one response position: a
@@ -714,13 +656,7 @@ impl<'a> Executor<'a> {
         // `ResolveAbstractType`: an object knows its type.
         let Held::Object(at) = held else { panic!("the data has {held:?} where an object belongs") };
         let object = self.world.nodes[*at].ty;
-        // `CollectSubfields`.
-        let mut collected = Collected::default();
-        for field in fields {
-            if let Some(set) = field.selection_set() {
-                collected.append(self.collect_fields(object, set, &mut HashSet::new()));
-            }
-        }
+        let collected = self.collect_subfields(object, fields);
         self.execute_collected_fields(collected, object, *at)
     }
 

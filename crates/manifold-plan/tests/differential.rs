@@ -276,9 +276,7 @@ fn case(seed: u64, tally: &mut Tally) {
         }
         for error in &expected.errors {
             tally.count("error");
-            if error.place.collected != error.place.planned {
-                // Only a condition that a request settles can part the two readings.
-                assert!(!plan.variables().is_empty(), "{error:?}");
+            if error.passes_over {
                 tally.count("error whose first selection is left out");
             }
             tally.count(match (error.kind, &error.message) {
@@ -315,8 +313,8 @@ fn differential(schema: usize) -> Tally {
     for what in ["effect at once", "effect after a wait", "effect row by row"] {
         tally.has(what, most / 10);
     }
-    // The place of an error by the specification is another than the library's now and then.
-    tally.has("error whose first selection is left out", most / 200);
+    // The place of an error is another than the field's first in the document now and then.
+    tally.has("error whose first selection is left out", most / 20);
     tally.has("wrong value", most / 200);
     tally.has("data is null", most / 200);
     tally
@@ -440,9 +438,7 @@ fn subscription_case(seed: u64, tally: &mut Tally) {
                     assert_eq!((refusal.step, refusal.errors.len()), (Step::Source, 1), "{refusal:?}");
                     let error = &refusal.errors[0];
                     assert!(raised.says(error.message()), "{error} and {raised:?}");
-                    // No condition is at the root, so there is one reading of where it is.
-                    assert_eq!(raised.place.collected, raised.place.planned);
-                    assert_eq!(error.location().map(|at| (at.line, at.column)), Some(raised.place.planned), "{error}");
+                    assert_eq!(error.location().map(|at| (at.line, at.column)), Some(raised.place), "{error}");
                     // The kernel is not called where the arguments are wrong.
                     let arguments = matches!(raised.message, Message::Starts(_));
                     assert_eq!(opened.len(), usize::from(!arguments));
@@ -467,6 +463,9 @@ fn subscription_case(seed: u64, tally: &mut Tally) {
                 if !expected.errors.is_empty() {
                     tally.count("event with errors");
                 }
+                if expected.errors.iter().any(|error| error.passes_over) {
+                    tally.count("event with an error whose first selection is left out");
+                }
             }
             for _ in 0..2 {
                 assert!(run(&clock, subscription.next()).is_none());
@@ -488,6 +487,7 @@ fn subscriptions() {
         ("subscription", 1),
         ("event", 1),
         ("event with errors", 10),
+        ("event with an error whose first selection is left out", 50),
         ("data is null", 30),
         ("request error", 50),
         ("refused for an argument", 200),
@@ -710,14 +710,12 @@ fn a_default_that_only_the_interface_has() {
 fn a_response_that_differs_is_told() {
     use manifold_engine::{Error, ErrorKind, PathStep, Place, Response};
     let key = |key: &str| PathStep::Key(key.to_owned());
-    // It is the library's reading that counts.
-    let here = |planned| Written { collected: (9, 9), planned };
     let place = |line, column| Some(Place { line, column });
     let expected = Expected {
         data: Json::read(r#"{"a": 1, "b": [null, "x"], "c": null}"#),
         errors: vec![
-            Raised { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: Message::Is("why".to_owned()), place: here((2, 3)) },
-            Raised { path: vec![key("c")], kind: ErrorKind::Null, message: Message::Any, place: here((4, 5)) },
+            Raised { path: vec![key("b"), PathStep::Index(0)], kind: ErrorKind::Failed, message: Message::Is("why".to_owned()), place: (2, 3), passes_over: false },
+            Raised { path: vec![key("c")], kind: ErrorKind::Null, message: Message::Any, place: (4, 5), passes_over: true },
         ],
         null_conditions: BTreeSet::new(),
     };

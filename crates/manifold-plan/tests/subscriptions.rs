@@ -1010,6 +1010,23 @@ fn an_event_that_fails() {
     );
 }
 
+/// An error is at the first selection that the variables of the subscription include, for every event
+/// of it. Another subscription to the same document has the same plan and other places.
+#[test]
+fn an_event_that_fails_at_a_field_that_is_selected_twice() {
+    for way in WAYS {
+        let service = giving(way, || vec![user(2), user(1), user(2)]);
+        let document = "subscription ($brief: Boolean!) { user {\n mail @skip(if: $brief)\n mail } }";
+        let subscribed = |brief: &str| subscribed(&service, document, Some(&format!(r#"{{"brief": {brief}}}"#)), Request::default());
+        let (mut brief, mut whole) = (subscribed("true"), subscribed("false"));
+        let failed =
+            |line: u32| format!(r#"{{"errors":[{{"message":"2 has no mail","locations":[{{"line":{line},"column":2}}],"path":["user","mail"]}}],"data":{{"user":{{"mail":null}}}}}}"#);
+        let mail = r#"{"data":{"user":{"mail":"1@example.com"}}}"#;
+        assert_eq!(rest(&mut brief), [&failed(3), mail, &failed(3)]);
+        assert_eq!(rest(&mut whole), [&failed(2), mail, &failed(2)]);
+    }
+}
+
 // ---- Budgets and stops ------------------------------------------------------------------
 
 #[test]

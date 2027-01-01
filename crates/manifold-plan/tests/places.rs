@@ -1,5 +1,5 @@
 //! Where the errors of a response say that their fields are written: the line and the column of
-//! the selection that collecting fields meets first, whatever a request makes of its conditions.
+//! the first selection that the request includes, in the order in which fields are collected.
 
 mod plan_kit;
 
@@ -48,18 +48,27 @@ fn places(response: &Response) -> Vec<String> {
     response.errors.iter().map(|error| format!("{} {}", error.path_json(), at(error.place))).collect()
 }
 
-/// Runs operation `name` of `text` with pure kernels and with effects, and checks the places of
-/// its errors. A place has to be where the field that failed stands in the text.
+/// Plans operation `name` of `text` with pure kernels and with effects, and checks the places of
+/// the errors of some requests, each given as its variables and its errors. A place has to be where
+/// the field that failed stands in the text. The requests all have one plan, which serves them in
+/// their order and then the other way around.
 #[track_caller]
-fn check_operation(text: &str, name: Option<&str>, variables: &str, errors: &[&str]) {
+fn check_requests(text: &str, name: Option<&str>, requests: &[(&str, &[&str])]) {
     let kit = kit();
     let set = kit.bind(text);
     for map in [&kit.pure, &kit.effect] {
         let plan = map.plan(set.operation(name).unwrap(), Budget::UNLIMITED).unwrap();
-        let context = Context::new();
-        let response = block_on(plan.execute(map, root(), kit.variables(&plan, variables), Request::new(&context)));
-        assert_eq!(places(&response), errors, "in the document:\n{text}\nwith {variables}");
+        for (variables, errors) in requests.iter().chain(requests.iter().rev()) {
+            let context = Context::new();
+            let response = block_on(plan.execute(map, root(), kit.variables(&plan, variables), Request::new(&context)));
+            assert_eq!(places(&response), *errors, "in the document:\n{text}\nwith {variables}");
+        }
     }
+}
+
+#[track_caller]
+fn check_operation(text: &str, name: Option<&str>, variables: &str, errors: &[&str]) {
+    check_requests(text, name, &[(variables, errors)]);
 }
 
 #[track_caller]
@@ -174,25 +183,148 @@ fn a_fragment_that_is_spread_in_two_places() {
 
 // ---- Conditions -------------------------------------------------------------------------
 
-/// The place is found with the plan, which serves every request: a field has the place of its
-/// first selection also in a request that leaves that one out and has the field for another.
-#[test]
-fn a_selection_that_a_request_leaves_out_is_still_the_first() {
-    let of = |text: &str, variables: &[&str], errors: &[&str]| {
-        for variables in variables {
-            check_operation(text, None, variables, errors);
-        }
+/// Checks requests for a query, of which `text` is what follows the definitions of its variables:
+/// those of `$a`, `$b` and `$c` that it uses. A request is given as the variables that are true, as
+/// in `"ac"`, and its errors.
+#[track_caller]
+fn check_conditions(text: &str, requests: &[(&str, &[&str])]) {
+    let used: Vec<char> = "abc".chars().filter(|name| text.contains(&format!("${name}"))).collect();
+    let defined: Vec<String> = used.iter().map(|name| format!("${name}: Boolean!")).collect();
+    let given = |holds: &str| {
+        let given: Vec<String> = used.iter().map(|name| format!(r#""{name}": {}"#, holds.contains(*name))).collect();
+        format!("{{{}}}", given.join(", "))
     };
-    let (yes, no) = (r#"{"a": true}"#, r#"{"a": false}"#);
-    of("query ($a: Boolean!) {\n bad @include(if: $a)\n bad }", &[yes, no], &[r#"["bad"] 2:2"#]);
-    of("query ($a: Boolean!) {\n bad @skip(if: $a)\n bad }", &[yes, no], &[r#"["bad"] 2:2"#]);
-    of("query ($a: Boolean!) {\n bad\n bad @include(if: $a) }", &[yes, no], &[r#"["bad"] 2:2"#]);
-    of("query ($a: Boolean!) {\n ...F @include(if: $a)\n bad }\nfragment F on Query { bad }", &[yes, no], &[r#"["bad"] 4:23"#]);
-    of("query ($a: Boolean!) {\n ... @skip(if: $a) { bad }\n bad }", &[yes, no], &[r#"["bad"] 2:22"#]);
-    // Below a field that is merged under conditions.
-    of("query ($a: Boolean!) {\n me @include(if: $a) { bad }\n me { bad } }", &[yes, no], &[r#"["me","bad"] 2:24"#]);
-    // Left out altogether, the field has no error to place.
-    of("query ($a: Boolean!) {\n bad @include(if: $a) }", &[no], &[]);
+    let requests: Vec<(String, &[&str])> = requests.iter().map(|(holds, errors)| (given(holds), *errors)).collect();
+    let requests: Vec<(&str, &[&str])> = requests.iter().map(|(given, errors)| (&**given, *errors)).collect();
+    check_requests(&format!("query ({}) {text}", defined.join(", ")), None, &requests);
+}
+
+#[test]
+fn a_selection_that_a_request_leaves_out_is_not_the_first() {
+    check_conditions("{\n bad @include(if: $a)\n bad }", &[("a", &[r#"["bad"] 2:2"#]), ("", &[r#"["bad"] 3:2"#])]);
+    check_conditions("{\n bad @skip(if: $a)\n bad }", &[("a", &[r#"["bad"] 3:2"#]), ("", &[r#"["bad"] 2:2"#])]);
+    // The first is always there.
+    check_conditions("{\n bad\n bad @include(if: $a) }", &[("a", &[r#"["bad"] 2:2"#]), ("", &[r#"["bad"] 2:2"#])]);
+    // None of them is.
+    let of_two: [(&str, &[&str]); 4] = [("a", &[r#"["bad"] 2:2"#]), ("b", &[r#"["bad"] 3:2"#]), ("ab", &[r#"["bad"] 2:2"#]), ("", &[])];
+    check_conditions("{\n bad @include(if: $a)\n bad @include(if: $b) }", &of_two);
+    // The items of a list are where the list is.
+    let items: [(&str, &[&str]); 2] = [("a", &[r#"["bads",0] 2:2"#, r#"["bads",1] 2:2"#]), ("", &[r#"["bads",0] 3:2"#, r#"["bads",1] 3:2"#])];
+    check_conditions("{\n bads @include(if: $a)\n bads }", &items);
+}
+
+#[test]
+fn a_fragment_that_a_request_leaves_out() {
+    let text = "{\n ...F @include(if: $a)\n bad }\nfragment F on Query { bad }";
+    check_conditions(text, &[("a", &[r#"["bad"] 4:23"#]), ("", &[r#"["bad"] 3:2"#])]);
+    check_conditions("{\n ... @skip(if: $a) { bad }\n bad }", &[("a", &[r#"["bad"] 3:2"#]), ("", &[r#"["bad"] 2:22"#])]);
+    // The condition is in it.
+    let text = "{\n ...F\n bad }\nfragment F on Query {\n bad @include(if: $a) }";
+    check_conditions(text, &[("a", &[r#"["bad"] 5:2"#]), ("", &[r#"["bad"] 3:2"#])]);
+    // It is spread again, where it is always there: after the other selection, and before it.
+    let text = "{\n ...F @include(if: $a)\n bad\n ...F }\nfragment F on Query { bad }";
+    check_conditions(text, &[("a", &[r#"["bad"] 5:23"#]), ("", &[r#"["bad"] 3:2"#])]);
+    let text = "{\n ...F @include(if: $a)\n ...F\n bad }\nfragment F on Query { bad }";
+    check_conditions(text, &[("a", &[r#"["bad"] 5:23"#]), ("", &[r#"["bad"] 5:23"#])]);
+    // One is spread in another.
+    let text = "{\n ...G @include(if: $a)\n ...F }\nfragment F on Query {\n bad }\nfragment G on Query {\n bad @include(if: $b)\n ...F }";
+    check_conditions(text, &[("ab", &[r#"["bad"] 7:2"#]), ("a", &[r#"["bad"] 5:2"#]), ("b", &[r#"["bad"] 5:2"#]), ("", &[r#"["bad"] 5:2"#])]);
+}
+
+/// A selection is there if every condition around it holds, and its own.
+#[test]
+fn conditions_in_conditions() {
+    let text = "{\n ... @include(if: $a) { ... @skip(if: $b) {\n bad @include(if: $c)\n } bad }\n bad @include(if: $c)\n bad }";
+    let [inner, outer, other, last]: [&[&str]; 4] = [&[r#"["bad"] 3:2"#], &[r#"["bad"] 4:4"#], &[r#"["bad"] 5:2"#], &[r#"["bad"] 6:2"#]];
+    check_conditions(text, &[("ac", inner), ("abc", outer), ("a", outer), ("ab", outer), ("c", other), ("bc", other), ("b", last), ("", last)]);
+}
+
+/// A selection that asks more than another does not hide it, and is hidden by one before it that
+/// asks less.
+#[test]
+fn a_selection_under_a_stricter_condition() {
+    let text = "{\n ... @include(if: $a) {\n bad @include(if: $b) }\n bad @include(if: $a) }";
+    check_conditions(text, &[("ab", &[r#"["bad"] 3:2"#]), ("a", &[r#"["bad"] 4:2"#]), ("b", &[]), ("", &[])]);
+    let text = "{\n bad @include(if: $a)\n ... @include(if: $a) {\n bad @include(if: $b) }\n bad }";
+    check_conditions(text, &[("ab", &[r#"["bad"] 2:2"#]), ("a", &[r#"["bad"] 2:2"#]), ("b", &[r#"["bad"] 5:2"#]), ("", &[r#"["bad"] 5:2"#])]);
+}
+
+/// Each key has selections of its own. The errors come in the order of the keys, which the
+/// conditions change as well.
+#[test]
+fn aliases_under_conditions() {
+    let text = "{\n x: bad @include(if: $a)\n bad @skip(if: $a)\n x: bad\n bad }";
+    check_conditions(text, &[("a", &[r#"["x"] 2:2"#, r#"["bad"] 5:2"#]), ("", &[r#"["bad"] 3:2"#, r#"["x"] 4:2"#])]);
+}
+
+#[test]
+fn a_field_below_one_that_is_selected_twice() {
+    check_conditions("{\n me @include(if: $a) {\n bad }\n me {\n bad } }", &[("a", &[r#"["me","bad"] 3:2"#]), ("", &[r#"["me","bad"] 5:2"#])]);
+    check_conditions("{\n me @include(if: $a) {\n must }\n me {\n must } }", &[("a", &[r#"["me","must"] 3:2"#]), ("", &[r#"["me","must"] 5:2"#])]);
+    // The first selection of the field around it has nothing of it.
+    check_conditions("{\n me @include(if: $a) { id }\n me {\n bad } }", &[("a", &[r#"["me","bad"] 4:2"#]), ("", &[r#"["me","bad"] 4:2"#])]);
+    // Under conditions of its own.
+    let text = "{\n me @include(if: $a) {\n bad @include(if: $b) }\n me @include(if: $c) {\n bad }\n me { id } }";
+    let [first, second]: [&[&str]; 2] = [&[r#"["me","bad"] 3:2"#], &[r#"["me","bad"] 5:2"#]];
+    check_conditions(text, &[("ab", first), ("abc", first), ("ac", second), ("bc", second), ("c", second), ("a", &[]), ("b", &[]), ("", &[])]);
+    // Two levels down.
+    let text = "{\n again @include(if: $a) { me {\n bad } }\n again { me @include(if: $b) {\n bad }\n me {\n bad @skip(if: $b) } } }";
+    let [first, second, third]: [&[&str]; 3] = [&[r#"["again","me","bad"] 3:2"#], &[r#"["again","me","bad"] 5:2"#], &[r#"["again","me","bad"] 7:2"#]];
+    check_conditions(text, &[("a", first), ("ab", first), ("b", second), ("", third)]);
+}
+
+/// What all selections of a field ask is not asked again below it, where it is known to hold.
+#[test]
+fn a_condition_that_is_asked_around_a_field_and_at_it() {
+    let text = "{\n me @include(if: $a) {\n bad @skip(if: $a)\n bad } }";
+    check_conditions(text, &[("a", &[r#"["me","bad"] 4:2"#]), ("", &[])]);
+    let text = "{\n me @include(if: $a) {\n bad @include(if: $b) }\n me @include(if: $a) {\n bad @include(if: $a) } }";
+    check_conditions(text, &[("ab", &[r#"["me","bad"] 3:2"#]), ("a", &[r#"["me","bad"] 5:2"#]), ("b", &[]), ("", &[])]);
+}
+
+/// One selection is the first for objects of one type, and another for those of another.
+#[test]
+fn selections_for_several_types_of_objects_under_conditions() {
+    let text = "{ nodes {\n ... on Post { bad @include(if: $a) }\n bad @skip(if: $b)\n ... on User {\n bad }\n bad } }";
+    let requests: [(&str, &[&str]); 4] = [
+        ("", &[r#"["nodes",0,"bad"] 3:2"#, r#"["nodes",1,"bad"] 3:2"#]),
+        ("a", &[r#"["nodes",0,"bad"] 3:2"#, r#"["nodes",1,"bad"] 2:16"#]),
+        ("b", &[r#"["nodes",0,"bad"] 5:2"#, r#"["nodes",1,"bad"] 6:2"#]),
+        ("ab", &[r#"["nodes",0,"bad"] 5:2"#, r#"["nodes",1,"bad"] 2:16"#]),
+    ];
+    check_conditions(text, &requests);
+}
+
+#[test]
+fn several_errors_of_one_response_are_each_at_their_own_first_selection() {
+    let text = "{\n bad @include(if: $a)\n bads @skip(if: $a)\n me {\n bad @include(if: $b) }\n bad\n bads\n me {\n bad } }";
+    let requests: [(&str, &[&str]); 4] = [
+        ("", &[r#"["bads",0] 3:2"#, r#"["bads",1] 3:2"#, r#"["me","bad"] 9:2"#, r#"["bad"] 6:2"#]),
+        ("a", &[r#"["bad"] 2:2"#, r#"["me","bad"] 9:2"#, r#"["bads",0] 7:2"#, r#"["bads",1] 7:2"#]),
+        ("b", &[r#"["bads",0] 3:2"#, r#"["bads",1] 3:2"#, r#"["me","bad"] 5:2"#, r#"["bad"] 6:2"#]),
+        ("ab", &[r#"["bad"] 2:2"#, r#"["me","bad"] 5:2"#, r#"["bads",0] 7:2"#, r#"["bads",1] 7:2"#]),
+    ];
+    check_conditions(text, &requests);
+}
+
+/// A variable that is null is not true, and one that is not given has its default.
+#[test]
+fn a_condition_that_is_null() {
+    let [first, second]: [&[&str]; 2] = [&[r#"["bad"] 2:2"#], &[r#"["bad"] 3:2"#]];
+    check_requests("query ($a: Boolean = true) {\n bad @skip(if: $a)\n bad }", None, &[("{}", second), (r#"{"a": null}"#, first), (r#"{"a": false}"#, first)]);
+    check_requests("query ($a: Boolean = true) {\n bad @include(if: $a)\n bad }", None, &[("{}", first), (r#"{"a": null}"#, second), (r#"{"a": false}"#, second)]);
+}
+
+/// As many conditions as a plan has room for, each of them the only one that holds.
+#[test]
+fn a_selection_under_each_of_many_conditions() {
+    const MOST: usize = 63;
+    let defined: String = (0..MOST).map(|n| format!("$v{n}: Boolean = false ")).collect();
+    let selections: String = (0..MOST).map(|n| format!(" bad @include(if: $v{n})\n")).collect();
+    let requests: Vec<(String, String)> = (0..MOST).map(|n| (format!(r#"{{"v{n}": true}}"#), format!(r#"["bad"] {}:2"#, n + 2))).collect();
+    let errors: Vec<[&str; 1]> = requests.iter().map(|(_, error)| [&**error]).collect();
+    let requests: Vec<(&str, &[&str])> = requests.iter().zip(&errors).map(|((variables, _), errors)| (&**variables, &errors[..])).collect();
+    check_requests(&format!("query ({defined}) {{\n{selections} bad }}"), None, &requests);
 }
 
 /// What no request can have is not there for the plan either.
@@ -206,14 +338,6 @@ fn a_selection_that_is_never_there_is_not_the_first() {
     }
 }
 
-/// Of one that is never there for what stands around it the plan does not know that, once what
-/// all selections of the field around it ask is taken out: this place no request can have.
-#[test]
-fn a_selection_that_is_never_there_for_what_is_around_it() {
-    let text = "query ($a: Boolean!) {\n me @include(if: $a) { bad @skip(if: $a)\n bad } }";
-    check_operation(text, None, r#"{"a": true}"#, &[r#"["me","bad"] 2:24"#]);
-}
-
 // ---- Errors of other kinds --------------------------------------------------------------
 
 /// An argument that could not be made for a request fails its field, and is told there: not where
@@ -225,6 +349,9 @@ fn an_argument_that_cannot_be_made_is_told_at_its_field() {
     check_operation(text, None, r#"{"n": null}"#, &[r#"["x"] 4:2"#]);
     let text = "query (\n $n: Int = 1\n) {\n takes(\n  list: [1, $n]) }";
     check_operation(text, None, r#"{"n": null}"#, &[r#"["takes"] 4:2"#]);
+    // At the first selection of the field that is there, whose arguments are those of the others.
+    let text = "query ($n: Int = 1, $a: Boolean!) {\n takes(n: $n) @include(if: $a)\n takes(n: $n) }";
+    check_requests(text, None, &[(r#"{"n": null, "a": true}"#, &[r#"["takes"] 2:2"#]), (r#"{"n": null, "a": false}"#, &[r#"["takes"] 3:2"#]), (r#"{"a": true}"#, &[])]);
 }
 
 /// The fields of introspection fail for nothing in the data. A request that is cut short says of
@@ -251,6 +378,9 @@ fn fields_of_introspection_have_places() {
 #[test]
 fn the_fields_of_a_mutation_have_places() {
     check("mutation {\n ok\n bad\n me { bad }\n last: bad }", &[r#"["bad"] 3:2"#, r#"["me","bad"] 4:7"#, r#"["last"] 5:2"#]);
+    let text = "mutation ($a: Boolean!) {\n bad @include(if: $a)\n me @skip(if: $a) {\n bad }\n bad\n me {\n bad } }";
+    let requests: [(&str, &[&str]); 2] = [(r#"{"a": true}"#, &[r#"["bad"] 2:2"#, r#"["me","bad"] 7:2"#]), (r#"{"a": false}"#, &[r#"["me","bad"] 4:2"#, r#"["bad"] 5:2"#])];
+    check_requests(text, None, &requests);
 }
 
 #[test]
@@ -280,6 +410,24 @@ fn a_plan_that_is_kept_keeps_its_places() {
     }
     assert!(first.iter().zip(plans()).all(|(first, again)| Arc::ptr_eq(first, &again)));
     assert!(first.iter().skip(1).all(|other| !Arc::ptr_eq(&first[0], other)));
+}
+
+/// Two requests that a service serves with one plan have each the places that go with its variables,
+/// and their replies say so.
+#[test]
+fn requests_that_share_a_plan_have_their_own_places() {
+    let text = "query ($a: Boolean!) {\n bad @include(if: $a)\n me @skip(if: $a) { bad }\n me { bad }\n bad }";
+    for map in [kit().pure, kit().effect] {
+        let service = Service::builder(map).query(own_root()).mutation(own_root()).build().unwrap();
+        let plan = service.prepare(text, None).unwrap();
+        let [yes, no] = [true, false].map(|a| service.execute(text, None, Some(&format!(r#"{{"a": {a}}}"#)), Request::default()));
+        assert!(Arc::ptr_eq(&plan, &service.prepare(text, None).unwrap()));
+        let (no, yes) = (block_on(no), block_on(yes));
+        let error = |line: u32, column: u32, path: &str| format!(r#"{{"message":"no","locations":[{{"line":{line},"column":{column}}}],"path":{path}}}"#);
+        let reply = |reply: &Reply| String::from_utf8(reply.to_json()).unwrap();
+        assert_eq!(reply(&yes), format!(r#"{{"errors":[{},{}],"data":{{"bad":null,"me":{{"bad":null}}}}}}"#, error(2, 2, r#"["bad"]"#), error(4, 7, r#"["me","bad"]"#)));
+        assert_eq!(reply(&no), format!(r#"{{"errors":[{},{}],"data":{{"me":{{"bad":null}},"bad":null}}}}"#, error(3, 21, r#"["me","bad"]"#), error(5, 2, r#"["bad"]"#)));
+    }
 }
 
 /// Many fields in one walk of the text, in an order that is not that of the text.
