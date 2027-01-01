@@ -36,7 +36,9 @@ impl Admission {
         Admission { context, budget: None, time: None, observer: None }
     }
 
-    /// The admission with `budget` for what one answer may use.
+    /// The admission with `budget` for what one answer may use, in the place of the handler's.
+    /// One that bounds only some of it begins from a budget that has the rest:
+    /// `Budget { points: 1_000, ..BUDGET }` ([`BUDGET`](crate::BUDGET)).
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
         self

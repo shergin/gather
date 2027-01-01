@@ -53,7 +53,7 @@ mod socket;
 
 pub use body::{Body, Panic};
 pub use gate::{Admission, Gate};
-pub use handler::{Handler, HandlerBuilder, plain};
+pub use handler::{BUDGET, Handler, HandlerBuilder, plain};
 /// The types that a request and a response are handed over in, and that a [`Gate`] reads
 /// and answers with.
 pub use http;

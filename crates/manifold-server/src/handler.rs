@@ -22,6 +22,12 @@ use crate::gate::Gate;
 use crate::hold::{after, at, contained, until, within, wound_down};
 use crate::socket;
 
+/// What one answer may use unless a handler or its gate says otherwise: 64 errors are listed,
+/// and the rest are counted in one more that says how many there are. Points, objects and bytes
+/// have no bound. A list of which every item fails would otherwise answer with an error for
+/// each, and no client reads them all.
+pub const BUDGET: Budget = Budget { errors: 64, ..Budget::UNLIMITED };
+
 /// A GraphQL endpoint as an HTTP service: it takes an `http::Request` and gives the
 /// `http::Response` that answers it, whole or as a stream of server-sent events, or takes the
 /// connection over as a WebSocket.
@@ -91,7 +97,7 @@ impl Handler {
             message: 1 << 20,
             operations: 100,
             time: Duration::from_secs(30),
-            budget: Budget::UNLIMITED,
+            budget: BUDGET,
             hello: Duration::from_secs(3),
             keep_alive: Duration::from_secs(15),
         }
@@ -146,8 +152,11 @@ impl<G: Gate> HandlerBuilder<G> {
     }
 
     /// What the engine may use for one answer, unless the gate gives its caller another
-    /// budget: points, objects, bytes, errors. Unless this says otherwise there is no bound.
-    /// What a point is worth is for the schema to say, so a handler assumes nothing.
+    /// budget: points, objects, bytes, errors. Unless this says otherwise it is [`BUDGET`],
+    /// which bounds the errors that are listed and nothing else: what a point is worth, and how
+    /// much an honest answer has, is for the schema to say. A budget that is given replaces that
+    /// one whole, so one that is to keep the rest of it says so:
+    /// `Budget { points: 1_000, ..BUDGET }`.
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
         self
