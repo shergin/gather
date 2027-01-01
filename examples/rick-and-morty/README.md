@@ -83,6 +83,7 @@ the last, which has a test of its own:
 | `charactersByIds(ids: ["abc", 1])` | null, and an error | character 1 | What is not there is left out, as for a number that is not there |
 | `charactersByIds(ids: ["1,2", 3])` | characters 1, 2 and 3 | character 3 | `1,2` is no id |
 | `character(id: "abc")` | null, and an error | null | There is no such character |
+| A filter with `gender: "male\|unknown"` | characters of both genders | none | There, what begins with `male` is a pattern, by accident. Here it is text, as any other filter is |
 | The types, by introspection | `String`, for what is never null too | `String!`, and enums for `status` and `gender` | The schema says what the Rust types say. The values are the same strings |
 | More than five levels of fields | refused with status 413 | answered | What an answer may use is bounded here, and not the question |
 | An answer of more than 8 MiB | not bounded | `data` is null, with an error | The same |

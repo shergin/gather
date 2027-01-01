@@ -1,0 +1,1 @@
+{ characters(filter: { gender: "male|unknown" }) { info { count } } }
