@@ -147,6 +147,13 @@ impl Generics {
             out.extend(one.rest());
             out.push(Punct::new(',', Spacing::Alone).into());
         }
+        // An object type is kept, and so is what it is made of. The compiler reads that off a
+        // bound as it is written, `Vec<T>: Kept`, and not as it is written here.
+        for name in &self.types {
+            if !out.is_empty() {
+                out.extend(crate::parse::splice("__T: 'static,", &[("__T".to_owned(), TokenTree::Ident(name.clone()).into())]));
+            }
+        }
         out.into_iter().collect()
     }
 

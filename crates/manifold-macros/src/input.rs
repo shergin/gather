@@ -124,10 +124,7 @@ pub(crate) fn object(tokens: TokenStream) -> Result<TokenStream, Error> {
         if let Some(description) = &said.description {
             draft.push_str(&format!(".description({description:?})"));
         }
-        if let Some(reason) = &said.deprecation {
-            draft.push_str(&format!(".deprecated({reason:?})"));
-        }
-        drafted(&draft, said.directives.clone())
+        drafted(&draft, said.deprecation.clone(), said.directives.clone())
     };
     let Input { name, description, renamed, directives, members, parts } = input(tokens, "InputObject", true, declare, |field| format!("__object.get({field:?})"))?;
     let described = description.map(|description| format!("__schema.describe(__this, {description:?});")).unwrap_or_default();

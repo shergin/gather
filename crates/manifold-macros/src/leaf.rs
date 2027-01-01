@@ -78,9 +78,11 @@ fn plain(name: &proc_macro::Ident) -> String {
 
 /// The statements that add to the type `__this` what `draft` says, a value of an enum or a
 /// field of an input object, with the directives that are in the part named `directives`.
-pub(crate) fn drafted(draft: &str, directives: Option<String>) -> String {
+pub(crate) fn drafted(draft: &str, deprecation: Option<String>, directives: Option<String>) -> String {
+    // After the directives, as on a field of an object type.
+    let deprecated = deprecation.map(|reason| format!(".deprecated({reason:?})")).unwrap_or_default();
     match directives {
-        None => format!("let _ = __schema.data().ty(__this.id()).{draft};\n"),
+        None => format!("let _ = __schema.data().ty(__this.id()).{draft}{deprecated};\n"),
         Some(directives) => format!(
             "{{
                 let __directives = ::manifold::__private::known(__schema, {directives});
@@ -89,6 +91,7 @@ pub(crate) fn drafted(draft: &str, directives: Option<String>) -> String {
                 for __directive in __directives {{
                     __directive.give(__draft.apply(__directive.id()));
                 }}
+                let _ = __draft{deprecated};
             }}\n"
         ),
     }
@@ -132,13 +135,10 @@ pub(crate) fn enumeration(input: TokenStream) -> Result<TokenStream, Error> {
         if let Some(description) = attributes.description() {
             said.push_str(&format!(".description({description:?})"));
         }
-        if let Some(reason) = attributes.deprecation()? {
-            said.push_str(&format!(".deprecated({reason:?})"));
-        }
         // (A value under a `cfg` that does not hold is gone before a derive is handed the enum.)
         parts.push((format!("__Value{number}"), TokenStream::from(TokenTree::Ident(variant))));
         let directives = attributes.directives(&number.to_string(), &leaf, &mut parts)?;
-        values.push_str(&drafted(&format!("value({value:?}){said}"), directives));
+        values.push_str(&drafted(&format!("value({value:?}){said}"), attributes.deprecation()?, directives));
         names.push_str(&format!("Self::__Value{number} => {value:?},\n"));
         named.push_str(&format!("{value:?} => ::core::option::Option::Some(Self::__Value{number}),\n"));
         number += 1;
@@ -195,7 +195,11 @@ pub(crate) fn scalar(input: TokenStream) -> Result<TokenStream, Error> {
     let mut attributes = cursor.attributes();
     attributes.check()?;
     if let Some(option) = attributes.options.iter().find(|option| option.name.to_string() != "description") {
-        return Err(Error::new(option.name.span(), format!("`{}` is not an option here: `Scalar` takes `description`, and the scalar's name is its `ScalarType`'s to say", option.name)));
+        let why = match &*option.name.to_string() {
+            "directives" => "directives are applied to a scalar with `SchemaBuilder::apply`",
+            _ => "the scalar's name is its `ScalarType`'s to say",
+        };
+        return Err(Error::new(option.name.span(), format!("`{}` is not an option here: `Scalar` takes `description`, and {why}", option.name)));
     }
     let (name, _) = item(&mut cursor, "Scalar", &["struct", "enum"])?;
     let parts = [("__Leaf".to_owned(), TokenStream::from(TokenTree::Ident(name)))];

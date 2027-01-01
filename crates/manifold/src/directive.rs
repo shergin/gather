@@ -6,7 +6,7 @@ use manifold_schema::{self as data, AppliedDraft, DirectiveId, Value};
 /// are given. `@key(fields: "id")` is `Directive::new("key").argument("fields", "id")`.
 ///
 /// It is a value like any other, so a directive that is applied often is a function that makes
-/// one. A derive is given them in a list, as an expression:
+/// one. A derive is given one or a list of them, as an expression:
 ///
 /// ```
 /// use manifold::data::{DirectiveLocation, TypeId, TypeRef};
@@ -18,7 +18,7 @@ use manifold_schema::{self as data, AppliedDraft, DirectiveId, Value};
 /// }
 ///
 /// #[derive(Object)]
-/// #[graphql(directives = [owner("library")])]
+/// #[graphql(directives = owner("library"))]
 /// struct Query { books: i32 }
 ///
 /// #[resolvers]
@@ -58,6 +58,16 @@ impl Directive {
     pub fn argument(mut self, name: &str, value: impl Into<Value>) -> Directive {
         self.arguments.push((name.into(), value.into()));
         self
+    }
+}
+
+/// A directive is a list of one, where a list of them is asked for.
+impl IntoIterator for Directive {
+    type Item = Directive;
+    type IntoIter = std::iter::Once<Directive>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::once(self)
     }
 }
 

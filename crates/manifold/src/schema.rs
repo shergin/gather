@@ -847,7 +847,7 @@ pub struct SchemaBuilder {
     /// registered as: an object type, an enum, a scalar or an input object. One Rust type
     /// may be an object type and an input object.
     registered: HashMap<(std::any::TypeId, TypeKind), TypeId>,
-    /// The Rust type that each object type was registered as, by the name of the object type.
+    /// The Rust type that each type was registered as first, by the name of the type.
     named: HashMap<&'static str, &'static str>,
     /// The union or the interface of each Rust type that was registered as one, by its name
     /// in the schema and its own name: such a type may borrow, and then has no identity to
@@ -900,6 +900,19 @@ impl SchemaBuilder {
         self.handle(id)
     }
 
+    /// The type named `name`, if another Rust type than `T` is that already. This is then said
+    /// to be wrong, once, and nothing is to be added for `T`: it would be said of each value
+    /// and field that the two have in common.
+    fn taken<T: ?Sized>(&mut self, name: &'static str) -> Option<TypeId> {
+        let rust = std::any::type_name::<T>();
+        let other = *self.named.entry(name).or_insert(rust);
+        if other == rust {
+            return None;
+        }
+        self.data.refuse(format!("type `{name}` is two Rust types, `{other}` and `{rust}`: one of them has to have another name"));
+        Some(self.data.named(name))
+    }
+
     /// The object type that the Rust type `T` is the rows of, with the fields `T` says it
     /// has. The first time this is asked for a type, the type is added to the schema; after
     /// that, the same type is returned.
@@ -907,11 +920,7 @@ impl SchemaBuilder {
         if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Object)) {
             return self.handle(id);
         }
-        // Two Rust types of one name are said to be that, and the second adds no fields: what
-        // is wrong is said once, and not of each of them.
-        if let Some(other) = self.named.insert(T::NAME, std::any::type_name::<T>()) {
-            self.data.refuse(format!("object type `{}` is two Rust types, `{other}` and `{}`: one of them has to have another name", T::NAME, std::any::type_name::<T>()));
-            let id = self.data.named(T::NAME);
+        if let Some(id) = self.taken::<T>(T::NAME) {
             self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Object), id);
             return self.handle(id);
         }
@@ -951,6 +960,10 @@ impl SchemaBuilder {
         if let Some(&id) = self.unions.get(&(U::NAME, std::any::type_name::<U>())) {
             return self.handle(id);
         }
+        if let Some(id) = self.taken::<U>(U::NAME) {
+            self.unions.insert((U::NAME, std::any::type_name::<U>()), id);
+            return self.handle(id);
+        }
         let this = self.union(U::NAME);
         // Known before its object types are added, which may have fields of this very type.
         self.unions.insert((U::NAME, std::any::type_name::<U>()), this.id());
@@ -963,6 +976,10 @@ impl SchemaBuilder {
     /// added to the schema; after that, the same one is returned.
     pub fn register_interface<I: InterfaceType>(&mut self) -> Type<Member> {
         if let Some(&id) = self.unions.get(&(I::NAME, std::any::type_name::<I>())) {
+            return self.handle(id);
+        }
+        if let Some(id) = self.taken::<I>(I::NAME) {
+            self.unions.insert((I::NAME, std::any::type_name::<I>()), id);
             return self.handle(id);
         }
         let this = self.interface(I::NAME);
@@ -1027,7 +1044,10 @@ impl SchemaBuilder {
         if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Scalar)) {
             return self.handle(id);
         }
-        let id = self.data.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id();
+        let id = match self.taken::<T>(T::NAME) {
+            Some(id) => id,
+            None => self.data.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id(),
+        };
         self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Scalar), id);
         self.handle(id)
     }
@@ -1037,6 +1057,10 @@ impl SchemaBuilder {
     /// that, the same one is returned.
     pub fn register_enum<T: EnumType>(&mut self) -> Type<Leaf> {
         if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Enum)) {
+            return self.handle(id);
+        }
+        if let Some(id) = self.taken::<T>(T::NAME) {
+            self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Enum), id);
             return self.handle(id);
         }
         let id = self.data.define(TypeKind::Enum, T::NAME).id();
@@ -1069,6 +1093,10 @@ impl SchemaBuilder {
     /// schema; after that, the same one is returned.
     pub fn register_input_object<T: InputObjectType>(&mut self) -> Type<InputObject> {
         if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::InputObject)) {
+            return self.handle(id);
+        }
+        if let Some(id) = self.taken::<T>(T::NAME) {
+            self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::InputObject), id);
             return self.handle(id);
         }
         let this = self.input_object(T::NAME);

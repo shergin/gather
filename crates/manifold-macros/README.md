@@ -674,7 +674,7 @@ enum Order {
 ```
 
 **The list** is an expression: an array, a `Vec`, or anything else that can be gone through and gives
-directives. It may be empty. One directive is a list of one, and stands in brackets too. The
+directives. It may be empty, and one directive alone is a list of one: `directives = owner("x")`. The
 expression may name what is in scope where the type is, `Self`, and the parameters of a type that has
 some. The list is made each time that the type is added to a schema.
 

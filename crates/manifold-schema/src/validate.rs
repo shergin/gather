@@ -223,7 +223,11 @@ impl<'a> Checker<'a> {
             let definition = directive.definition();
             let name = definition.name();
             if !self.schema.directives[definition.id().index()].defined {
-                self.error(origin, format!("directive `@{name}` is applied to {subject}, and is not defined"));
+                // What a schema built in code applies twice has no place to tell the two apart by.
+                if origin.is_some() || !seen.contains(&definition.id()) {
+                    self.error(origin, format!("directive `@{name}` is applied to {subject}, and is not defined"));
+                }
+                seen.push(definition.id());
                 continue;
             }
             if !definition.allows(location) {

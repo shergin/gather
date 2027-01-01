@@ -329,7 +329,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     if *parent == Parent::EveryOther && *is_async && !skipped {
         return Err(Error::new(
             name.span(),
-            "a batch is given the objects of its block, which are for every parameter: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`",
+            "a batch takes the objects of its own block, whatever their parameters are: `Vec<&Self>`; a function that is no field is marked `#[graphql(skip)]`",
         ));
     }
     if !takes_self {
