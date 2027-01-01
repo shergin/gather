@@ -690,7 +690,6 @@ crates/manifold-engine/   the untyped core: runs a plan, knows nothing of resolv
 examples/server/          a lending library on manifold-server, with every part of the typed side
 benches/                  a benchmark against hand-written executors; not part of the library
 check/                    a reference executor and a fuzzer that compares the engine with it
-probes/compile-time/      measures what a schema costs to compile
 ```
 
 `manifold` uses only the public interfaces of the crates below it. It re-exports `manifold-engine`
