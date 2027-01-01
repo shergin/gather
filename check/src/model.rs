@@ -5,6 +5,7 @@
 //! [`Node`], by kernels and by the reference executor alike, and nothing in it changes while a
 //! request runs.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -740,6 +741,16 @@ impl Model {
             others.insert((key, position), Obj { node: self.catalog[id].clone(), token: None });
         }
         self.others = Arc::new(others);
+    }
+
+    /// What the plan says that `field` of `position` is called, if it says so: for every other field.
+    pub fn name(&self, position: usize, field: usize) -> Option<String> {
+        (position + field).is_multiple_of(2).then(|| format!("Type{position}.{}", self.positions[position].fields[field].key))
+    }
+
+    /// What an observer is told that `field` of `position` is called.
+    pub fn called(&self, position: usize, field: usize) -> Cow<'_, str> {
+        self.name(position, field).map_or_else(|| Cow::Borrowed(&*self.positions[position].fields[field].key), Cow::Owned)
     }
 
     /// The number that loaders know object `id` by.

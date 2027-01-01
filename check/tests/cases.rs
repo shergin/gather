@@ -3,6 +3,7 @@
 
 use manifold_check::choices::bytes_for;
 use manifold_check::cover::{Cover, Point, counted};
+use manifold_check::ledger::Attention;
 use manifold_check::model::{Kind, Outcome};
 use manifold_check::runner::{Case, Mode, check, describe, shrink_case};
 
@@ -340,6 +341,40 @@ fn the_cases_of_a_seed_cover_every_way_to_spend_points() {
         ScopeCharge,
         LoaderCost,
         RefCost,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
+/// And what an observer is told of work. A case in six or so has an observer that leaves something out, or
+/// runs without one as well, so more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_kind_of_work() {
+    use Point::*;
+    let cover = run_cases_that(10, |bytes| {
+        let case = Case::read(bytes);
+        case.unwatched || case.attention != Attention::default()
+    });
+    let points = [
+        WorkFollowed,
+        WorkLeftOut,
+        WorkNotRun,
+        WorkRunTwice,
+        WorkParts,
+        WorkBatch,
+        WorkLoad,
+        WorkRefused,
+        WorkDropped,
+        WorkPanicked,
+        WorkCut,
+        Unwatched,
+        UnwatchedCut,
+        UnwatchedSerial,
+        UnwatchedPatient,
+        PlanName,
+        RefName,
+        BatcherName,
     ];
     let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
     assert_eq!(missed, []);

@@ -521,6 +521,20 @@ pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Kno
 
 // ---- Loads ------------------------------------------------------------------------------
 
+/// What an observer is told that a loader is called: the one that is `shared` or the other, with what a key
+/// costs there.
+pub fn loader_name(shared: bool, cost: u32) -> &'static str {
+    match (shared, cost) {
+        (true, 0) => type_name::<ById<true, 0>>(),
+        (true, 1) => type_name::<ById<true, 1>>(),
+        (true, 3) => type_name::<ById<true, 3>>(),
+        (false, 0) => type_name::<ById<false, 0>>(),
+        (false, 1) => type_name::<ById<false, 1>>(),
+        (false, 3) => type_name::<ById<false, 3>>(),
+        (_, cost) => unreachable!("no loader costs {cost}"),
+    }
+}
+
 /// Looks objects up by the number of a key. `SHARED` is the loader's.
 pub struct ById<const SHARED: bool, const COST: u32> {
     pub run: Arc<Run>,
@@ -539,6 +553,7 @@ impl<const SHARED: bool, const COST: u32> Loader for ById<SHARED, COST> {
         let asks = self.run.loads(SHARED, COST, keys);
         async move {
             drop(self.run.wait(self.wait).await);
+            self.run.is_in_batch(type_name::<Self>());
             let answer = |key: &Key| match key {
                 Key::Object(id) => {
                     hit(Point::LoadedFound);
@@ -616,7 +631,11 @@ async fn find<'a, const SHARED: bool, const COST: u32>(spec: &Given, run: &Run, 
     hit(Point::LoadsGet);
     let key = key_for(spec, run, obj, outcome);
     run.asks(SHARED, &key, spec.field, obj, false);
-    let found = loads.get(key).await?;
+    let awaits = run.awaits();
+    let found = loads.get(key).await;
+    awaits.is_there();
+    let found = found?;
+    run.is_in_effect(spec.position, spec.field);
     if let Some(child) = found {
         spec.arrives(run, spec.lands(run, child));
     }
@@ -668,7 +687,9 @@ async fn get_list<'a, const SHARED: bool, const COST: u32>(
                 let key = key_for(spec, run, obj, item);
                 hit(Point::LoadsGet);
                 run.asks(SHARED, &key, spec.field, obj, false);
+                let awaits = run.awaits();
                 found.push(loads.get(key).await);
+                awaits.is_there();
             }
             found.into_iter().collect::<Result<Vec<_>, _>>().map(Some)
         }

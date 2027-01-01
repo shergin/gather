@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Once};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-use manifold_engine::{Budget, Context, Cut, Error, ErrorKind, Observer, PathStep, Pos, Request, Response};
+use manifold_engine::{Budget, Context, Cut, Error, ErrorKind, Observer, PathStep, Pos, Request, Response, Span, Work};
 
 use crate::choices::{Choices, Rng, join, split, to_hex};
-use crate::cover::{Point, hit, next_case};
+use crate::cover::{Point, hit, next_case, uncounted};
 use crate::json::{self, Difference, Value};
+use crate::ledger::Attention;
 use crate::limits::{Limits, Seen, accounts};
 use crate::model::{Argument, Model};
 use crate::reference::{self, Expected};
@@ -33,6 +34,10 @@ pub struct Case {
     pub miscounts: bool,
     /// The limits that the first rendering runs with once more.
     pub limits: Limits,
+    /// How the observer of every run takes what it is told.
+    pub attention: Attention,
+    /// Whether the first rendering runs once more without an observer, and with its limits too.
+    pub unwatched: bool,
 }
 
 impl Case {
@@ -68,9 +73,12 @@ impl Case {
         }
         // And which recipes fail after that.
         model.read_recipes(&mut choices);
-        // And which leaves are enums at the very end.
+        // And which leaves are enums after that.
         model.read_enums(&mut choices);
-        Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits }
+        // And how the observer takes what it is told at the very end.
+        let attention = if choices.odds(128) { Attention::read(&mut choices) } else { Attention::default() };
+        let unwatched = choices.odds(64);
+        Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits, attention, unwatched }
     }
 }
 
@@ -97,7 +105,7 @@ pub fn check_in(bytes: &[u8], mode: Mode) -> Result<(), Fault> {
 pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
     let expected = reference::execute(&case.model);
     count(case, &expected);
-    let manner = Manner { threaded: mode == Mode::Threaded, ..Manner::default() };
+    let manner = Manner { threaded: mode == Mode::Threaded, attention: case.attention, ..Manner::default() };
     let serial = Manner { serial: true, ..manner };
     // The fields of the root of a serial operation stand alone.
     let alone = case.model.positions[case.model.root].fields.iter().all(|field| field.links.stand_alone());
@@ -113,7 +121,11 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
             if manner.serial {
                 hit(Point::Serial);
             }
+            let manner = Manner { traced: case.unwatched && index == 0, ..manner };
             let answer = run(&case.model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
+            if manner.traced {
+                run_unwatched(&case.model, rendering, &built, manner, &answer)?;
+            }
             let (objects, spent) = (answer.run.gathered(), answer.run.spent());
             let data = judge(&expected, answer)?;
             if rendering.is_exact() && data.len() != expected.size {
@@ -185,6 +197,43 @@ fn may_ask_unmade(model: &Model) -> bool {
     })
 }
 
+/// Runs a request once more without an observer. It does the same in the same order as the one that
+/// `watched` is the answer of, and answers the same.
+fn run_unwatched(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner: Manner, watched: &Answer) -> Result<(), Fault> {
+    // Events on other threads make another request of one that is cut short.
+    let is_cut = watched.run.may_be_cut();
+    if manner.threaded && (is_cut || manner.budget != Budget::UNLIMITED || manner.halt.is_some()) {
+        return Ok(());
+    }
+    hit(Point::Unwatched);
+    for (holds, point) in [(is_cut, Point::UnwatchedCut), (manner.serial, Point::UnwatchedSerial), (rendering.patient, Point::UnwatchedPatient)] {
+        if holds {
+            hit(point);
+        }
+    }
+    let wrong = |text: String| Err(Fault { class: Class::Unwatched, text: format!("without an observer, {text}") });
+    let answer = uncounted(|| run(model, rendering, built, Manner { unwatched: true, ..manner }, None))?.expect("the request is not dropped");
+    let (one, other) = (&watched.response, &answer.response);
+    let errors = |response: &Response| -> Vec<(String, Vec<PathStep>, ErrorKind, Option<usize>)> {
+        response.errors.iter().map(|error| (error.message.clone(), error.path.clone(), error.kind, error.source().map(|kept: &Kept| kept.number))).collect()
+    };
+    if (&one.data, one.cut, one.unlisted) != (&other.data, other.cut, other.unlisted) || errors(one) != errors(other) {
+        let told = |response: &Response| format!("{:?} with {:?}, cut {:?}", String::from_utf8_lossy(&response.data), errors(response), response.cut);
+        return wrong(format!("the response was {}, and {} with one", told(other), told(one)));
+    }
+    if !manner.threaded {
+        if one.spent != other.spent {
+            return wrong(format!("{} points were spent, and {} with one", other.spent, one.spent));
+        }
+        let (one, other) = (watched.run.trace(), answer.run.trace());
+        if one != other {
+            let at = one.iter().zip(&other).position(|(one, other)| one != other).unwrap_or(one.len().min(other.len()));
+            return wrong(format!("step {at} was {:?}, and {:?} with one", other.get(at), one.get(at)));
+        }
+    }
+    answer.end()
+}
+
 /// Runs a request that has limits. `unlimited` is what it answers without, and `full` how many points it
 /// spends then.
 fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner, unlimited: &Expected, full: u64) -> Result<(), Fault> {
@@ -194,6 +243,10 @@ fn run_limited(case: &Case, rendering: &Rendering, built: &Built, manner: Manner
     let run = |manner| run(model, rendering, built, manner, None).map(|answer| answer.expect("the request is not dropped"));
     // All errors are listed at first: they tell what the rig cannot.
     let answer = run(manner).map_err(marked)?;
+    if manner.traced {
+        run_unwatched(model, rendering, built, manner, &answer).map_err(marked)?;
+    }
+    let manner = Manner { traced: false, ..manner };
     let spent = answer.response.spent;
     let expected = judge_limited(model, rendering, manner, unlimited, full, answer).map_err(marked)?;
     let Some(errors) = limits.errors else { return Ok(()) };
@@ -472,7 +525,7 @@ impl Wake for Flag {
     }
 }
 
-/// Tells the run about frames, with positions by their numbers in the model.
+/// Tells the run about frames, with positions by their numbers in the model, and about work.
 struct Watch<'r> {
     run: &'r Run,
     rendering: &'r Rendering,
@@ -481,6 +534,42 @@ struct Watch<'r> {
 impl Observer for Watch<'_> {
     fn frame(&self, pos: Pos, rows: usize) {
         self.run.opened(self.rendering.place(pos.index()), rows);
+    }
+
+    fn work(&self, work: Work<'_>) -> Option<Arc<dyn Span + '_>> {
+        let (number, calls) = self.run.tells(work)?;
+        Some(Arc::new(Followed { run: self.run, number, calls }))
+    }
+}
+
+/// A piece of work that goes on. Each of its parts is run `calls` times.
+struct Followed<'r> {
+    run: &'r Run,
+    number: usize,
+    calls: usize,
+}
+
+impl Span for Followed<'_> {
+    fn run(&self, part: &mut dyn FnMut()) {
+        /// Also when the part panics.
+        struct Leaves<'f, 'r>(&'f Followed<'r>);
+        impl Drop for Leaves<'_, '_> {
+            fn drop(&mut self) {
+                self.0.run.leaves(self.0.number);
+            }
+        }
+        // A part that is not run here is run outside, and nobody sees what it is a part of.
+        if self.calls > 0 {
+            self.run.enters(self.number);
+            let _leaves = Leaves(self);
+            (0..self.calls).for_each(|_| part());
+        }
+    }
+}
+
+impl Drop for Followed<'_> {
+    fn drop(&mut self) {
+        self.run.ends(self.number);
     }
 }
 
@@ -505,7 +594,7 @@ fn run_in(
     overrides: &mut HashMap<(usize, usize), String>,
 ) -> Result<Option<Answer>, Fault> {
     let manner = Manner { patient: rendering.patient, ..manner };
-    let run = Arc::new(Run::new(model, rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
+    let run = Arc::new(Run::new(model, rendering.title(model), rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
     let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
     let lacks =
@@ -517,7 +606,10 @@ fn run_in(
         context = typed::with_loaders(context, &run, rendering.loads, model.loads);
     }
     let watch = Watch { run: &run, rendering };
-    let mut request = Request::new(&context).observer(&watch);
+    let mut request = Request::new(&context);
+    if !manner.unwatched {
+        request = request.observer(&watch);
+    }
     if rendering.patient {
         request = request.patient();
     }
@@ -542,12 +634,20 @@ fn run_in(
     *overrides = run.overrides();
     // Values are dropped once also when a kernel panics.
     let response = match response {
-        Err(fault) if *made => return Err(run.check_drops(None).err().unwrap_or(fault)),
+        Err(fault) if *made => {
+            if run.check_work(false) {
+                hit(Point::WorkPanicked);
+            }
+            return Err(run.check_drops(None).err().or(run.first_work_fault()).unwrap_or(fault));
+        }
         response => response?,
     };
     if let Some(response) = &response {
         run.check_starts();
         run.check_spent(response);
+    }
+    if run.check_work(response.is_some()) {
+        hit(if response.is_some() { Point::WorkCut } else { Point::WorkDropped });
     }
     if let Some(fault) = run.first_fault() {
         return Err(fault);
@@ -888,6 +988,12 @@ pub fn describe(bytes: &[u8]) -> String {
     }
     if let Some(blunder) = case.blunder {
         line(format!("\nrendering 0 also runs with the mistake {blunder:?}"));
+    }
+    if case.attention != Attention::default() {
+        line(format!("\nthe observer takes what it is told in the ways {:?}", case.attention.0));
+    }
+    if case.unwatched {
+        line("\nrendering 0 also runs without an observer".to_owned());
     }
     out
 }

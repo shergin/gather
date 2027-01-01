@@ -8,7 +8,8 @@
 //! [`Rendering`](render::Rendering)s: for each field a way to compute it, and a schedule. What is
 //! left of it gives fields of the model arguments, and the request variables to take them from, and
 //! says which limits the first rendering runs with once more, what fields and loaders cost, which
-//! objects one key finds, which recipes for arguments fail, and last which leaves are enums. The
+//! objects one key finds, which recipes for arguments fail, which leaves are enums, and last how the
+//! observer of the requests takes what it is told, and whether they run without one as well. The
 //! model alone decides the response, so every rendering must give the same one, and it must be the one
 //! that [`mod@reference`] gives.
 //!
@@ -21,6 +22,7 @@
 //! | `render` | one way to compute a model with the engine: kernels, a plan, a schedule |
 //! | `typed` | the same through the typed crate: resolvers and loaders |
 //! | `rig` | what kernels report to while a request runs: events, drops, calls |
+//! | `ledger` | the work that an observer is told of, and the rules for it |
 //! | `limits` | limits of a request, and what is known of one that has some |
 //! | `runner` | a case run and judged |
 //! | `shrink` | a failing case made smaller |
@@ -29,6 +31,7 @@
 pub mod choices;
 pub mod cover;
 pub mod json;
+pub mod ledger;
 pub mod limits;
 pub mod model;
 pub mod reference;

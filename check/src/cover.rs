@@ -202,6 +202,22 @@ points! {
     PointsUnshown = "points: some refused, and nothing of the response was missing",
     PointsUnsure = "points: some may have been refused before the request ended otherwise",
     PointsSchedule = "points: as many spent by a serial operation",
+    // What the observer is told.
+    WorkFollowed = "work: a piece that the observer follows",
+    WorkLeftOut = "work: a piece that it does not follow",
+    WorkNotRun = "work: a piece whose parts it does not run",
+    WorkRunTwice = "work: a piece whose parts it runs twice",
+    WorkParts = "work: a piece of several parts",
+    WorkBatch = "work: the batch of a batcher",
+    WorkLoad = "work: the call of a loader",
+    WorkRefused = "work: the call of a loader that was refused the points",
+    WorkDropped = "work: some went on when the request was dropped",
+    WorkPanicked = "work: some went on when a kernel panicked",
+    WorkCut = "work: some went on when the request was cut short",
+    Unwatched = "run: a request without an observer, held against one with it",
+    UnwatchedCut = "run: one without an observer that was cut short",
+    UnwatchedSerial = "run: a serial operation without an observer",
+    UnwatchedPatient = "run: a patient request without an observer",
     // How fields report.
     WayPure = "way: pure",
     WaySync = "way: an effect that reports at once",
@@ -281,6 +297,7 @@ points! {
     Meddle = "batcher: an event happens while nothing is released",
     BatcherWaiting = "Batcher::waiting",
     BatcherRelease = "Batcher::release",
+    BatcherName = "Batcher::name",
     // The public interface.
     YieldLeaf = "Yield::leaf",
     YieldNull = "Yield::null",
@@ -380,6 +397,7 @@ points! {
     CxKey = "FieldCx::key",
     CxKept = "FieldCx::kept",
     CxBatcher = "FieldCx::batcher",
+    PlanName = "PlanBuilder::name",
     PlanPosition = "PlanBuilder::position",
     PlanEnumeration = "PlanBuilder::enumeration",
     PlanField = "PlanBuilder::field",
@@ -395,6 +413,7 @@ points! {
     RefArtifact = "FieldRef::artifact",
     RefId = "FieldRef::id",
     RefCost = "FieldRef::cost",
+    RefName = "FieldRef::name",
 }
 
 const POINTS: usize = NAMES.len();
@@ -409,11 +428,13 @@ pub struct Cover {
     /// The last case that hit it, so that a case is counted once.
     last: [u64; POINTS],
     case: u64,
+    /// Whether nothing is counted just now.
+    paused: bool,
 }
 
 impl Default for Cover {
     fn default() -> Self {
-        Cover { hits: [0; POINTS], cases: [0; POINTS], last: [0; POINTS], case: 0 }
+        Cover { hits: [0; POINTS], cases: [0; POINTS], last: [0; POINTS], case: 0, paused: false }
     }
 }
 
@@ -442,6 +463,9 @@ pub fn next_case() {
 
 pub fn hit(point: Point) {
     COVER.with_borrow_mut(|cover| {
+        if cover.paused {
+            return;
+        }
         let at = point as usize;
         cover.hits[at] += 1;
         if cover.last[at] != cover.case {
@@ -449,6 +473,15 @@ pub fn hit(point: Point) {
             cover.cases[at] += 1;
         }
     });
+}
+
+/// Runs `f`, and counts nothing of what it does.
+pub fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    let pause = |paused| COVER.with_borrow_mut(|cover| cover.paused = paused);
+    pause(true);
+    let result = f();
+    pause(false);
+    result
 }
 
 /// What this thread counted so far.

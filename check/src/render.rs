@@ -3,12 +3,13 @@
 //! Kernels look up what a field yields for an object and report it in one of the ways the
 //! engine offers. Which way is a matter of the rendering and must not show in the response.
 
+use std::any::type_name;
 use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use manifold::{At, Operation, OperationBuilder};
@@ -20,7 +21,7 @@ use crate::json::Value;
 use crate::limits::Shape;
 use crate::model::{Argument, Condition, Enumerated, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
 use crate::reference::{self, Need};
-use crate::rig::{Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
+use crate::rig::{Awaiting, Blunder, Class, Run, Shared, Starts, Token, Variables, Wait, Waiting};
 use crate::typed;
 
 /// When an effect reports.
@@ -380,6 +381,11 @@ impl Rendering {
         !model.positions.iter().flat_map(|position| &position.fields).any(|field| field.shared) && !loads
     }
 
+    /// What the plan is called: some have a name, and the typed crate's builder gives none.
+    pub fn title(&self, model: &Model) -> String {
+        if self.builder || model.nodes.is_multiple_of(2) { String::new() } else { format!("query Of{}", model.nodes) }
+    }
+
     /// How the starts of the effect of each field are seen, by position.
     pub fn starts(&self) -> Vec<Vec<Starts>> {
         let seen = |way: &Way| match way.mode {
@@ -407,6 +413,7 @@ impl Rendering {
 
     fn build_with(&self, model: &Model, mistyped: Option<(usize, usize)>) -> Built {
         let mut maker = if self.builder { Maker::Typed(Operation::builder()) } else { Maker::Plain(KernelSet::new(), PlanBuilder::new()) };
+        maker.title(self.title(model));
         let enums: Vec<Ty> = model.enums.iter().map(|of| maker.enumeration(of)).collect();
         let count = model.positions.len();
         let places: Vec<Handle> = (0..count).map(|place| maker.position(ObjectId(self.place(place) as u32))).collect();
@@ -458,6 +465,10 @@ impl Rendering {
                 if field.cost > 0 && field.links.provided_by.is_none() && way.mode != Mode::Pure {
                     hit(Point::RefCost);
                     added = added.cost(field.cost);
+                }
+                if let Some(name) = model.name(index, entry.field) {
+                    hit(Point::RefName);
+                    added = added.name(name);
                 }
                 if mistyped == Some((index, entry.field)) {
                     added = added.args_from(Mistyped);
@@ -511,6 +522,13 @@ impl Maker {
                 let at = builder.position_of::<Obj>(object);
                 (at.pos(), Some(at))
             }
+        }
+    }
+
+    fn title(&mut self, title: String) {
+        if let (Maker::Plain(_, plan), false) = (self, title.is_empty()) {
+            hit(Point::PlanName);
+            plan.name(title);
         }
     }
 
@@ -1592,6 +1610,10 @@ fn check_needs(spec: &Spec, run: &Run, frame: &Frame<'_, '_>, row: usize) -> boo
 /// field failed is the engine's to fail, and is left alone.
 fn answer<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     let spec = given(run, frame.cx());
+    match spec.way.mode {
+        Mode::Batch | Mode::LateBatch => run.is_in_batch(spec.queue()),
+        _ => run.is_in_effect(spec.position, spec.field),
+    }
     if run.blunder.is_some() {
         blunder(run, frame);
     }
@@ -1775,7 +1797,7 @@ impl PureKernel for PureField {
         let obj = self.0.sees(run, row.get());
         run.called(self.0.field, obj, self.0.stored);
         if !self.0.stored && run.blunder == Some(Blunder::Batcher) && run.makes(Blunder::Batcher) {
-            cx.batcher(|| Queue::<0>(Mutex::default()));
+            cx.batcher(|| Queue::<0>::new(cx));
         }
         let given = given(run, cx);
         if given.way.form(obj) & 1 == 0 && *given.outcome(obj) == Outcome::Mistake(Mistake::Nothing) {
@@ -1879,7 +1901,7 @@ impl EffectKernel for EffectField {
             Mode::Task => {
                 hit(Point::ScopeKeepWithId);
                 let (kept, _) = frame.scope().keep_with_id(Marker(spec.position, spec.field, run.token()));
-                let task = Box::new(ByHand { spec, run, target: frame.target(), rows: frame.len(), at: 0, waiting: None, waker: None, kept });
+                let task = Box::new(ByHand { spec, run, target: frame.target(), rows: frame.len(), at: 0, unpolled: Some(run.awaits()), waiting: None, waker: None, kept });
                 hit(Point::ScopeSpawn);
                 frame.scope().spawn(task);
             }
@@ -1916,7 +1938,10 @@ impl EffectKernel for EffectField {
 // ---- A batcher ---------------------------------------------------------------------------
 
 /// Rows that wait to be answered together. A scope has one for each `N`.
-struct Queue<const N: usize>(Mutex<Vec<Asked>>);
+struct Queue<const N: usize> {
+    asked: Mutex<Vec<Asked>>,
+    run: Arc<Run>,
+}
 
 /// A row of a frame, and when it was asked for.
 struct Asked {
@@ -1929,33 +1954,65 @@ struct Asked {
 fn ask(run: &Run, cx: FieldCx<'_>, spec: &Spec, target: Target, row: usize) {
     fn push<const N: usize>(cx: FieldCx<'_>, asked: Asked) {
         hit(Point::CxBatcher);
-        cx.batcher(|| Queue::<N>(Mutex::default())).0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(asked);
+        cx.batcher(|| Queue::<N>::new(cx)).lock().push(asked);
     }
     let asked = Asked { target, row, at: run.queued() };
-    if spec.way.form >> 6 == 3 { push::<1>(cx, asked) } else { push::<0>(cx, asked) }
+    if spec.queue_number() == 1 { push::<1>(cx, asked) } else { push::<0>(cx, asked) }
+}
+
+impl Spec {
+    /// Which of the two queues the field's rows are handed to.
+    fn queue_number(&self) -> usize {
+        usize::from(self.way.form >> 6 == 3)
+    }
+
+    /// What an observer is told that queue is called: its type, or the name that it gives itself.
+    fn queue(&self) -> &'static str {
+        if self.queue_number() == 1 { OTHER_QUEUE } else { type_name::<Queue<0>>() }
+    }
+}
+
+const OTHER_QUEUE: &str = "the other queue";
+
+impl<const N: usize> Queue<N> {
+    fn new(cx: FieldCx<'_>) -> Self {
+        Queue { asked: Mutex::default(), run: cx.context::<Shared>().0.clone() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Asked>> {
+        self.asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl<const N: usize> Batcher for Queue<N> {
     fn waiting(&self) -> usize {
         hit(Point::BatcherWaiting);
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+        self.run.asks_batcher(false);
+        self.lock().len()
+    }
+
+    fn name(&self) -> &str {
+        hit(Point::BatcherName);
+        self.run.asks_batcher(true);
+        if N == 1 { OTHER_QUEUE } else { type_name::<Self>() }
     }
 
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
         hit(Point::BatcherRelease);
         let run: &'s Run = &scope.context::<Shared>().0;
-        let asked = std::mem::take(&mut *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let asked = std::mem::take(&mut *self.lock());
         let (Some(first), Some(last)) = (asked.first(), asked.last()) else {
             run.idle();
             return false;
         };
         hit(Point::Release);
+        run.starts_batch(if N == 1 { OTHER_QUEUE } else { type_name::<Self>() }, asked.len());
         run.starts_waiting("a batcher was released");
         run.begins("a batcher was released");
         run.unqueued(asked.len());
         run.released(last.at);
         hit(Point::ScopeBatcher);
-        if !std::ptr::eq(self, scope.batcher::<Self>(|| Queue(Mutex::default()))) {
+        if !std::ptr::eq(self, scope.batcher::<Self>(|| unreachable!("the batcher is there"))) {
             run.fault(Class::Told, "a scope has two batchers of one type".to_owned());
         }
         let spec = given(run, scope.frame(first.target).cx());
@@ -1996,6 +2053,8 @@ struct ByHand<'s> {
     target: Target,
     rows: usize,
     at: usize,
+    /// Until the first poll.
+    unpolled: Option<Awaiting<'s>>,
     waiting: Option<Pin<Box<Waiting<'s>>>>,
     /// The waker of the first poll.
     waker: Option<Waker>,
@@ -2006,6 +2065,10 @@ impl<'s> Task<'s> for ByHand<'s> {
     fn poll(&mut self, cx: &mut TaskContext<'_>, scope: &mut Scope<'_, 's>) -> Poll<()> {
         let (spec, run) = (self.spec, self.run);
         run.begins("a task was polled");
+        run.is_in_effect(spec.position, spec.field);
+        if let Some(unpolled) = self.unpolled.take() {
+            unpolled.is_there();
+        }
         // `will_wake` may say no to clones of one waker.
         if self.waker.get_or_insert_with(|| cx.waker().clone()).data() != cx.waker().data() {
             run.fault(Class::Told, format!("the task of {} was polled with another waker than before", spec.name()));

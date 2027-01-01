@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use manifold_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, Stop};
+use manifold_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, Stop, Work as Told, WorkKind};
 
 use crate::cover::{Point, hit};
+use crate::ledger::{Attention, Ledger, Wrong};
 use crate::limits::{Halt, Meter, Shape};
 use crate::model::{Argument, Entry, Failing, Model, Obj, Work};
 use crate::reference::{self, Quiet};
+use crate::typed;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -79,6 +81,11 @@ pub enum Class {
     Limits,
     /// Something went on after the request was cut short.
     AfterCut,
+    /// The observer was told of work that is not there, or not of some that is, or something ran outside
+    /// of the work that it is a part of, or a piece of work did not end when it was done.
+    Work,
+    /// A request without an observer did something else than the same request with one.
+    Unwatched,
 }
 
 /// Something found wrong while a request ran.
@@ -329,6 +336,8 @@ pub struct Waiting<'r> {
     id: usize,
     /// The number of the task that polls it.
     task: usize,
+    /// The piece of work that it was made in.
+    within: Option<usize>,
     at: u8,
     event: Option<usize>,
     /// The parts of the event, how many had happened at the last poll, and the waker of that.
@@ -345,8 +354,9 @@ impl Future for Waiting<'_> {
     type Output = Token;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Token> {
+        self.run.polled_within(self.id, self.within);
         let poll = self.go_on(cx);
-        self.flies(poll.is_pending());
+        self.flies(poll.is_pending(), false);
         poll
     }
 }
@@ -416,11 +426,14 @@ impl Waiting<'_> {
         Poll::Ready(self.token.take().expect("a future is not polled after it is ready"))
     }
 
-    /// Counts the future among those in flight, or no longer.
-    fn flies(&mut self, in_flight: bool) {
+    /// Counts the future among those in flight, or no longer: because it is ready, or was `dropped`.
+    fn flies(&mut self, in_flight: bool, dropped: bool) {
         if in_flight != std::mem::replace(&mut self.in_flight, in_flight) {
-            let count = &mut lock(&self.run.calls).in_flight;
-            *count = if in_flight { *count + 1 } else { *count - 1 };
+            {
+                let count = &mut lock(&self.run.calls).in_flight;
+                *count = if in_flight { *count + 1 } else { *count - 1 };
+            }
+            self.run.flies_within(self.within, in_flight, dropped);
         }
     }
 
@@ -460,7 +473,7 @@ impl Waiting<'_> {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.flies(false);
+        self.flies(false, true);
         self.run.resting(self.id);
         let Some(event) = self.event else { return };
         let mut reactor = lock(&self.run.reactor);
@@ -508,6 +521,23 @@ struct Calls {
     /// How many rows the checker's own batchers were asked for and have not released.
     queued: usize,
     turns: Turns,
+    /// What was done, in order, if another run is to be held against this one.
+    trace: Option<Vec<Act>>,
+}
+
+/// Something that a request does. Two runs of it do the same in the same order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// An effect started, by position and field, on these objects.
+    Starts(usize, usize, Vec<usize>),
+    /// A kernel was called, by position and field, for this object.
+    Calls(usize, usize, usize),
+    /// A loader was called with these keys.
+    Loads(bool, Vec<Key>),
+    /// A batcher started so many rows.
+    Releases(usize),
+    /// The future with this number was polled.
+    Polls(usize),
 }
 
 /// What the rig knows of the polls of the request, to tell when it goes around and when a future
@@ -628,6 +658,11 @@ pub struct Run {
     between: AtomicBool,
     elsewhere: AtomicBool,
     stopped: AtomicBool,
+    /// What the observer was told of work. There is none for a request without an observer, of whose
+    /// frames nobody hears either: most of what is checked here cannot be then.
+    ledger: Option<Mutex<Ledger>>,
+    /// What the plan is called.
+    title: String,
 }
 
 /// How a request runs, besides what its rendering says.
@@ -644,6 +679,12 @@ pub struct Manner {
     pub miscount: bool,
     pub budget: Budget,
     pub halt: Option<Halt>,
+    /// How its observer takes what it is told.
+    pub attention: Attention,
+    /// Whether it has no observer.
+    pub unwatched: bool,
+    /// Whether notes are taken of what it does, for another run to be held against.
+    pub traced: bool,
 }
 
 /// The context value that holds the request's variables.
@@ -653,7 +694,7 @@ pub struct Variables(pub crate::model::Variables);
 pub struct Shared(pub Arc<Run>);
 
 impl Run {
-    pub fn new(model: &Arc<Model>, meddles: bool, opaque: Vec<bool>, starts: Vec<Vec<Starts>>, manner: Manner) -> Run {
+    pub fn new(model: &Arc<Model>, title: String, meddles: bool, opaque: Vec<bool>, starts: Vec<Vec<Starts>>, manner: Manner) -> Run {
         let cells = model.nodes * Model::MOST_FIELDS;
         let mut starts = starts;
         let refusing = model.all_refusing();
@@ -668,6 +709,7 @@ impl Run {
             reported: vec![0; cells],
             places: vec![Place::default(); model.positions.len()],
             meter: Meter::new(manner.budget != Budget::UNLIMITED || manner.halt.is_some(), manner.budget),
+            trace: manner.traced.then(Vec::new),
             ..Calls::default()
         };
         let run = Run {
@@ -695,6 +737,8 @@ impl Run {
             between: AtomicBool::new(false),
             elsewhere: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            ledger: (!manner.unwatched).then(|| Mutex::new(Ledger::new(manner.attention))),
+            title,
         };
         run.arrived(&model.data);
         run
@@ -705,6 +749,10 @@ impl Run {
     }
 
     pub fn fault(&self, class: Class, text: String) {
+        // What is found out from frames is not so where nobody hears of any.
+        if self.ledger.is_none() && class != Class::Unwatched {
+            return;
+        }
         // These compare the times of things that happen on different threads.
         if self.threaded && matches!(class, Class::Early | Class::IdlePoll) {
             return;
@@ -719,6 +767,11 @@ impl Run {
     /// The first thing found wrong.
     pub fn first_fault(&self) -> Option<Fault> {
         lock(&self.faults).first().cloned()
+    }
+
+    /// The first thing found wrong with what the observer was told of work.
+    pub fn first_work_fault(&self) -> Option<Fault> {
+        lock(&self.faults).iter().find(|fault| fault.class == Class::Work).cloned()
     }
 
     pub fn token(&self) -> Token {
@@ -793,7 +846,7 @@ impl Run {
             calls.futures += 1;
             calls.futures
         };
-        Waiting { run: self, wait, id, task, at: 0, event: None, parts: None, polls: 0, token: Some(self.token()), own_waker: true, in_flight: false }
+        Waiting { run: self, wait, id, task, within: self.within(), at: 0, event: None, parts: None, polls: 0, token: Some(self.token()), own_waker: true, in_flight: false }
     }
 
     /// Like [`wait`](Self::wait), for a task that waits for several things in turn: a late call
@@ -936,6 +989,12 @@ impl Run {
     /// A future wakes itself while it is polled.
     fn yields(&self, future: usize, task: usize, waker: &Waker) {
         lock(&self.calls).turns.yielded.push((future, task, waker.clone()));
+    }
+
+    /// The future with number `future`, which was made in the piece of work `within`, is polled.
+    fn polled_within(&self, future: usize, within: Option<usize>) {
+        self.acts(|| Act::Polls(future));
+        self.with_ledger(|ledger| ledger.polled(within));
     }
 
     /// The future with number `future` is polled.
@@ -1125,6 +1184,10 @@ impl Run {
     /// writes in place runs wherever the row is written.
     pub fn called(&self, field: usize, obj: &Obj, stored: bool) {
         let (id, position) = (obj.node.id, obj.node.position);
+        self.acts(|| Act::Calls(position, field, id));
+        if self.starts[position][field] == Starts::Unseen {
+            self.with_ledger(|ledger| ledger.is_outside(|| format!("field {field} of position {position} was computed")));
+        }
         self.runs_kernel(position, field);
         if stored {
             self.begins("a kernel was called");
@@ -1156,16 +1219,29 @@ impl Run {
             let calls = &mut *lock(&self.calls);
             let arguments = &mut calls.arguments;
             let another = arguments.root != Some(field);
+            // Where nobody hears of frames, this is what tells that the scope before is over.
+            let forgets = self.ledger.is_none() && another && arguments.root.is_some();
             arguments.unseen = false;
             if arguments.root.replace(field).is_some_and(|root| root != field) {
                 let before = arguments.before.union(&arguments.made).copied().collect();
                 *arguments = Arguments { scope: arguments.scope + 1, root: Some(field), before, ..Arguments::default() };
+            }
+            if forgets {
+                calls.forget(&self.model);
             }
             calls.meter.enters(field);
             another && (calls.meter.is_stopped() || calls.meter.is_full())
         };
         if late {
             self.fault(Class::AfterCut, format!("root field {field} was run after the request was cut short"));
+        }
+    }
+
+    /// The effect of `field` of `position` starts. Where nobody hears of frames, this is the first that is
+    /// seen of a root field of a serial operation.
+    fn enters_unwatched(&self, position: usize, field: usize) {
+        if self.ledger.is_none() {
+            self.enters_scope(position, field);
         }
     }
 
@@ -1380,6 +1456,7 @@ impl Run {
 
     /// A batcher releases `rows` that it was asked for.
     pub fn unqueued(&self, rows: usize) {
+        self.acts(|| Act::Releases(rows));
         lock(&self.calls).queued -= rows;
     }
 
@@ -1392,6 +1469,7 @@ impl Run {
     /// before anything else happens. Returns the number of the task that the futures of the frame
     /// share.
     pub fn started_row(&self, position: usize, field: usize, obj: &Obj) -> usize {
+        self.enters_unwatched(position, field);
         let mut calls = lock(&self.calls);
         let Calls { places, tasks, .. } = &mut *calls;
         let place = &mut places[position];
@@ -1411,6 +1489,7 @@ impl Run {
         drop(calls);
         // The engine charges for the frame before the first of its rows is resolved.
         if let Some(rows) = rows {
+            self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows));
             self.paid(self.model.positions[position].fields[field].cost, rows, || format!("field {field} of position {position} started"));
         }
         if !self.opaque[position] && expected != Some(obj.node.id) {
@@ -1475,6 +1554,9 @@ impl Run {
 
     /// A loader is called with `keys`. Returns who asked for them.
     pub fn loads(&self, shared: bool, cost: u32, keys: &[Key]) -> Vec<Ask> {
+        self.acts(|| Act::Loads(shared, keys.to_vec()));
+        hit(Point::WorkLoad);
+        self.with_ledger(|ledger| ledger.starts(WorkKind::Batch, typed::loader_name(shared, cost), keys.len()));
         self.starts_waiting("a loader was called");
         self.begins("a loader was called");
         self.paid(cost, keys.len(), || "a loader was called".to_owned());
@@ -1564,6 +1646,9 @@ impl Run {
 
     /// The effect of `field` at `position` starts with the objects `rows`.
     pub fn started(&self, position: usize, field: usize, rows: &[usize]) {
+        self.enters_unwatched(position, field);
+        self.acts(|| Act::Starts(position, field, rows.to_vec()));
+        self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows.len()));
         self.paid(self.model.positions[position].fields[field].cost, rows.len(), || format!("field {field} of position {position} started"));
         let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
@@ -1615,6 +1700,17 @@ impl Run {
 }
 
 impl Asks {
+    /// The keys that were asked for since the last call: each once, if the loader is `shared`.
+    fn wanted(&self, shared: bool) -> Vec<&Key> {
+        let mut keys: Vec<&Key> = Vec::new();
+        for ask in self.open.iter().filter(|ask| ask.at > 0) {
+            if !shared || !keys.contains(&&ask.key) {
+                keys.push(&ask.key);
+            }
+        }
+        keys
+    }
+
     /// The object of `key` became a row at `position`, where it was none, for a field of `frame`.
     fn lands(&mut self, key: usize, position: usize, frame: (usize, usize)) {
         let first = *self.first.get_or_insert(position);
@@ -1678,6 +1774,23 @@ impl Calls {
         }
     }
 
+    /// Forgets what the scope of one root field had: nothing of it is there for the next.
+    fn forget(&mut self, model: &Model) {
+        let root = model.data.node.id;
+        for id in (0..model.nodes).filter(|id| *id != root) {
+            self.rows[id] = 0;
+            self.ran[id * Model::MOST_FIELDS..][..Model::MOST_FIELDS].fill(0);
+        }
+        self.reported.fill(0);
+        self.filed.clear();
+        self.delivered.clear();
+        self.asks = Default::default();
+        self.places.fill(Place::default());
+        let place = &mut self.places[model.root];
+        place.arrived.push(root);
+        place.waiting_since = Some(0);
+    }
+
     /// What waits to start, if something does. Rows that arrive at `opaque` positions are not known.
     fn waits(&self, opaque: &[bool]) -> Option<String> {
         let place = self.places.iter().zip(opaque).position(|(place, opaque)| place.waiting_since.is_some() && !opaque);
@@ -1718,6 +1831,152 @@ impl Calls {
             }
         }
         None
+    }
+}
+
+// ---- Work --------------------------------------------------------------------------------
+
+impl Run {
+    /// Holds something against what the observer was told, if there is one.
+    fn with_ledger(&self, holds: impl FnOnce(&mut Ledger) -> Wrong) {
+        let Some(ledger) = &self.ledger else { return };
+        let wrong = holds(&mut lock(ledger));
+        if let Err(text) = wrong {
+            self.fault(Class::Work, text);
+        }
+    }
+
+    /// The observer is told of a piece of work. Returns its number, and how often each part of it is to be
+    /// run, if it is followed.
+    pub fn tells(&self, work: Told<'_>) -> Option<(usize, usize)> {
+        if work.kind != WorkKind::Operation {
+            self.begins("the observer was told of work");
+        }
+        let mut followed = None;
+        self.with_ledger(|ledger| {
+            let (number, calls, wrong) = ledger.tells(work, &self.title);
+            followed = calls.map(|calls| (number, calls));
+            wrong
+        });
+        followed
+    }
+
+    /// The observer runs a part of piece number `number`.
+    pub fn enters(&self, number: usize) {
+        self.with_ledger(|ledger| ledger.enters(number));
+    }
+
+    /// The part is over.
+    pub fn leaves(&self, number: usize) {
+        self.with_ledger(|ledger| ledger.leaves(number));
+    }
+
+    /// Piece number `number` has ended.
+    pub fn ends(&self, number: usize) {
+        self.with_ledger(|ledger| ledger.ends(number));
+    }
+
+    /// The batch of the batcher called `name` starts, with `size` rows.
+    pub fn starts_batch(&self, name: &str, size: usize) {
+        hit(Point::WorkBatch);
+        self.with_ledger(|ledger| ledger.starts(WorkKind::Batch, name, size));
+    }
+
+    /// A part of the batch of the batcher called `name` runs.
+    pub fn is_in_batch(&self, name: &str) {
+        self.with_ledger(|ledger| ledger.goes_on(WorkKind::Batch, name));
+    }
+
+    /// A part of the effect of `field` of `position` runs.
+    pub fn is_in_effect(&self, position: usize, field: usize) {
+        self.with_ledger(|ledger| ledger.goes_on(WorkKind::Effect, &self.model.called(position, field)));
+    }
+
+    /// The piece of work that is seen to run.
+    fn within(&self) -> Option<usize> {
+        self.ledger.as_ref().and_then(|ledger| lock(ledger).innermost())
+    }
+
+    fn flies_within(&self, within: Option<usize>, in_flight: bool, dropped: bool) {
+        self.with_ledger(|ledger| {
+            ledger.flies(within, in_flight, dropped);
+            Ok(())
+        });
+    }
+
+    /// A future awaits something that is none of the rig's, until what this returns is told that it
+    /// [is there](Awaiting::is_there).
+    pub fn awaits(&self) -> Awaiting<'_> {
+        let within = self.within();
+        self.flies_within(within, true, false);
+        Awaiting { run: self, within, there: false }
+    }
+
+    /// A batcher is asked for its name, or how much waits. If nobody observes the request, the one is asked
+    /// by nobody, and the other only if the request is patient.
+    pub fn asks_batcher(&self, for_name: bool) {
+        if self.ledger.is_none() && (for_name || !self.patient) {
+            self.fault(Class::Unwatched, format!("a batcher was asked {}, and nobody observes the request", if for_name { "for its name" } else { "how much waits" }));
+        }
+    }
+
+    /// The request is over, and `done` says that it has its response: every piece of work has ended. Returns
+    /// whether some was still going on then.
+    pub fn check_work(&self, done: bool) -> bool {
+        let refused = done && self.lacks_points_for_told();
+        if refused {
+            hit(Point::WorkRefused);
+        }
+        let cut = self.may_be_cut();
+        self.with_ledger(|ledger| {
+            if refused {
+                ledger.is_refused();
+            }
+            if done { ledger.is_over(false, cut) } else { ledger.has_ended(false) }
+        });
+        self.ledger.as_ref().is_some_and(|ledger| lock(ledger).was_interrupted())
+    }
+
+    /// Whether the last thing that the observer was told of is the call of a loader, with all the keys that
+    /// it was asked for, that the points do not cover.
+    fn lacks_points_for_told(&self) -> bool {
+        let Some((name, size)) = self.ledger.as_ref().and_then(|ledger| lock(ledger).not_started()) else { return false };
+        let calls = lock(&self.calls);
+        [false, true].into_iter().any(|shared| {
+            let cost = self.model.loads[usize::from(shared)];
+            name == typed::loader_name(shared, cost) && size == calls.asks[usize::from(shared)].wanted(shared).len() && !calls.meter.covers(u64::from(cost) * size as u64)
+        })
+    }
+
+    /// Takes a note of what the request does, if another run is to be held against it.
+    fn acts(&self, act: impl FnOnce() -> Act) {
+        if let Some(trace) = &mut lock(&self.calls).trace {
+            trace.push(act());
+        }
+    }
+
+    /// What the request did, in order, if notes were taken.
+    pub fn trace(&self) -> Vec<Act> {
+        lock(&self.calls).trace.clone().unwrap_or_default()
+    }
+}
+
+/// A future that awaits something which is none of the rig's.
+pub struct Awaiting<'r> {
+    run: &'r Run,
+    within: Option<usize>,
+    there: bool,
+}
+
+impl Awaiting<'_> {
+    pub fn is_there(mut self) {
+        self.there = true;
+    }
+}
+
+impl Drop for Awaiting<'_> {
+    fn drop(&mut self) {
+        self.run.flies_within(self.within, false, !self.there);
     }
 }
 
@@ -1825,6 +2084,10 @@ impl Run {
             self.fault(Class::Starts, text);
         }
         if let Some((point, root)) = found {
+            if point == Point::PointsLoader {
+                let told = |ledger: &mut Ledger| ledger.not_started().map(|_| ()).ok_or_else(|| "a loader was refused the points for a call, and the observer was not told of it".to_owned());
+                self.with_ledger(told);
+            }
             self.with_meter(|meter, _| meter.refuses_points(root));
             self.refused(point);
         }
@@ -1905,13 +2168,7 @@ impl Run {
             }
         }
         for (shared, asks) in calls.asks.iter().enumerate() {
-            let mut keys: Vec<&Key> = Vec::new();
-            for ask in asks.open.iter().filter(|ask| ask.at > 0) {
-                if shared == 0 || !keys.contains(&&ask.key) {
-                    keys.push(&ask.key);
-                }
-            }
-            if !calls.meter.covers(u64::from(self.model.loads[shared]) * keys.len() as u64) {
+            if !calls.meter.covers(u64::from(self.model.loads[shared]) * asks.wanted(shared == 1).len() as u64) {
                 return Some(Point::PointsLoader);
             }
         }
@@ -1941,6 +2198,7 @@ impl Run {
         if self.serial && position == self.model.root {
             self.next_scope();
         }
+        self.with_ledger(|ledger| ledger.is_outside(|| "a frame was opened".to_owned()));
         self.starts_waiting("a frame was opened");
         self.begins("a frame was opened");
         let mut calls = lock(&self.calls);
@@ -2013,24 +2271,13 @@ impl Run {
     fn next_scope(&self) {
         self.check_starts();
         self.is_over();
+        self.with_ledger(|ledger| ledger.is_over(true, false));
         let kept = lock(&self.drops.0).iter().filter(|fate| fate.drops == 0 && !fate.kept).count();
         if kept > 0 {
             self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));
         }
         let mut calls = lock(&self.calls);
-        let root = self.model.data.node.id;
-        for id in (0..self.model.nodes).filter(|id| *id != root) {
-            calls.rows[id] = 0;
-            calls.ran[id * Model::MOST_FIELDS..][..Model::MOST_FIELDS].fill(0);
-        }
-        calls.reported.fill(0);
-        calls.filed.clear();
-        calls.delivered.clear();
-        calls.asks = Default::default();
-        calls.places.fill(Place::default());
-        let place = &mut calls.places[self.model.root];
-        place.arrived.push(root);
-        place.waiting_since = Some(0);
+        calls.forget(&self.model);
         calls.arguments.unseen = true;
     }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use common::*;
 use manifold_check::choices::{bytes_for, to_hex};
+use manifold_check::ledger::Attention;
 use manifold_check::limits::{Halt, Limits};
 use manifold_check::model::{Kind, Outcome};
 use manifold_check::render::{self, Handing, Rendering, Way};
@@ -37,7 +38,16 @@ fn waiting(mode: render::Mode) -> Case {
         steps: [0; 8],
         items: Handing::default(),
     };
-    Case { model: Arc::new(model), renderings: vec![rendering], cancel_after: None, blunder: None, miscounts: false, limits: Limits::default() }
+    Case {
+        model: Arc::new(model),
+        renderings: vec![rendering],
+        cancel_after: None,
+        blunder: None,
+        miscounts: false,
+        limits: Limits::default(),
+        attention: Attention::default(),
+        unwatched: false,
+    }
 }
 
 /// Each future waits for an event of two parts, and two threads bring about one each. The poll
