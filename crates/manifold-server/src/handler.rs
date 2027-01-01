@@ -343,7 +343,8 @@ where
     let stop = Stop::new();
     // Patient and unconstrained: what tokio asks of a request, so that loads that are ready
     // together go out together.
-    let request = EngineRequest::new(&context).budget(admission.budget.unwrap_or(shared.budget)).stop(&stop).patient();
+    let mut request = EngineRequest::new(&context).budget(admission.budget.unwrap_or(shared.budget)).stop(&stop).patient();
+    request.observer = admission.observer.as_deref();
     match until(deadline, &stop, unconstrained(shared.endpoint.serve(http, request))).await {
         Answer::Whole(response, reply) => {
             if let Some(reply) = &reply {

@@ -1,11 +1,12 @@
 //! The gate: who is let in, and what their requests run with.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::Response;
 use http::request::Parts;
-use manifold_engine::{Budget, Context};
+use manifold_engine::{Budget, Context, Observer};
 use manifold_http::Close;
 use manifold_plan::{Reply, Value};
 
@@ -25,12 +26,14 @@ pub struct Admission {
     pub budget: Option<Budget>,
     /// How long a request of this caller may take, if that is not what the handler says.
     pub time: Option<Duration>,
+    /// Who is told what this caller's requests do, if anyone is.
+    pub observer: Option<Arc<dyn Observer>>,
 }
 
 impl Admission {
     /// An admission with `context`, and with the budget and the time of the handler.
     pub fn new(context: Context) -> Self {
-        Admission { context, budget: None, time: None }
+        Admission { context, budget: None, time: None, observer: None }
     }
 
     /// The admission with `budget` for what one answer may use.
@@ -42,6 +45,19 @@ impl Admission {
     /// The admission with `time` for how long a request may take, from its head to its answer.
     pub fn time(mut self, time: Duration) -> Self {
         self.time = Some(time);
+        self
+    }
+
+    /// The admission with `observer`, which is told of each piece of work of the caller's
+    /// requests: each operation, the effects of its fields, and the calls of its loaders. It
+    /// is where a host times them, and makes spans of them for whatever traces it. The gate
+    /// has the head of the request, so what the observer makes can be a part of a trace that
+    /// the caller began.
+    ///
+    /// Over a WebSocket it is the observer of the connection: each operation that runs on it is
+    /// a piece of work, and so is the answer to each event of a subscription.
+    pub fn observer(mut self, observer: Arc<dyn Observer>) -> Self {
+        self.observer = Some(observer);
         self
     }
 }

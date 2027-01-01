@@ -207,7 +207,8 @@ async fn conversation<G: Gate>(shared: &Shared<G>, head: &Parts, wire: &mut WebS
         Err(_) => return Err(End::Close(Close::init_timeout())),
     };
     let context = admission.context;
-    let request = EngineRequest::new(&context).budget(admission.budget.unwrap_or(shared.budget)).patient();
+    let mut request = EngineRequest::new(&context).budget(admission.budget.unwrap_or(shared.budget)).patient();
+    request.observer = admission.observer.as_deref();
     let mut socket = Socket::new(&shared.endpoint, request).time(admission.time.unwrap_or(shared.time)).limit(shared.operations);
     let mut winding_down = false;
     // Whether a ping went out that nothing has come back after.
