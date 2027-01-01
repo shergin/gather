@@ -1343,17 +1343,18 @@ impl Model {
             Judged::Init { .. } => self.close(&[4429]),
             Judged::Ping => self.due.push_back(PONG.to_owned()),
             Judged::Pong => {}
-            Judged::Complete(id) => self.running.retain(|running| running.id != id),
+            // Nothing more is said for it: nor an `error` that is due and was not sent.
+            Judged::Complete(id) => {
+                self.running.retain(|running| running.id != id);
+                self.due.retain(|due| *due != too_many(&id, self.most.unwrap_or_default()));
+            }
             Judged::Subscribe { id, .. } if self.running.iter().any(|running| running.id == id) => self.close(&[4409]),
+            Judged::Subscribe { payload, .. } if self.leaves && is_subscription(kit, &payload) => self.count("not started"),
             Judged::Subscribe { id, .. } if self.most.is_some_and(|most| self.running.len() >= most) => {
                 self.due.push_back(too_many(&id, self.most.unwrap_or_default()));
                 self.count("too many");
             }
             Judged::Subscribe { id, payload } => {
-                if self.leaves && is_subscription(kit, &payload) {
-                    self.count("not started");
-                    return;
-                }
                 let due = if channel.is_some() { VecDeque::new() } else { alone(kit, &id, &payload, Request::default()) };
                 self.running.push(Running { id, due, ends: channel.is_none(), channel, hours: self.hours, passed: 0 });
             }

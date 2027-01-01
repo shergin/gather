@@ -1,6 +1,7 @@
-//! A resolver that panics while a connection is asked what it has ([`Socket::next`]). Nothing here
-//! contains the panic: it comes out, and whoever does contain it may ask again. Then the operation
-//! that it came from has ended, and the client is told so, and the others go on.
+//! A resolver that panics while a connection is asked what it has ([`Socket::next`]), or a function of
+//! the application's while an answer is written. Nothing here contains the panic: it comes out, and
+//! whoever does contain it may ask again. Then the operation that it came from has ended, and the
+//! client is told so, and the others go on.
 
 mod http_kit;
 mod hub_kit;
@@ -15,7 +16,7 @@ use std::time::Instant;
 use http_kit::{EVENTS, Woken, asking, block_on, post};
 use manifold_engine::{Request, Stop};
 use manifold_http::{Answer, HttpRequest, Socket};
-use manifold_plan::Value;
+use manifold_plan::{Reply, Value};
 use socket_kit::*;
 
 /// What a client is told of an operation that a panic came out of.
@@ -233,20 +234,51 @@ fn a_message_between_the_panic_and_the_error() {
     assert_eq!(socket.operations(), 0);
 }
 
-/// The client is done with an operation that it does not know to be over. It may use the id again,
-/// and would take what is still said under it for the other.
+/// The client is done with an operation that it does not know to be over, and nothing more is said
+/// for it. So what it starts next under the same id is not taken for the one that failed.
 #[test]
-#[ignore = "`Socket::receive` keeps the `error` for a `complete` that comes before it was sent, though nothing more is to be sent for that id; so it does with the `error` of an operation too many"]
 fn a_complete_between_the_panic_and_the_error() {
     let kit = Kit::new();
     let mut socket = after_a_panic(&kit, Request::default(), &[("1", &panics(0))]);
     socket.receive(&complete("1"));
     assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 0));
 
-    let mut socket = kit.connect().limit(0);
-    socket.receive(&subscribe("1", "{ hello }"));
+    let mut socket = after_a_panic(&kit, Request::default(), &[("1", &panics(0))]);
     socket.receive(&complete("1"));
-    assert_eq!(said(&mut socket), [""; 0]);
+    socket.receive(&subscribe("1", "{ hello }"));
+    assert_eq!(said(&mut socket), [data("1", HELLO), complete("1")]);
+}
+
+/// It takes back every `error` under its id that was not sent, whatever that is for, and no other
+/// message: not a `pong`, and not the `error` of another.
+#[test]
+fn a_complete_for_what_was_turned_away() {
+    let kit = Kit::with(|endpoint| endpoint.documents(|_| None));
+    let mut socket = kit.connect().limit(1);
+    socket.receive(&subscribe("0", &listen("a")));
+    let unknown = |id: &str| subscribe_with(id, r#"{"documentId":"nothing"}"#);
+    for text in [&subscribe("1", "{ hello }"), Socket::PING, &subscribe("2", "{ hello }"), &subscribe("1", "{ hello }"), Socket::PING] {
+        socket.receive(text);
+    }
+    socket.receive(&complete("1"));
+    assert_eq!(said(&mut socket), [PONG.to_owned(), too_many("2", 1), PONG.to_owned()]);
+    // What was sent is sent, and a `complete` for it is for nothing.
+    socket.receive(&subscribe("1", "{ hello }"));
+    assert_eq!(said(&mut socket), [too_many("1", 1)]);
+    socket.receive(&complete("1"));
+    assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 1));
+
+    let mut socket = kit.connect();
+    [unknown("1"), unknown("2"), complete("1")].iter().for_each(|text| socket.receive(text));
+    let all = said(&mut socket);
+    assert!(all.len() == 1 && all[0].starts_with(r#"{"id":"2","type":"error","#), "{all:?}");
+    // One that came after the `complete` is another operation's.
+    [unknown("1"), complete("1"), unknown("1")].iter().for_each(|text| socket.receive(text));
+    assert_eq!(of("1", &said(&mut socket)).len(), 1);
+    // The acknowledgement is nobody's.
+    let mut socket = Socket::new(&kit.endpoint, Request::default());
+    [unknown(""), complete("")].iter().for_each(|text| socket.receive(text));
+    assert_eq!(said(&mut socket), [ACK]);
 }
 
 /// A `complete` for it changes nothing of the others.
@@ -261,13 +293,33 @@ fn a_complete_for_what_panicked_ends_nothing_else() {
     assert_eq!((of("0", &all), of("2", &all)), (vec![data("0", r#"{"wait":1}"#), complete("0")], vec![data("2", r#"{"wait":1}"#), complete("2")]));
 }
 
-/// As soon as the panic is out, and before the connection is asked for anything more.
+/// As soon as the panic is out, and before the connection is asked for anything more: what is left is
+/// the count and the deadline of the others, wherever they are.
 #[test]
-#[ignore = "an operation that panicked is taken out by the next call of `next` or `receive`, and is counted until then, with its deadline"]
 fn the_count_and_the_deadline_right_after_a_panic() {
     let kit = Kit::new();
-    let socket = after_a_panic(&kit, Request::default(), &[("1", &panics(0))]);
+    let panics = panics(0);
+    let socket = after_a_panic(&kit, Request::default(), &[("1", &panics)]);
     assert_eq!((socket.operations(), socket.deadline()), (0, None));
+    let (waits, listens) = (wait("a"), listen("b"));
+    for (started, count) in [(vec![("1", &*panics), ("2", &waits)], 1), (vec![("0", &waits), ("1", &panics)], 1), (vec![("0", &waits), ("1", &panics), ("2", &listens), ("3", &waits)], 3)] {
+        let mut socket = after_a_panic(&kit, Request::default(), &started);
+        let (left, deadline) = (socket.operations(), socket.deadline());
+        assert!(left == count && deadline.is_some(), "{started:?}");
+        // They are what they are once the client was told.
+        assert_eq!(said(&mut socket), [failed("1")]);
+        assert_eq!((socket.operations(), socket.deadline()), (left, deadline), "{started:?}");
+    }
+    // One that has no time is no reason to wait for one that panicked.
+    let socket = {
+        let mut socket = kit.connect();
+        socket.receive(&subscribe("0", &wait("a")));
+        let mut socket = socket.time(HOUR);
+        socket.receive(&subscribe("1", &panics));
+        assert_eq!(asked(&mut socket), Err(()));
+        socket
+    };
+    assert_eq!((socket.operations(), socket.deadline()), (1, None));
 }
 
 /// The deadline of another is its own, and its time is over when it is.
@@ -320,9 +372,9 @@ fn a_panic_on_a_connection_that_winds_down() {
     assert_eq!(said_through(&mut socket), (vec![failed("1"), AWAY.to_owned()], 1));
 }
 
-/// The server may be told to leave just then. What panicked is not the other's to end for.
+/// The server may be told to leave just then. What panicked had ended by then and has its `error`,
+/// and every other goes on or is let go as at any time, wherever it is among them.
 #[test]
-#[ignore = "`Socket::wind_down` takes operations out while the place of the one that panicked is noted, and not taken out yet: the note is then of another, or of none, which panics"]
 fn a_connection_that_winds_down_right_after_a_panic() {
     let kit = Kit::new();
     for (started, goes_on) in [
@@ -330,6 +382,7 @@ fn a_connection_that_winds_down_right_after_a_panic() {
         (vec![("1", "subscription { panics }".to_owned())], None),
         (vec![("0", opens("a")), ("1", panics(0))], None),
         (vec![("0", opens("a")), ("1", panics(0)), ("2", wait("b"))], Some("b")),
+        (vec![("0", opens("a")), ("00", listen("a")), ("1", "subscription { panics }".to_owned()), ("2", wait("b")), ("3", opens("a"))], Some("b")),
     ] {
         let started: Vec<(&str, &str)> = started.iter().map(|(id, document)| (*id, &**document)).collect();
         let mut socket = after_a_panic(&kit, Request::default(), &started);
@@ -343,7 +396,36 @@ fn a_connection_that_winds_down_right_after_a_panic() {
             panics += again;
             assert_eq!(of("2", &all), [data("2", r#"{"wait":1}"#), complete("2")]);
         }
-        assert_eq!((panics, all.last().map(String::as_str), socket.operations()), (0, Some(AWAY), 0), "{started:?}");
+        assert_eq!((&all[0], all.last().map(String::as_str)), (&failed("1"), Some(AWAY)), "{started:?}");
+        assert_eq!((all.len(), panics, socket.operations()), (if goes_on.is_some() { 4 } else { 2 }, 0, 0), "{started:?}");
+    }
+}
+
+/// A subscription that the connection lets go is let go without a word also where the answer to its
+/// event panics, in a resolver or where it is written: its client is to ask for it again.
+#[test]
+fn a_subscription_that_panics_while_the_connection_winds_down() {
+    for (document, writes) in [(lucky("a", 9), false), (r#"subscription { listen(to: "a") { number slow(turns: 9) } }"#.to_owned(), true)] {
+        for others in [false, true] {
+            let kit = Kit::with(|endpoint| endpoint.reply_extensions(move |_, reply| if writes { unlucky(reply) } else { None }));
+            let mut socket = kit.connect();
+            if others {
+                socket.receive(&subscribe("0", &wait("b")));
+            }
+            socket.receive(&subscribe("1", &document));
+            kit.hub.send("a", 13);
+            // The answer to the event is begun, and is not done.
+            assert!(Arc::new(Woken::default()).poll_once(pin!(socket.next())).is_pending());
+            assert_eq!((kit.hub.listeners("a"), socket.operations()), (1, 1 + usize::from(others)));
+            socket.wind_down();
+            let expected = if others { vec![] } else { vec![AWAY.to_owned()] };
+            assert_eq!(said_through(&mut socket), (expected, 1), "{document}");
+            assert_eq!((socket.operations(), kit.hub.listeners("a")), (usize::from(others), 0), "{document}");
+            if others {
+                kit.hub.send("b", 1);
+                assert_eq!(said(&mut socket), [data("0", r#"{"wait":1}"#), complete("0"), AWAY.to_owned()]);
+            }
+        }
     }
 }
 
@@ -357,19 +439,64 @@ fn a_connection_that_is_dropped_after_a_panic() {
     assert_eq!(kit.hub.all_listeners(), 0);
 }
 
-// ---- Outside an operation ---------------------------------------------------------------
+// ---- Where the answer is written ---------------------------------------------------------
 
-/// What writes extensions is the server's own, and no operation of the client's.
-#[test]
-#[ignore = "a panic in a function that writes extensions comes out of `Socket::next` after the answer was taken, and is not noted: the next call goes on, and the client has a `complete` and never the answer"]
-fn a_function_for_extensions_that_panics() {
-    let kit = Kit::with(|endpoint| endpoint.reply_extensions(|_, _| panic!("a function of the tests panics")));
-    let mut socket = kit.connect();
-    socket.receive(&subscribe("1", "{ hello }"));
-    assert_eq!(asked(&mut socket), Err(()));
-    // Whatever becomes of the connection, the client is not told that it has had its answer.
-    assert_ne!(asked(&mut socket), Ok(Some(complete("1"))));
+/// A function of the application's that has nothing to say of a reply, and panics for one that has
+/// the number 13.
+fn unlucky(reply: &Reply) -> Option<Value> {
+    assert!(!String::from_utf8(reply.to_json()).unwrap().contains("13"), "a function of the tests panics");
+    None
 }
+
+/// To write an answer is a part of its operation, so one that cannot be written ends it as a resolver
+/// does that panics: with the `error`, and not with a `complete` for an answer that never came.
+#[test]
+fn a_function_for_extensions_that_panics() {
+    let replies = || Kit::with(|endpoint| endpoint.reply_extensions(|_, reply| unlucky(reply)));
+    let errors = || Kit::with(|endpoint| endpoint.error_extensions(|_| panic!("a function of the tests panics")));
+    for (kit, document) in [
+        (replies(), r#"{ hello(name: "13") }"#),
+        (replies(), "mutation { add(by: 13) }"),
+        (replies(), "subscription { always(say: 13) }"),
+        (errors(), r#"{ hello fail(with: "no") }"#),
+        (errors(), r#"subscription { refuse(with: "no") }"#),
+        (errors(), r#"subscription { listen(to: "a") { half } }"#),
+    ] {
+        kit.hub.send("a", 1);
+        let mut socket = kit.connect().time(HOUR);
+        socket.receive(&subscribe("1", document));
+        socket.receive(&subscribe("2", &wait("b")));
+        assert_eq!(asked(&mut socket), Err(()), "{document}");
+        assert_eq!(socket.operations(), 1, "{document}");
+        let (frame, reply) = block_on(socket.next());
+        assert_eq!((line(frame), reply.is_none()), (failed("1"), true), "{document}");
+        // That was all of it, and the others go on.
+        assert_eq!((said_through(&mut socket), kit.hub.listeners("a")), ((Vec::new(), 0), 0), "{document}");
+        socket.receive(&subscribe("1", "{ hello }"));
+        kit.hub.send("b", 2);
+        let all = said(&mut socket);
+        assert_eq!((of("1", &all), of("2", &all)), (vec![data("1", HELLO), complete("1")], vec![data("2", r#"{"wait":2}"#), complete("2")]), "{document}");
+    }
+}
+
+/// At an event of one that goes on, which ends with it. The answers before it are there, and nobody
+/// loses a turn.
+#[test]
+fn a_function_for_extensions_that_panics_at_an_event() {
+    let kit = Kit::with(|endpoint| endpoint.reply_extensions(|_, reply| unlucky(reply)));
+    let mut socket = kit.connect();
+    for (id, document) in [("1", listen("a")), ("2", "subscription { always(say: 2) }".to_owned()), ("3", "subscription { always(say: 3) }".to_owned())] {
+        socket.receive(&subscribe(id, &document));
+    }
+    [12, 13, 14].iter().for_each(|number| kit.hub.send("a", *number));
+    let always = |id: &str| data(id, &format!(r#"{{"always":{id}}}"#));
+    assert_eq!(said_first(&mut socket, 3), [number("1", 12), always("2"), always("3")]);
+    assert_eq!(asked(&mut socket), Err(()));
+    assert_eq!(said_first(&mut socket, 4), [failed("1"), always("2"), always("3"), always("2")]);
+    assert_eq!((socket.operations(), kit.hub.listeners("a")), (2, 0));
+}
+
+// ---- Beside a connection ----------------------------------------------------------------
 
 /// A panic that comes out of one connection is nothing to another of the same endpoint.
 #[test]
@@ -408,4 +535,14 @@ fn a_response_and_a_stream() {
         assert!(catch_unwind(AssertUnwindSafe(|| block_on(events.next()))).is_err());
     }
     assert_eq!(kit.hub.all_listeners(), 0);
+
+    // A function that writes extensions is no other.
+    let kit = Kit::with(|endpoint| endpoint.reply_extensions(|_, reply| unlucky(reply)));
+    let body = asking(r#"{ hello(name: "13") }"#);
+    let serving = || block_on(kit.endpoint.serve(post(&body), Request::default()));
+    assert!(catch_unwind(AssertUnwindSafe(serving)).is_err());
+    let Answer::Events(mut events) = block_on(kit.endpoint.serve(HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default())) else { panic!("it is answered with events") };
+    for _ in 0..2 {
+        assert!(catch_unwind(AssertUnwindSafe(|| block_on(events.next()))).is_err());
+    }
 }

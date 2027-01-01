@@ -394,15 +394,35 @@ fn a_connection_that_winds_down_with_a_limit() {
 }
 
 /// A connection that is full of queries is no reason to tell the client that a subscription is over.
+/// Any other operation is one too many as ever, and what is wrong with a document is no matter then.
 #[test]
-#[ignore = "`Socket::receive` looks at the limit before it looks at whether the connection winds down, and turns the subscription away with an `error`"]
 fn a_subscription_that_is_asked_for_where_there_is_no_room() {
-    let kit = Kit::new();
+    let kit = Kit::with(|endpoint| endpoint.documents(|id| (id == "listen").then(|| listen("b").into())));
     let mut socket = kit.connect().limit(1);
     socket.receive(&subscribe("1", &wait("a")));
-    socket.wind_down();
+    // Before it winds down the client is told.
     socket.receive(&subscribe("2", &listen("b")));
-    assert_eq!(said(&mut socket), [""; 0]);
+    assert_eq!(said(&mut socket), [too_many("2", 1)]);
+    socket.wind_down();
+    for _ in 0..2 {
+        socket.receive(&subscribe("2", &listen("b")));
+        socket.receive(&subscribe("3", &opens("b")));
+        socket.receive(&subscribe_with("4", r#"{"documentId":"listen"}"#));
+        assert_eq!((said(&mut socket), socket.operations()), (Vec::new(), 1));
+        for document in ["{ hello }", "mutation { add(by: 1) }", "{ nothing }", "subscription { nothing }"] {
+            socket.receive(&subscribe("2", document));
+            assert_eq!(said(&mut socket), [too_many("2", 1)], "{document}");
+        }
+    }
+    kit.hub.send("a", 1);
+    assert_eq!(said(&mut socket), waited_last("1", 1));
+    assert_eq!((kit.hub.opened("b"), kit.sum()), (0, 0));
+
+    // Where nothing may run at all, that is all there is to say.
+    let mut socket = kit.connect().limit(0);
+    socket.wind_down();
+    socket.receive(&subscribe("1", &listen("b")));
+    assert_eq!(said(&mut socket), [AWAY]);
 }
 
 /// A stop of the connection is another thing: it ends what goes on, also after the connection
