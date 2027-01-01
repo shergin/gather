@@ -1,4 +1,476 @@
 # manifold-server
 
 A GraphQL server for [Manifold](https://github.com/shergin/manifold), a GraphQL engine for Rust, on
-tokio and hyper: sockets, deadlines and tasks around an `Endpoint` of `manifold-http`.
+tokio and hyper: queries, mutations and subscriptions, over HTTP/1.1 and HTTP/2, server-sent events
+and WebSockets.
+
+The crates below this one leave time and I/O to whatever uses them. This one is where the sockets,
+the clock and the tasks are. A `Handler` takes an `Endpoint` of
+[`manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) and
+serves it: it asks who sends a request, reads the body, holds the request to its time, writes
+streams of events, speaks the frames of a WebSocket and contains a panic. A `Server` is a `Handler`
+that listens, and winds down when it is told to.
+
+It decides nothing of GraphQL. Which requests are answered, with what status and in what media type,
+is the endpoint's to say. It is no web framework either: it has one path, and nothing of its own for
+TLS, CORS, compression or a log of requests. What a request passes through on its way is for layers
+of tower, which go [around the handler](#layers). A server that is more than one endpoint mounts the
+handler, which is a service of tower and of hyper.
+
+## Example
+
+```sh
+cargo add manifold manifold-server
+cargo add tokio --features macros,rt-multi-thread,net,signal
+```
+
+```rust,no_run
+use manifold::{Context, Object, Resource, Schema, resolvers};
+use manifold_server::http::request::Parts;
+use manifold_server::http::{Response, StatusCode, header};
+use manifold_server::{Admission, Body, Endpoint, Gate, Handler, Server, plain};
+use tokio::net::TcpListener;
+
+#[derive(Object)]
+struct Query {
+    version: i32,
+}
+
+#[resolvers]
+impl Query {
+    /// The name of whoever asks.
+    fn me(&self, viewer: &Viewer) -> String {
+        viewer.0.clone()
+    }
+}
+
+/// Who sent a request.
+struct Viewer(String);
+
+impl Resource for Viewer {}
+
+/// Lets in whoever has a name. A real one would check a token.
+struct App;
+
+impl Gate for App {
+    async fn admit(&self, head: &Parts) -> Result<Admission, Response<Body>> {
+        match head.headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
+            Some(name) => Ok(Admission::new(Context::new().with(Viewer(name.to_owned())))),
+            None => Err(plain(StatusCode::UNAUTHORIZED, "say who you are")),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let service = b.build()?.serve().query(Query { version: 1 }).build()?;
+
+    let handler = Handler::builder(Endpoint::new(service)).gate(App).build();
+    let listener = TcpListener::bind("127.0.0.1:8080").await?;
+    let shutdown = async { tokio::signal::ctrl_c().await.expect("the process can be told to end") };
+    Server::new(handler).serve(listener, shutdown).await;
+    Ok(())
+}
+```
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Authorization: Ada' -H 'Content-Type: application/json' \
+  -d '{ "query": "{ version me }" }'
+```
+
+```json
+{"data":{"version":1,"me":"Ada"}}
+```
+
+A schema whose resolvers take nothing from the context needs no gate. A handler that is given none
+lets everyone in, with an empty context. `gate(context)` lets everyone in with that context. A
+request that selects a field whose resolver takes what the context lacks panics, and its client gets
+a 500. Ask `Service::lacking` when the server starts: it says what a context lacks.
+
+`Server` answers at `/graphql`, or at the one path that `Server::path` gives it. The path has to be
+the same to the letter: `/graphql/` is another. Every other path is answered with 404, and the gate
+is not asked.
+
+## Layers
+
+`Server::wrap` puts layers of tower around the handler. It hands over the handler at its path, as a
+service, and takes back the service that the server is to call instead. With `tower`, and with
+`tower-http` and its features `cors`, `compression-gzip` and `trace`:
+
+```rust,ignore
+use tower::ServiceBuilder;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+let layers = ServiceBuilder::new()
+    .layer(TraceLayer::new_for_http())
+    // Lets a page of any site ask. Name yours instead.
+    .layer(CorsLayer::permissive())
+    .layer(CompressionLayer::new());
+Server::new(handler).wrap(|route| layers.service(route)).serve(listener, shutdown).await;
+```
+
+Every request goes through the layers, also one for another path. So a layer sees the 404 too, and
+answers what the handler would refuse: the `OPTIONS` of a browser's preflight request, which the
+handler answers with 405. `Server::path` comes before `wrap`, and the other settings on either side.
+
+Streams of events and WebSockets go through these three as they should. For any other layer, know
+that:
+
+- A WebSocket is the request that it starts as. A layer sees a response with status 101, has to let
+  it pass as it is, and sees nothing of what is said after.
+- The response of a stream of events is there when its head is, before the first event. So a layer
+  that bounds how many requests are in flight, or how long one takes, may count a stream only until
+  then: `ConcurrencyLimitLayer` of `tower` does.
+- `CompressionLayer` leaves a stream of events as it is. Told to compress that too, it still sends
+  each event when it is there. Another layer may hold events back: one that collects a body before
+  it passes it on breaks streams.
+- A layer that fails, and gives no response, has the connection closed with no answer.
+  `TimeoutLayer` of `tower` is one. The handler holds a request to its time without it, and answers.
+
+The time of a request begins at the handler. How long a layer kept it waiting before is not counted.
+
+## In a server that is there
+
+A `Handler` is a `tower_service::Service` and a `hyper::service::Service`, for a request with any
+body. It is cheap to clone, and its clones are one handler. It runs on tokio, with the timers of the
+runtime enabled. In a router of axum:
+
+```rust,ignore
+let handler = Handler::builder(endpoint).gate(app).build();
+let router = axum::Router::new()
+    .route("/health", axum::routing::get(async || "ok"))
+    .route_service("/graphql", handler.clone())
+    .layer(cors);
+
+let ending = handler.clone();
+let shutdown = async move {
+    tokio::signal::ctrl_c().await.expect("the process can be told to end");
+    // A subscription ends by itself only when its source does, or its client.
+    ending.shutdown();
+};
+axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
+// The WebSockets were taken out of their connections, and axum does not wait for them.
+handler.idle().await;
+```
+
+With neither, `Handler::handle` takes a request and gives the response:
+
+```rust
+use manifold::{Object, Schema};
+use manifold_server::http::{Request, StatusCode};
+use manifold_server::{Body, Endpoint, Handler};
+
+#[derive(Object)]
+struct Query {
+    version: i32,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let service = b.build()?.serve().query(Query { version: 1 }).build()?;
+    let handler = Handler::builder(Endpoint::new(service)).build();
+
+    let request = Request::post("/graphql")
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{ "query": "{ version }" }"#))?;
+    let response = handler.handle(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["Content-Type"], "application/graphql-response+json; charset=utf-8");
+    Ok(())
+}
+```
+
+The handler does not look at the path. The response to a request for a WebSocket is a 101, and
+whatever serves the connection has to let it be upgraded: in hyper, `serve_connection_with_upgrades`
+or `with_upgrades`. axum does.
+
+Dropping the future of a request, or the body of its response, ends the request. Nothing of it runs
+on.
+
+## The gate
+
+A `Gate` is what an application writes to be served: who is let in, and what their requests run
+with.
+
+```rust
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use manifold::{Budget, Context, Reply, Resource, Value};
+use manifold_server::http::request::Parts;
+use manifold_server::http::{HeaderValue, Response, StatusCode, header};
+use manifold_server::{Admission, Body, Close, Gate, Peer, plain};
+
+/// Who sent a request: what a resolver takes as `&Viewer`.
+struct Viewer(String);
+
+impl Resource for Viewer {}
+
+/// What a line of the log has of who asked, and when they were let in.
+struct Arrival {
+    from: Option<IpAddr>,
+    at: Instant,
+}
+
+struct App {
+    /// What every request has: the loaders, the stores.
+    context: Context,
+}
+
+impl App {
+    /// What the caller that this token names runs with, if it names one.
+    fn admission(&self, head: &Parts, token: Option<&str>) -> Option<Admission> {
+        let name = token?.strip_prefix("Bearer ")?;
+        let arrival = Arrival { from: head.extensions.get::<Peer>().map(|peer| peer.0.ip()), at: Instant::now() };
+        let context = self.context.clone().with(Viewer(name.to_owned())).with(arrival);
+        let admission = Admission::new(context);
+        Some(match name {
+            "nightly" => admission.time(Duration::from_secs(300)),
+            _ => admission.budget(Budget { points: 1_000, ..Budget::UNLIMITED }),
+        })
+    }
+}
+
+impl Gate for App {
+    async fn admit(&self, head: &Parts) -> Result<Admission, Response<Body>> {
+        let token = head.headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+        self.admission(head, token).ok_or_else(|| {
+            let mut refusal = plain(StatusCode::UNAUTHORIZED, "say who you are");
+            refusal.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            refusal
+        })
+    }
+
+    /// A page cannot give a WebSocket headers, so it says who it is when it starts.
+    async fn admit_socket(&self, head: &Parts, payload: &Value) -> Result<Admission, Close> {
+        let token = payload.get("authorization").and_then(Value::as_str);
+        self.admission(head, token).ok_or_else(Close::forbidden)
+    }
+
+    fn replied(&self, context: &Context, reply: &Reply) {
+        let (Some(viewer), Some(arrival)) = (context.get::<Viewer>(), context.get::<Arrival>()) else { return };
+        let came_to = match reply {
+            Reply::Answered(response) => format!("{} points, {} errors", response.spent, response.errors.len()),
+            Reply::Refused(refusal) => format!("refused: {:?}", refusal.step),
+        };
+        eprintln!("{} from {:?}: {came_to}, {:?} after it was let in", viewer.0, arrival.from, arrival.at.elapsed());
+    }
+}
+```
+
+**`admit`** is asked about every request but one for a WebSocket, before the body is read. It has
+the head of the request: the method, the URL, the headers and the extensions. It returns an
+`Admission`, or the response that refuses the request, which is sent as it is.
+
+**`admit_socket`** is asked about a WebSocket, when its client has sent `connection_init`. The
+handshake has been answered with 101 by then, so a connection is refused with a `Close` and not with
+a status. It has the head of the handshake and the payload of the message: an object, or null if
+there is none. A gate that does not write this method has its `admit` asked instead, with the same
+head, and the payload is not looked at. What it gives holds for every operation of the connection,
+for as long as the connection lasts.
+
+A page of any site can open a WebSocket to your server, and a browser sends your cookies along. A
+gate that goes by cookies has to check the `Origin` header of the head in `admit_socket`.
+
+**An `Admission`** has the context that resolvers read, and may have a budget and a time. A budget
+or a time that the gate gives takes the place of the handler's for this caller, whether it is less
+or more.
+
+**`replied`** is told of each reply, when it is there to be sent: the answer to a request, to each
+event of a subscription and to each operation of a WebSocket, and each refusal by the service.
+`context` is the one that the gate gave, so what the gate put there can be read back. On a WebSocket
+that is one context for the whole connection, so the time in the example is there counted from when
+the connection was let in. The name of the operation and how long it took are not in the reply. The
+method is not `async`, and the reply waits for it. It is not told of:
+
+- a request that got no reply: one that the gate refused, one whose body was too long or late, one
+  that panicked, one that the endpoint refused for its method, its headers or its parameters, a
+  subscription that was asked for as one response, and one operation too many on a WebSocket;
+- a request whose client went away before its answer was there. It is dropped where it is, and
+  nobody is told what it had used by then.
+
+**`Peer`** is the address that a connection came from. A `Server` puts it into the extensions of
+every request. A resolver cannot take it as it is: a gate puts the address into a type of its own
+that is a `Resource`, as `Viewer` is. Behind a proxy it is the proxy's. A server that the handler is
+mounted in leaves there what it leaves: axum has `ConnectInfo`.
+
+**`plain`** makes a response of a status and a sentence. What the handler says for itself has the
+same form: it is plain text, and not a GraphQL response.
+
+## Time and the budget
+
+`HandlerBuilder::time` is how long a request may take, counted from when its head was read. It is
+for the gate, the body and the operation together.
+
+| What is not done in time | What the client gets |
+|---|---|
+| the gate | 503 |
+| the body | 408 |
+| a query or a mutation | the answer, with what there is by then: a field that was not resolved is `null`, or what its type makes of that, with an error that says so, and the status of an answer that lacks a part |
+| the opening of a subscription | a refusal: an event `next` with its errors and a `complete`, or an `error` on a WebSocket |
+
+The gate has the time of the handler, since it is the gate that may give another. The time that it
+gives counts from the same moment.
+
+On a WebSocket each operation has the time for itself, from the message that asks for it. The gate
+has what `hello` gives it.
+
+The time does not bound:
+
+- a subscription that has opened, nor the answer to any one of its events. It lasts for as long as
+  its source has events and its client listens;
+- how long a client takes to read a response;
+- a resolver that does not return. A stop takes effect when the resolver waits for something, so
+  work that holds its thread belongs on another one, with `tokio::task::spawn_blocking`.
+
+`HandlerBuilder::budget` is what the engine may use for one answer: points, objects, bytes and
+errors, as the section [Limits](https://github.com/shergin/manifold#limits) of Manifold's README has
+them. Each operation of a WebSocket has the whole budget, and so has each event of a subscription.
+There is no bound unless you give one, because what a point is worth is for the schema to say. Give
+one to a server that is open to everyone.
+
+## Settings
+
+Of a handler, on the `HandlerBuilder`:
+
+| Name | Unless told otherwise | What it bounds | Beyond it |
+|---|---|---|---|
+| `time` | 30 seconds | a request, from its head to its answer | see [above](#time-and-the-budget) |
+| `budget` | no bound | what one answer may use | the answer lacks what there was no budget for, and its errors say so |
+| `body` | 1 MiB | the body of a request | 413, and the body is not read to its end |
+| `message` | 1 MiB | a message of a WebSocket | the connection is closed with 1009 |
+| `operations` | 100 | the operations that run on one WebSocket at once | one more is answered with an `error`, and the others go on |
+| `hello` | 3 seconds | a WebSocket until it is let in: its `connection_init`, and the gate | the connection is closed with 4408 |
+| `keep_alive` | 15 seconds | how long a connection is silent | see [below](#streams-of-events-and-websockets) |
+
+Of a `Server`:
+
+| Name | Unless told otherwise | What it is |
+|---|---|---|
+| `path` | `/graphql` | the path that is answered at |
+| `grace` | the `time` of the handler | how long `serve` waits for what still runs, when it winds down |
+| `idle` | 30 seconds | how long a connection may take to send the head of a request. One of HTTP/1.1 that is kept for another request may wait for it as long, and is then closed |
+
+What is asked of a document before it runs is set on the `Service`: how long its text may be, and
+the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
+lacks a part, and the `extensions` of errors are set on the `Endpoint`.
+
+## Streams of events and WebSockets
+
+A subscription is asked for with `Accept: text/event-stream`, or over a WebSocket in the protocol
+`graphql-transport-ws`, at the same path as everything else. Both take queries and mutations too.
+The README of `manifold-http` says [which requests are answered with a
+stream](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md#server-sent-events),
+and lists what a server has to do for either. This crate does it.
+
+For a stream of events:
+
+- Each event is sent when it is there. The next one is asked for when the client's connection takes
+  more, so a client that reads slowly slows its own subscription and piles nothing up.
+- The response has `Cache-Control: no-cache`, and `X-Accel-Buffering: no`, which tells nginx not to
+  hold events back.
+- A stream that had nothing to say for the time of `keep_alive` is sent a comment line, which a
+  client passes over.
+- When the client closes the connection, the subscription ends and its source is dropped.
+
+For a WebSocket:
+
+- The handshake is accepted if it offers the protocol `graphql-transport-ws`, and answered with 400
+  if it does not. A version of WebSocket other than 13 is answered with 426.
+- A ping frame is sent as often as `keep_alive` says. A client that has sent nothing since the ping
+  before is taken for gone, and so is one that does not take a message in that time. The connection
+  is then dropped, with everything that runs on it.
+- One thing is sent before the next is read. A client that sends without a pause is answered as it
+  goes, and one that is sent a great deal is still heard.
+- A binary message closes the connection with 4400.
+- A close is answered with a close, whichever side says it first. The client then has 5 seconds to
+  end the connection.
+
+A `Server` asks a connection of HTTP/2 as often whether it is still there.
+
+## Shutdown
+
+`Server::serve` runs until the future `shutdown` completes. Then the server accepts no more
+connections, and:
+
+- What has one answer goes on to it, in the time that it has: a query or a mutation, whether it is
+  answered with one response, as a stream of events, or over a WebSocket.
+- A subscription has no end of its own, and is ended with a `complete`. One that has not opened yet
+  is refused over a WebSocket. As a stream of events it opens first, and ends at once.
+- A WebSocket is closed with 1001 when no operation is left on it. Until then it takes more: a query
+  or a mutation that is asked for is run, and a subscription is refused.
+
+`serve` returns when every connection has ended, or when the time of `grace` is over. What still
+runs then goes on until the runtime ends, which in a `#[tokio::main]` is when `main` returns. The
+grace is the handler's `time` unless you say otherwise. If a gate gives some callers a longer time,
+give the server a longer grace too, or their requests may be cut off without an answer.
+
+A server that the handler is mounted in stops accepting and waits for its requests itself.
+`Handler::shutdown` has the subscriptions end and the WebSockets close, and `Handler::idle` waits
+until no WebSocket is open. A handler that was shut down stays so. It goes on answering queries and
+mutations. A subscription that is asked for as a stream of events ends at once with no event, and a
+new WebSocket is closed.
+
+## Panics
+
+The engine catches no panic. The handler contains one, and the server goes on:
+
+| Where the panic is | What the client gets |
+|---|---|
+| a request that is answered with one response, or its gate | 500, in plain text |
+| a stream of events | the response breaks off, with no `complete` |
+| a WebSocket: an operation, or its gate | the connection is closed with 1011, and every other operation on it ends too |
+
+The gate is not told of a panic. The process's panic hook is, as of any other. A lock that was held
+is poisoned, as it is by a panic on a thread. A program that is built with `panic = "abort"` ends
+with the first one.
+
+## What it does not do
+
+Some of this is a layer of tower, put on with [`Server::wrap`](#layers) or in the server that the
+handler is mounted in.
+
+- **TLS.** `Server` listens in the clear. Put a proxy that ends TLS before it, or serve the handler
+  with hyper on a stream that does.
+- **CORS and `OPTIONS`.** The handler answers the method with 405. A layer, `CorsLayer` of
+  `tower-http`, answers the preflight requests of a browser and adds the headers. CORS does not hold
+  for WebSockets, and the `Origin` of one is the gate's to check.
+- **`HEAD`.** It is answered with 405 too. A layer can answer it.
+- **Compression.** A layer, `CompressionLayer` of `tower-http`, or a proxy.
+- **HTTP/3.** A proxy.
+- **WebSockets over HTTP/2.** A WebSocket is opened with HTTP/1.1, and a proxy before the server has
+  to open it so too.
+- **A bound on connections**, in all or from one address. A proxy has one. A layer can bound the
+  requests in flight. A gate can count requests by `Peer` and refuse with 429. Neither is asked
+  about connections.
+- **A log of HTTP.** A layer, such as `TraceLayer` of `tower-http`. `Gate::replied` is told of
+  replies, and not of statuses.
+- **A time for each event of a subscription.** Its budget is the bound on it. A resolver that may
+  hang has to have a time of its own, with `tokio::time::timeout`.
+
+## Status
+
+This is an early release, and the API will change.
+
+The crate needs Rust 1.86 or later. It has no `unsafe` code. Its dependencies, besides crates of the
+same project, are `tokio`, `hyper` with `hyper-util`, `http`, `http-body`, `bytes`, `tower-service`,
+and `tokio-tungstenite` with `futures-util`.
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/HEAD/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/HEAD/LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the
+work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
