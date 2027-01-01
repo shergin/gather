@@ -28,6 +28,11 @@ impl ObjectType for User {
     fn fields(_: &mut SchemaBuilder, _: Type<Object<User>>) {}
 }
 
+struct Count(std::sync::Mutex<i32>);
+impl Resource for Count {}
+
+async fn later() {}
+
 struct Names;
 impl Loader for Names {
     type Key = i32;
@@ -79,13 +84,26 @@ const RIGHT: &str = r#"
     b.field(query, "name", STRING, |_: &Query, names: Lookup<Names>| names.load(1));
     b.field(query, "users", user.list(), |_: &Query, users: Lookup<Users>| users.load(1));
     b.field(query, "post", post, |_: &Query, posts: Lookup<Posts>| posts.load(1));
+    #[derive(Object)] struct Page { id: i32 }
+    #[resolvers] impl Page {
+        async fn name(&self, n: i32, count: &Count) -> i32 { let now = { *count.0.lock().unwrap() }; later().await; now + n }
+        async fn names(pages: Vec<&Self>, count: &Count) -> Vec<i32> { later().await; vec![*count.0.lock().unwrap(); pages.len()] }
+    }
     b.subscribe(query, "events", user, |_: &Query| EventStream::of([User { id: 1 }]));
     b.subscribe(query, "eventsOfLists", user.list(), async |_: &Query| Ok::<_, String>(EventStream::of([vec![User { id: 1 }]])));
     b.subscribe(query, "eventsOfNodes", node, |_: &Query| EventStream::of([Some(User { id: 1 })]));
 "#;
 
+/// What is said of a future that holds a lock while it waits.
+const HELD: [&str; 4] = [
+    "future cannot be sent between threads safely",
+    "future returned by `name` is not `Send`",
+    "MutexGuard<'_, i32>` which is not `Send`",
+    "await occurs here, with `held` maybe used later",
+];
+
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 36] = [
+const WRONG: [(&str, &str, &[&str]); 41] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -130,6 +148,38 @@ const WRONG: [(&str, &str, &[&str]); 36] = [
         "a_load_of_rows_that_do_not_say_what_they_are",
         r#"b.field(query, "node", node, |_: &Query, posts: Lookup<Posts>| posts.load(1));"#,
         &["this does not resolve a field of `Query` declared as `Member`", "`Object::from(&row)`"],
+    ),
+    // The compiler names what a future holds over an `.await`, where it is held and where it waits.
+    (
+        "a_lock_held_over_an_await",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { async fn name(&self, count: &Count) -> i32 { let held = count.0.lock().unwrap(); later().await; *held } }"#,
+        &HELD,
+    ),
+    (
+        "a_lock_held_by_a_batch",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { async fn name(pages: Vec<&Self>, count: &Count) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held; pages.len()] } }"#,
+        &HELD,
+    ),
+    (
+        "a_lock_held_by_a_method_with_an_argument",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { async fn name(&self, n: i32, count: &Count) -> i32 { let held = count.0.lock().unwrap(); later().await; *held + n } }"#,
+        &HELD,
+    ),
+    (
+        "a_lock_held_by_a_batch_with_an_argument",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { async fn name(pages: Vec<&Self>, count: &Count, n: i32) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held + n; pages.len()] } }"#,
+        &HELD,
+    ),
+    (
+        "an_input_object_by_reference",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[derive(InputObject, Clone)] struct Wanted { x: i32 }
+#[resolvers] impl Page { fn name(&self, filter: &Wanted) -> i32 { filter.x } }"#,
+        &["`Wanted` is not a context value", "if it is an argument, an input object say, take it by value: `Wanted` and not `&Wanted`"],
     ),
     (
         "a_pointer_in_a_value_of_a_union",

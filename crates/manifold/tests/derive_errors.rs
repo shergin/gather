@@ -662,6 +662,22 @@ object!(dyn Shown + Send);"
         method("all_arguments_of_a_function", "fn a(#[cfg(any())] no: Args<NoSuchType>, #[cfg(all())] args: Args<ArgumentSet>) -> i32 { 1 }"),
         // Lints of what a macro writes, and of what it gives back, are not the user's.
         denied("a_deprecated_type", "#[deprecated] #[derive(Object)] struct Old { x: i32, #[deprecated] y: i32 }\n#[resolvers] #[allow(deprecated)] impl Old { fn a(&self, n: i32) -> i32 { n } }"),
+        // That a future is `Send` is asked for in a function that nothing calls.
+        denied(
+            "methods_that_are_async",
+            &format!("{QUERY}#[resolvers] impl Query {{
+    async fn a(&self) -> i32 {{ 1 }}
+    async fn b(&self, n: i32, mark: &Mark, text: &str, numbers: &[i32]) -> i32 {{ n }}
+    async fn c<'a>(&self, n: i32, mark: &'a Mark) -> Option<&'a str> {{ None }}
+    async fn d(all: Vec<&Self>, mark: &Mark) -> Vec<i32> {{ vec![1; all.len()] }}
+    async fn e(all: Vec<&Self>, n: Option<&str>, mark: &Mark) -> Vec<i32> {{ vec![1; all.len()] }}
+    async fn f<'p, 'c>(all: Vec<&'p Self>, n: i32, mark: &'c Mark) -> Vec<(Option<&'p str>)> {{ vec![None; all.len()] }}
+    #[deprecated] async fn g(&self) -> i32 {{ 1 }}
+    #[deprecated] async fn h(all: Vec<&Self>, n: i32) -> Vec<i32> {{ vec![n; all.len()] }}
+    async fn i(&self, args: Args<'_, ArgumentSet>, cx: FieldCx<'_>) -> i32 {{ 1 }}
+    async fn r#type(&self, r#in: i32) -> i32 {{ r#in }}
+}}").replace("(Option<&'p str>)", "Option<&'p str>"),
+        ),
         denied("a_given_sum_in_a_field", "trait Shown: Sync {}\nmacro_rules! object { ($t:ty) => { #[derive(Object)] struct Query { #[graphql(skip)] x: Box<$t>, y: i32 } } }\nobject!(dyn Shown + Send);"),
         denied("a_given_sum_in_brackets", &passed_on("", "#[graphql(skip)] fn a(&self, n: Box<$t>) -> i32 { 1 }", "dyn Shown + Send").1),
         (

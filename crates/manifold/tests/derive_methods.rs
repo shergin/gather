@@ -1367,6 +1367,9 @@ fn main() {}
 #[derive(Object)] struct Post { title: String }
 #[derive(Object)] struct Query { title: String }
 struct Mark; impl Resource for Mark {}
+struct Count(std::sync::Mutex<i32>); impl Resource for Count {}
+async fn later() {}
+#[derive(InputObject, Clone)] struct Filter { x: i32 }
 #[derive(Enum, Clone, Copy)] enum Size { Short }
 #[derive(Union)] enum Found { Post(Post), Query(Query) }
 struct Times;
@@ -1448,6 +1451,33 @@ const REFUSED_BY_THE_COMPILER: &[(&str, &str, &[&str])] = &[
     ("a_load_of_a_result", "fn /*^*/a(&self, all: Lookup<By<Result<Post, String>>>) -> Load<By<Result<Post, String>>> { all.load(1) }", &[OBJECT]),
     ("a_load_that_is_async", "async fn /*^*/a(&self, all: Lookup<'_, By<Post>>) -> Load<By<Post>> { all.load(1) }", &[OBJECT]),
     ("a_load_in_a_result", "fn /*^*/a(&self, all: Lookup<By<Post>>) -> Result<Load<By<Post>>, String> { Ok(all.load(1)) }", &[OBJECT]),
+    // That a future is not `Send` is asked for by itself, beside the field that it does not resolve. What
+    // it holds, which is said further down, is in `does_not_compile.rs`.
+    ("a_lock_held_over_an_await", "async fn a(&self, count: &Count) -> i32 { let held = count.0.lock().unwrap(); later().await; *held }", &["future returned by `a` is not `Send`"]),
+    (
+        "a_lock_held_by_a_batch",
+        "async fn a(all: Vec<&Self>, count: &Count) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held; all.len()] }",
+        &["future returned by `a` is not `Send`"],
+    ),
+    (
+        "a_lock_held_by_a_method_with_an_argument",
+        "async fn a(&self, n: i32, count: &Count, text: &str) -> i32 { let held = count.0.lock().unwrap(); later().await; *held + n }",
+        &["future returned by `a` is not `Send`"],
+    ),
+    (
+        "a_lock_held_by_a_batch_with_an_argument",
+        "async fn a(all: Vec<&Self>, n: i32, count: &Count) -> Vec<i32> { let held = count.0.lock().unwrap(); later().await; vec![*held + n; all.len()] }",
+        &["future returned by `a` is not `Send`"],
+    ),
+    (
+        "a_lock_held_by_a_method_with_a_lifetime",
+        "async fn a<'c>(&self, first: bool, count: &'c Count) -> Option<&'c str> { let held = count.0.lock().unwrap(); later().await; None }",
+        &["future returned by `a` is not `Send`"],
+    ),
+    // An input object is an argument, and those are taken by value.
+    ("an_input_by_reference", "fn /*^*/a(&self, filter: &Filter) -> i32 { filter.x }", &["`Filter` is not a context value"]),
+    ("an_input_by_reference_in_a_batch", "async fn /*^*/a(all: Vec<&Self>, filter: &Filter) -> Vec<i32> { vec![filter.x; all.len()] }", &["`Filter` is not a context value"]),
+    ("an_input_by_reference_beside_an_argument", "fn a(&self, filter: &Filter, n: i32) -> i32 { filter.x + n }", &["`Filter` is not a context value"]),
     ("a_batch_of_loads", "async fn /*^*/a(all: Vec<&Self>, posts: Lookup<'_, By<Post>>) -> Vec<Load<By<Post>>> { vec![] }", &[OBJECT]),
 ];
 
