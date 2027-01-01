@@ -501,10 +501,17 @@ fn possible(schema: &str, scope: &str, on: &str) {
     binds_to(schema, &format!("{{ at{scope} {{ ...F }} }} fragment F on {on} {{ __typename }}"));
 }
 
-/// In the type `scope`, a fragment on `on` can never apply, inline or named.
+/// In the type `scope`, a fragment on `on` can never apply, inline or named: there are objects of
+/// each, and none of both.
 #[track_caller]
 fn impossible(schema: &str, scope: &str, on: &str) {
-    let expected = format!("is on `{on}`…inside `{scope}`: no object is both");
+    impossible_since(schema, scope, on, "no object is both");
+}
+
+/// The same, for the reason `why`.
+#[track_caller]
+fn impossible_since(schema: &str, scope: &str, on: &str, why: &str) {
+    let expected = format!("is on `{on}`…inside `{scope}`: {why}");
     refused_by(schema, &format!("{{ at{scope} {{ ... on ‹{on}› {{ __typename }} }} }}"), &[&expected]);
     refused_by(schema, &format!("{{ at{scope} {{ ‹...F› }} }} fragment F on {on} {{ __typename }}"), &[&expected]);
 }
@@ -582,14 +589,15 @@ fn an_interface_in_one_it_implements() {
 }
 
 /// No fragment applies in an interface that no object implements, and none on it applies
-/// elsewhere: there is no type that both have.
+/// elsewhere. What is said is that nothing implements it, whichever of the two it is: an object, an
+/// interface and a union that have objects are not what is wrong.
 #[test]
 fn an_interface_that_nothing_implements() {
     binds_to(PAIRS, "{ atEmpty { a __typename } }");
-    impossible(PAIRS, "Empty", "A");
-    impossible(PAIRS, "A", "Empty");
-    impossible(PAIRS, "I", "Empty");
-    impossible(PAIRS, "Empty", "Empty");
+    for other in ["A", "I", "AB", "Empty"] {
+        impossible_since(PAIRS, "Empty", other, "no object type implements `Empty`");
+        impossible_since(PAIRS, other, "Empty", "no object type implements `Empty`");
+    }
 }
 
 /// An inline fragment without a type condition has none that could fail to apply, not even in
