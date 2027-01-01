@@ -179,6 +179,21 @@ impl OperationPlan {
         }
     }
 
+    /// Checks that a request with this context brings every context value that an event is
+    /// run with: what [`execute_event`](Self::execute_event) checks with each, for a caller
+    /// that has to know before there is one.
+    ///
+    /// # Panics
+    ///
+    /// If it lacks one, as running the first event would.
+    pub(crate) fn check_event(&self, variables: &VariableSet, context: &Context) {
+        // What is asked is which types are there, so any event stands for the one to come.
+        let context = context.clone().with(variables.clone()).with(Event::new(()));
+        if let Some(lacking) = self.plan.lacking(&context) {
+            panic!("{lacking}");
+        }
+    }
+
     /// Where the root field of a subscription is written: where an error of opening it is.
     pub(crate) fn opens_at(&self) -> Option<(Span, Location)> {
         self.open.as_ref().map(|(_, _, at)| *at)
@@ -255,7 +270,6 @@ impl KernelMap {
     ///
     /// The error is of the operation, for this version of the planner or for the engine:
     ///
-    /// - a subscription is not planned yet;
     /// - `__schema` or `__type` is selected, and the map was told that its schema does not
     ///   answer for itself;
     /// - `@skip` and `@include` are given variables in more than 63 combinations;

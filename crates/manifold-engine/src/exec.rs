@@ -112,7 +112,12 @@ impl Stop {
 
     /// Has `waker` woken by [`now`](Stop::now). Returns whether it was called already: the
     /// flag is read after the waker is in place, so a call is seen here or wakes.
-    pub(crate) fn listen(&self, waker: &Waker) -> bool {
+    ///
+    /// The engine does this for a request that it runs. It is for a host that waits for
+    /// something of its own on behalf of the request, before the engine runs it or between
+    /// two runs, and is to be stopped there as well. The waker that was given last is the
+    /// one that is woken.
+    pub fn listen(&self, waker: &Waker) -> bool {
         let lock = || self.waker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let known = lock().as_ref().is_some_and(|known| known.will_wake(waker));
         if !known {

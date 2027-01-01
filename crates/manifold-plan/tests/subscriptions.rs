@@ -10,6 +10,7 @@ mod service_kit;
 use std::any::type_name;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -825,6 +826,75 @@ fn context_values() {
     }
 }
 
+/// A context value that a field of the events needs is missed before anything is opened, in the
+/// words that the first event would panic with. The call itself looks at nothing.
+#[test]
+fn a_context_value_that_is_missing() {
+    for way in WAYS {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let service = service(way, {
+            let opened = opened.clone();
+            move |_, cx, out| {
+                opened.fetch_add(1, SeqCst);
+                cx.context::<Opening>().open(events([user(1)]));
+                out.null()
+            }
+        });
+        let document = "subscription { user { id loaded } }";
+        let starting = service.subscribe(document, None, None, Request::default());
+        let panic = catch_unwind(AssertUnwindSafe(|| block_on(starting).map(drop))).expect_err("nothing is missed");
+        assert_eq!(panic.downcast_ref::<String>().unwrap(), "the request has no context value of type `subscriptions::Calls`, which field `loaded` needs");
+        assert_eq!(opened.load(SeqCst), 0, "{way:?}");
+
+        let context = Context::new().with(Calls::default());
+        let mut subscription = subscribed(&service, document, None, Request::new(&context));
+        assert_eq!(rest(&mut subscription), [r#"{"data":{"user":{"id":1,"loaded":101}}}"#]);
+        // It is the operation that needs it, and not the schema.
+        assert_eq!(replies(&service, "subscription { user { id } }", None), [r#"{"data":{"user":{"id":1}}}"#]);
+    }
+}
+
+/// Yields the event, and says that it needs one.
+struct Told;
+
+impl PureKernel for Told {
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context::<Event>();
+    }
+
+    fn row_type(&self) -> RowType {
+        RowType::of::<Root>()
+    }
+
+    fn resolve<'a>(&self, _: Row<'a>, cx: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        out.leaf(|sink| sink.int(*cx.context::<Event>().get().expect("the source gives these")))
+    }
+}
+
+/// The event is for the service to bring: a kernel that says it needs one is not missing it
+/// while there is none yet.
+#[test]
+fn an_event_is_not_missed_before_there_is_one() {
+    let mut map = KernelMap::builder(Arc::new("type Query { a: Int } type Subscription { x: Int }".parse().unwrap()));
+    let [query, subscription] = ["Query", "Subscription"].map(|name| map.schema().type_named(name).unwrap().id());
+    let [a, x] = ["Query.a", "Subscription.x"].map(|path| field(map.schema(), path));
+    map.rows::<Root>(query).rows::<Root>(subscription).kernel(a, nothing::<Root>());
+    map.pure(x, Told);
+    map.source(
+        x,
+        kernel(
+            Way::Pure,
+            Box::new(|_, cx, out| {
+                let mut numbers = 1..3_i64;
+                cx.context::<Opening>().open(move |_: &mut TaskContext<'_>| Poll::Ready(numbers.next().map(Event::new)));
+                out.null()
+            }),
+        ),
+    );
+    let service = Service::builder(map.build().unwrap()).query(Root { seat: "" }).subscription(Root { seat: "" }).build().unwrap();
+    assert_eq!(replies(&service, "subscription { x }", None), [r#"{"data":{"x":1}}"#, r#"{"data":{"x":2}}"#]);
+}
+
 /// Below the field an event is seen as well, and nothing is there to open.
 #[test]
 fn an_event_has_no_opening() {
@@ -987,7 +1057,8 @@ fn an_opening_is_not_held_to_the_length_of_an_answer() {
     }
 }
 
-/// A stop ends the event that is being answered, and every one after it: it is not taken back.
+/// A stop cuts short the event that is being answered, which still has its reply, and ends the
+/// subscription: it is not taken back.
 #[test]
 fn a_stop() {
     let channel = Channel::default();
@@ -1006,9 +1077,79 @@ fn a_stop() {
         let Poll::Ready(Some(Reply::Answered(response))) = running.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())) else { panic!("it is not stopped") };
         assert_eq!((&response.data[..], response.cut), (&br#"{"user":{"id":2,"slow":null}}"#[..], Some(Cut::Stop)));
     }
+    let asked = channel.asked();
     channel.send(user(3));
+    for _ in 0..2 {
+        assert!(block_on(subscription.next()).is_none());
+        assert_eq!((channel.asked(), channel.dropped()), (asked, 1));
+    }
+}
+
+/// A stop ends the wait for an event: whoever waits is woken, and the source is let go of.
+#[test]
+fn a_stop_while_an_event_is_waited_for() {
+    let channel = Channel::default();
+    let service = listening(&channel);
+    let stop = Stop::new();
+    let mut subscription = subscribed(&service, "subscription { number }", None, Request::default().stop(&stop));
+    channel.send(Int(1));
+    assert_eq!(next(&mut subscription).data, br#"{"number":1}"#);
+
+    let woken = Arc::new(Woken::default());
+    {
+        let mut next = pin!(subscription.next());
+        assert!(woken.poll(next.as_mut()).is_pending());
+        assert!(!woken.0.load(SeqCst));
+        stop.now();
+        assert!(woken.0.load(SeqCst), "the stop wakes who waits for an event");
+        // One that comes as late as this is not taken any more.
+        let asked = channel.asked();
+        channel.send(Int(2));
+        assert!(matches!(woken.poll(next.as_mut()), Poll::Ready(None)));
+        assert_eq!((channel.asked(), channel.dropped()), (asked, 1));
+    }
+    assert!(block_on(subscription.next()).is_none());
+}
+
+/// A wait that was given up and taken up by another task is ended there.
+#[test]
+fn a_stop_wakes_the_task_that_waits_last() {
+    let channel = Channel::default();
+    let service = listening(&channel);
+    let stop = Stop::new();
+    let mut subscription = subscribed(&service, "subscription { number }", None, Request::default().stop(&stop));
+    let [first, last] = [(); 2].map(|()| Arc::new(Woken::default()));
+    assert!(first.poll(pin!(subscription.next())).is_pending());
+    let mut next = pin!(subscription.next());
+    assert!(last.poll(next.as_mut()).is_pending());
+    stop.now();
+    assert_eq!((first.0.load(SeqCst), last.0.load(SeqCst)), (false, true));
+    assert!(matches!(last.poll(next.as_mut()), Poll::Ready(None)));
+}
+
+/// One that is stopped before its first event asks for none, also where there is one.
+#[test]
+fn a_stop_before_the_first_event() {
+    let channel = Channel::default();
+    let service = listening(&channel);
+    let stop = Stop::new();
+    let mut subscription = subscribed(&service, "subscription { number }", None, Request::default().stop(&stop));
+    channel.send(Int(1));
+    stop.now();
+    assert!(block_on(subscription.next()).is_none());
+    assert_eq!((channel.asked(), channel.dropped()), (0, 1));
+}
+
+/// What has one reply has it also when it is stopped, as it has from `execute`.
+#[test]
+fn a_stop_of_what_has_one_reply() {
+    let service = giving(Way::Pure, Vec::new);
+    let stop = Stop::new();
+    stop.now();
+    let mut subscription = subscribed(&service, "{ user { slow } }", None, Request::default().stop(&stop));
     let response = next(&mut subscription);
     assert_eq!((&response.data[..], response.cut), (&br#"{"user":null}"#[..], Some(Cut::Stop)));
+    assert!(block_on(subscription.next()).is_none());
 }
 
 /// An opening is stopped as well: its effect is not started, or is given up.
