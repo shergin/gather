@@ -89,6 +89,8 @@ use crate::resolve::{Kind, Sig, Yielded};
 /// - [`poll_fn`](EventStream::poll_fn), from a function that is polled: a channel's
 ///   `poll_recv`, or a stream of another library,
 ///   `EventStream::poll_fn(move |cx| stream.as_mut().poll_next(cx))`;
+/// - [`unfold`](EventStream::unfold), from something that is waited on for each event and
+///   kept between them: the receiving end of a channel;
 /// - [`from_fn`](EventStream::from_fn), from a function that makes the future of the next
 ///   event each time it is called;
 /// - [`of`](EventStream::of), from events that are there already.
@@ -125,6 +127,69 @@ impl<T: 'static> EventStream<T> {
                 waiting = None;
             }
             event
+        })
+    }
+
+    /// A stream that gets each event from `state`: `next` is handed the state and returns the
+    /// future of the next event with the state to go on from, or of `None` when there are no
+    /// more. The state goes into each future and comes back out of it, so the future may
+    /// borrow from it while it waits: this is how a stream is made from the receiving end of a
+    /// channel, which is borrowed by whoever waits on it.
+    ///
+    /// Whatever else an event needs is part of the state too, an argument of the field that
+    /// says which events are wanted: an `async` closure cannot lend its futures what it has
+    /// captured, and one that tries does not compile.
+    ///
+    /// A stream that has ended has no state to go on from, and stays ended however often it
+    /// is asked again.
+    ///
+    /// ```
+    /// use manifold::EventStream;
+    /// # struct Receiver(std::vec::IntoIter<Result<i32, ()>>);
+    /// # impl Receiver { async fn recv(&mut self) -> Option<Result<i32, ()>> { self.0.next() } }
+    /// # let receiver = Receiver(vec![Ok(1), Ok(8), Err(()), Ok(2), Ok(9)].into_iter());
+    /// // `receiver.recv().await` is the next message, or that some were missed, or that the
+    /// // channel has closed. `below` is what the subscription was asked for.
+    /// let below = 5;
+    /// let mut stream = EventStream::unfold((receiver, below), async |(mut receiver, below)| {
+    ///     loop {
+    ///         match receiver.recv().await {
+    ///             Some(Ok(number)) if number < below => return Some((number, (receiver, below))),
+    ///             // What was not asked for is passed over, and what was missed is not made up for.
+    ///             Some(_) => continue,
+    ///             None => return None,
+    ///         }
+    ///     }
+    /// });
+    /// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    /// # assert_eq!(stream.poll_next(&mut cx), std::task::Poll::Ready(Some(1)));
+    /// # assert_eq!(stream.poll_next(&mut cx), std::task::Poll::Ready(Some(2)));
+    /// # assert_eq!(stream.poll_next(&mut cx), std::task::Poll::Ready(None));
+    /// ```
+    pub fn unfold<S, F, Fut>(state: S, mut next: F) -> Self
+    where
+        S: Send + 'static,
+        F: FnMut(S) -> Fut + Send + 'static,
+        Fut: Future<Output = Option<(T, S)>> + Send + 'static,
+    {
+        // The state is here, or with the future of the event that is waited for.
+        let mut state = Some(state);
+        let mut waiting: Option<Pin<Box<Fut>>> = None;
+        Self::poll_fn(move |cx| {
+            let event = match &mut waiting {
+                Some(event) => event,
+                None => {
+                    // A stream that has ended has no state, and no more events.
+                    let Some(state) = state.take() else { return Poll::Ready(None) };
+                    waiting.insert(Box::pin(next(state)))
+                }
+            };
+            let Poll::Ready(event) = event.as_mut().poll(cx) else { return Poll::Pending };
+            waiting = None;
+            Poll::Ready(event.map(|(event, next)| {
+                state = Some(next);
+                event
+            }))
         })
     }
 
