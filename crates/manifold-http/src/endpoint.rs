@@ -94,8 +94,9 @@ enum Unplanned {
 
 /// What an endpoint answers a request with ([`Endpoint::serve`]).
 pub enum Answer<'a> {
-    /// One response, whole.
-    Whole(HttpResponse),
+    /// One response, whole, and the reply that it was written from, as
+    /// [`Endpoint::answer_with_reply`] gives it.
+    Whole(HttpResponse, Option<Reply>),
     /// A response whose body is a stream of server-sent events: its status is 200, its
     /// `Content-Type` is [`EventBody::CONTENT_TYPE`], and its body is what
     /// [`EventBody::next`] gives, piece by piece, for as long as there are pieces.
@@ -113,6 +114,8 @@ pub enum Answer<'a> {
 pub struct EventBody<'a> {
     state: Events<'a>,
     extensions: Option<&'a Extends>,
+    /// Whether the answers are those of a subscription.
+    stream: bool,
 }
 
 /// A subscription that is asked for its next answer, and handed back with it.
@@ -145,16 +148,17 @@ impl<'a> EventBody<'a> {
         let mut json = b"{\"errors\":[{\"message\":".to_vec();
         write_json_str(&mut json, message);
         json.extend_from_slice(b"}]}");
-        EventBody { state: Events::Said(Self::event(&json), None), extensions: None }
+        EventBody { state: Events::Said(Self::event(&json), None), extensions: None, stream: false }
     }
 
     fn refused(refusal: Refusal) -> Self {
         let reply = Reply::Refused(refusal);
-        EventBody { state: Events::Said(Self::event(&reply.to_json()), Some(reply)), extensions: None }
+        EventBody { state: Events::Said(Self::event(&reply.to_json()), Some(reply)), extensions: None, stream: false }
     }
 
     fn live(subscription: Subscription<'a>, extensions: Option<&'a Extends>) -> Self {
-        EventBody { state: Events::Live(Self::waiting(subscription)), extensions }
+        let stream = subscription.is_stream();
+        EventBody { state: Events::Live(Self::waiting(subscription)), extensions, stream }
     }
 
     fn waiting(mut subscription: Subscription<'a>) -> Waiting<'a> {
@@ -183,6 +187,15 @@ impl<'a> EventBody<'a> {
         }
         bytes.push(b'\n');
         bytes
+    }
+
+    /// Whether the events are the answers of a subscription, which go on for as long as its
+    /// source has events, and not the one answer of a query or a mutation, or of a request
+    /// that was refused. A server that holds its requests to a deadline holds to it what has
+    /// one answer: a subscription that has started is stopped when the server or the client is
+    /// done with it, and not by a clock.
+    pub fn is_stream(&self) -> bool {
+        self.stream
     }
 
     /// The next piece of the body: the bytes of one event, `next` with an answer or
@@ -485,13 +498,16 @@ impl Endpoint {
             Err(Unplanned::Refused(refusal)) => Started::Said(Answer::Events(EventBody::refused(refusal))),
             Err(Unplanned::Wrong(wrong)) => Started::Said(match wrong.status {
                 // In the specification's media type, if the client takes no such response.
-                405 | 415 => Answer::Whole(self.said(media::accepted(http.accept).unwrap_or(Media::Response), &wrong)),
+                405 | 415 => Answer::Whole(self.said(media::accepted(http.accept).unwrap_or(Media::Response), &wrong), None),
                 _ => Answer::Events(EventBody::said(&wrong.message)),
             }),
         };
         async move {
             match started {
-                Started::Whole(answering) => Answer::Whole(answering.await.0),
+                Started::Whole(answering) => {
+                    let (response, reply) = answering.await;
+                    Answer::Whole(response, reply)
+                }
                 Started::Said(answer) => answer,
                 Started::Events(subscribing) => Answer::Events(match subscribing.await {
                     Ok(subscription) => EventBody::live(subscription, self.extensions.as_deref()),

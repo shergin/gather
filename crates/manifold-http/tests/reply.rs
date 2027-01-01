@@ -15,15 +15,16 @@ use manifold_plan::{Refusal, Reply, Step, Value};
 const CLIENTS: [&str; 2] = ["application/graphql-response+json", "application/json, application/graphql-response+json;q=0.5"];
 
 /// The response to `http` and its reply. The response is, to the byte, the one that comes
-/// without a reply, and the one that is served to a client that does not take events: each is
-/// asked for of an endpoint that `make` makes.
+/// without a reply, and the one that is served to a client that does not take events, which
+/// comes with the same reply: each is asked for of an endpoint that `make` makes.
 #[track_caller]
 fn both(make: &dyn Fn() -> Endpoint, http: HttpRequest<'_>, request: &dyn Fn() -> Request<'static>) -> (HttpResponse, Option<Reply>) {
     let alone = block_on(make().answer(http, request()));
     let (response, reply) = block_on(make().answer_with_reply(http, request()));
     assert_eq!(response, alone, "{http:?}");
-    let Answer::Whole(served) = block_on(make().serve(http, request())) else { panic!("{http:?}\nis answered with events") };
+    let Answer::Whole(served, told) = block_on(make().serve(http, request())) else { panic!("{http:?}\nis answered with events") };
     assert_eq!(response, served, "{http:?}");
+    assert_eq!(format!("{reply:?}"), format!("{told:?}"), "{http:?}");
     (response, reply)
 }
 

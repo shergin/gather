@@ -44,7 +44,7 @@ fn refusal(message: &str, column: usize) -> String {
 fn served<'a>(kit: &'a Kit, http: HttpRequest<'_>, request: Request<'a>) -> EventBody<'a> {
     match block_on(kit.endpoint.serve(http, request)) {
         Answer::Events(body) => body,
-        Answer::Whole(response) => panic!("{http:?}\nis answered with {response:?}"),
+        Answer::Whole(response, _) => panic!("{http:?}\nis answered with {response:?}"),
     }
 }
 
@@ -220,7 +220,7 @@ fn chosen<'r>(kit: &Kit, accept: Option<&str>, choice: Choice, requests: impl In
             (Choice::Either, Asks::Unplanned) => None,
         };
         match block_on(kit.endpoint.serve(http, Request::default())) {
-            Answer::Whole(response) => {
+            Answer::Whole(response, _) => {
                 assert_ne!(streams, Some(true), "{http:?}\nis answered with {response:?}");
                 // What a client that takes events only is told all the same is in the media type
                 // of the specification.
@@ -463,7 +463,7 @@ fn damaged_accept_headers() {
         };
         let asked = &requests[random.below(requests.len())];
         match block_on(kit.endpoint.serve(asked.http(Some(&accept)), Request::default())) {
-            Answer::Whole(response) => assert!(matches!(response.status, 200 | 294 | 400 | 405 | 406 | 415 | 422), "{accept:?}: {response:?}"),
+            Answer::Whole(response, _) => assert!(matches!(response.status, 200 | 294 | 400 | 405 | 406 | 415 | 422), "{accept:?}: {response:?}"),
             Answer::Events(mut body) => {
                 assert!(accept.to_ascii_lowercase().contains(EVENTS), "{accept:?}");
                 assert!(told(sent(&mut body).as_bytes()).1, "{accept:?}");
@@ -689,7 +689,7 @@ fn a_request_of_http_that_is_wrong() {
         ] {
             let expected = HttpResponse { status, content_type, allow, body: format!(r#"{{"errors":[{{"message":"{message}"}}]}}"#).into_bytes() };
             match block_on(kit.endpoint.serve(HttpRequest { accept: Some(accept), ..http }, Request::default())) {
-                Answer::Whole(response) => assert_eq!(response, expected, "{http:?}"),
+                Answer::Whole(response, reply) => assert!(response == expected && reply.is_none(), "{http:?}\nis answered with {response:?} from {reply:?}"),
                 Answer::Events(mut body) => panic!("{http:?}\nis answered with {}", sent(&mut body)),
             }
         }
@@ -1158,7 +1158,7 @@ fn run(seed: u64, [kit, other]: [&Kit; 2]) -> &'static str {
                         let polled = if patient { woken.poll(future.as_mut()) } else { woken.poll_once(future.as_mut()) };
                         polled.map(|answer| match answer {
                             Answer::Events(body) => events = Some(body),
-                            Answer::Whole(response) => panic!("{http:?}\nis answered with {response:?}"),
+                            Answer::Whole(response, _) => panic!("{http:?}\nis answered with {response:?}"),
                         })
                     }
                     (None, Some(body)) => {

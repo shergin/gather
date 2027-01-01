@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/manifold-syntax", "crates/manifold-schema", "crates/manifold-plan", "crates/manifold-http", "crates/manifold-engine", "crates/manifold-macros", "crates/manifold", "benches", "check", "examples/server"]
+members = ["crates/manifold-syntax", "crates/manifold-schema", "crates/manifold-plan", "crates/manifold-http", "crates/manifold-server", "crates/manifold-engine", "crates/manifold-macros", "crates/manifold", "benches", "check", "examples/server"]
 
 [workspace.package]
 version = "0.2.2"

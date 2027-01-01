@@ -8,18 +8,24 @@
 //! [`Socket`] takes them, runs the operations that the client asks for, and gives the
 //! messages that answer them.
 //!
-//! How long a message may be, and how many operations one connection may run
-//! ([`Socket::operations`]), is the server's to bound.
+//! How long a message may be is the server's to bound, where it reads one. How many
+//! operations a connection may run, and how long each may take, the socket is told
+//! ([`Socket::limit`], [`Socket::time`]). It keeps no timer: the server sleeps until
+//! [`Socket::deadline`], and then says that the time has come ([`Socket::expire`]).
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
-use manifold_engine::Request;
 use manifold_engine::json::write_json_str;
-use manifold_plan::{Refusal, Reply, Subscription};
+use manifold_engine::{Request, Stop};
+use manifold_plan::{OperationPlan, Refusal, Reply, Service};
 
 use crate::endpoint::Endpoint;
 use crate::params::{self, Params, Unread};
@@ -50,6 +56,12 @@ impl Close {
     pub fn init_timeout() -> Close {
         Close::new(4408, "Connection initialisation timeout")
     }
+
+    /// What a server closes a connection with that sent a binary message: every message of
+    /// the protocol is text.
+    pub fn binary() -> Close {
+        Close::new(4400, "a message of this protocol is text, and a binary one was sent")
+    }
 }
 
 /// What a client says before its connection is acknowledged ([`Socket::hello`]).
@@ -74,22 +86,66 @@ pub enum Frame {
     Close(Close),
 }
 
-/// What an operation came to when it was last asked.
-enum Step<'a> {
-    /// An answer, and the subscription to ask again.
-    Next(Subscription<'a>, Reply),
-    /// The operation was refused before it ran.
-    Refused(Refusal),
-    Ended,
+/// What an operation and the socket that runs it share.
+#[derive(Default)]
+struct Shared {
+    /// Stops this operation, and no other.
+    stop: Stop,
+    /// An answer that the operation has left for the socket to send.
+    left: Mutex<Option<Reply>>,
+    /// Whether the operation is a subscription that has opened. From then on its time does
+    /// not bound it.
+    open: AtomicBool,
 }
 
-type Waiting<'a> = Pin<Box<dyn Future<Output = Step<'a>> + Send + 'a>>;
+impl Shared {
+    fn take(&self) -> Option<Reply> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 
-/// An operation that the client asked for and that has not ended: its id, and the future
-/// of its next step, which owns what it is a step of.
+    /// Leaves an answer for the socket, and waits until it was taken. No waker is kept for
+    /// that: the socket looks for an answer each time it has polled the operation, and polls
+    /// every operation again the next time it is asked what to send.
+    async fn leave(&self, reply: Reply) {
+        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
+        poll_fn(|_| if self.left.lock().unwrap_or_else(PoisonError::into_inner).is_some() { Poll::Pending } else { Poll::Ready(()) }).await;
+    }
+}
+
+/// An operation for as long as it goes on. It leaves its answers with what it shares with
+/// the socket, and comes to the refusal that ended it, if it was refused.
+type Running<'a> = Pin<Box<dyn Future<Output = Option<Refusal>> + Send + 'a>>;
+
+/// An operation that the client asked for and that has not ended.
 struct Operation<'a> {
     id: String,
-    waiting: Waiting<'a>,
+    running: Running<'a>,
+    shared: Arc<Shared>,
+    /// When its time is over, if it has a time and was not stopped for it yet.
+    deadline: Option<Instant>,
+}
+
+/// Runs one operation to its end: starts it, and leaves each of its answers for the socket.
+///
+/// The stop is the operation's own. This future keeps it and borrows it for as long as it
+/// runs, which is why an operation is one future and not one for each answer: a
+/// subscription that was handed out of here could not take its stop along.
+async fn run(service: &Service, prepared: Result<Arc<OperationPlan>, Refusal>, variables: Option<String>, request: Request<'_>, shared: Arc<Shared>) -> Option<Refusal> {
+    let plan = match prepared {
+        Ok(plan) => plan,
+        Err(refusal) => return Some(refusal),
+    };
+    let mut subscription = match service.subscribe_to(plan, variables.as_deref(), request.stop(&shared.stop)).await {
+        Ok(subscription) => subscription,
+        Err(refusal) => return Some(refusal),
+    };
+    if subscription.is_stream() {
+        shared.open.store(true, Release);
+    }
+    while let Some(reply) = subscription.next().await {
+        shared.leave(reply).await;
+    }
+    None
 }
 
 /// One connection that was acknowledged: the operations that run on it, and what is to be
@@ -100,8 +156,12 @@ struct Operation<'a> {
 /// `next` may be given up at any time, to take a message say: what was being waited for is
 /// kept, and the next call waits for it again. Dropping the socket ends every operation on
 /// it. A server that is to end them itself, and go on to close the connection, stops the
-/// request ([`Stop`](manifold_engine::Stop)): every operation then ends with the messages
-/// that it has still to send, which for a subscription that has started is a `complete`.
+/// request ([`Stop`]): every operation then ends with the messages that it has still to
+/// send, which for a subscription that has started is a `complete`.
+///
+/// Each operation is a request of its own to the engine, with the context and the budget of
+/// the connection's and a stop of its own. So one of them can be stopped for the time it
+/// took ([`time`](Socket::time)), and the others go on.
 ///
 /// ```
 /// use manifold::{EventStream, Object, Request, Schema, resolvers};
@@ -164,6 +224,10 @@ pub struct Socket<'a> {
     turn: usize,
     outbox: VecDeque<String>,
     closed: Option<Close>,
+    /// How long an operation may take, if that is bounded.
+    time: Option<Duration>,
+    /// How many operations may run at once.
+    most: usize,
 }
 
 impl<'a> Socket<'a> {
@@ -203,12 +267,56 @@ impl<'a> Socket<'a> {
     /// its stop, which ends them all.
     pub fn new(endpoint: &'a Endpoint, request: Request<'a>) -> Self {
         let outbox = VecDeque::from([r#"{"type":"connection_ack"}"#.to_owned()]);
-        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None }
+        Socket { endpoint, request, operations: Vec::new(), turn: 0, outbox, closed: None, time: None, most: usize::MAX }
+    }
+
+    /// Says how long an operation may take: a query or a mutation to its answer, and a
+    /// subscription to open. One that takes longer is stopped, as a request is that its
+    /// server stops: it answers with what it has, and a subscription that has not opened is
+    /// refused. A subscription that has opened is not bounded by this, nor is the answer to
+    /// any of its events. Unless this is said, nothing is.
+    ///
+    /// The socket has no timer. It notes when an operation starts, and says when the first
+    /// of them is over ([`deadline`](Socket::deadline)): the server waits until then, and
+    /// calls [`expire`](Socket::expire).
+    pub fn time(mut self, time: Duration) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    /// Says how many operations the connection may run at once. A `subscribe` that would be
+    /// one more is answered with an `error`, and the others go on. Unless this is said, as
+    /// many as the client asks for.
+    pub fn limit(mut self, operations: usize) -> Self {
+        self.most = operations;
+        self
     }
 
     /// How many operations are running on the connection.
     pub fn operations(&self) -> usize {
         self.operations.len()
+    }
+
+    /// When the time of an operation is over, for the one whose time is over first: what a
+    /// server sleeps until, before it calls [`expire`](Socket::expire). `None` if no
+    /// operation is bounded by a time now. It changes as operations start and end, so a
+    /// server asks again each time it has fed the socket or sent something for it.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.operations.iter().filter(|operation| !operation.shared.open.load(Acquire)).filter_map(|operation| operation.deadline).min()
+    }
+
+    /// Stops the operations whose time was over by `now`. What comes of that is sent as
+    /// anything is ([`next`](Socket::next)).
+    pub fn expire(&mut self, now: Instant) {
+        for operation in &mut self.operations {
+            if operation.deadline.is_some_and(|deadline| deadline <= now) {
+                operation.deadline = None;
+                // A subscription that opened in the time it had goes on.
+                if !operation.shared.open.load(Acquire) {
+                    operation.shared.stop.now();
+                }
+            }
+        }
     }
 
     /// Whether the connection is to be closed: [`next`](Socket::next) says with what.
@@ -275,15 +383,25 @@ impl<'a> Socket<'a> {
                     Some(Err(Unread::Shape(wrong))) => return self.close(4400, format!("in the `payload` of a `subscribe`, {wrong}")),
                     None => return self.close(4400, "a `subscribe` has no `payload`"),
                 };
+                if self.operations.len() >= self.most {
+                    let mut text = b"{\"id\":".to_vec();
+                    write_json_str(&mut text, &id);
+                    text.extend_from_slice(b",\"type\":\"error\",\"payload\":[{\"message\":");
+                    write_json_str(&mut text, &format!("this connection runs {} operations, which is as many as it may: one of them is to end first", self.most));
+                    text.extend_from_slice(b"}]}");
+                    // An id is a string that was read, and the rest is written here.
+                    self.outbox.push_back(String::from_utf8(text).expect("a message is UTF-8"));
+                    return;
+                }
                 let Params { document, operation, variables } = asked;
-                let subscribing = self.endpoint.service().subscribe(&document.unwrap_or_default(), operation.as_deref(), variables.as_deref(), self.request);
-                let waiting: Waiting<'a> = Box::pin(async move {
-                    match subscribing.await {
-                        Ok(subscription) => ask(subscription).await,
-                        Err(refusal) => Step::Refused(refusal),
-                    }
-                });
-                self.start(Operation { id: id.into_owned(), waiting });
+                // The document is read and planned here, and what is wrong with it is said
+                // when the operation is first asked what it has.
+                let service = self.endpoint.service();
+                let prepared = service.prepare(&document.unwrap_or_default(), operation.as_deref());
+                let shared = Arc::new(Shared::default());
+                let running = Box::pin(run(service, prepared, variables.map(Cow::into_owned), self.request, shared.clone()));
+                let deadline = self.time.and_then(|time| Instant::now().checked_add(time));
+                self.start(Operation { id: id.into_owned(), running, shared, deadline });
             }
             "complete" => match message.id {
                 // An id that no operation runs under is one that ended already.
@@ -313,28 +431,41 @@ impl<'a> Socket<'a> {
         if let Some(text) = self.outbox.pop_front() {
             return Poll::Ready((Frame::Text(text), None));
         }
+        // What stops the connection stops each of its operations, which have stops of their
+        // own.
+        if self.request.stop.is_some_and(|stop| stop.listen(cx.waker())) {
+            for operation in self.operations.iter().filter(|operation| !operation.shared.stop.is_set()) {
+                operation.shared.stop.now();
+            }
+        }
         let running = self.operations.len();
         for offset in 0..running {
             let at = (self.turn + offset) % running;
-            let Poll::Ready(step) = self.operations[at].waiting.as_mut().poll(cx) else { continue };
+            let operation = &mut self.operations[at];
+            let ended = operation.running.as_mut().poll(cx);
+            // An operation that has left an answer waits for it to be taken, and has not
+            // ended.
+            let left = operation.shared.take();
+            if left.is_none() && ended.is_pending() {
+                continue;
+            }
             let mut text = b"{\"id\":".to_vec();
-            write_json_str(&mut text, &self.operations[at].id);
-            let reply = match step {
-                Step::Next(subscription, reply) => {
+            write_json_str(&mut text, &operation.id);
+            let reply = match (left, ended) {
+                (Some(reply), _) => {
                     text.extend_from_slice(b",\"type\":\"next\",\"payload\":");
                     text.extend_from_slice(&self.endpoint.written(&reply));
-                    self.operations[at].waiting = Box::pin(ask(subscription));
                     self.turn = at + 1;
                     Some(reply)
                 }
-                Step::Refused(refusal) => {
+                (None, Poll::Ready(Some(refusal))) => {
                     text.extend_from_slice(b",\"type\":\"error\",\"payload\":");
                     text.extend_from_slice(&refusal.errors_json());
                     self.operations.remove(at);
                     self.turn = at;
                     Some(Reply::Refused(refusal))
                 }
-                Step::Ended => {
+                (None, _) => {
                     text.extend_from_slice(b",\"type\":\"complete\"");
                     self.operations.remove(at);
                     self.turn = at;
@@ -347,14 +478,6 @@ impl<'a> Socket<'a> {
             return Poll::Ready((Frame::Text(text), reply));
         }
         Poll::Pending
-    }
-}
-
-/// Asks a subscription for its next answer.
-async fn ask(mut subscription: Subscription<'_>) -> Step<'_> {
-    match subscription.next().await {
-        Some(reply) => Step::Next(subscription, reply),
-        None => Step::Ended,
     }
 }
 

@@ -405,7 +405,7 @@ impl Kit {
             let takes_events = accept.is_some_and(|accept| accept.to_ascii_lowercase().contains(EVENTS));
             let before = root.calls.load(Ordering::Relaxed);
             match block_on(endpoint.serve(http, request)) {
-                manifold_http::Answer::Whole(served) => {
+                manifold_http::Answer::Whole(served, _) => {
                     let served = Answer::from(served);
                     let same = match accept {
                         // It takes no media type that a response is in.
