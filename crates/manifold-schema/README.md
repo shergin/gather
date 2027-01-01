@@ -78,8 +78,8 @@ The crate needs Rust 1.86 or later. It has no `unsafe` code, and its only depend
 
 Licensed under either of
 
-- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/shergin/manifold/blob/main/LICENSE-MIT)
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/HEAD/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/HEAD/LICENSE-MIT)
 
 at your option.
 

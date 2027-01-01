@@ -334,8 +334,8 @@ type system and the engine of the same project, and `hifijson`, which reads the 
 
 Licensed under either of
 
-- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/shergin/manifold/blob/main/LICENSE-MIT)
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/HEAD/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/HEAD/LICENSE-MIT)
 
 at your option.
 

@@ -235,7 +235,7 @@ pure can have one. See [Limits](#limits).
 
 The module documentation of `manifold::resolve` lists what a resolver may return: objects by
 reference or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
-`manifold-macros`](https://github.com/shergin/manifold/blob/main/crates/manifold-macros/README.md)
+`manifold-macros`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-macros/README.md)
 has the options of the macros. Interfaces, unions, enums, input objects and scalars are derived from
 Rust types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
@@ -324,10 +324,10 @@ the `Subscription` drops the stream.
 `Service`. It takes the method, the query of the URL, two headers and the body, and gives the
 status, the content type and the body to send back. It can be told what an error has as its
 `extensions`. The server is yours. The [README of
-`manifold-http`](https://github.com/shergin/manifold/blob/main/crates/manifold-http/README.md) has
+`manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) has
 an example, and says what it does and does not do.
 
-[`examples/server`](https://github.com/shergin/manifold/tree/main/examples/server) is a small
+[`examples/server`](https://github.com/shergin/manifold/tree/HEAD/examples/server) is a small
 lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
 uses every part of the typed front end: each derive, each form of a resolver, loaders, context
 values, limits and codes of errors. `cargo run -p manifold-example` starts it, and its README has
@@ -716,8 +716,8 @@ say nothing about any published library's speed.
 
 Licensed under either of
 
-- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/shergin/manifold/blob/main/LICENSE-MIT)
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/HEAD/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/HEAD/LICENSE-MIT)
 
 at your option.
 
