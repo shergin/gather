@@ -333,6 +333,41 @@ async fn the_bound_holds_around_a_layer() {
     }
 }
 
+/// The place of a WebSocket is among the extensions of its request, as its peer is. A layer that does
+/// not pass them on takes it out of the bound.
+#[tokio::test]
+async fn a_layer_that_drops_the_extensions_drops_the_place() {
+    let kit = Kit::new();
+    let served = serve_with(&kit.handler, |server| server.connections(1).wrap(|inner| Bare { inner })).await;
+    let mut client = connect(served.address).await;
+    ask(served.address, "{ hello }").await.unwrap().is(200, HELLO);
+    client.say(PING).await;
+    assert_eq!(client.hear().await, PONG);
+}
+
+/// A layer that passes a request on without its extensions, but for what hyper upgrades it with.
+#[derive(Clone)]
+struct Bare<S> {
+    inner: S,
+}
+
+impl<S: tower_service::Service<http::Request<B>>, B> tower_service::Service<http::Request<B>> for Bare<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> S::Future {
+        let upgrade = request.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
+        request.extensions_mut().clear();
+        upgrade.map(|upgrade| request.extensions_mut().insert(upgrade));
+        self.inner.call(request)
+    }
+}
+
 /// A layer that notes who each request is from.
 #[derive(Clone)]
 struct Noted<S> {

@@ -292,6 +292,19 @@ fn the_order_of_the_ends() {
     assert_eq!(said(&mut socket), waited_last("5", 1));
 }
 
+/// Whose turn it is stays whose turn it is.
+#[test]
+fn a_subscription_that_is_let_go_takes_no_turn_with_it() {
+    let kit = Kit::new();
+    let mut socket = kit.connect();
+    for (id, document) in [("1", "{ hello }".to_owned()), ("2", listen("a")), ("3", "{ hello }".to_owned())] {
+        socket.receive(&subscribe(id, &document));
+    }
+    assert_eq!(said_first(&mut socket, 1), [data("1", HELLO)]);
+    socket.wind_down();
+    assert_eq!(said(&mut socket), [data("3", HELLO), complete("1"), complete("3"), AWAY.to_owned()]);
+}
+
 /// The client may be done with one before the server has left: with a query, with a subscription,
 /// and with the answer to an event that is being made.
 #[test]
