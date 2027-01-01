@@ -220,18 +220,29 @@ fn chosen<'r>(kit: &Kit, accept: Option<&str>, choice: Choice, requests: impl In
             (Choice::Either, Asks::Unplanned) => None,
         };
         match block_on(kit.endpoint.serve(http, Request::default())) {
-            Answer::Whole(response, _) => {
+            Answer::Whole(response, reply) => {
                 assert_ne!(streams, Some(true), "{http:?}\nis answered with {response:?}");
                 // What a client that takes events only is told all the same is in the media type
                 // of the specification.
                 let alone = choice == Choice::Events && alike.status == 406;
                 assert_eq!(response, if alone { taking_all } else { alike }, "{http:?}");
+                let right = match response.status {
+                    200 | 294 => matches!(reply, Some(Reply::Answered(_))),
+                    405 | 406 | 415 => reply.is_none(),
+                    // The endpoint refuses some of these, and the service others.
+                    _ => !matches!(reply, Some(Reply::Answered(_))),
+                };
+                assert!(right, "{http:?}\nis answered with {response:?} from {reply:?}");
                 if choice == Choice::Response && matches!(asked.asks, Asks::Subscription(_)) {
                     assert!(matches!(response.status, 406 | 422), "a subscription has no one answer: {response:?}");
                 }
             }
             Answer::Events(mut body) => {
+                let is_stream = body.is_stream();
                 let sent = sent(&mut body);
+                // A subscription that was refused has no stream of its own.
+                let opened = matches!(&asked.asks, Asks::Subscription(answers) if !answers.iter().any(|answer| answer.contains("errors")));
+                assert_eq!((is_stream, body.is_stream()), (opened, opened), "{http:?}\nis answered with {sent}");
                 assert_ne!(streams, Some(false), "{http:?}\nis answered with {sent}");
                 let expected = match &asked.asks {
                     Asks::Subscription(answers) => answers.clone(),
@@ -468,6 +479,60 @@ fn damaged_accept_headers() {
                 assert!(accept.to_ascii_lowercase().contains(EVENTS), "{accept:?}");
                 assert!(told(sent(&mut body).as_bytes()).1, "{accept:?}");
             }
+        }
+    }
+}
+
+/// What a server holds to a deadline and what not, and what it logs for one response: for each
+/// that a request may come to.
+#[test]
+fn whether_events_go_on_and_what_a_response_was_written_from() {
+    #[derive(Debug, PartialEq)]
+    enum Is {
+        Stream,
+        OneAnswer,
+        Answered,
+        Refused,
+        Wrong,
+    }
+    const EITHER: &str = "application/json, text/event-stream";
+    let kit = Kit::new();
+    let (query, mutation, failing) = (asking("{ hello }"), asking("mutation { add(by: 0) }"), asking(r#"{ must(with: "no") }"#));
+    let (syntax, validation) = (asking("{"), asking("{ nothing }"));
+    let (count, empty, refused) = (asking("subscription { count(to: 1) }"), asking("subscription { count(to: 0) }"), asking(r#"subscription { refuse(with: "no") }"#));
+    let variables = r#"{"query":"query ($name: String!) { hello(name: $name) }","variables":{"name":1}}"#;
+    let to = r#"{"query":"subscription ($to: Int!) { count(to: $to) }"}"#;
+    for (http, events, either, response) in [
+        (post(&count), Is::Stream, Is::Stream, Is::Refused),
+        (post(&empty), Is::Stream, Is::Stream, Is::Refused),
+        // Which steps refuse a subscription: its variables, and its opening.
+        (post(to), Is::OneAnswer, Is::OneAnswer, Is::Refused),
+        (post(&refused), Is::OneAnswer, Is::OneAnswer, Is::Refused),
+        (post(&query), Is::OneAnswer, Is::Answered, Is::Answered),
+        (get("query=%7Bhello%7D"), Is::OneAnswer, Is::Answered, Is::Answered),
+        (post(&mutation), Is::OneAnswer, Is::Answered, Is::Answered),
+        (post(&failing), Is::OneAnswer, Is::Answered, Is::Answered),
+        (post(&syntax), Is::OneAnswer, Is::Refused, Is::Refused),
+        (post(&validation), Is::OneAnswer, Is::Refused, Is::Refused),
+        (post(variables), Is::OneAnswer, Is::Refused, Is::Refused),
+        (post("{}"), Is::OneAnswer, Is::Wrong, Is::Wrong),
+        (post("NONSENSE"), Is::OneAnswer, Is::Wrong, Is::Wrong),
+        (HttpRequest { method: "PUT", ..post(&count) }, Is::Wrong, Is::Wrong, Is::Wrong),
+        (HttpRequest { content_type: None, ..post(&query) }, Is::Wrong, Is::Wrong, Is::Wrong),
+        (get("query=mutation%7Badd(by:0)%7D"), Is::Wrong, Is::Wrong, Is::Wrong),
+    ] {
+        for (accept, expected) in [(EVENTS, events), (EITHER, either), ("application/json", response), ("text/html", Is::Wrong)] {
+            let http = HttpRequest { accept: Some(accept), ..http };
+            let found = match block_on(kit.endpoint.serve(http, Request::default())) {
+                Answer::Events(body) if body.is_stream() => Is::Stream,
+                Answer::Events(_) => Is::OneAnswer,
+                Answer::Whole(response, Some(reply)) => {
+                    assert_eq!(response.body, reply.to_json(), "{http:?}");
+                    if matches!(reply, Reply::Answered(_)) { Is::Answered } else { Is::Refused }
+                }
+                Answer::Whole(_, None) => Is::Wrong,
+            };
+            assert_eq!(found, expected, "{http:?}");
         }
     }
 }
