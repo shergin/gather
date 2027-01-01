@@ -312,6 +312,11 @@ impl Events {
     /// Reads the last event, and that the response ends with it.
     async fn complete(mut self) {
         assert_eq!(self.next().await, ("event: complete".to_owned(), "data:".to_owned()));
+        self.ended().await;
+    }
+
+    /// Reads that the response ends, with no event before that.
+    async fn ended(mut self) {
         assert_eq!(timeout(PATIENCE, self.0.read(&mut [0])).await.unwrap().unwrap(), 0);
     }
 }
@@ -519,8 +524,9 @@ async fn a_server_that_is_told_to_end_finishes_what_it_has_begun() {
         };
         timeout(PATIENCE, begun).await.unwrap();
         shutdown.send(()).unwrap();
-        events.complete().await;
-        // The subscription ends, the query is answered whole, and then the connection is closed.
+        // A subscription is let go with nothing said of it, neither `complete` nor `error`. The
+        // query is answered whole, and then the connection is closed.
+        events.ended().await;
         let mut said = Vec::new();
         let code: u16 = loop {
             match socket.message().await {
@@ -528,9 +534,7 @@ async fn a_server_that_is_told_to_end_finishes_what_it_has_begun() {
                 message => said.push(message.into_text().unwrap().to_string()),
             }
         };
-        let (ended, answered): (Vec<_>, Vec<_>) = said.into_iter().partition(|text| text.starts_with(r#"{"id":"1""#));
-        assert_eq!(ended, [r#"{"id":"1","type":"complete"}"#]);
-        assert_eq!(answered, [format!(r#"{{"id":"3","type":"next","payload":{data}}}"#), r#"{"id":"3","type":"complete"}"#.to_owned()]);
+        assert_eq!(said, [format!(r#"{{"id":"3","type":"next","payload":{data}}}"#), r#"{"id":"3","type":"complete"}"#.to_owned()]);
         assert_eq!(code, 1001);
     });
     check(&answer, 200, data);

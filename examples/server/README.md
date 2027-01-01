@@ -13,8 +13,8 @@ cargo run -p manifold-example
 
 It serves `http://127.0.0.1:8080/graphql`. The environment variable `ADDRESS` gives another address,
 such as `127.0.0.1:3000`. Ctrl-C ends it: queries and mutations that run go on to their answers,
-subscriptions are ended, and the process exits when every connection has ended, or after 2 seconds,
-which is the time that a request has.
+subscriptions are let go, and the process exits when every connection has ended, or after 3 seconds,
+one more than a request has.
 
 ## Where to look
 
@@ -146,9 +146,10 @@ event: next
 data: {"data":{"reviewAdded":{"rating":4,"text":"Lonely.","reader":{"name":"Cleo"},"book":{"title":"The Last Man","averageRating":4}}}}
 ```
 
-It goes on until either side ends it. When the server is the one, the last event is `complete`. A
-subscription to a book that is not there is refused, with an event that has the error and its code,
-`NOT_FOUND`.
+It goes on until the client closes the connection, or the server ends. Then the stream ends with no
+`complete`, which would say that the subscription is over: a client library that sees it end like
+that asks again, and hears of the next review from the server that answers by then. A subscription to
+a book that is not there is refused, with an event that has the error and its code, `NOT_FOUND`.
 
 ## A WebSocket
 
