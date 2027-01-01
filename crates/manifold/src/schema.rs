@@ -831,6 +831,7 @@ pub struct SchemaBuilder {
     /// field's name, the object type. They are declared when the schema is built, when the
     /// object type has all its fields.
     alike: Vec<(TypeId, Box<str>, TypeId)>,
+    introspection: bool,
 }
 
 impl Default for SchemaBuilder {
@@ -850,6 +851,7 @@ impl SchemaBuilder {
             registered: HashMap::new(),
             unions: HashMap::new(),
             alike: Vec::new(),
+            introspection: true,
         }
     }
 
@@ -1160,6 +1162,18 @@ impl SchemaBuilder {
         self
     }
 
+    /// Says whether the schema answers for itself: the fields `__schema` and `__type`. It does
+    /// unless this says not, and a request that selects one of them is then refused before
+    /// anything runs. `__typename` is answered either way.
+    ///
+    /// This is for a schema that is nobody's to read but its own clients'. It keeps the schema
+    /// from being read off in one request, and hides nothing: a document that is refused
+    /// still says which field its type does not have.
+    pub fn introspection(&mut self, answered: bool) -> &mut Self {
+        self.introspection = answered;
+        self
+    }
+
     /// The schema as data, while it is built: for what this builder has no word for, such
     /// as directives of the schema's own.
     pub fn data(&mut self) -> &mut data::SchemaBuilder {
@@ -1208,6 +1222,7 @@ impl SchemaBuilder {
         }
         let schema = Arc::new(self.data.build().map_err(SchemaError::Schema)?);
         let mut map = KernelMap::builder(schema.clone());
+        map.introspection(self.introspection);
         for rows in self.rows {
             rows(&mut map);
         }
