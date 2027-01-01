@@ -1157,7 +1157,6 @@ fn parameters_that_are_rust_compile() {
 /// The same bound on the struct and on its block, where only what is said of a list says that
 /// what is in it borrows nothing.
 #[test]
-#[ignore = "a block does not see that a parameter is `'static` if a bound of another type says so"]
 fn a_block_bounded_through_another_type_compiles() {
     let source = "trait Kept: Send + Sync + 'static {}
 #[derive(Object)] #[graphql(name = \"Shelf\")] struct Shelf<T> where Vec<T>: Kept { #[graphql(skip)] items: Vec<T>, x: i32 }

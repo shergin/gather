@@ -1146,42 +1146,23 @@ fn a_field_that_is_deprecated_too() {
     check(&built(b), &[("Query.x", two), ("Query.y", two), ("Query.z", one), ("Query.hand", one)]);
 }
 
-/// The same place for what else can be deprecated: a value of an enum and a field of an input
-/// object.
+/// The same place on what else can be deprecated: a value of an enum and a field of an input
+/// object, which have the rest of what is said of them too.
 #[test]
-#[ignore = "on a value of an enum and on a field of an input object, `@deprecated` comes before the directives"]
 fn what_else_is_deprecated_too() {
-    check(&deprecated_members(), &[("Color.RED", r#"@tag(name: "a") @deprecated(reason: "old")"#), ("Wanted.size", r#"@tag(name: "a") @deprecated(reason: "old")"#)]);
-}
-
-/// A value of an enum and a field of an input object with both, wherever `@deprecated` is.
-#[test]
-fn a_value_and_an_input_that_are_deprecated_too() {
-    let schema = deprecated_members();
-    let (color, wanted) = (schema.definition().type_named("Color").unwrap(), schema.definition().type_named("Wanted").unwrap());
-    let (red, size) = (color.value("RED").unwrap(), wanted.input_field("size").unwrap());
-    assert_eq!((red.deprecation(), size.deprecation()), (Some("old"), Some("old")));
-    assert_eq!((red.description(), size.description()), (Some("Like a rose."), Some("In pages.")));
-    assert_eq!(size.default_value(), Some(&Value::from(1)));
-    for directives in [red.directives(), size.directives()] {
-        let mut names: Vec<_> = directives.iter().map(|directive| directive.name()).collect();
-        names.sort();
-        assert_eq!(names, ["deprecated", "tag"]);
-    }
-}
-
-fn deprecated_members() -> Schema {
     #[derive(Enum, Clone, Copy)]
     enum Color {
         /// Like a rose.
-        #[graphql(directives = [tag("a")], deprecated = "old")]
+        #[graphql(directives = [tag("a"), tag("b")], deprecated = "old")]
         Red,
+        #[graphql(deprecated, directives = [])]
+        Blue,
     }
 
     #[derive(InputObject, Clone)]
     struct Wanted {
         /// In pages.
-        #[graphql(directives = [tag("a")], deprecated = "old", default = 1)]
+        #[graphql(deprecated = "old", directives = [tag("a")], default = 1)]
         size: i32,
     }
 
@@ -1190,12 +1171,25 @@ fn deprecated_members() -> Schema {
 
     #[resolvers]
     impl Query {
-        fn x(&self, color: Color, wanted: Wanted) -> i32 {
+        fn x(&self, #[graphql(default = Color::Blue)] color: Color, wanted: Wanted) -> i32 {
             color as i32 + wanted.size
         }
     }
 
-    schema::<Query>()
+    let schema = schema::<Query>();
+    check(
+        &schema,
+        &[
+            ("Color.RED", r#"@tag(name: "a") @tag(name: "b") @deprecated(reason: "old")"#),
+            ("Color.BLUE", r#"@deprecated(reason: "No longer supported")"#),
+            ("Wanted.size", r#"@tag(name: "a") @deprecated(reason: "old")"#),
+        ],
+    );
+    let (color, wanted) = (schema.definition().type_named("Color").unwrap(), schema.definition().type_named("Wanted").unwrap());
+    let (red, size) = (color.value("RED").unwrap(), wanted.input_field("size").unwrap());
+    assert_eq!((red.deprecation(), size.deprecation()), (Some("old"), Some("old")));
+    assert_eq!((red.description(), size.description()), (Some("Like a rose."), Some("In pages.")));
+    assert_eq!(size.default_value(), Some(&Value::from(1)));
 }
 
 /// An interface has a field as an object type has it, and not its directives or those of its
@@ -1546,7 +1540,6 @@ fn one_that_may_not_stand_there() {
 
 /// One that is applied to one thing twice, and is not defined, is said of that thing once.
 #[test]
-#[ignore = "a directive that is not defined is said as often as it is applied to a thing"]
 fn one_that_is_not_defined_and_is_there_twice() {
     #[derive(Object)]
     struct Query {

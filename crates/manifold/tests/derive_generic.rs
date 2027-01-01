@@ -1375,7 +1375,7 @@ fn a_block_is_found_however_it_is_written() {
             #[graphql(name = "Kept")]
             pub struct Page<T> where Vec<T>: Kept { #[graphql(skip)] items: Vec<T>, x: i32 }
             #[resolvers]
-            impl<T: 'static> Page<T> where Vec<T>: Kept { async fn found(all: Vec<&Self>) -> Vec<i32> { all.iter().map(|page| page.items.len() as i32).collect() } }
+            impl<T> Page<T> where Vec<T>: Kept { async fn found(all: Vec<&Self>) -> Vec<i32> { all.iter().map(|page| page.items.len() as i32).collect() } }
         }
     }
 }
