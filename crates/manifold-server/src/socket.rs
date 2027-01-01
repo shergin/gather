@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use manifold_engine::{Context, Request as EngineRequest};
 use manifold_http::{Close, Frame, Hello, Socket};
 use manifold_plan::Reply;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout};
@@ -144,10 +144,15 @@ async fn converse<G: Gate>(open: Open<G>, head: Parts, upgrading: OnUpgrade) {
             while let Some(Ok(_)) = wire.next().await {}
             // Where the frames gave up, on a message that is too long say, more of it may
             // still be on its way. A connection that is closed with bytes unread is reset,
-            // and the client may lose the close with it: so what comes is read, as bytes,
-            // until the client ends the connection or the time for all this is over.
-            let mut rest = [0; 4096];
-            while broken && wire.get_mut().read(&mut rest).await.is_ok_and(|read| read > 0) {}
+            // and the client may lose the close with it. So the server ends its own half,
+            // which is the end that a client waits for once it has heard a close, and reads
+            // what still comes, as bytes, until the client ends its half or the time for all
+            // this is over.
+            if broken {
+                let _ = wire.get_mut().shutdown().await;
+                let mut rest = [0; 4096];
+                while wire.get_mut().read(&mut rest).await.is_ok_and(|read| read > 0) {}
+            }
         }
     })
     .await;
