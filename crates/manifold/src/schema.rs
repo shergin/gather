@@ -181,11 +181,7 @@ pub const ID: Type<Leaf> = built_in(TypeId::ID);
 /// let user = b.register::<User>();
 /// assert_eq!(user.id(), b.register::<User>().id());
 /// ```
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not the rows of an object type",
-    note = "a struct that is an object type derives `Object`",
-    note = "a method that returns `Load<L>` resolves a field of objects, which the loader's values are the rows of: a loader of anything else is asked from an `async` method, with `get(key).await`"
-)]
+#[diagnostic::on_unimplemented(message = "`{Self}` is not the rows of an object type", note = "a struct that is an object type derives `Object`")]
 pub trait ObjectType: AnyRow + Sized {
     /// The name of the object type in a schema.
     const NAME: &'static str;

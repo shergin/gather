@@ -107,17 +107,18 @@ macro_rules! pointer_output {
 pointer_output!(&T, Box<T>, Arc<T>);
 
 /// A load is what its loader finds, or nothing: a method that returns `Load<L>` resolves a
-/// field of the object type that the loader's values are the rows of, nullable. (A load
-/// resolves objects; a loader of anything else is asked from an `async` method, with
-/// `get(key).await`.)
+/// field of the type that the loader's values have as the result of a field. Nothing is null,
+/// so the type is nullable; and where it is a list nothing is an empty list, so it stays as it
+/// is: a loader of `User`s makes a `User`, one of `Vec<Review>`s a `[Review!]!`.
 impl<L: Loader> OutputType for Load<L>
 where
-    L::Value: ObjectType,
+    L::Value: OutputType,
 {
-    type Kind = Object<L::Value>;
+    type Kind = <L::Value as OutputType>::Kind;
 
     fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> {
-        object_type::<L::Value>(schema).or_null()
+        let found = L::Value::ty(schema);
+        if found.written().depth() > 0 { found } else { found.or_null() }
     }
 }
 

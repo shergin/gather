@@ -10,7 +10,7 @@
 //!   | `fn(&P, ..)` | pure: the writer calls it for each object |
 //!   | `async fn(&P, ..)` | effect: one future per object of a frame |
 //!   | `async fn(Vec<&P>, ..)` | effect: one call per frame, with every parent |
-//!   | `fn(&P, ..) -> Load<L>` | effect: a load written as data |
+//!   | `fn(&P, ..) -> Load<L>` | effect: a load written as data, which yields what `&L::Value` does |
 //!
 //!   After the parent a resolver takes up to four more parameters, each found by its type
 //!   ([`crate::param`]).
@@ -925,7 +925,8 @@ impl<K, How, R: Yielded<K, How>, E: Into<Failure>> Batched<K, how::Tried<how::Ro
     label = "not a resolver for this field",
     note = "a leaf takes `fn(&{P}) -> T` or `async fn(&{P}) -> T` with `T: Output`",
     note = "an object takes a function of `&{P}` that returns `&C` or `C`; a list takes one that returns `&[C]` or `Vec<C>`, or a `Vec` of items: `&C`, `Option` or `Result` of an item, or lists again; `Option` and `Result` of these are accepted; a batch `async fn(Vec<&{P}>)` returns a `Vec` of them",
-    note = "a field of an interface or a union whose object types are different Rust types (`Member`) takes a row, `&C` or `C`, of a type that says it is an object type (`ObjectType`, which `derive(Object)` writes); a row of any other type is made the engine's object, `Object::from(&row)`; a Rust enum that derives `Union` or `Interface` is taken by value or by reference; for a list, a `Vec` of these; a load does not resolve such a field yet",
+    note = "a field of an interface or a union whose object types are different Rust types (`Member`) takes a row, `&C` or `C`, of a type that says it is an object type (`ObjectType`, which `derive(Object)` writes); a row of any other type is made the engine's object, `Object::from(&row)`; a Rust enum that derives `Union` or `Interface` is taken by value or by reference; for a list, a `Vec` of these",
+    note = "a load, `fn(&{P}, ..) -> Load<L>`, resolves a field that a function which returns `&L::Value` does",
     note = "an `async` resolver's future must be `Send`; a resolver takes at most four parameters after its parent; a batch takes its parents as `Vec<&{P}>`",
     note = "a closure needs its parameter types written out, and `by_ref(..)` if it returns a borrow of its argument; the module `resolve` lists every form"
 )]
@@ -946,7 +947,7 @@ pub mod form {
     /// `async fn(Vec<&P>, ..) -> R`.
     pub struct Batch<How, Params>(PhantomData<fn() -> (How, Params)>);
     /// `fn(&P, ..) -> Load<L>`.
-    pub struct Loaded<L, Params>(PhantomData<fn() -> (L, Params)>);
+    pub struct Loaded<L, How, Params>(PhantomData<fn() -> L>, PhantomData<fn() -> (How, Params)>);
     /// An [`EffectKernel`](manifold_engine::EffectKernel) written by hand.
     pub struct Effect;
     /// A [`PureKernel`](manifold_engine::PureKernel) written by hand.
@@ -1099,31 +1100,20 @@ where
 }
 
 /// A load written as data: a function of the parent and typed parameters, usually
-/// `Lookup<L>`, that returns `Load<L>`. The field's objects are the loader's values.
-impl<P, C, L, Params, F> Resolver<P, Object<C>, form::Loaded<L, Params>> for F
+/// `Lookup<L>`, that returns `Load<L>`. The field is resolved as by a resolver that returns a
+/// reference to what the loader found.
+impl<P, K, L, How, Params, F> Resolver<P, K, form::Loaded<L, How, Params>> for F
 where
     P: 'static,
-    L: Loader<Value = C>,
+    K: Kind + 'static,
+    L: Loader,
+    How: 'static,
     Params: ParamList + 'static,
     F: for<'a> Call<'a, P, Params, Out = Load<L>> + 'static,
+    for<'a> &'a L::Value: Yielded<K, How>,
 {
     fn kernel(self) -> Kernel {
-        Kernel::Effect(Box::new(LoadField::<P, L, Params, F>::new(self, None)))
-    }
-}
-
-/// A load written as data at a field of an abstract type: each loaded object says which
-/// object type it is, and goes to the position for it.
-impl<P, C, L, Params, F> Resolver<P, OneOf<C>, form::Loaded<L, Params>> for F
-where
-    P: 'static,
-    C: Typed,
-    L: Loader<Value = C>,
-    Params: ParamList + 'static,
-    F: for<'a> Call<'a, P, Params, Out = Load<L>> + 'static,
-{
-    fn kernel(self) -> Kernel {
-        Kernel::Effect(Box::new(LoadField::<P, L, Params, F>::new(self, Some(C::object))))
+        Kernel::Effect(Box::new(LoadField::<P, K, L, How, Params, F>(self, PhantomData)))
     }
 }
 

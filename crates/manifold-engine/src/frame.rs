@@ -44,6 +44,16 @@ pub struct Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowId(pub(crate) u32);
 
+/// What one field holds for one row, for other rows to be given the same
+/// ([`Frame::share`]). Like a [`RowId`], it is good in the scope that it is from and nowhere
+/// else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultId {
+    row: u32,
+    /// The field that holds it. Its position is the row's.
+    field: u16,
+}
+
 /// The scope being resolved, as a task or a batcher is handed it.
 pub struct Scope<'d, 's> {
     pub(crate) core: &'d mut Core<'s>,
@@ -346,6 +356,50 @@ impl<'s> Frame<'_, 's> {
                 Some(RowId(self.core.arrive(pos, row)))
             }
         }
+    }
+
+    /// What this field holds for row `index`, for other rows to be given it. `None` if it
+    /// holds nothing: no result was reported, the request does not want the field, or it is
+    /// cut short and did not take the result.
+    #[track_caller]
+    pub fn result(&self, index: usize) -> Option<ResultId> {
+        (!self.unset(index)).then(|| ResultId { row: self.number(index), field: self.target.field })
+    }
+
+    /// Gives row `index` what `result` is, whatever it is: an object or a list of objects,
+    /// which the two rows then share, so that the work below them runs once; a leaf; null; or
+    /// a failure. It takes no room of the request's budget that the first did not take.
+    ///
+    /// The result is of this field, of this frame or another, or of a field that is
+    /// [alike](Frame::alike). Panics if it is of any other.
+    #[track_caller]
+    pub fn share(&mut self, index: usize, result: ResultId) {
+        let number = self.number(index);
+        if !self.wanted() {
+            return;
+        }
+        let from = self.core.store.at(result.row);
+        assert!(self.holds_alike(from, result.field), "a result was shared with field `{}`, which is not declared as the one it is of is", self.field().name);
+        let col = self.core.plan.pos(from).fields[usize::from(result.field)].col;
+        let slot = self.core.store.slot(result.row, col);
+        self.core.store.set(number, self.field().col, slot);
+    }
+
+    /// Whether this field can be given the results of the field that `other` reports: it is
+    /// declared as the same type, and its objects go to the same positions. Where that is so,
+    /// two frames may share what a batcher found for them ([`Frame::share`]). Objects and lists
+    /// of them may differ in whether the whole may be null, which is for the writer to see.
+    pub fn alike(&self, other: Target) -> bool {
+        self.holds_alike(other.pos, other.field)
+    }
+
+    fn holds_alike(&self, pos: Pos, field: u16) -> bool {
+        if (pos, field) == (self.target.pos, self.target.field) {
+            return true;
+        }
+        let (own, other) = (self.field(), &self.core.plan.pos(pos).fields[usize::from(field)]);
+        let same_type = own.ty == other.ty || (own.ty.is_object() && own.ty.non_null() == other.ty.non_null());
+        same_type && own.children == other.children
     }
 
     /// The position this field's objects go to: the one for object type `object`, or the

@@ -56,7 +56,7 @@ mod ty;
 mod writer;
 
 pub use exec::{Budget, Cut, Error, PathStep, Request, Response, Stop, execute, execute_serial};
-pub use frame::{Encoded, Frame, ItemList, Needed, Object, Raw, RowId, Scope, Target, Yield};
+pub use frame::{Encoded, Frame, ItemList, Needed, Object, Raw, ResultId, RowId, Scope, Target, Yield};
 pub use kernel::{Batcher, EffectKernel, FieldCx, Kernel, KernelId, KernelSet, Manifest, PureKernel, Requirement};
 pub use observe::{Observer, Span, Work, WorkKind};
 pub use owners::{KeptId, OwnerSet};
