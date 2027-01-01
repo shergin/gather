@@ -523,7 +523,8 @@ with 413, and with 404 at another path. Over HTTP/1.1 the rest of the body is re
 away. A connection that is closed while its client still sends is reset, and the client may see that
 and not the answer. At most 16 MiB are read so, for at most 5 seconds. Nothing is read if
 `Content-Length` says that there is more than that, nor for a client that sent
-`Expect: 100-continue` and was not asked for its body.
+`Expect: 100-continue` and was not asked for its body. A 408, for a body that did not come in time,
+is sent without that, and a client that still sends may miss it.
 
 What is asked of a document before it runs is set on the `Service`: how long its text may be, and
 the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
@@ -643,8 +644,8 @@ handler is mounted in.
 - **A log of HTTP.** A layer, such as `TraceLayer` of `tower-http`. `Gate::replied` is told of
   replies, and not of statuses.
 - **A time for each event of a subscription.** Its budget is the bound on it, and the grace of a
-  server that winds down. A resolver that may
-  hang has to have a time of its own, with `tokio::time::timeout`.
+  server that winds down. A resolver that may hang has to have a time of its own, with
+  `tokio::time::timeout`.
 
 ## Status
 
