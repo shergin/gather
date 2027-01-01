@@ -294,7 +294,7 @@ async fn below(parent: &Item, bed: &Bed) -> Item {
 }
 
 fn one(parent: &Item, items: Lookup<ItemList<1>>) -> Load<ItemList<1>> {
-    items.one(parent.id)
+    items.load(parent.id)
 }
 
 async fn batch(parents: Vec<&Item>, bed: &Bed) -> Vec<i64> {

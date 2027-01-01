@@ -51,8 +51,8 @@ fn one_loader_feeds_two_positions() {
     let mut b = Operation::builder();
     let (root, row, left, right) = (b.position::<Root>(), b.position::<Row>(), b.position::<Item>(), b.position::<Item>());
     b.field(root, "rows", row.list(), |root: &Root| -> Vec<Row> { root.0.iter().map(|row| Row { ..*row }).collect() });
-    b.field(row, "left", left.object(), |row: &Row, items: Lookup<Items>| -> Load<Items> { items.one(row.left) });
-    b.field(row, "right", right.object(), |row: &Row, items: Lookup<Items>| -> Load<Items> { items.one(row.right) });
+    b.field(row, "left", left.object(), |row: &Row, items: Lookup<Items>| -> Load<Items> { items.load(row.left) });
+    b.field(row, "right", right.object(), |row: &Row, items: Lookup<Items>| -> Load<Items> { items.load(row.right) });
     b.field(left, "id", Ty::INT, async |item: &Item| item.id as i64);
     b.field(right, "twice", Ty::INT, |item: &Item| 2 * item.id as i64);
     let operation = b.build();

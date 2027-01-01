@@ -795,9 +795,9 @@ impl Run {
         if kind != ErrorKind::Failed {
             hit(if point == Point::KeptRaw { Point::RawKind } else { Point::FailureKind });
         }
-        let Some(number) = self.model.keeps(failing) else { return Failure::from(&failing.message).kind(kind) };
+        let Some(number) = self.model.keeps(failing) else { return Failure::from(failing.message.clone()).kind(kind) };
         hit(point);
-        let new = || Failure::of(Kept { number, message: failing.message.clone(), token: self.token_with(true) }).kind(kind);
+        let new = || Failure::from(Kept { number, message: failing.message.clone(), token: self.token_with(true) }).kind(kind);
         if !self.model.repeats {
             return new();
         }
@@ -1854,7 +1854,7 @@ impl Run {
         }
         let mut followed = None;
         self.with_ledger(|ledger| {
-            let (number, calls, wrong) = ledger.tells(work, &self.title);
+            let (number, calls, wrong) = ledger.tells((work.kind, work.name, work.size), &self.title);
             followed = calls.map(|calls| (number, calls));
             wrong
         });
@@ -1927,12 +1927,11 @@ impl Run {
         if refused {
             hit(Point::WorkRefused);
         }
-        let cut = self.may_be_cut();
         self.with_ledger(|ledger| {
             if refused {
                 ledger.is_refused();
             }
-            if done { ledger.is_over(false, cut) } else { ledger.has_ended(false) }
+            if done { ledger.is_over(false) } else { ledger.has_ended(false) }
         });
         self.ledger.as_ref().is_some_and(|ledger| lock(ledger).was_interrupted())
     }
@@ -2276,7 +2275,7 @@ impl Run {
     fn next_scope(&self) {
         self.check_starts();
         self.is_over();
-        self.with_ledger(|ledger| ledger.is_over(true, false));
+        self.with_ledger(|ledger| ledger.is_over(true));
         let kept = lock(&self.drops.0).iter().filter(|fate| fate.drops == 0 && !fate.kept).count();
         if kept > 0 {
             self.fault(Class::Drops, format!("{kept} values were there when the next root field started"));

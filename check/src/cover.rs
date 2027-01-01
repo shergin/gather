@@ -239,7 +239,7 @@ points! {
     TypedGet = "typed: async fn(&P) that awaits a load",
     TypedTriedItems = "typed: a list with items that failed",
     TypedRows = "typed: a list of lists of objects",
-    LoadsOne = "Lookup::one",
+    LoadsOne = "Lookup::load",
     LoadsNone = "Lookup::none",
     LoadsFail = "Lookup::fail",
     LoadsGet = "Lookup::get",

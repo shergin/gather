@@ -619,7 +619,7 @@ fn load<'a, const SHARED: bool, const COST: u32>(obj: &'a Obj, loads: Lookup<'a,
             hit(Point::LoadsOne);
             let key = key_for(spec, run, obj, outcome);
             run.asks(SHARED, &key, spec.field, obj, true);
-            loads.one(key)
+            loads.load(key)
         }
     };
     run.asked(spec.field, obj);

@@ -2,7 +2,7 @@
 //! requests that do not, told by hand.
 
 use manifold_check::ledger::{Attention, Ledger, Wrong};
-use manifold_engine::{Work, WorkKind};
+use manifold_engine::WorkKind;
 
 use WorkKind::{Batch, Effect, Operation};
 
@@ -29,7 +29,6 @@ enum Hears {
     /// The request was never polled.
     Unpolled,
     Over,
-    OverByCut,
 }
 
 use Hears::*;
@@ -39,7 +38,7 @@ fn wrong(attention: Attention, heard: &[Hears]) -> Option<(usize, String)> {
     let mut ledger = Ledger::new(attention);
     let mut hears = |heard: Hears| -> Wrong {
         match heard {
-            Told(kind, name, size) => ledger.tells(Work { kind, name, size }, "query").2,
+            Told(kind, name, size) => ledger.tells((kind, name, size), "query").2,
             Enters(number) => ledger.enters(number),
             Leaves(number) => ledger.leaves(number),
             Ends(number) => ledger.ends(number),
@@ -51,10 +50,9 @@ fn wrong(attention: Attention, heard: &[Hears]) -> Option<(usize, String)> {
             }
             Ready(within) => ledger.polled(within).map(|()| ledger.flies(within, false, false)),
             Opens => ledger.is_outside(|| "a frame was opened".to_owned()),
-            Next => ledger.is_over(true, false),
+            Next => ledger.is_over(true),
             Unpolled => ledger.is_blank(),
-            Over => ledger.is_over(false, false),
-            OverByCut => ledger.is_over(false, true),
+            Over => ledger.is_over(false),
         }
     };
     heard.iter().enumerate().find_map(|(at, heard)| hears(*heard).err().map(|text| (at, text)))
@@ -133,8 +131,6 @@ fn what_is_left_at_the_end_is_found_out() {
     assert!(then(&[Leaves(0), Ends(0)]).unwrap().contains("the operation ended before"));
     assert!(then(&[Next]).unwrap().contains("has not ended"));
     assert!(then(&[Ends(1), Leaves(0), Ends(0), Over]).unwrap().contains("ended before the futures"));
-    // A cut drops the future.
-    assert_eq!(then(&[Ends(1), Leaves(0), Ends(0), OverByCut]), None);
     assert_eq!(wrong(ALL, &[Unpolled]), None);
     assert!(wrong(ALL, &[Told(Operation, "query", 1), Unpolled]).unwrap().1.contains("never polled"));
     assert!(wrong(ALL, &[Over]).unwrap().1.contains("not told of an operation"));

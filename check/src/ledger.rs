@@ -4,7 +4,7 @@
 //! The rig tells the [`Ledger`] of two kinds of things: what the engine said to the observer, and what
 //! kernels, futures and batchers saw of it. What is wrong is a sentence, which is the rig's to report.
 
-use manifold_engine::{Work, WorkKind};
+use manifold_engine::WorkKind;
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
@@ -86,12 +86,12 @@ impl Ledger {
         Ledger { attention, ..Ledger::default() }
     }
 
-    /// The observer is told that `work` starts. Returns the number of the piece, how often each part of
-    /// it is to be run, if it is to be followed, and what is wrong.
-    pub fn tells(&mut self, work: Work<'_>, operation: &str) -> (usize, Option<usize>, Wrong) {
+    /// The observer is told that work starts, in a request whose plan is called `operation`. Returns the
+    /// number of the piece, how often each part of it is to be run, if it is to be followed, and what is wrong.
+    pub fn tells(&mut self, (kind, name, size): (WorkKind, &str, usize), operation: &str) -> (usize, Option<usize>, Wrong) {
         let number = self.pieces.len();
         let calls = self.attention.calls(number);
-        let piece = Piece { kind: work.kind, name: work.name.to_owned(), size: work.size, calls, parts: 0, left: 0, interrupted: false, ended: false };
+        let piece = Piece { kind, name: name.to_owned(), size, calls, parts: 0, left: 0, interrupted: false, ended: false };
         let wrong = self.fits(&piece, operation);
         hit(match calls {
             None => Point::WorkLeftOut,
@@ -253,11 +253,11 @@ impl Ledger {
     }
 
     /// Nothing is left of what ran until now: of the request, or of the scope of one root field if the
-    /// operation `goes_on`. `cut` says that it was cut short, which ends work that is not done.
-    pub fn is_over(&mut self, goes_on: bool, cut: bool) -> Wrong {
+    /// operation `goes_on`.
+    pub fn is_over(&mut self, goes_on: bool) -> Wrong {
         self.settles()?;
-        if let Some(early) = self.early.filter(|_| !cut) {
-            return Err(format!("{} ended before the futures that it left behind were ready", self.pieces[early]));
+        if let Some(early) = self.early {
+            return Err(format!("{} ended before the futures that it left behind were ready, or gone", self.pieces[early]));
         }
         if let Some(told) = self.told {
             return Err(format!("the observer was told of {}, and nothing started", self.pieces[told]));
