@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use manifold::engine::{Context, Cut, ErrorKind};
-use manifold::{Budget, Failure, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
+use manifold::{Budget, Failure, FieldCx, Load, Loaded, Loader, Lookup, Operation, Request, Response, Ty};
 use manifold_check::choices::Rng;
 use manifold_check::json::{Value, parse};
 
@@ -102,4 +102,50 @@ fn a_request_is_ready_when_the_call_that_a_resolver_awaits_is_refused() {
     let response = now(operation.execute(root, &Root(vec![]), request));
     assert_eq!((response.data.as_slice(), response.cut, response.spent), (&br#"{"id":null}"#[..], Some(Cut::Points), 0));
     assert_eq!(response.errors.iter().map(|error| error.kind).collect::<Vec<_>>(), [ErrorKind::Cut]);
+}
+
+/// Finds two items under every key, and nothing between them.
+struct Pairs;
+
+impl Loader for Pairs {
+    type Key = usize;
+    type Value = Vec<Option<Item>>;
+
+    async fn load(&self, keys: &[usize]) -> Vec<Loaded<Vec<Option<Item>>>> {
+        keys.iter().map(|key| Loaded::Found(vec![Some(Item { id: *key }), None, Some(Item { id: key + 1 })])).collect()
+    }
+}
+
+/// How many items the effect below a list was given, a context value.
+#[derive(Default)]
+struct Seen(Mutex<Vec<usize>>);
+
+/// `{ one { id } other { id } }`: two fields of one key, whose items go to one position. Fields that differ in
+/// whether the list may be null have one list together. Those that differ in whether an item may have
+/// one each, and the null is an error at one of them only.
+#[test]
+fn a_list_is_shared_by_fields_that_are_alike() {
+    fn pair(_: &Root, pairs: Lookup<Pairs>) -> Load<Pairs> {
+        pairs.load(1)
+    }
+    async fn id(items: Vec<&Item>, cx: FieldCx<'_>) -> Vec<i64> {
+        cx.context::<Seen>().0.lock().unwrap().push(items.len());
+        items.iter().map(|item| item.id as i64).collect()
+    }
+    let list = r#"[{"id":1},null,{"id":2}]"#;
+    for (strict, seen, data) in [(false, 2, format!(r#"{{"one":{list},"other":{list}}}"#)), (true, 4, format!(r#"{{"one":{list},"other":null}}"#))] {
+        let mut b = Operation::builder();
+        let (root, item) = (b.position::<Root>(), b.position::<Item>());
+        b.field(root, "one", item.list(), pair);
+        if strict {
+            b.field(root, "other", item.object().non_null().list(), pair);
+        } else {
+            b.field(root, "other", item.list().non_null(), pair);
+        }
+        b.field(item, "id", Ty::INT, id);
+        let (operation, context) = (b.build(), Context::new().with(Pairs).with(Seen::default()));
+        let response = now(operation.execute(root, &Root(vec![]), Request::new(&context)));
+        assert_eq!((std::str::from_utf8(&response.data).unwrap(), response.errors.len()), (&*data, usize::from(strict)));
+        assert_eq!(*context.get::<Seen>().unwrap().0.lock().unwrap(), [seen]);
+    }
 }
