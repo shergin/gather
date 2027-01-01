@@ -1,7 +1,8 @@
 # manifold-http
 
 GraphQL over HTTP for [Manifold](https://github.com/shergin/manifold), a GraphQL engine for Rust: an
-HTTP request in, an HTTP response out.
+HTTP request in, an HTTP response out. Subscriptions are answered with server-sent events or over a
+WebSocket.
 
 An `Endpoint` holds a `manifold_plan::Service` and answers what an HTTP server hands it: the method,
 the query of the URL, two headers and the body. It returns the status, the content type and the body
@@ -180,6 +181,83 @@ async fn graphql(endpoint: &Endpoint, context: &Context, request: http::Request<
 `headers().get` returns the first value of a header: a server whose clients send `Accept` in several
 lines joins them first. Set `Allow` whenever the response has it. HTTP requires it with status 405.
 
+## Subscriptions
+
+A subscription has an answer for each of its events, and no one response holds them. There are two
+ways to ask for it. Either takes queries and mutations too.
+
+### Server-sent events
+
+Call `Endpoint::serve` where the example above calls `answer`. For a client whose `Accept` header
+asks for `text/event-stream` it gives an `EventBody`: a body to send piece by piece, with an event
+`next` for each answer and then an event `complete`. This is the distinct connections mode of the
+[GraphQL over SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Any
+other request is answered as `answer` does it, which refuses a subscription with 422.
+
+### A WebSocket
+
+`Socket` is the server's side of the protocol
+[`graphql-transport-ws`](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md), which the
+client library `graphql-ws` speaks. It holds one connection's operations. It takes the text of each
+message that comes, and gives the text of each that is to be sent, or the code and the reason to
+close with. The handshake and the frames are the server's. With `tokio-tungstenite`, for a
+connection that was accepted with the sub-protocol `Socket::PROTOCOL`:
+
+```rust,ignore
+type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+/// Waits for the client to start the connection, and settles who it is.
+async fn start(websocket: &mut WebSocket) -> Result<Context, Close> {
+    while let Some(Ok(message)) = websocket.next().await {
+        let Message::Text(text) = message else { continue };
+        match Socket::hello(&text)? {
+            Hello::Init(payload) => return authenticate(payload).ok_or_else(Close::forbidden),
+            Hello::Ping => _ = websocket.send(Message::text(Socket::PONG)).await,
+            Hello::Pong => {}
+        }
+    }
+    Err(Close::init_timeout())
+}
+
+async fn connection(endpoint: &Endpoint, mut websocket: WebSocket) {
+    let started = tokio::time::timeout(Duration::from_secs(3), start(&mut websocket)).await;
+    let close = match started.unwrap_or_else(|_| Err(Close::init_timeout())) {
+        Err(close) => close,
+        Ok(context) => {
+            let mut socket = Socket::new(endpoint, Request::new(&context));
+            loop {
+                tokio::select! {
+                    message = websocket.next() => match message {
+                        Some(Ok(Message::Text(text))) => socket.receive(&text),
+                        Some(Ok(_)) => {}
+                        // The client is gone. What it asked for ends with the `socket`.
+                        _ => return,
+                    },
+                    frame = socket.next() => match frame {
+                        Frame::Text(text) => _ = websocket.send(Message::text(text)).await,
+                        Frame::Close(close) => break close,
+                    },
+                }
+            }
+        }
+    };
+    let frame = CloseFrame { code: close.code.into(), reason: close.reason.into() };
+    _ = websocket.close(Some(frame)).await;
+}
+```
+
+`authenticate` is yours. It is given the payload of the client's `connection_init`, as JSON, and
+returns the context that the connection's operations run with.
+
+- A page of any site can open a WebSocket to your server, and a browser sends your cookies along. A
+  server that goes by cookies has to check the `Origin` header of the handshake.
+- Bound how long a message may be where you read it. `Socket::operations` says how many operations
+  run on a connection, for a server that bounds that.
+- To end a connection from the server's side, give the `Request` a `Stop` and call `now`. Every
+  subscription then ends with a `complete`, after which the connection can be closed.
+- `Socket::next_with_reply` gives the `Reply` of a message as well, for a server that logs or bills
+  by it. `EventBody` has the same.
+
 ## Requests
 
 A `POST` carries a JSON object with `query`, and optionally `operationName`, `variables` and
@@ -249,8 +327,8 @@ engine's `Request`.
 
 ## What it does not do
 
-- Subscriptions over a WebSocket. `Endpoint::serve` answers one with server-sent events, for a client
-  that asks for them. Any other request for one is refused with 422.
+- The WebSocket itself: its handshake, its frames and its timeouts.
+- A payload for the message `connection_ack`.
 - Multipart requests, and with them file uploads.
 - Several requests in one body. A JSON array is refused with 422.
 - Persisted documents: a request has to bring its document.

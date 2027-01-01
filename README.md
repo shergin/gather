@@ -324,9 +324,11 @@ returns `None`, at once if it was waiting for an event.
 `manifold-http` answers GraphQL requests over HTTP and is not a server. An `Endpoint` holds a
 `Service`. It takes the method, the query of the URL, two headers and the body, and gives the
 status, the content type and the body to send back. It can be told what an error has as its
-`extensions`. The server is yours. The [README of
+`extensions`. The server is yours. A subscription is answered with server-sent events, or over a
+WebSocket in the protocol `graphql-transport-ws`, for which a `Socket` says what to send for the
+messages that come. The [README of
 `manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) has
-an example, and says what it does and does not do.
+examples, and says what it does and does not do.
 
 [`examples/server`](https://github.com/shergin/manifold/tree/HEAD/examples/server) is a small
 lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
@@ -701,8 +703,6 @@ say nothing about any published library's speed.
 
 ## Not there yet
 
-- Subscriptions over a WebSocket. An `Endpoint` answers one with server-sent events, for a client
-  that asks for them.
 - Incremental delivery: `@defer` and `@stream`.
 - Arguments by name for a batch in a `#[resolvers]` block, and loads of anything but objects.
 - Loads for a field of an interface or a union whose object types are different Rust types.
