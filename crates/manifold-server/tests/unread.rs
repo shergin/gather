@@ -177,7 +177,6 @@ impl Gate for Hasty {
 
 /// It is a gate that panicked as any other, and its client sends a body as any other does.
 #[tokio::test]
-#[ignore = "`admit` is called outside of what contains the panic of its future, so the panic is the request's, and the body is not read past"]
 async fn a_gate_that_panics_where_it_is_called() {
     let handler = Handler::builder(serve_kit::endpoint().0).gate(Hasty).build();
     let body = Script::new([Step::Data(mebibyte())]);

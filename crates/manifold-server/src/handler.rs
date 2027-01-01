@@ -334,7 +334,7 @@ where
     let mut body = pin!(body);
     // A panic is contained here and not only around the request, so that the client hears of it
     // also if it sends a body.
-    let refusal = match within(after(start, shared.time), contained(shared.gate.admit(&head))).await {
+    let refusal = match within(after(start, shared.time), contained(async { shared.gate.admit(&head).await })).await {
         Some(Ok(Ok(admission))) => Ok(admission),
         Some(Ok(Err(refusal))) => Err(refusal),
         Some(Err(_)) => Err(failed()),
