@@ -236,7 +236,7 @@ fn beside_those_of_an_error() {
     let expected = billed(&format!(r#"{{"errors":{errors},"data":{{"deny":null,"paid":1}}}}"#), r#""spent":5"#);
     let (response, _) = whole(&kit, post(&asking(document)), Request::new(&context));
     assert_eq!(String::from_utf8(response.body).unwrap(), expected);
-    assert_eq!(streamed(&kit, document, Request::new(&context)), [expected.clone()]);
+    assert_eq!(streamed(&kit, document, Request::new(&context)), std::slice::from_ref(&expected));
     let mut socket = kit.connect_with(Request::new(&context));
     socket.receive(&subscribe("1", document));
     assert_eq!(said(&mut socket), [next("1", &expected), complete("1")]);

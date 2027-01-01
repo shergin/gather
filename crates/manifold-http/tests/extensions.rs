@@ -221,7 +221,7 @@ fn a_subscription_that_was_stopped_has_no_failure() {
     for waits in [false, true] {
         let stop = Stop::new();
         let body = asking(&document);
-        let mut serving = Box::pin(kit.endpoint.serve(HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default().stop(&stop)));
+        let mut serving = pin!(kit.endpoint.serve(HttpRequest { accept: Some(EVENTS), ..post(&body) }, Request::default().stop(&stop)));
         let woken = Arc::new(Woken::default());
         if waits {
             assert!(woken.poll(serving.as_mut()).is_pending());

@@ -740,8 +740,8 @@ fn arguments_as_a_type_of_the_kernels_own() {
 
 // ---- A source that does not open --------------------------------------------------------
 
-/// The refusal has the kernel's message at the place of the field, and no more of it: neither
-/// the kind of the failure nor a value that it kept.
+/// What is said of it is the kernel's message at the place of the field, and no more: neither the
+/// kind of the failure nor a value that it kept, which the refusal has for whoever is handed it.
 #[test]
 fn a_source_that_fails() {
     for way in WAYS {
@@ -761,8 +761,13 @@ fn a_source_that_fails() {
             let document = format!("subscription {{ ...F }} fragment F on Subscription {{ {key}: must }}");
             assert_eq!(refused(&service, &document, None, Request::default()), at_source(message, 52), "{way:?}");
         }
-        let refusal = block_on(service.subscribe("subscription { must }", None, None, Request::default())).unwrap_err();
-        assert_eq!(written(&Reply::Refused(refusal)), r#"{"errors":[{"message":"there is nothing to hear","locations":[{"line":1,"column":16}]}]}"#);
+        let refusal = |document: &str| block_on(service.subscribe(document, None, None, Request::default())).unwrap_err();
+        assert_eq!(written(&Reply::Refused(refusal("subscription { must }"))), r#"{"errors":[{"message":"there is nothing to hear","locations":[{"line":1,"column":16}]}]}"#);
+        for (key, kind, kept) in [("plain", ErrorKind::Failed, None), ("kept", ErrorKind::Failed, Some("this is not yours to hear")), ("kind", ErrorKind::Mistake, None)] {
+            let refusal = refusal(&format!("subscription {{ {key}: must }}"));
+            let failure = refusal.errors[0].failure().unwrap();
+            assert_eq!((failure.kind, failure.source::<&str>().copied(), failure.path_json()), (kind, kept, format!(r#"["{key}"]"#)), "{way:?}");
+        }
     }
 }
 
