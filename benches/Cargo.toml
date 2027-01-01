@@ -3,7 +3,7 @@ name = "manifold-benches"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Measures Manifold: its engine against hand-written executors, and a request from its text to its reply."
+description = "Measures Manifold: its engine against hand-written executors, a request from its text to its reply, and a server over sockets."
 
 [features]
 # Runs the benchmark on mimalloc instead of the system allocator (sensitivity check).
@@ -13,13 +13,21 @@ mimalloc = ["dep:mimalloc"]
 attribution = []
 
 [dependencies]
-manifold = { path = "../crates/manifold" }
+# Its server, for the benchmark over sockets.
+manifold = { path = "../crates/manifold", features = ["server"] }
 manifold-engine = { path = "../crates/manifold-engine" }
 # Parsing, the one step of a service that `manifold` does not hand on.
 manifold-syntax = { path = "../crates/manifold-syntax" }
 # Short strings held inline, in the baselines that build a value tree.
 compact_str = "0.9"
 mimalloc = { version = "0.1", optional = true, default-features = false }
+# The server that the benchmark over sockets is about, and what its client and the server without
+# GraphQL are made of.
+manifold-example = { path = "../examples/server" }
+tokio = { version = "1.55", features = ["net", "rt-multi-thread", "time"] }
+hyper = { version = "1.13", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.23", features = ["http1", "http2", "server-auto", "tokio"] }
+http-body-util = "0.1.5"
 
 [[bench]]
 name = "exec"
@@ -30,6 +38,13 @@ harness = false
 name = "pipeline"
 path = "pipeline/main.rs"
 harness = false
+
+# It has to be told what to send and where, so `cargo bench` with no name leaves it out.
+[[bench]]
+name = "sockets"
+path = "sockets/main.rs"
+harness = false
+bench = false
 
 # Not the workspace's `forbid`: the counting allocator and the baselines have `unsafe` of their
 # own. It is allowed in exec/{alloc,attribution,direct,tree}.rs, in tests/spare.rs, which counts

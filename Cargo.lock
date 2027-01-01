@@ -418,10 +418,15 @@ name = "manifold-benches"
 version = "0.2.2"
 dependencies = [
  "compact_str",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "manifold",
  "manifold-engine",
+ "manifold-example",
  "manifold-syntax",
  "mimalloc",
+ "tokio",
 ]
 
 [[package]]

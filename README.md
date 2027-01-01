@@ -780,6 +780,21 @@ cargo bench -p manifold-benches --bench pipeline -- flat
 `benches/run.sh pipeline` runs all of it, and `benches/icount.sh -b pipeline` counts its
 instructions.
 
+A third measures requests over sockets. Its client keeps every connection to a server busy, and
+prints how many requests a second were answered and the percentiles of their latency. The server is
+the example, or one that the client starts for itself: the example without its log, whose lines cost
+time, or hyper alone with the same answers.
+
+```sh
+ADDRESS=127.0.0.1:8080 cargo run --release -p manifold-example 2> /dev/null
+cargo bench -p manifold-benches --bench sockets -- query --address 127.0.0.1:8080
+cargo bench -p manifold-benches --bench sockets -- query --start bare
+```
+
+The first of these goes on until Ctrl-C, so the others are for another terminal. The requests are
+`query`, `loads` and `mutation`, and `--streams 16` sends them over HTTP/2. `benches/sockets.sh` runs
+all of them against all three servers, three times.
+
 ## Not there yet
 
 - Incremental delivery: `@defer` and `@stream`.

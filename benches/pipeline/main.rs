@@ -1,8 +1,8 @@
 //! Measures the whole way of a request in one process: the text of a document in, the bytes of a
-//! reply out, through `Service::execute` and `Reply::to_json`. There is no HTTP in it. The
-//! scenarios, their data and their resolvers are those of `exec`, each with a schema and a
-//! document (`schemas.rs`), and some documents of several sizes are added (`documents.rs`), since
-//! what reads and plans a document depends on nothing else.
+//! reply out, through `Service::execute` and `Reply::to_json`. There is no HTTP in it: that is
+//! for `sockets`. The scenarios, their data and their resolvers are those of `exec`, each with a
+//! schema and a document (`schemas.rs`), and some documents of several sizes are added
+//! (`documents.rs`), since what reads and plans a document depends on nothing else.
 //!
 //! `cargo bench -p manifold-benches --bench pipeline [-- <scenario>]` prints the same rows as
 //! `exec`, and takes the same variables of the environment: `SAMPLES`, `SAMPLE_MS`,
