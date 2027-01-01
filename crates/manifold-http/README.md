@@ -218,23 +218,37 @@ is goes by what the client's `Accept` header names:
 | `text/event-stream` alone, or above the others | events | events |
 | `text/event-stream`, and a JSON media type or a range like `*/*`, ranked as high or higher | events | one response |
 | no `text/event-stream` | refused with 422 | one response |
+| any of these, where the method or the `Content-Type` is not served: 405, 415 | one response | one response |
 
-A document that is refused is not known to ask for a subscription, and is anything else.
+A document that is refused is not known to ask for a subscription, and is anything else. A 405 and a
+415 are one plain response also for a client that takes events only. Everything else that is wrong
+is told to such a client as an event.
 
 - Send each piece at once, and send `Cache-Control: no-cache`. Something between you and the client
   may hold the pieces back: nginx does, unless the response has `X-Accel-Buffering: no`.
 - Send `EventBody::KEEP_ALIVE` when there was nothing to send for a while, so that the connection is
   not taken for dead.
 - Drop the `EventBody` when the client closes the connection. That is how it ends a subscription.
-- To end a stream from the server's side, give the `Request` a `Stop` and call `now`. The body then
-  ends with its `complete`, after the answer to an event that was being made, as far as it has got.
-  A subscription that had not opened by then is refused, with an event `next` that has the error. A
-  query or a mutation is cut short, so a server that leaves does this to subscriptions alone.
+- When the server is to leave, call `EventBody::wind_down`. A subscription's body ends: after the
+  whole answer to an event that is being answered, and at once if an event is waited for. What has
+  one answer goes on to it, and to its `complete`. There is no `complete` for the subscription,
+  which would say that it is over. It is not, it is only this server that leaves, and a client whose
+  stream ends without one asks for the subscription again. Do the same with a body that `serve`
+  gives after that, which it does when a subscription was opening.
+- To end a stream at once, give the `Request` a `Stop` and call `now`. The body then ends with its
+  `complete`, after the answer to an event that was being made, as far as it has got. A subscription
+  that had not opened by then is refused, with an event `next` that has the error. A query or a
+  mutation is cut short too.
 - `EventBody::is_stream` says whether the events are those of a subscription that has opened. A
   server that holds its requests to a deadline holds to it what is not: a query, a mutation, a
   refusal. The deadline is also for `serve` itself, which waits until a subscription has opened.
+- A panic of a resolver comes out of `serve`, or of `EventBody::next`. The request is over then, and
+  the body is dropped: one that is asked again after a panic panics again.
 - A browser's `EventSource` connects again when a response ends, and would ask again for what was
-  complete. The page closes it when the event `complete` comes.
+  complete. The page closes it when the event `complete` comes. It sends a `GET`, and cannot set a
+  header, so a server knows who asks by a cookie, with the `Origin` header checked, or by a token in
+  the URL that is good for a short while. A client that is built on `fetch` sets what headers it
+  likes.
 
 ### A WebSocket
 
@@ -292,10 +306,8 @@ async fn connection(endpoint: &Endpoint, mut websocket: WebSocket, mut down: wat
                             return;
                         }
                     }
+                    // For what the client sent, or because the server leaves and all is said.
                     Some((Frame::Close(close), _)) => break close,
-                    None if leaving && socket.operations() == 0 => {
-                        break Close { code: 1001, reason: "Going away".to_owned() };
-                    }
                     None => {}
                 }
                 // After an answer that was there, which is not cut short.
@@ -315,8 +327,6 @@ async fn connection(endpoint: &Endpoint, mut websocket: WebSocket, mut down: wat
                         _ => return,
                     },
                     said = socket.next() => waited = Some(said),
-                    // Round again: there may be a last thing to send, and then the close.
-                    () = ready(()), if leaving && socket.operations() == 0 => {}
                     () = over(deadline) => {}
                 }
             }
@@ -351,14 +361,21 @@ others go on. Without `Socket::time` no operation is bounded by a time.
   with an `error`, and the others go on. Without it there is no bound.
 - Every message of the protocol is text. `Close::binary` is what a connection is closed with that
   sends another.
-- To leave from the server's side, call `Socket::wind_down`, and close the connection when
-  `Socket::operations` is 0 and everything was sent. Every subscription ends: with a `complete` if
-  it has opened, and with an `error` if it has not. If the answer to one of its events is being made
-  just then, that answer is cut short, and is sent before the `complete`. One that is asked for
-  afterwards is refused. Queries and mutations go on to their answers, also those that are asked for
-  afterwards.
-- To end everything at once, give the `Request` a `Stop` and call `now`. Queries and mutations are
-  then cut short as well, and answer with what they have.
+- When the server is to leave, call `Socket::wind_down`, and go on as before. Queries and mutations
+  go on to their answers, also those that are asked for afterwards. When none is left and everything
+  was said, `Socket::next` gives the close, with 1001. Subscriptions are let go. An event that is
+  being answered just then has its whole answer first. One that has not opened is dropped, and one
+  that is asked for afterwards is not started. The client is told nothing of any of them: a
+  `complete` or an `error` would say that the subscription is over, and the client would not ask for
+  it again. One whose connection closes under a subscription asks for it again where it connects
+  next.
+- To end everything at once, give the `Request` a `Stop` and call `now`. Queries, mutations and the
+  answers to events are cut short, and answer with what they have. Every operation is told that it
+  is over: with a `complete`, or with an `error` for a subscription that has not opened.
+- A panic of a resolver comes out of `Socket::next`. A server that catches it, with `catch_unwind`
+  say, may call `next` again. The operation that panicked has ended, `next` gives the `error` that
+  tells its client so, and the other operations go on. The example catches none: there a panic ends
+  the task of the connection.
 - The example leaves out the pings that find out whether a client is still there, and a bound on how
   long a client may take to read what it is sent.
 - Beside the frame, `Socket::next` gives the `Reply` that its message was written from, for a server
@@ -371,7 +388,8 @@ A `POST` carries a JSON object with `query`, the document, and optionally `opera
 [persisted document](#persisted-documents). A `GET` carries the same in the query of its URL, with
 the variables and the extensions as JSON. A `GET` runs queries only.
 
-- `null` in a body, and an empty value in a URL, are the same as leaving an optional parameter out.
+- `null` in a body, and an empty value in a URL, are the same as leaving the parameter out. An empty
+  `query` in a body is a document, and one that cannot be read.
 - A parameter given twice is an error. Parameters of other names are passed over.
 - The `extensions` of a request have to be an object. They are looked at for the hash of a persisted
   document, and are not handed on.
@@ -503,17 +521,22 @@ What is left out:
 | Status | When |
 |---|---|
 | 200 | The operation ran and no field failed. For a client that is answered in `application/json`, also if one did. Also where a [document](#persisted-documents) that is named by its hash in `extensions` is not known, and nothing ran. |
-| 294 | The operation ran and some field failed, whether or not any data is left. |
+| 294 | The operation ran and some field failed, whether or not any data is left. Its reason is `Partial Success`, which a server that writes a status line of HTTP/1.1 has to be told. |
 | 400 | The body is not JSON, or the document cannot be parsed. |
 | 405 | The method is not served, or a mutation was asked for with `GET`. `Allow` says which methods are. |
 | 406 | `Accept` takes neither media type. The body is plain text. |
 | 415 | The body of a `POST` is not said to be `application/json` in UTF-8. |
 | 422 | The request neither brings a document nor names one that is known, or has a parameter of the wrong type, the document is not valid for the schema or is not one that the endpoint answers, the operation cannot be determined, a variable is not a value of its type, or a subscription was asked for as one response. |
 
-Nothing runs for a request that is answered with a status of 400 or above. The body of every
-response but that of a 406 is a GraphQL response.
+What cannot be read is a 400, and what can be read and is not right is a 422, as the current draft
+of GraphQL over HTTP has it. Nothing runs for a request that is answered with a status of 400 or
+above. The body of every response but that of a 406 is a GraphQL response.
 
 ## Media types
+
+A client that says nothing of what it takes, or takes anything, is answered in
+`application/graphql-response+json`; one that reads `application/json` only has to say so in
+`Accept`.
 
 A response is in `application/graphql-response+json`, or in `application/json` for a client that
 takes both and ranks that higher in its `Accept` header. A client that takes `application/json` and
@@ -548,10 +571,10 @@ use std::fmt;
 use std::pin::pin;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use manifold::{Failure, Object, Reply, Request, Schema, Service, Value, resolvers};
+use manifold::{Object, Reply, Request, Schema, Service, Value, resolvers};
 use manifold_http::{Endpoint, HttpRequest};
 
-/// What a resolver fails with, by `Failure::of`.
+/// What a resolver fails with.
 struct Denied {
     code: &'static str,
 }
@@ -574,8 +597,8 @@ impl Query {
         Some(7)
     }
 
-    fn secret(&self) -> Result<Option<String>, Failure> {
-        Err(Failure::of(Denied { code: "FORBIDDEN" }))
+    fn secret(&self) -> Result<Option<String>, Denied> {
+        Err(Denied { code: "FORBIDDEN" })
     }
 }
 
@@ -621,7 +644,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 **`error_extensions`** takes the engine's `Error`. It is asked about each error that is listed for
 an operation that ran, and about the one that a subscription could not be opened for. The error has
-the value that a resolver failed with, if it was kept with `Failure::of`. Every other error of a
+the value that the resolver failed with, as `Error::source` gives it: the `E` of the `Result` that
+it returned, or what it made a `Failure` of, with `?` or with `into()`. One that failed with a text,
+a `String` or a `&'static str`, has that as its message, and no value. Every other error of a
 request that was refused is this library's own, and the function is not asked about it.
 
 **`reply_extensions`** takes the `Context` of the request and the `Reply`, so it can say what the

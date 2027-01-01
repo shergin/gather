@@ -132,6 +132,9 @@ that:
 - `CompressionLayer` leaves a stream of events as it is. Told to compress that too, it still sends
   each event when it is there. Another layer may hold events back: one that collects a body before
   it passes it on breaks streams.
+- A `Server` leaves in the extensions of a request who it is from, and the place that a WebSocket
+  has among the [connections](#settings). A layer that makes a new request of the one that it is
+  given has to pass them on.
 - A layer that fails, and gives no response, has the connection closed with no answer.
   `TimeoutLayer` of `tower` is one. The handler holds a request to its time without it, and answers.
 
@@ -209,7 +212,7 @@ use std::time::{Duration, Instant};
 use manifold::{Budget, Context, Reply, Resource, Value};
 use manifold_server::http::request::Parts;
 use manifold_server::http::{HeaderValue, Response, StatusCode, header};
-use manifold_server::{Admission, Body, Close, Gate, Peer, plain};
+use manifold_server::{Admission, BUDGET, Body, Close, Gate, Peer, plain};
 
 /// Who sent a request: what a resolver takes as `&Viewer`.
 struct Viewer(String);
@@ -236,7 +239,7 @@ impl App {
         let admission = Admission::new(context);
         Some(match name {
             "nightly" => admission.time(Duration::from_secs(300)),
-            _ => admission.budget(Budget { points: 1_000, ..Budget::UNLIMITED }),
+            _ => admission.budget(Budget { points: 1_000, ..BUDGET }),
         })
     }
 }
@@ -279,12 +282,28 @@ there is none. A gate that does not write this method has its `admit` asked inst
 head, and the payload is not looked at. What it gives holds for every operation of the connection,
 for as long as the connection lasts.
 
+The client is heard while the gate is being asked. A `ping` is answered. One that asks for an
+operation, and does not wait until it is let in, is closed with 4401, and one that sends
+`connection_init` again with 4429. If it goes away, or is closed, the gate is not asked any more:
+its future is dropped.
+
 A page of any site can open a WebSocket to your server, and a browser sends your cookies along. A
 gate that goes by cookies has to check the `Origin` header of the head in `admit_socket`.
 
+A browser's `EventSource` cannot set a header either, and has no first message to say who it is in.
+`admit` knows its caller by a cookie, and has to check `Origin` then, or by a token in the query of
+the URL, `head.uri.query()`. Such a token is to be good for a short while, since a URL is written to
+logs. A client that is built on `fetch` sets `Authorization` as it does for any other request.
+
+A client library tries a connection that was refused, with a 4403 or with a 401 for a stream of
+events, a few times again before its application hears of it. So a gate may be asked several times
+for one caller that it does not let in.
+
 **An `Admission`** has the context that resolvers read, and may have a budget, a time and an
 [observer](#observing-requests). A budget or a time that the gate gives takes the place of the
-handler's for this caller, whether it is less or more.
+handler's for this caller, whether it is less or more. A budget does so whole. The one in the
+example begins from `BUDGET`, so that it bounds the points and keeps the bound on the errors that
+are listed.
 
 **`replied`** is told of each reply, when it is there to be sent: the answer to a request, to each
 event of a subscription and to each operation of a WebSocket, and each refusal by the service.
@@ -296,8 +315,8 @@ it. It is not told of:
 
 - a request that got no reply: one that the gate refused, one whose body was too long or late, one
   that panicked, one that the endpoint refused for its method, its headers, its parameters or a
-  document that it does not answer, a subscription that was asked for as one response, and one
-  operation too many on a WebSocket;
+  document that it does not answer, a subscription that was asked for as one response, and on a
+  WebSocket one operation too many, and one that panicked;
 - a request whose client went away before its answer was there. It is dropped where it is, and
   nobody is told what it had used by then.
 
@@ -462,8 +481,13 @@ The time does not bound:
 `HandlerBuilder::budget` is what the engine may use for one answer: points, objects, bytes and
 errors, as the section [Limits](https://github.com/shergin/manifold#limits) of Manifold's README has
 them. Each operation of a WebSocket has the whole budget, and so has each event of a subscription.
-There is no bound unless you give one, because what a point is worth is for the schema to say. Give
-one to a server that is open to everyone.
+
+Unless you give one it is `BUDGET`, which bounds the errors and nothing else: an answer lists 64 of
+them, and says in one more how many there are besides. Without that a list of a thousand items that
+all fail is answered with a thousand errors. What a point is worth, and how much an honest answer
+has, is for the schema to say, so there is no other bound. Give one to a server that is open to
+everyone. A budget that you give takes the place of `BUDGET` whole, so begin from it:
+`budget(Budget { points: 1_000, ..BUDGET })`. With `..Budget::UNLIMITED` every error is listed.
 
 ## Settings
 
@@ -472,8 +496,8 @@ Of a handler, on the `HandlerBuilder`:
 | Name | Unless told otherwise | What it bounds | Beyond it |
 |---|---|---|---|
 | `time` | 30 seconds | a request, from its head to its answer | see [above](#time-and-the-budget) |
-| `budget` | no bound | what one answer may use | the answer lacks what there was no budget for, and its errors say so |
-| `body` | 1 MiB | the body of a request | 413, and the body is not read to its end |
+| `budget` | `BUDGET`: 64 errors, and no other bound | what one answer may use | the answer lacks what there was no budget for, and its errors say so. Errors that are not listed are counted |
+| `body` | 1 MiB | the body of a request | 413 |
 | `message` | 1 MiB | a message of a WebSocket | the connection is closed with 1009 |
 | `operations` | 100 | the operations that run on one WebSocket at once | one more is answered with an `error`, and the others go on |
 | `hello` | 3 seconds | a WebSocket until it is let in: its `connection_init`, and the gate | the connection is closed with 4408 |
@@ -486,10 +510,25 @@ Of a `Server`:
 | `path` | `/graphql` | the path that is answered at |
 | `grace` | the `time` of the handler, and a second more | how long `serve` waits for what still runs, when it winds down |
 | `idle` | 30 seconds | how long a connection may take to send the head of a request. One of HTTP/1.1 that is kept for another request may wait for it as long, and is then closed. A day or more is no bound |
+| `connections` | no bound | how many connections are open at once, WebSockets among them. One more waits until one of them has ended |
+
+A connection that waits for its place is in the queue that the system has for the listener, and its
+client is not told. A connection has its place for as long as it is open. One of HTTP/1.1 gives it
+up when it was idle for the time of `idle`. One of HTTP/2 has it for as long as its client answers
+the pings of `keep_alive`, however many requests are on it or none, and a WebSocket until it is
+closed or its client is gone. `Server::connections(0)` panics.
+
+A request may be answered without its body: refused by the gate, with 503 for a gate that is late,
+with 413, and with 404 at another path. Over HTTP/1.1 the rest of the body is read first, and thrown
+away. A connection that is closed while its client still sends is reset, and the client may see that
+and not the answer. At most 16 MiB are read so, for at most 5 seconds. Nothing is read if
+`Content-Length` says that there is more than that, nor for a client that sent
+`Expect: 100-continue` and was not asked for its body.
 
 What is asked of a document before it runs is set on the `Service`: how long its text may be, and
 the work of checking and of planning it. Whether a `GET` is answered, the status of an answer that
-lacks a part, and the `extensions` of errors and of responses are set on the `Endpoint`.
+lacks a part, and the `extensions` of errors and of responses are set on the `Endpoint`. That status
+is 294 unless the endpoint says otherwise, and has the reason `Partial Success`.
 
 A request may name its document and not bring it, over HTTP and over a WebSocket, where the
 `Endpoint` was given `Endpoint::documents`, and with `Endpoint::ad_hoc(false)` no other document is
@@ -540,24 +579,33 @@ connections, and:
 
 - What has one answer goes on to it, in the time that it has: a query or a mutation, whether it is
   answered with one response, as a stream of events, or over a WebSocket.
-- A subscription has no end of its own, and is ended with a `complete`. One that has not opened yet
-  is refused over a WebSocket. As a stream of events it opens first, and ends at once. If the answer
-  to an event is being made when the server winds down, it is cut short, and is sent as far as it
-  has got before the `complete`.
-- A WebSocket is closed with 1001 when no operation is left on it. Until then it takes more: a query
-  or a mutation that is asked for is run, and a subscription is refused.
+- A subscription has no end of its own, and is let go. An event that is being answered has its whole
+  answer first, and the next one is not asked for.
+- A stream of a subscription's events ends, with no `complete`. One that has not opened yet opens
+  first, and ends at once.
+- A WebSocket is closed with 1001 when it has no query and no mutation left. Nothing is said of its
+  subscriptions, neither `complete` nor `error`, also of one that has not opened. Until the close it
+  takes more: a query or a mutation that is asked for is run, and a subscription is not started and
+  hears nothing.
+
+So a client sees its connection close under its subscription, and that is what it is to see. A
+`complete` says that the subscription is over, and so does an `error`: a client that is told so does
+not ask for it again. It is not over, it is only this server that leaves. A client whose stream or
+connection ends without a word asks for the subscription again, and whatever server answers then has
+it.
 
 `serve` returns when every connection has ended, or when the time of `grace` is over. What still
 runs then goes on until the runtime ends, which in a `#[tokio::main]` is when `main` returns. The
 grace is the handler's `time` and a second more, unless you say otherwise: a request that used all
-of its time still has its answer sent. If a gate gives some callers a longer time, give the server a
-longer grace too, or their requests may be cut off without an answer.
+of its time still has its answer sent. The answer to an event has no time of its own, and one that
+never comes is waited for until the grace is over. If a gate gives some callers a longer time, give
+the server a longer grace too, or their requests may be cut off without an answer.
 
 A server that the handler is mounted in stops accepting and waits for its requests itself.
-`Handler::shutdown` has the subscriptions end and the WebSockets close, and `Handler::idle` waits
-until no WebSocket is open. A handler that was shut down stays so. It goes on answering queries and
-mutations. A subscription that is asked for as a stream of events ends at once with no event, and a
-new WebSocket is closed.
+`Handler::shutdown` lets the subscriptions go and has the WebSockets close, and `Handler::idle`
+waits until no WebSocket is open. A handler that was shut down stays so. It goes on answering
+queries and mutations. A subscription that is asked for as a stream of events ends at once with no
+event, and a new WebSocket is closed.
 
 ## Panics
 
@@ -567,7 +615,8 @@ The engine catches no panic. The handler contains one, and the server goes on:
 |---|---|
 | a request that is answered with one response, or its gate | 500, in plain text |
 | a stream of events | the response breaks off, with no `complete` |
-| a WebSocket: an operation, or its gate | the connection is closed with 1011, and every other operation on it ends too |
+| an operation of a WebSocket | an `error` that says that the server failed to answer it. The others go on, and its id may be used again |
+| the gate of a WebSocket, also where it is told of a reply, and the function of `Endpoint::documents` | the connection is closed with 1011, and every operation on it ends |
 
 The gate is not told of a panic. The process's panic hook is, as of any other. A lock that was held
 is poisoned, as it is by a panic on a thread. A program that is built with `panic = "abort"` ends
@@ -588,12 +637,13 @@ handler is mounted in.
 - **HTTP/3.** A proxy.
 - **WebSockets over HTTP/2.** A WebSocket is opened with HTTP/1.1, and a proxy before the server has
   to open it so too.
-- **A bound on connections**, in all or from one address. A proxy has one. A layer can bound the
-  requests in flight. A gate can count requests by `Peer` and refuse with 429. Neither is asked
-  about connections.
+- **A bound on the connections from one address.** `Server::connections` bounds them in all, and a
+  proxy can tell the addresses apart. A layer can bound the requests in flight. A gate can count
+  requests by `Peer` and refuse with 429. Neither is asked about connections.
 - **A log of HTTP.** A layer, such as `TraceLayer` of `tower-http`. `Gate::replied` is told of
   replies, and not of statuses.
-- **A time for each event of a subscription.** Its budget is the bound on it. A resolver that may
+- **A time for each event of a subscription.** Its budget is the bound on it, and the grace of a
+  server that winds down. A resolver that may
   hang has to have a time of its own, with `tokio::time::timeout`.
 
 ## Status
