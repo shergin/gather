@@ -4,14 +4,12 @@ Manifold is a GraphQL engine for Rust, at an early stage. A schema is written as
 document is checked against the schema and made into a plan, and the plan is run so that loads and
 batches for many objects go out together. The API will change.
 
-**Nothing is published under this name yet.** Manifold was called Gather until now: an earlier form
-of the engine is on crates.io as `gather` and `gather-engine` 0.0.1, and the examples below do not
-compile with it. What crates.io has as `manifold` 0.1.0 is a geometry library, from before the name
-was given to this project. Until the first release, use the repository:
-
 ```sh
-cargo add manifold --git https://github.com/shergin/manifold
+cargo add manifold
 ```
+
+Manifold was called Gather before version 0.2.0. Version 0.1.0 of `manifold` on crates.io is a
+geometry library, from before the name was given to this project.
 
 ## Quick start
 
@@ -237,7 +235,7 @@ pure can have one. See [Limits](#limits).
 
 The module documentation of `manifold::resolve` lists what a resolver may return: objects by
 reference or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README of
-`manifold-macros`](https://github.com/shergin/manifold/blob/main/crates/manifold-macros/README.md)
+`manifold-macros`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-macros/README.md)
 has the options of the macros. Interfaces, unions, enums, input objects and scalars are derived from
 Rust types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
@@ -326,10 +324,10 @@ the `Subscription` drops the stream.
 `Service`. It takes the method, the query of the URL, two headers and the body, and gives the
 status, the content type and the body to send back. It can be told what an error has as its
 `extensions`. The server is yours. The [README of
-`manifold-http`](https://github.com/shergin/manifold/blob/main/crates/manifold-http/README.md) has
-an example, and says what it does and does not do. The crate is not published yet either.
+`manifold-http`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-http/README.md) has
+an example, and says what it does and does not do.
 
-[`examples/server`](https://github.com/shergin/manifold/tree/main/examples/server) is a small
+[`examples/server`](https://github.com/shergin/manifold/tree/HEAD/examples/server) is a small
 lending library served over HTTP, on `manifold`, `manifold-http` and the standard library alone. It
 uses every part of the typed front end: each derive, each form of a resolver, loaders, context
 values, limits and codes of errors. `cargo run -p manifold-example` starts it, and its README has
@@ -718,8 +716,8 @@ say nothing about any published library's speed.
 
 Licensed under either of
 
-- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/shergin/manifold/blob/main/LICENSE-MIT)
+- [Apache License, Version 2.0](https://github.com/shergin/manifold/blob/HEAD/LICENSE-APACHE)
+- [MIT license](https://github.com/shergin/manifold/blob/HEAD/LICENSE-MIT)
 
 at your option.
 
@@ -729,6 +727,6 @@ additional terms or conditions.
 
 ## Special thanks
 
-Our warmest thanks go to Faisal Arshed (<mail@farshed.me>), who graciously donated the crate name
+Our warmest thanks go to [Faisal Arshed](https://farshed.me/), who graciously donated the crate name
 `manifold` to this project. It was a kind and generous gift, and we are honored to carry the name
 forward.
