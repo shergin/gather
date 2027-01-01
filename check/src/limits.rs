@@ -476,10 +476,10 @@ pub fn accounts(meter: &Meter, elsewhere: bool) -> Vec<Account> {
     };
     let stopped = meter.stopped.filter(|end| !end.writing);
     if let Some(end) = meter.closed {
-        let mut open = after_points(end, stopped.is_some() || (elsewhere && lost));
-        if elsewhere && !lost {
-            // It may have come before the request looked at how much it has stored.
-            open.push(account(Cut::Points, end, true));
+        let mut open = after_points(end, stopped.is_some() || elsewhere);
+        // The stop may have come too late to be seen: nothing was lost then, unless it was for the bytes.
+        if elsewhere && (!lost || meter.has_stored_too_much()) {
+            open.push(account(Cut::Points, end, false));
         }
         return open;
     }
