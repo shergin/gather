@@ -10,8 +10,10 @@ to send back. It follows the working draft of the
 [GraphQL over HTTP specification](https://graphql.github.io/graphql-over-http/draft/).
 
 It is not a server. It opens no sockets, reads no bytes from a connection, routes no URLs and
-depends on no crate that does. The server is yours, and so is everything that is about HTTP and not
-about GraphQL: authentication, limits, timeouts, compression, CORS.
+depends on no crate that does.
+[`manifold-server`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-server/README.md)
+is that server, on tokio and hyper. With another stack the server is yours, and so is everything
+that is about HTTP and not about GraphQL: authentication, limits, timeouts, compression, CORS.
 
 ## Example
 
@@ -140,9 +142,12 @@ budget and the deadline of this request. The future is `Send` and borrows nothin
 |---|---|---|
 | `Some(Reply::Answered(response))` | the operation ran | `spent`, the points it was charged; `cut`, why it was cut short, if it was; `errors`, with the values they kept |
 | `Some(Reply::Refused(refusal))` | the service refused the request | `step`, and the errors found there |
-| `None` | the endpoint refused it, for its method, its headers or its parameters | |
+| `None` | the endpoint refused it, for its method, its headers or its parameters, or because it asks for a subscription, which one response cannot answer | |
 
 ## In a server
+
+On tokio and hyper, `manifold-server` does all that this section and the next tell a server to do.
+What follows is for a server on another stack.
 
 An `HttpRequest` is made of parts that every server has:
 
@@ -188,11 +193,16 @@ ways to ask for it. Either takes queries and mutations too.
 
 ### Server-sent events
 
-Call `Endpoint::serve` where the example above calls `answer`. It gives one response, as `answer`
-does, or an `EventBody`: a body to send piece by piece, with an event `next` for each answer and then
-an event `complete`. This is the distinct connections mode of the
-[GraphQL over SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Which
-of the two it is goes by what the client's `Accept` header names:
+Call `Endpoint::serve` where the example above calls `answer`. It gives an `Answer`:
+
+- `Answer::Whole(response, reply)` is one response, with its reply as `answer_with_reply` gives it.
+- `Answer::Events(body)` is an `EventBody`: a body to send piece by piece, with an event `next` for
+  each answer and then an event `complete`. The response has status 200 and the content type
+  `EventBody::CONTENT_TYPE`.
+
+The stream is the distinct connections mode of the [GraphQL over
+SSE](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md) protocol. Which of the two it
+is goes by what the client's `Accept` header names:
 
 | `Accept` | A subscription | Anything else |
 |---|---|---|
@@ -207,6 +217,13 @@ A document that is refused is not known to ask for a subscription, and is anythi
 - Send `EventBody::KEEP_ALIVE` when there was nothing to send for a while, so that the connection is
   not taken for dead.
 - Drop the `EventBody` when the client closes the connection. That is how it ends a subscription.
+- To end a stream from the server's side, give the `Request` a `Stop` and call `now`. The body then
+  ends with its `complete`. A subscription that had not opened by then is refused, with an event
+  `next` that has the error. A query or a mutation is cut short, so a server that leaves does this
+  to subscriptions alone.
+- `EventBody::is_stream` says whether the events are those of a subscription that has opened. A
+  server that holds its requests to a deadline holds to it what is not: a query, a mutation, a
+  refusal. The deadline is also for `serve` itself, which waits until a subscription has opened.
 - A browser's `EventSource` connects again when a response ends, and would ask again for what was
   complete. The page closes it when the event `complete` comes.
 
@@ -225,9 +242,13 @@ type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 /// Waits for the client to start the connection, and settles who it is.
 async fn start(websocket: &mut WebSocket) -> Result<Context, Close> {
     while let Some(Ok(message)) = websocket.next().await {
-        let Message::Text(text) = message else { continue };
+        let text = match message {
+            Message::Text(text) => text,
+            Message::Binary(_) => return Err(Close::binary()),
+            _ => continue,
+        };
         match Socket::hello(&text)? {
-            Hello::Init(payload) => return authenticate(payload).ok_or_else(Close::forbidden),
+            Hello::Init(payload) => return authenticate(&payload).ok_or_else(Close::forbidden),
             Hello::Ping => _ = websocket.send(Message::text(Socket::PONG)).await,
             Hello::Pong => {}
         }
@@ -235,24 +256,58 @@ async fn start(websocket: &mut WebSocket) -> Result<Context, Close> {
     Err(Close::init_timeout())
 }
 
-async fn connection(endpoint: &Endpoint, mut websocket: WebSocket) {
-    let started = tokio::time::timeout(Duration::from_secs(3), start(&mut websocket)).await;
+/// Waits until the time of an operation is over, and for ever if none has one.
+async fn over(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline.into()).await,
+        None => pending().await,
+    }
+}
+
+/// Speaks with a client until either side ends it. `down` turns true when the server is to leave.
+async fn connection(endpoint: &Endpoint, mut websocket: WebSocket, mut down: watch::Receiver<bool>) {
+    let started = timeout(Duration::from_secs(3), start(&mut websocket)).await;
     let close = match started.unwrap_or_else(|_| Err(Close::init_timeout())) {
         Err(close) => close,
         Ok(context) => {
-            let mut socket = Socket::new(endpoint, Request::new(&context));
+            let request = Request::new(&context).patient();
+            let mut socket = Socket::new(endpoint, request).time(Duration::from_secs(30)).limit(100);
+            let (mut leaving, mut waited) = (false, None);
             loop {
+                // One thing is sent before the next is read, if there is one. A client that
+                // never stops sending is answered as it goes, and fills no memory.
+                match waited.take().or_else(|| socket.next().now_or_never()) {
+                    Some(Frame::Text(text)) => {
+                        if websocket.send(Message::text(text)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Frame::Close(close)) => break close,
+                    None if leaving && socket.operations() == 0 => {
+                        break Close { code: 1001, reason: "Going away".to_owned() };
+                    }
+                    None => {}
+                }
+                // After an answer that was there, which is not cut short.
+                socket.expire(Instant::now());
+                let deadline = socket.deadline();
                 tokio::select! {
+                    biased;
+                    _ = down.wait_for(|down| *down), if !leaving => {
+                        leaving = true;
+                        socket.wind_down();
+                    }
                     message = websocket.next() => match message {
                         Some(Ok(Message::Text(text))) => socket.receive(&text),
+                        Some(Ok(Message::Binary(_))) => break Close::binary(),
                         Some(Ok(_)) => {}
                         // The client is gone. What it asked for ends with the `socket`.
                         _ => return,
                     },
-                    frame = socket.next() => match frame {
-                        Frame::Text(text) => _ = websocket.send(Message::text(text)).await,
-                        Frame::Close(close) => break close,
-                    },
+                    frame = socket.next() => waited = Some(frame),
+                    // Round again: there may be a last thing to send, and then the close.
+                    () = ready(()), if leaving && socket.operations() == 0 => {}
+                    () = over(deadline) => {}
                 }
             }
         }
@@ -262,16 +317,38 @@ async fn connection(endpoint: &Endpoint, mut websocket: WebSocket) {
 }
 ```
 
-`authenticate` is yours. It is given the payload of the client's `connection_init`, as JSON, and
-returns the context that the connection's operations run with.
+`authenticate` is yours. It is given the payload of the client's `connection_init` as a
+`manifold_plan::Value`, which is null if the message has none, and returns the context that the
+connection's operations run with. A member of the payload is found by its name:
+`payload.get("authorization").and_then(Value::as_str)`.
+
+`Socket::time` is how long each operation may take: a query or a mutation to its answer, and a
+subscription to open. The socket has no timer. `Socket::deadline` says when the first of its
+operations is out of time, and `Socket::expire` stops those that are. Ask for the deadline again in
+every round, since it changes as operations start and end, and look whether it is over in every
+round too: where there is always a message to read, the `select!` does not get to it. An operation
+that is stopped answers with what it has, and a subscription that has not opened is refused. The
+others go on. Without `Socket::time` no operation is bounded by a time.
 
 - A page of any site can open a WebSocket to your server, and a browser sends your cookies along. A
   server that goes by cookies has to check the `Origin` header of the handshake.
-- Bound how long a message may be where you read it. `Socket::operations` says how many operations
-  run on a connection, for a server that bounds that.
-- To end a connection from the server's side, give the `Request` a `Stop` and call `now`. Every
-  operation then ends, a subscription that has started with a `complete`. When `Socket::operations`
-  is 0 the connection can be closed.
+- Bound how long a message may be where you read it.
+- Take what `Socket::next` has between the messages that you feed to `Socket::receive`, as the top
+  of the loop does. What is to be sent is kept until it is taken, and is not bounded: a server that
+  only reads for as long as there is something to read lets a client that never stops sending fill
+  its memory.
+- `Socket::limit` is how many operations may run on the connection at once. One more is answered
+  with an `error`, and the others go on. Without it there is no bound.
+- Every message of the protocol is text. `Close::binary` is what a connection is closed with that
+  sends another.
+- To leave from the server's side, call `Socket::wind_down`, and close the connection when
+  `Socket::operations` is 0 and everything was sent. Every subscription ends: with a `complete` if
+  it has opened, and with an `error` if it has not. One that is asked for afterwards is refused.
+  Queries and mutations go on to their answers, also those that are asked for afterwards.
+- To end everything at once, give the `Request` a `Stop` and call `now`. Queries and mutations are
+  then cut short as well, and answer with what they have.
+- The example leaves out the pings that find out whether a client is still there, and a bound on how
+  long a client may take to read what it is sent.
 - `Socket::next_with_reply` gives the `Reply` of a message as well, for a server that logs or bills
   by it. `EventBody` has the same.
 
@@ -297,7 +374,7 @@ A `POST` carries a JSON object with `query`, and optionally `operationName`, `va
 | 405 | The method is not served, or a mutation was asked for with `GET`. `Allow` says which methods are. |
 | 406 | `Accept` takes neither media type. The body is plain text. |
 | 415 | The body of a `POST` is not said to be `application/json` in UTF-8. |
-| 422 | The request lacks `query` or has a parameter of the wrong type, the document is not valid for the schema, the operation cannot be determined, or a variable is not a value of its type. |
+| 422 | The request lacks `query` or has a parameter of the wrong type, the document is not valid for the schema, the operation cannot be determined, a variable is not a value of its type, or a subscription was asked for as one response. |
 
 Nothing runs for a request that is answered with a status of 400 or above. The body of every
 response but that of a 406 is a GraphQL response.
@@ -344,7 +421,7 @@ engine's `Request`.
 
 ## What it does not do
 
-- The WebSocket itself: its handshake, its frames and its timeouts.
+- The WebSocket itself: its handshake, its frames and its timers. `manifold-server` has them.
 - A payload for the message `connection_ack`.
 - Multipart requests, and with them file uploads.
 - Several requests in one body. A JSON array is refused with 422.
