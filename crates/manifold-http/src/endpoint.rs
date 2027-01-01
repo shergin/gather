@@ -119,8 +119,10 @@ pub struct EventBody<'a> {
 type Waiting<'a> = std::pin::Pin<Box<dyn Future<Output = (Subscription<'a>, Option<Reply>)> + Send + 'a>>;
 
 enum Events<'a> {
-    /// What is to be sent, all there already: the answer to a request that was refused.
+    /// What is to be sent is there already: the answer to a request that was refused.
     Said(Vec<u8>, Option<Reply>),
+    /// Everything was answered, and it is still to be said that it was.
+    Answered,
     /// A subscription that is waiting for its next answer. The future owns it, so that a
     /// caller who stops waiting loses nothing: the next call waits for the same answer.
     Live(Waiting<'a>),
@@ -143,16 +145,12 @@ impl<'a> EventBody<'a> {
         let mut json = b"{\"errors\":[{\"message\":".to_vec();
         write_json_str(&mut json, message);
         json.extend_from_slice(b"}]}");
-        let mut bytes = Self::event(&json);
-        bytes.extend_from_slice(Self::COMPLETE);
-        EventBody { state: Events::Said(bytes, None), extensions: None }
+        EventBody { state: Events::Said(Self::event(&json), None), extensions: None }
     }
 
     fn refused(refusal: Refusal) -> Self {
         let reply = Reply::Refused(refusal);
-        let mut bytes = Self::event(&reply.to_json());
-        bytes.extend_from_slice(Self::COMPLETE);
-        EventBody { state: Events::Said(bytes, Some(reply)), extensions: None }
+        EventBody { state: Events::Said(Self::event(&reply.to_json()), Some(reply)), extensions: None }
     }
 
     fn live(subscription: Subscription<'a>, extensions: Option<&'a Extends>) -> Self {
@@ -201,8 +199,12 @@ impl<'a> EventBody<'a> {
     pub async fn next_with_reply(&mut self) -> Option<(Vec<u8>, Option<Reply>)> {
         let ready = match &mut self.state {
             Events::Said(..) => {
-                let Events::Said(bytes, reply) = std::mem::replace(&mut self.state, Events::Done) else { unreachable!("it was just seen") };
+                let Events::Said(bytes, reply) = std::mem::replace(&mut self.state, Events::Answered) else { unreachable!("it was just seen") };
                 return Some((bytes, reply));
+            }
+            Events::Answered => {
+                self.state = Events::Done;
+                return Some((Self::COMPLETE.to_vec(), None));
             }
             Events::Done => return None,
             // The future stays where it is kept while it is waited for.
@@ -234,6 +236,7 @@ impl std::fmt::Debug for EventBody<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match &self.state {
             Events::Said(..) => "said",
+            Events::Answered => "answered",
             Events::Live(_) => "live",
             Events::Done => "done",
         };
@@ -388,11 +391,12 @@ impl Endpoint {
     /// protocol calls distinct connections, with one request and one stream.
     ///
     /// Which of the two it is goes by the `Accept` header. A client that names
-    /// `text/event-stream` and no media type of a whole response, or ranks it above those, is
-    /// answered with a stream whatever it asks for. One that takes either is answered with a
-    /// stream when it asks for a subscription, which no one response has room for, and as
-    /// [`answer`](Endpoint::answer) answers it otherwise. So is one that does not name
-    /// `text/event-stream`, and a subscription that it asks for is refused.
+    /// `text/event-stream` and takes no media type of a whole response, or ranks those lower,
+    /// is answered with a stream whatever it asks for. One that takes either is answered with
+    /// a stream when it asks for a subscription, which no one response has room for, and as
+    /// [`answer`](Endpoint::answer) answers it otherwise: also where the document is refused,
+    /// which is then not known to ask for one. A client that does not name
+    /// `text/event-stream` is answered as `answer` does it, which refuses a subscription.
     ///
     /// The stream has an event `next` for each answer, with the answer as its data, and
     /// then an event `complete`: one answer for a query or a mutation, and one for each
@@ -477,9 +481,7 @@ impl Endpoint {
         };
         let started = match asked {
             asked if !streams => Started::Whole(self.whole(media::accepted(http.accept).map(|media| (media, asked)), request)),
-            Ok(Asked { params: Params { document, operation, variables }, .. }) => {
-                Started::Events(self.service.subscribe(document.as_deref().unwrap_or_default(), operation.as_deref(), variables.as_deref(), request))
-            }
+            Ok(Asked { params, plan }) => Started::Events(self.service.subscribe_to(plan, params.variables.as_deref(), request)),
             Err(Unplanned::Refused(refusal)) => Started::Said(Answer::Events(EventBody::refused(refusal))),
             Err(Unplanned::Wrong(wrong)) => Started::Said(match wrong.status {
                 // In the specification's media type, if the client takes no such response.

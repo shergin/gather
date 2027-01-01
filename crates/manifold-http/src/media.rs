@@ -15,36 +15,61 @@ pub(crate) const EVENTS: &str = "text/event-stream";
 pub(crate) enum Stream {
     /// It does not say that it does.
     Untaken,
-    /// It does, and a whole response as well, which it ranks as high or higher.
+    /// It does, and takes a whole response as well, which it ranks as high or higher.
     Either,
-    /// It ranks one above a whole response, or names no media type that one is in.
+    /// It ranks one above a whole response, or takes none.
     Preferred,
 }
 
-/// What a request with this `Accept` header says of `text/event-stream`. A range with a `*`
-/// says nothing of it: a client that takes anything has not said that it reads events.
+/// What a request with this `Accept` header says of `text/event-stream`, which it has to
+/// name: a client that takes anything has not said that it reads events.
 pub(crate) fn stream(accept: Option<&str>) -> Stream {
-    let Some(accept) = accept else { return Stream::Untaken };
-    let (mut events, mut whole) = (0.0_f32, 0.0_f32);
+    let events = accept.and_then(|accept| weight(accept, "text", "event-stream")).filter(|(exactness, _)| *exactness == EXACT).map_or(0.0, |(_, weight)| weight);
+    let whole = whole(accept);
+    if events <= 0.0 {
+        Stream::Untaken
+    } else if events > whole[0].max(whole[1]) {
+        Stream::Preferred
+    } else {
+        Stream::Either
+    }
+}
+
+/// How exactly a range names a media type that it names in full.
+const EXACT: u8 = 3;
+
+/// The weight that an `Accept` header gives a media type, and how exactly it names it, or
+/// `None` if nothing in it covers that type. The most exact range that covers it counts.
+fn weight(accept: &str, ty: &str, subtype: &str) -> Option<(u8, f32)> {
+    let mut found: Option<(u8, f32)> = None;
     for element in accept.split(',') {
-        let Some((ty, subtype, parameters)) = parts(element) else { continue };
+        let Some((range, subrange, parameters)) = parts(element) else { continue };
+        let exactness = match (range, subrange) {
+            ("*", "*") => 1,
+            (_, "*") if range.eq_ignore_ascii_case(ty) => 2,
+            _ if range.eq_ignore_ascii_case(ty) && subrange.eq_ignore_ascii_case(subtype) => EXACT,
+            _ => continue,
+        };
         let mut weight = 1.0;
         for (name, value) in parameters {
             if name.eq_ignore_ascii_case("q") {
                 weight = value.parse::<f32>().ok().filter(|weight| (0.0..=1.0).contains(weight)).unwrap_or(0.0);
             }
         }
-        if ty.eq_ignore_ascii_case("text") && subtype.eq_ignore_ascii_case("event-stream") {
-            events = events.max(weight);
-        } else if ty.eq_ignore_ascii_case("application") && (subtype.eq_ignore_ascii_case("json") || subtype.eq_ignore_ascii_case("graphql-response+json")) {
-            whole = whole.max(weight);
+        if found.is_none_or(|(known, known_weight)| exactness > known || (exactness == known && weight > known_weight)) {
+            found = Some((exactness, weight));
         }
     }
-    match events {
-        none if none <= 0.0 => Stream::Untaken,
-        events if events > whole => Stream::Preferred,
-        _ => Stream::Either,
-    }
+    found
+}
+
+/// The weights of the two media types that a whole response can be in, this specification's
+/// and `application/json`. A request with no header takes anything.
+fn whole(accept: Option<&str>) -> [f32; 2] {
+    ["graphql-response+json", "json"].map(|subtype| match accept {
+        Some(accept) => weight(accept, "application", subtype).map_or(0.0, |(_, weight)| weight),
+        None => 1.0,
+    })
 }
 
 /// What a client takes a response in.
@@ -98,38 +123,10 @@ pub(crate) fn is_json(content_type: &str) -> bool {
 /// A request with no such header takes anything, and is answered in the media type of this
 /// specification. So is one that ranks the two alike.
 pub(crate) fn accepted(accept: Option<&str>) -> Option<Media> {
-    let Some(accept) = accept else { return Some(Media::Response) };
-    // For each of the two: how exactly the most exact range that covers it names it, and
-    // the weight that range gives. A more exact range overrules a wider one.
-    let mut found: [Option<(u8, f32)>; 2] = [None, None];
-    for element in accept.split(',') {
-        let Some((ty, subtype, parameters)) = parts(element) else { continue };
-        let mut weight = 1.0;
-        for (name, value) in parameters {
-            if name.eq_ignore_ascii_case("q") {
-                weight = value.parse::<f32>().ok().filter(|weight| (0.0..=1.0).contains(weight)).unwrap_or(0.0);
-            }
-        }
-        let application = ty.eq_ignore_ascii_case("application");
-        let covers = |name: &str| match (ty, subtype) {
-            ("*", "*") => Some(1),
-            (_, "*") if application => Some(2),
-            _ if application && subtype.eq_ignore_ascii_case(name) => Some(3),
-            _ => None,
-        };
-        for (media, name) in ["graphql-response+json", "json"].into_iter().enumerate() {
-            let Some(exactness) = covers(name) else { continue };
-            let better = found[media].is_none_or(|(known, known_weight)| exactness > known || (exactness == known && weight > known_weight));
-            if better {
-                found[media] = Some((exactness, weight));
-            }
-        }
-    }
-    let weight = |media: usize| found[media].map_or(0.0, |(_, weight)| weight);
-    match (weight(0), weight(1)) {
-        (response, json) if response <= 0.0 && json <= 0.0 => None,
-        (response, _) if response <= 0.0 => Some(Media::Legacy),
-        (response, json) if json > response => Some(Media::Json),
+    match whole(accept) {
+        [response, json] if response <= 0.0 && json <= 0.0 => None,
+        [response, _] if response <= 0.0 => Some(Media::Legacy),
+        [response, json] if json > response => Some(Media::Json),
         _ => Some(Media::Response),
     }
 }

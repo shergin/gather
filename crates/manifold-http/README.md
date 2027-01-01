@@ -197,8 +197,10 @@ of the two it is goes by what the client's `Accept` header names:
 | `Accept` | A subscription | Anything else |
 |---|---|---|
 | `text/event-stream` alone, or above the others | events | events |
-| `text/event-stream` and a JSON media type, ranked as high or higher | events | one response |
+| `text/event-stream`, and a JSON media type or a range like `*/*`, ranked as high or higher | events | one response |
 | no `text/event-stream` | refused with 422 | one response |
+
+A document that is refused is not known to ask for a subscription, and is anything else.
 
 - Send each piece at once, and send `Cache-Control: no-cache`. Something between you and the client
   may hold the pieces back: nginx does, unless the response has `X-Accel-Buffering: no`.
