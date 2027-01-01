@@ -17,6 +17,7 @@ use hyper_util::server::conn::auto::Builder;
 use hyper_util::server::graceful::GracefulShutdown;
 use manifold_engine::Context;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 use tower_service::Service;
 
@@ -49,6 +50,15 @@ pub struct Server<G = Context, S = Route<G>> {
     service: S,
     grace: Duration,
     idle: Duration,
+    connections: Option<usize>,
+}
+
+/// The place that a connection has among those that a server takes at once. Each request of
+/// the connection carries it along, so that a WebSocket, which is taken out of its
+/// connection, keeps it for as long as it is open.
+#[derive(Clone)]
+struct Place {
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 /// Who a connection is from: the address that a [`Server`] accepted it from. A server leaves
@@ -105,7 +115,7 @@ impl<G: Gate> Server<G> {
         // answer is still to be sent then.
         let grace = handler.shared.time.saturating_add(Duration::from_secs(1));
         let service = Route { handler: handler.clone(), path: "/graphql".into() };
-        Server { handler, service, grace, idle: Duration::from_secs(30) }
+        Server { handler, service, grace, idle: Duration::from_secs(30), connections: None }
     }
 
     /// The path that the handler answers at. A request for any other is answered with 404.
@@ -131,8 +141,8 @@ impl<G: Gate> Server<G> {
     /// WebSocket goes through them as the request that it starts as, and a layer has to let
     /// a response with status 101 pass as it is.
     pub fn wrap<S>(self, wrap: impl FnOnce(Route<G>) -> S) -> Server<G, S> {
-        let Server { handler, service, grace, idle } = self;
-        Server { handler, service: wrap(service), grace, idle }
+        let Server { handler, service, grace, idle, connections } = self;
+        Server { handler, service: wrap(service), grace, idle, connections }
     }
 }
 
@@ -155,6 +165,20 @@ impl<G: Gate, S> Server<G, S> {
         self
     }
 
+    /// How many connections may be open at once, WebSockets among them. One more is not
+    /// accepted until another has ended: it waits with the system, in the queue of the
+    /// listener. Unless this is said, as many as come, and as the process has room for.
+    ///
+    /// # Panics
+    ///
+    /// If `most` is 0: such a server would answer nobody.
+    #[track_caller]
+    pub fn connections(mut self, most: usize) -> Self {
+        assert!(most > 0, "a server with no connections answers nobody");
+        self.connections = Some(most.min(Semaphore::MAX_PERMITS));
+        self
+    }
+
     /// Serves the connections that `listener` accepts, until `shutdown` completes. Then it
     /// winds down: it accepts no more, lets the requests that run go on to their answers, has
     /// the subscriptions end ([`Handler::shutdown`]), and returns when every connection has
@@ -171,7 +195,8 @@ impl<G: Gate, S> Server<G, S> {
         B::Data: Send,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
     {
-        let Server { handler, service, grace, idle } = self;
+        let Server { handler, service, grace, idle, connections: most } = self;
+        let places = most.map(|most| Arc::new(Semaphore::new(most)));
         let mut connections = Builder::new(TokioExecutor::new());
         // A time that is no time to wait for bounds nothing: what keeps a clock cannot add it
         // to one.
@@ -184,11 +209,19 @@ impl<G: Gate, S> Server<G, S> {
         let graceful = GracefulShutdown::new();
         let mut shutdown = pin!(shutdown);
         loop {
+            // First a place, and then a connection to have it.
             let accepted = tokio::select! {
                 biased;
                 () = &mut shutdown => break,
-                accepted = listener.accept() => accepted,
+                accepted = async {
+                    let place = match &places {
+                        Some(places) => places.clone().acquire_owned().await.ok(),
+                        None => None,
+                    };
+                    (listener.accept().await, place.map(|permit| Place { _permit: Arc::new(permit) }))
+                } => accepted,
             };
+            let (accepted, place) = accepted;
             let Ok((stream, peer)) = accepted else {
                 // The process has no room for another connection now, and may have in a while.
                 sleep(Duration::from_millis(50)).await;
@@ -199,6 +232,9 @@ impl<G: Gate, S> Server<G, S> {
             let service = service.clone();
             let answer = service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(Peer(peer));
+                if let Some(place) = &place {
+                    request.extensions_mut().insert(place.clone());
+                }
                 // A service of tower is asked whether it is ready, and then called once.
                 let mut service = service.clone();
                 async move {
@@ -224,6 +260,6 @@ impl<G: Gate, S> Server<G, S> {
 
 impl<G, S> std::fmt::Debug for Server<G, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server").field("grace", &self.grace).field("idle", &self.idle).finish_non_exhaustive()
+        f.debug_struct("Server").field("grace", &self.grace).field("idle", &self.idle).field("connections", &self.connections).finish_non_exhaustive()
     }
 }
