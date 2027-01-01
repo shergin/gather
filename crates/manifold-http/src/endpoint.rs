@@ -317,7 +317,8 @@ impl Endpoint {
     /// a server logs and bills by. A request that ran has its response there
     /// ([`Reply::Answered`]): what it was charged, whether it was cut short, and its errors
     /// with what they kept. One that the service refused has the refusal. One that never
-    /// got that far, for its method, its headers or its body, has none.
+    /// got that far has none: for its method, its headers or its body, or because it asks
+    /// for a subscription, which one response cannot answer ([`serve`](Endpoint::serve)).
     pub fn answer_with_reply<'a>(&'a self, http: HttpRequest<'_>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
         let asked = media::accepted(http.accept).map(|media| (media, self.asked(&http)));
         self.whole(asked, request)
@@ -327,6 +328,12 @@ impl Endpoint {
     /// says that the client takes none.
     fn whole<'a>(&'a self, asked: Option<(Media, Result<Asked<'_>, Unplanned>)>, request: Request<'a>) -> impl Future<Output = (HttpResponse, Option<Reply>)> + Send + use<'a> {
         let started = match asked {
+            // Said here, in the words of whoever sends requests: the service would say it in
+            // those of whoever calls it.
+            Some((media, Ok(Asked { plan, .. }))) if plan.operation_type() == OperationType::Subscription => {
+                let message = "a subscription is answered with a stream of events, which one response has no room for: ask for it with `Accept: text/event-stream`, or over a WebSocket";
+                Err((self.said(media, &Wrong { status: 422, message: message.to_owned(), allow: None }), None))
+            }
             Some((media, Ok(Asked { params, plan }))) => Ok((media, self.service.run(plan, params.variables.as_deref(), request))),
             Some((media, Err(Unplanned::Refused(refusal)))) => {
                 let reply = Reply::Refused(refusal);
