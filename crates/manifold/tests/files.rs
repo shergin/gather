@@ -844,7 +844,6 @@ fn files_after_a_type() {
 /// The schema of the Rust types as data knows the types of the files too, before there is one of Rust:
 /// the argument of a directive may be of one.
 #[test]
-#[ignore = "a type that is named in `data` first has another number than in the files"]
 fn a_type_of_the_files_that_is_named_first() {
     #[derive(Enum, Clone, Copy)]
     enum Role {

@@ -201,7 +201,6 @@ fn a_missing_type_in_a_union_and_an_interface() {
 /// The same where all object types have rows of one Rust type, each of which says what it is of: the
 /// missing type has none of them.
 #[test]
-#[ignore = "planning a request for such a field panics"]
 fn a_missing_type_among_rows_of_one_type() {
     struct Animal {
         object: ObjectId,

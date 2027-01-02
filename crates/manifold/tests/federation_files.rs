@@ -560,7 +560,7 @@ fn keys_that_are_wrong() {
 }
 
 /// A type that is missing needs no entity for its key yet, and is no entity: a router that asks for it is
-/// told so.
+/// told so. It goes by the files, and may ask for it beside others, which are answered.
 #[test]
 fn a_missing_type_with_a_key() {
     let text = r#"type Query { ok: Boolean } type Cat @key(fields: "id") { id: ID! } type Dog @key(fields: "id") { id: ID! }"#;
@@ -573,9 +573,15 @@ fn a_missing_type_with_a_key() {
     let service = serve(right::<Ok>(text, missing(&["Dog"], Subgraph::builder().extension("id", cat))).into_schema().serve().query(Ok { ok: true }));
     let representations = r#"{"r":[{"__typename":"Cat","id":"c"},{"__typename":"Dog","id":"d"}]}"#;
     assert_eq!(ask_with(&service, &document("... on Cat { id }"), Some(representations), Request::default()), answer(&[("`Dog` is no entity of this subgraph", 1)], r#"[{"id":"c"},null]"#));
-    // With nothing at all, there is no `_entities`.
-    let none = right::<Ok>(text, missing(&["Dog", "Cat"], Subgraph::builder()));
-    assert!(none.schema().definition().query_type().field("_entities").is_none());
+    let both = document("__typename ... on Cat { id } ... on Dog { id }");
+    assert_eq!(ask_with(&service, &both, Some(representations), Request::default()), answer(&[("`Dog` is no entity of this subgraph", 1)], r#"[{"__typename":"Cat","id":"c"},null]"#));
+    // So it is where nothing is there yet.
+    let none = serve(right::<Ok>(text, missing(&["Dog", "Cat"], Subgraph::builder())).into_schema().serve().query(Ok { ok: true }));
+    let errors = [("`Cat` is no entity of this subgraph", 0), ("`Dog` is no entity of this subgraph", 1)];
+    assert_eq!(ask_with(&none, &both, Some(representations), Request::default()), answer(&errors, "[null,null]"));
+    // Without a key there is nothing to ask for.
+    let keyless = right::<Ok>("type Query { ok: Boolean } type Dog { id: ID! }", missing(&["Dog"], Subgraph::builder()));
+    assert!(keyless.schema().definition().query_type().field("_entities").is_none());
     let no_entity = |ty: &str| format!("type `{ty}` has the key `id`, and is no entity by it: it is to be one, or a `reference`");
     assert_eq!(wrong::<Ok>(text, missing(&[], Subgraph::builder().extension("id", dog))), [no_entity("Cat")]);
     assert_eq!(wrong::<Ok>(text, missing(&["Dog", "Cat"], Subgraph::builder().extension("id", dog))), ["`Dog` cannot be missing: the code has it"]);
@@ -612,7 +618,6 @@ type Dog implements Pet @key(fields: "id") { id: ID! }"#;
 /// An entity of a type that the files do not have is a type that only the code has, and is said to be
 /// that. The text that has the two fields of a router is nobody's to look into.
 #[test]
-#[ignore = "the error is that `Cat` is not defined, at a place in a text that nobody wrote"]
 fn an_entity_of_a_type_that_the_files_do_not_have() {
     let only = "type `Cat` is in the code, and not in the schema";
     assert_eq!(wrong::<Ok>("type Query { ok: Boolean }", |_| Subgraph::builder().extension("id", cat)), [only]);
@@ -622,7 +627,6 @@ fn an_entity_of_a_type_that_the_files_do_not_have() {
 
 /// The files may define the scalar that a directive takes, and not every directive that takes it.
 #[test]
-#[ignore = "the scalar is defined twice"]
 fn a_scalar_of_the_federation_that_the_files_define() {
     let text = r#"scalar federation__FieldSet
 directive @key(fields: federation__FieldSet!) repeatable on OBJECT

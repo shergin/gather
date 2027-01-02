@@ -174,7 +174,6 @@ fn kernels_that_say_what_they_yield_beside_a_missing_type() {
 /// The same where a kernel says that its rows are of one type: they are those of the other object
 /// types, and the missing one has none.
 #[test]
-#[ignore = "planning a request for such a field panics"]
 fn a_type_without_rows_beside_rows_of_one_type() {
     let service = without_dogs(true);
     assert_eq!(ask(&service, "{ any { __typename } }"), r#"{"data":{"any":[{"__typename":"Cat"},{"__typename":"Cat"}]}}"#);
@@ -183,7 +182,6 @@ fn a_type_without_rows_beside_rows_of_one_type() {
 
 /// A kernel that yields rows for a field of the missing type itself does not fit: there are none.
 #[test]
-#[ignore = "the map is built, and planning a request for such a field panics"]
 fn a_type_without_rows_that_a_kernel_yields() {
     let schema = read("type Query { pet: Pet } type Pet { name: String }");
     let map = map(&schema, &["Pet.name"], |map| _ = map.rows::<Start>(type_id(&schema, "Query")).pure(field_id(&schema, "Query.pet"), gives(&schema, &["Pet"], false, true)));
@@ -246,7 +244,6 @@ fn queries_that_start_at_a_missing_type() {
 
 /// What the schema answers of itself needs no code, and so no rows of the query type either.
 #[test]
-#[ignore = "such a schema does not answer for itself"]
 fn a_schema_without_code_answers_for_itself() {
     let schema = read("type Query { gone: Int }");
     let service = served(Service::builder(built(map(&schema, &["Query.gone"], |_| {}))));
@@ -268,8 +265,8 @@ fn what_cannot_be_missing() {
     }
 }
 
-/// A field that is missing has the kernel that says so, and no other: whoever gives it one, or says
-/// twice that it is missing, is told so, for its source too.
+/// A field that is missing has the kernel that says so, and no other: whoever gives it one, or a source,
+/// is told so. To say twice that it is missing is to say it.
 #[test]
 fn a_field_that_is_missing_and_is_there() {
     let schema = read("type Query { a: String b: String } type Subscription { c: String }");
@@ -277,10 +274,12 @@ fn a_field_that_is_missing_and_is_there() {
     let (a, c) = (field_id(&schema, "Query.a"), field_id(&schema, "Subscription.c"));
     let (query, subscription) = (type_id(&schema, "Query"), type_id(&schema, "Subscription"));
     built(map(&schema, &all, |_| {}));
-    refused(map(&schema, &all, |map| _ = map.rows::<Start>(query).pure(a, text::<Start>())), &["field `Query.a` is given a kernel twice"]);
-    refused(map(&schema, &all, |map| _ = map.missing(a)), &["field `Query.a` is given a kernel twice"]);
-    refused(map(&schema, &all, |map| _ = map.missing(c)), &["field `Subscription.c` is given a kernel twice", "field `Subscription.c` is given a source twice"]);
-    refused(map(&schema, &all, |map| _ = map.rows::<Start>(subscription).source(c, Kernel::Pure(Box::new(text::<Start>())))), &["field `Subscription.c` is given a source twice"]);
+    refused(map(&schema, &all, |map| _ = map.rows::<Start>(query).pure(a, text::<Start>())), &["field `Query.a` is said to be missing, and is given a kernel"]);
+    built(map(&schema, &all, |map| _ = map.missing(a).missing(c)));
+    refused(
+        map(&schema, &all, |map| _ = map.rows::<Start>(subscription).source(c, Kernel::Pure(Box::new(text::<Start>())))),
+        &["field `Subscription.c` is said to be missing, and is given a kernel"],
+    );
     // It costs nothing, as what is not resolved by an effect does.
     refused(map(&schema, &all, |map| _ = map.cost(a, 3)), &["a cost is given for field `Query.a`, which has no kernel yet"]);
 }
@@ -290,8 +289,7 @@ fn a_field_that_is_missing_and_is_there() {
 #[test]
 fn a_type_with_some_of_its_code() {
     let schema = read("type Query { a: String b: String }");
-    let Err(errors) = map(&schema, &["Query.b"], |map| _ = map.pure(field_id(&schema, "Query.a"), text::<Start>())).build() else { panic!("it has no rows") };
-    assert_eq!(errors[0].message(), "type `Query` is given no rows");
+    refused(map(&schema, &["Query.b"], |map| _ = map.pure(field_id(&schema, "Query.a"), text::<Start>())), &["type `Query` is given no rows"]);
     refused(map(&schema, &["Query.b"], |map| _ = map.rows::<Start>(type_id(&schema, "Query"))), &["field `Query.a` is given no kernel"]);
     let Err(errors) = map(&schema, &["Query.b"], |_| {}).build() else { panic!("nothing is said of a field") };
     assert!(errors.iter().any(|error| error.message() == "field `Query.a` is given no kernel"), "{errors}");
