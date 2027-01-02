@@ -69,6 +69,118 @@ off: a request that selects `__schema` or `__type` is then refused before anythi
 The examples take `block_on` from the `futures` crate, which the libraries do not depend on. The
 future of a request is not tied to a runtime.
 
+## Starting from schema files
+
+If there is a schema already, in `.graphql` files, it can stay the schema. `SchemaBuilder::files`
+takes the name and the text of each file. What is served is then the schema of the files, with their
+descriptions, defaults and directives, and the Rust types are what stands behind it:
+
+```rust
+use futures::executor::block_on;
+use manifold::{Id, Object, Request, Schema, SchemaError, resolvers};
+
+// In a program of your own: `include_str!("../schema/user.graphql")`.
+const USER: &str = r#"
+"Someone who writes."
+type User { id: ID!  name: String }
+type Query { user(id: ID!): User }
+"#;
+const POST: &str = "
+type Post { title: String! }
+extend type User { posts(first: Int! = 10): [Post!]! }
+extend type Query { search(word: String!): [Post!] }
+";
+
+#[derive(Object)]
+struct Query { #[graphql(skip)] users: Vec<User> }
+
+#[derive(Object)]
+struct User { id: Id, name: String, #[graphql(skip)] posts: Vec<Post> }
+
+#[derive(Object)]
+struct Post { title: String }
+
+#[resolvers]
+impl Query {
+    fn user(&self, id: Id) -> Option<&User> {
+        self.users.iter().find(|user| user.id == id)
+    }
+}
+
+#[resolvers]
+impl User {
+    fn posts(&self, first: u32) -> Vec<&Post> {
+        self.posts.iter().take(first as usize).collect()
+    }
+}
+
+fn schema(missing: &[&str]) -> Result<Schema, SchemaError> {
+    let mut b = Schema::builder();
+    b.files([("user.graphql", USER), ("post.graphql", POST)]);
+    b.missing(missing.iter().copied());
+    b.register::<Query>();
+    b.build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The files have a field that the code has not.
+    assert_eq!(
+        schema(&[]).unwrap_err().to_string(),
+        "field `Query.search` is in the schema, and not in the code, \
+         in post.graphql at line 4, column 21"
+    );
+
+    // It is said to be missing, and the rest is served.
+    let posts = vec![Post { title: "Notes".into() }];
+    let ada = User { id: "1".into(), name: "Ada".into(), posts };
+    let query = Query { users: vec![ada] };
+    let service = schema(&["Query.search"])?.serve().query(query).build()?;
+    let document = "{ user(id: 1) { name posts { title } } search(word: \"a\") { title } }";
+    let reply = block_on(service.execute(document, None, None, Request::default()));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"errors":[{"message":"nothing resolves `Query.search` yet","#,
+            r#""locations":[{"line":1,"column":40}],"path":["search"]}],"#,
+            r#""data":{"user":{"name":"Ada","posts":[{"title":"Notes"}]},"search":null}}"#
+        )
+    );
+    Ok(())
+}
+```
+
+The files come before the first Rust type. Their order says nothing, and neither does what is in
+which: a type may be extended in one file and defined in a later one. `build` holds the Rust types
+to the files and returns everything that does not fit, each with its place in them if it has one:
+
+- **Names** are the same in both: of types, fields, arguments and values of enums, and which object
+  types a union or an interface has. What only the code has is refused too, since no client would
+  see it.
+- **A field** is of the same type. The code may promise more: a `String` is good for `String!` and
+  for `String`, and an `Option<String>` for `String` alone.
+- **An argument**, and a field of an input object, takes null wherever the files let one through.
+  `first: Int! = 10` is read by a `u32`. `first: Int = 10` is read by an `Option<u32>`, since null
+  can be given for it.
+- **A default** is the one of the files, and the code need not say it again. If it does, it says the
+  same.
+
+Descriptions, deprecations and directives of the Rust types are not looked at.
+
+**To move one type at a time**, name what is not there yet with `missing`: an object type, `Post`,
+or a field of one, `Query.search`. Clients see the whole schema, and what is missing is an error for
+who asks for it. The list is held to be exact. What is missing and not named is an error of `build`,
+and so is what is named and is there. So it is the list of what is left to do, and when it is empty
+the move is over. The query type cannot be missing. Nor can an argument, a value of an enum or a
+field of an input object, where the field or the type that has it is there.
+
+**An extension of what nothing defines** is refused, as the specification has it. Some tools take an
+`extend type Query` in every file and a `type Query` in none. For files that were written for one of
+them, `b.files(..).extensions_define(true)` makes such an extension the definition.
+
+**A subgraph** can be made of files too, as they are written for the federation: an `extend type`
+needs no definition there, and the graph is composed of the files as they are. It is built as [any
+other subgraph](#a-subgraph-of-a-federated-graph), from a builder that was given the files.
+
 ## Writing resolvers
 
 The form of a resolver is read from its signature. Nothing else marks it.
@@ -250,6 +362,11 @@ field that is a list is empty. This is why a field that is loaded and is not a l
 `users.none()` is the same nothing, for an object that has no key. For a list that may be null the
 loader's values are `Option<Vec<Comment>>`, and it finds `None` where it is.
 
+Where there always is something to find, the method returns a `Find<L>`, which `users.find(key)`
+makes, and the field is non-null: `author: User!`. It is the field that promises this and not the
+loader, which other fields may ask with `load`. If the loader finds nothing all the same, that is a
+null where none may be: an error, and the null moves up.
+
 Objects that ask for the same key share what was found. An effect of an object that was found runs
 once, however many objects refer to it, alone or in a list.
 
@@ -263,6 +380,108 @@ what was found by reference: this is for a field that makes something else of it
 is only asked this way may find anything. If the load failed, the resolver is handed the `Failure`. It
 can fail with it, or look at it and go on: `failure.source::<E>()` is the value that the loader failed
 with, and `failure.kind()` is `ErrorKind::Cut` for a load that was never made.
+
+A back end returns rows in an order of its own, and nothing for a key that has none.
+`Loaded::one_by_key` and `Loaded::all_by_key` put them in the order of the keys, one row to a key or
+all the rows of it. Each is given a function that reads the key of a row. `Loaded::fail_all` is for
+a back end that did not answer:
+
+```rust
+use futures::executor::block_on;
+use manifold::{
+    Context, Find, Load, Loaded, Loader, Lookup, Object, Request, Schema, resolvers,
+};
+
+#[derive(Object)]
+struct Post { title: String, #[graphql(skip)] author_id: i64 }
+
+#[derive(Object)]
+struct User { id: i64, name: String }
+
+/// A database, which has its rows in an order of its own.
+struct Db;
+
+impl Db {
+    async fn users(&self, _ids: &[i64]) -> Result<Vec<User>, String> {
+        Ok(vec![User { id: 2, name: "Bob".into() }, User { id: 1, name: "Ada".into() }])
+    }
+
+    async fn posts_by(&self, _authors: &[i64]) -> Result<Vec<Post>, String> {
+        let post = |title: &str, author_id| Post { title: title.into(), author_id };
+        Ok(vec![post("Zero", 1), post("Letters", 2), post("Notes", 1)])
+    }
+}
+
+struct UserById(Db);
+
+impl Loader for UserById {
+    type Key = i64;
+    type Value = User;
+    /// The database takes no more in one query.
+    const MOST: usize = 1_000;
+
+    async fn load(&self, ids: &[i64]) -> Vec<Loaded<User>> {
+        match self.0.users(ids).await {
+            Ok(users) => Loaded::one_by_key(ids, users, |user| user.id),
+            Err(error) => Loaded::fail_all(ids, error),
+        }
+    }
+}
+
+struct PostsByAuthor(Db);
+
+impl Loader for PostsByAuthor {
+    type Key = i64;
+    type Value = Vec<Post>;
+
+    async fn load(&self, authors: &[i64]) -> Vec<Loaded<Vec<Post>>> {
+        match self.0.posts_by(authors).await {
+            Ok(posts) => Loaded::all_by_key(authors, posts, |post| post.author_id),
+            Err(error) => Loaded::fail_all(authors, error),
+        }
+    }
+}
+
+#[resolvers]
+impl Post {
+    /// Every post has one: the field is `author: User!`.
+    fn author(&self, users: Lookup<UserById>) -> Find<UserById> {
+        users.find(self.author_id)
+    }
+}
+
+#[resolvers]
+impl User {
+    fn posts(&self, posts: Lookup<PostsByAuthor>) -> Load<PostsByAuthor> {
+        posts.load(self.id)
+    }
+}
+
+#[derive(Object)]
+struct Query { latest: Post }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let latest = Post { title: "Notes".into(), author_id: 1 };
+    let service = b.build()?.serve().query(Query { latest }).build()?;
+
+    let context = Context::new().with(UserById(Db)).with(PostsByAuthor(Db));
+    let document = "{ latest { author { name posts { title } } } }";
+    let reply = block_on(service.execute(document, None, None, Request::new(&context)));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"data":{"latest":{"author":{"name":"Ada","#,
+            r#""posts":[{"title":"Zero"},{"title":"Notes"}]}}}}"#
+        )
+    );
+    Ok(())
+}
+```
+
+A call has every key that waits. For a back end that takes only so many at once, `const MOST: usize`
+says how many, and what is beyond that goes out in further calls, which do not wait for one another.
 
 **Context values** and loaders are given to the request. A type that is a context value says so with
 `Resource`. An `Arc` of one is one too, taken as `&Arc<Store>`. If an operation selects a field
@@ -278,6 +497,55 @@ function that is given to `SchemaBuilder::field`, the field is told its argument
 An argument may be read as a Rust type that takes less than its GraphQL type does, such as `u32` for
 `Int`. The request is checked against the GraphQL type. The Rust type is read when the arguments of
 the field are, so `first: -1` for a `u32` is an error of that field, and the request is not refused.
+
+An `Option` is `None` for an argument that is null and for one that was left out, and mostly the two
+mean the same. A `Maybe` tells them apart, for a mutation that changes a part of something: what is
+left out stays as it is, and null takes it away.
+
+```rust
+use std::sync::Mutex;
+
+use futures::executor::block_on;
+use manifold::{Maybe, Object, Request, Schema, resolvers};
+
+#[derive(Object)]
+struct Query { version: i32 }
+
+#[derive(Object)]
+struct Mutation { #[graphql(skip)] phone: Mutex<Option<String>> }
+
+#[resolvers]
+impl Mutation {
+    /// Changes the number, and returns what it is then.
+    fn change(&self, phone: Maybe<String>) -> Option<String> {
+        let mut kept = self.phone.lock().unwrap();
+        match phone {
+            Maybe::Omitted => {}
+            Maybe::Null => *kept = None,
+            Maybe::Given(number) => *kept = Some(number),
+        }
+        kept.clone()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    b.register::<Mutation>();
+    let mutation = Mutation { phone: Mutex::new(None) };
+    let service = b.build()?.serve().query(Query { version: 1 }).mutation(mutation).build()?;
+
+    let document = r#"mutation { a: change(phone: "555") b: change c: change(phone: null) }"#;
+    let reply = block_on(service.execute(document, None, None, Request::default()));
+    assert_eq!(reply.to_json(), br#"{"data":{"a":"555","b":"555","c":null}}"#);
+    Ok(())
+}
+```
+
+A field of an input object may be a `Maybe` as well. In the schema it is nullable, as an `Option`
+is, so a resolver that has no use for null refuses `Maybe::Null` itself. What has a default is never
+`Omitted`. For a library that takes the change of a column as an `Option<Option<T>>`, a `Maybe`
+turns into one with `into()`.
 
 **A struct with type parameters** is an object type for each type that it is used with. GraphQL has
 no parameters, so each has a name of its own, which starts with the parameter's:
@@ -745,8 +1013,8 @@ has `None`, though it was stopped or had no points left. In a mutation, the poin
 are for all root fields together, and no root field runs after the one that was cut short.
 
 Some things the engine does not bound. A stop takes effect between polls, so a resolver that does
-not return is not interrupted. A loader is given every key that waits in one call; one that must not
-ask for so many at once splits them itself. Objects that are written in place are not gathered, and
+not return is not interrupted. A loader is given every key that waits: its `MOST` bounds how many go
+in one call, and not how many there are. Objects that are written in place are not gathered, and
 only `bytes` bounds them.
 
 Objects and lists together nest at most `Plan::MAX_DEPTH` deep. A service refuses an operation that
@@ -880,10 +1148,10 @@ is ended, and the server goes on.
 
 What is wrong with a schema is returned by `build`. The libraries panic for these mistakes of the
 program: a request that lacks a context value or a loader that the operation needs; a type that is
-used with a schema builder it does not belong to; a kernel that breaks the engine's own rules, such
-as a row of the wrong Rust type or a row index out of range; and, in a plan built by hand, a mistake
-in how it is put together, such as positions that form a cycle, nesting deeper than
-`Plan::MAX_DEPTH`, or a cost on a pure field.
+used with a schema builder it does not belong to; files that a schema builder is given after a Rust
+type; a kernel that breaks the engine's own rules, such as a row of the wrong Rust type or a row
+index out of range; and, in a plan built by hand, a mistake in how it is put together, such as
+positions that form a cycle, nesting deeper than `Plan::MAX_DEPTH`, or a cost on a pure field.
 
 A value that does not fit the declared type is an error of its field. Its kind is `Mistake` if it is
 of another shape or kind than declared, `Null` for a null where none may be, and `Unrepresentable`
@@ -935,13 +1203,9 @@ for each request from its context, when the field is first resolved; the documen
 ## Not there yet
 
 - Incremental delivery: `@defer` and `@stream`.
-- A schema served from `.graphql` files, with the Rust types held to it. `Schema::changes_to` compares
-  the two in a test.
 - Rules on a field or a type, such as who may read it, and directives of the schema's own that run
   code. A gate decides for a request, and a resolver for its field.
-- An omitted value told apart from `null` in an input, and ready scalars for the types of common
-  crates, such as dates and UUIDs.
-- A load that always finds something, for a field such as `author: User!`.
+- Ready scalars for the types of common crates, such as dates and UUIDs.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
 - Composition of a federated graph, and a router. `manifold::federation` makes a subgraph, and the
