@@ -478,14 +478,7 @@ fn an_interface() {
     }
     let service = of(Query { cat: Some(Cat { id: 1 }), dog: Dog { id: 2 } });
     denied(&service, ADA, "{ cat { id } pets { __typename id } }", &[("not staff", 14, r#"["pets",1]"#)], r#"{"cat":{"id":1},"pets":[{"__typename":"Cat","id":1},null]}"#, &[]);
-    denied(
-        &service,
-        NOBODY,
-        "{ cat { id } pets { id } }",
-        &[("not known", 3, r#"["cat"]"#), ("not known", 14, r#"["pets",0]"#), ("not known", 14, r#"["pets",1]"#)],
-        r#"{"cat":null,"pets":[null,null]}"#,
-        &[],
-    );
+    denied(&service, NOBODY, "{ cat { id } pets { id } }", &[("not known", 3, r#"["cat"]"#), ("not known", 14, r#"["pets"]"#)], "null", &[]);
     denied(&service, Viewer { id: 2, staff: true }, "{ cat { id } }", &[("not allowed", 3, r#"["cat"]"#)], r#"{"cat":null}"#, &[]);
     let rules = rules_of::<Query>();
     assert!(rules.contains("\nDog: known, {{closure}}, staff\n") && rules.contains("\nCat: known, {{closure}}\nCat.id: known, {{closure}}\n"), "{rules}");

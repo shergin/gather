@@ -400,8 +400,9 @@ fn a_field_that_is_left_out() {
 
 // ---- Interfaces and unions --------------------------------------------------------------
 
-/// As one of an interface it is the same object: which one is not known before it is there, so that
-/// it is found and then kept back, whatever the rule asks about.
+/// As one of an interface it is the same object. Which type it is of is not known before it is there, and
+/// another type of the interface has no such rule: so it is found and then kept back, whatever the rule
+/// asks about.
 #[test]
 fn one_of_an_interface() {
     for about in [OfObject, OfRequest] {
@@ -694,19 +695,28 @@ fn with(say: impl FnOnce(&mut SchemaBuilder)) -> Service {
 }
 
 /// A rule of an interface is one of each object type that implements it, also where that is reached as
-/// itself or as one of a union: there is no way around the interface.
+/// itself: there is no way around the interface. About the request it is asked before a field of the
+/// interface, and of a union whose every type implements it, and then nothing is looked up.
 #[test]
 fn a_rule_of_an_interface() {
     let service = with(|b| {
         let node = b.register_interface::<Node>();
         b.rule(node, staff);
     });
-    let no = |column: u32, path: &'static str| ("not staff", column, path);
-    denied(&service, ADA, "{ one(id: 1) { __typename } }", &[no(3, r#"["one"]"#)], r#"{"one":null}"#, &[]);
-    denied(&service, ADA, "{ node(id: 1) { __typename } }", &[no(3, r#"["node"]"#)], r#"{"node":null}"#, &["node 1"]);
-    let all = [no(3, r#"["found",0]"#), no(3, r#"["found",1]"#), no(3, r#"["found",2]"#)];
-    denied(&service, ADA, "{ found { __typename } }", &all, r#"{"found":[null,null,null]}"#, &["found"]);
-    denied(&service, ADA, "mutation { note { id } }", &[no(12, r#"["note"]"#)], r#"{"note":null}"#, &[]);
+    let (ada, ran) = everything(ADA);
+    for (document, path, data) in [
+        ("{ one(id: 1) { __typename } }", r#"["one"]"#, r#"{"one":null}"#),
+        ("{ node(id: 1) { __typename } }", r#"["node"]"#, r#"{"node":null}"#),
+        ("{ loadedNode(id: 1) { id } }", r#"["loadedNode"]"#, r#"{"loadedNode":null}"#),
+        ("{ found { __typename } }", r#"["found"]"#, "null"),
+        ("{ nodes { ... on Notice { id } } }", r#"["nodes"]"#, "null"),
+    ] {
+        let response = answered(&service, &ada, document);
+        let errors: Vec<(ErrorKind, &str, String)> = response.errors.iter().map(|error| (error.kind, &*error.message, error.path_json())).collect();
+        assert_eq!((errors, std::str::from_utf8(&response.data).unwrap()), (vec![(ErrorKind::Denied, "not staff", path.to_owned())], data), "{document}");
+        assert_eq!(ran.take(), [""; 0], "{document}");
+    }
+    denied(&service, ADA, "mutation { note { id } }", &[("not staff", 12, r#"["note"]"#)], r#"{"note":null}"#, &[]);
     allowed(
         &service,
         STAFF,
@@ -714,6 +724,39 @@ fn a_rule_of_an_interface() {
         r#"{"one":{"text":"hush 1"},"found":[{"__typename":"Secret"},{"__typename":"Notice"},{"__typename":"Secret"}]}"#,
         &["one 1", "found"],
     );
+}
+
+/// What asks about the object is asked when there is one, also if it stands before every type of an interface.
+#[test]
+fn rules_that_stand_before_every_type() {
+    let found = "{ found { __typename } }";
+    let each = |message: &'static str| [0, 1, 2].map(|at| (message, 3, [r#"["found",0]"#, r#"["found",1]"#, r#"["found",2]"#][at]));
+    let none = r#"{"found":[null,null,null]}"#;
+    let of_objects = with(|b| {
+        let (secret, notice) = (b.register::<Secret>(), b.register::<Notice>());
+        b.rule(secret, |_: &Secret, viewer: &Viewer| viewer.staff).rule(notice, |_: &Notice, viewer: &Viewer| viewer.staff);
+    });
+    denied(&of_objects, ADA, found, &each("not allowed"), none, &["found"]);
+    // One function that is given to each of them is two rules, which may be told apart by what they hold.
+    let twice = with(|b| {
+        let (secret, notice) = (b.register::<Secret>(), b.register::<Notice>());
+        b.rule(secret, staff).rule(notice, staff);
+    });
+    denied(&twice, ADA, found, &each("not staff"), none, &["found"]);
+}
+
+/// With a rule of its own beside that of the interface, a type has both: the one is asked before the field,
+/// and the other of the object.
+#[test]
+fn a_rule_of_an_interface_and_one_of_its_types() {
+    let service = with(|b| {
+        let (node, secret) = (b.register_interface::<Node>(), b.register::<Secret>());
+        b.rule(node, |viewer: &Viewer| if viewer.id < 5 { Ok(()) } else { Err("above 4") });
+        b.rule(secret, own);
+    });
+    denied(&service, ADA, "{ node(id: 2) { id } }", &[("not yours", 3, r#"["node"]"#)], r#"{"node":null}"#, &["node 2"]);
+    denied(&service, Viewer { id: 5, staff: false }, "{ node(id: 5) { id } }", &[("above 4", 3, r#"["node"]"#)], r#"{"node":null}"#, &[]);
+    allowed(&service, ADA, "{ node(id: 1) { id } }", r#"{"node":{"id":1}}"#, &["node 1"]);
 }
 
 /// A rule of a field of an interface is one of that field of each object type, and of no other field.

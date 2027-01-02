@@ -464,8 +464,8 @@ fn directives_of_an_interface() {
 
     let of_type = service(librarian, "", "", "");
     denied(&of_type, BO, "{ cat { id } dog { id } }", &[(no, 3, r#"["cat"]"#), (no, 14, r#"["dog"]"#)], r#"{"cat":null,"dog":null}"#, &["Librarian?", "Librarian?"]);
-    denied(&of_type, BO, "{ pets { id } }", &[(no, 3, r#"["pets",0]"#), (no, 3, r#"["pets",1]"#)], r#"{"pets":[null,null]}"#, &["Librarian?", "Librarian?"]);
-    allowed(&of_type, ADA, "{ pets { id } }", r#"{"pets":[{"id":1},{"id":2}]}"#, &["Librarian?", "Librarian?"]);
+    denied(&of_type, BO, "{ pets { id } }", &[(no, 3, r#"["pets"]"#)], r#"{"pets":null}"#, &["Librarian?"]);
+    allowed(&of_type, ADA, "{ pets { id } }", r#"{"pets":[{"id":1},{"id":2}]}"#, &["Librarian?", "Librarian?", "Librarian?"]);
 
     let of_field = service("", librarian, "", "");
     denied(
