@@ -849,7 +849,7 @@ impl ScalarType for Any {
     }
 
     fn write(&self, sink: &mut Sink) -> Flow {
-        sink.json(&json::write(&self.0))
+        sink.json_trusted(&json::write(&self.0))
     }
 }
 
@@ -890,9 +890,11 @@ This one is written as a number. A client that reads the numbers of JSON as floa
 does, loses digits beyond 2^53: the number above is one less there. For such clients write it as a
 string, `sink.str(&self.0.to_string())`. It is read from either.
 
-**Any value** is read as the `Value` that it is, and written as JSON. A `Map` is the same with a
-`read` that refuses what is no `Value::Object`. A type around a `serde_json::Value` reads with
-`serde_json::from_str(&json::write(value))`, and writes with `sink.json(&self.0.to_string())`.
+**Any value** is read as the `Value` that it is, and written as JSON. What `json::write` makes is
+always JSON, so `json_trusted` takes it without a check. Text from elsewhere is for `Sink::json`,
+which checks it. A `Map` is the same with a `read` that refuses what is no `Value::Object`. A type
+around a `serde_json::Value` reads with `serde_json::from_str(&json::write(value))`, and writes with
+`sink.json_trusted(&self.0.to_string())`.
 
 The [README of
 `manifold-macros`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-macros/README.md#enums-scalars-input-objects-and-arguments)
