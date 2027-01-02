@@ -1,0 +1,47 @@
+schema @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@external", "@key", "@override", "@requires", "@shareable"]) {
+  query: Query
+}
+
+"""Where queries start."""
+type Query {
+  """The reviews of all products, the newest first."""
+  latestReviews(first: Int! = 10): [Review!]!
+}
+
+"""What a customer says of a product."""
+type Review @key(fields: "id") @key(fields: "product { id } author { id }") {
+  id: ID!
+  """From 1 to 5."""
+  stars: Int!
+  text: String!
+  pictures: [Picture!]!
+  author: Account!
+  product: Product
+}
+
+"""A picture, and what it shows."""
+type Picture @shareable {
+  url: String!
+  alt: String
+}
+
+"""Someone who buys at the shop."""
+type Account @key(fields: "id", resolvable: false) {
+  id: ID!
+}
+
+"""Something that the shop sells."""
+type Product @key(fields: "id") {
+  id: ID!
+  """Whether it is no longer sold."""
+  discontinued: Boolean @external
+  """What customers say of it, the newest first."""
+  reviews: [Review!]!
+  """The mean of what its reviews give it, if it has any."""
+  rating: Float @override(from: "products")
+  """
+  Whether a new review of it is taken: not if it is no longer sold, or a moderator has
+  closed its reviews.
+  """
+  acceptsReviews: Boolean @requires(fields: "discontinued")
+}

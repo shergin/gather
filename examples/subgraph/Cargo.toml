@@ -1,0 +1,16 @@
+[package]
+name = "manifold-subgraph"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "A subgraph of a federated graph with Manifold: the reviews of products that another server has."
+
+[dependencies]
+manifold = { path = "../../crates/manifold", features = ["server", "federation"] }
+tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["io-util"] }
+
+[lints]
+workspace = true

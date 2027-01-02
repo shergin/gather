@@ -523,6 +523,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "manifold-subgraph"
+version = "0.2.2"
+dependencies = [
+ "manifold",
+ "tokio",
+]
+
+[[package]]
 name = "manifold-syntax"
 version = "0.2.2"
 
