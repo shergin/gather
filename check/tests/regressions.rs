@@ -304,6 +304,7 @@ fn kept_cases_pass() {
         assert!(!Case::read(&bytes).model.has_costs(), "{caught}: the case has costs, and it was found without");
         assert!(!Case::read(&bytes).model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(Case::read(&bytes).model.enums.is_empty(), "{caught}: the case has enums, and it was found without");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -313,6 +314,7 @@ fn kept_cases_with_an_object_without_a_position_pass() {
     for (hex, caught, point) in HOMELESS {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
         assert!(Case::read(&bytes).model.enums.is_empty(), "{caught}: the case has enums, and it was found without");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         let before = counted().hits[*point as usize];
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
         assert!(counted().hits[*point as usize] > before, "{caught}: the case has no such object any more");
@@ -327,6 +329,7 @@ fn kept_cases_with_limits_pass() {
         assert!(!Case::read(&bytes).model.has_costs(), "{caught}: the case has costs, and it was found without");
         assert!(!Case::read(&bytes).model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(Case::read(&bytes).model.enums.is_empty(), "{caught}: the case has enums, and it was found without");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -339,6 +342,7 @@ fn kept_cases_with_costs_pass() {
         assert!(case.model.has_costs() && case.limits.points.is_some(), "{caught}: the case has no budget of points any more");
         assert!(!case.model.shares_keys(), "{caught}: objects of the case share keys, and it was found without");
         assert!(case.model.enums.is_empty(), "{caught}: the case has enums, and it was found without");
+        assert!(!case.model.has_rules(), "{caught}: the case has rules, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -348,6 +352,7 @@ fn kept_cases_with_enums_pass() {
     for (hex, caught) in ENUMS {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
         assert!(!Case::read(&bytes).model.enums.is_empty(), "{caught}: the case has no enums any more");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
 }
@@ -356,6 +361,7 @@ fn kept_cases_with_enums_pass() {
 fn kept_cases_of_work_pass() {
     for (hex, caught) in WORK.iter().chain(OBSERVERS) {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
     }
     for (hex, caught) in OBSERVERS {
@@ -368,6 +374,7 @@ fn kept_cases_of_work_pass() {
 fn kept_cases_that_run_out_of_points_pass() {
     for (hex, caught) in CLOSED {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         let ran_out = || [Point::ClosedEnds, Point::ClosedHeld, Point::ClosedObjects, Point::ClosedStopRows].map(|point| counted().hits[point as usize]);
         let before = ran_out();
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
@@ -379,6 +386,7 @@ fn kept_cases_that_run_out_of_points_pass() {
 fn kept_cases_with_lists_to_load_pass() {
     for (hex, caught) in LISTS {
         let bytes = from_hex(hex).expect("the bytes are pairs of hexadecimal digits");
+        assert!(!Case::read(&bytes).model.has_rules(), "{caught}: the case has rules, and it was found without");
         let before = counted().hits[Point::TypedLoadList as usize];
         assert!(check(&bytes).is_ok(), "{caught}\n{}", describe(&bytes));
         assert!(counted().hits[Point::TypedLoadList as usize] > before, "{caught}: the case loads no list any more");
