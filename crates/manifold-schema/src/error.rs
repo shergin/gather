@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use manifold_syntax::{Location, Span};
 
@@ -14,6 +15,14 @@ use manifold_syntax::{Location, Span};
 pub struct Error {
     message: String,
     place: Option<Place>,
+    /// The name of the document, if it has one.
+    file: Option<Arc<str>>,
+}
+
+/// A text that a schema is read from.
+pub(crate) struct Source {
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) text: Box<str>,
 }
 
 /// Where in the texts a schema was read from.
@@ -26,7 +35,7 @@ struct Place {
 
 impl Error {
     pub(crate) fn new(message: impl Into<String>) -> Error {
-        Error { message: message.into(), place: None }
+        Error { message: message.into(), place: None, file: None }
     }
 
     /// Says which part of which document the error is about. Its line and column are found
@@ -51,6 +60,13 @@ impl Error {
         self.place.map(|place| place.document)
     }
 
+    /// The name of that document, if it was given with one ([`SchemaBuilder::files`]).
+    ///
+    /// [`SchemaBuilder::files`]: crate::SchemaBuilder::files
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
     /// The part of that document this is about.
     pub fn span(&self) -> Option<Span> {
         self.place.map(|place| place.span)
@@ -72,9 +88,10 @@ impl From<manifold_syntax::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)?;
-        match self.place {
-            Some(Place { location, .. }) => write!(f, ", at line {}, column {}", location.line, location.column),
-            None => Ok(()),
+        match (self.place, &self.file) {
+            (Some(Place { location, .. }), Some(file)) => write!(f, ", in {file} at line {}, column {}", location.line, location.column),
+            (Some(Place { location, .. }), None) => write!(f, ", at line {}, column {}", location.line, location.column),
+            (None, _) => Ok(()),
         }
     }
 }
@@ -82,8 +99,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Finds the line and column of every error that is about a text, in one walk through each
-/// text: a schema with many errors has many locations to find.
-pub(crate) fn locate(errors: &mut [Error], sources: &[Box<str>]) {
+/// text: a schema with many errors has many locations to find. And the name of the text.
+pub(crate) fn locate(errors: &mut [Error], sources: &[Source]) {
+    for error in errors.iter_mut() {
+        error.file = error.place.and_then(|place| sources.get(place.document)?.name.clone());
+    }
     let mut places: Vec<&mut Place> = errors.iter_mut().filter_map(|error| error.place.as_mut()).collect();
     places.sort_by_key(|place| (place.document, place.span.start));
     let (mut document, mut at, mut location) = (usize::MAX, 0, Location { line: 1, column: 1 });
@@ -91,7 +111,7 @@ pub(crate) fn locate(errors: &mut [Error], sources: &[Box<str>]) {
         if place.document != document {
             (document, at, location) = (place.document, 0, Location { line: 1, column: 1 });
         }
-        let source = sources.get(document).map_or("", |source| &**source);
+        let source = sources.get(document).map_or("", |source| &*source.text);
         let bytes = source.as_bytes();
         // As `Location::of` has it: an offset past the end is the end, and one inside a
         // character is that character.

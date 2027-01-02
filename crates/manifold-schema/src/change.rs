@@ -170,7 +170,7 @@ fn is_for_clients(directive: DirectiveDefinition<'_>) -> bool {
 }
 
 /// What a type is called by its kind in a message.
-fn called(ty: TypeDefinition<'_>) -> &'static str {
+pub(crate) fn called(ty: TypeDefinition<'_>) -> &'static str {
     match ty.kind() {
         TypeKind::Scalar => "scalar",
         TypeKind::Object => "type",
@@ -520,11 +520,11 @@ fn are_applied_alike<'a>(was: List<'a, Directive<'a>>, is: List<'a, Directive<'a
 
 /// Where a type may be null, level by level.
 #[derive(Clone, Copy)]
-struct Levels(TypeRef);
+pub(crate) struct Levels(pub(crate) TypeRef);
 
 impl Levels {
     /// Whether this type is non-null wherever `other` is, which has as many levels.
-    fn non_null_where(self, other: Levels) -> bool {
+    pub(crate) fn non_null_where(self, other: Levels) -> bool {
         (0..=self.0.depth()).all(|level| other.0.nullable(level) || !self.0.nullable(level))
     }
 }

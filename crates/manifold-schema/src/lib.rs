@@ -8,7 +8,7 @@
 //! A schema is made in one of two ways, which can be mixed:
 //!
 //! - read from the language of a type system, definitions and extensions:
-//!   `text.parse::<Schema>()`, or [`SchemaBuilder::document`] for several texts;
+//!   `text.parse::<Schema>()`, or [`SchemaBuilder::files`] for several texts;
 //! - said in code, a type and a field at a time: [`Schema::builder`].
 //!
 //! Either way it is checked whole, by every rule the specification has for a schema, before
@@ -43,6 +43,7 @@
 //! | `validate` | the checks: what the specification asks of a schema |
 //! | `print` | writing a schema in the language of a type system |
 //! | `change` | what is different between two schemas, and what it does to a client |
+//! | `fit` | whether the code of a server fits the schema that it is to serve |
 //! | `value` | constant values: defaults, and the arguments of applied directives |
 //! | `input` | the rules for input, once, for every form a value comes in |
 //! | `ty` | numbers for the things of a schema, and a type where it is referred to |
@@ -58,6 +59,7 @@ mod build;
 mod builtin;
 mod change;
 mod error;
+mod fit;
 mod input;
 mod print;
 mod schema;

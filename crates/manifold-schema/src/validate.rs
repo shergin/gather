@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use manifold_syntax::{DirectiveLocation, OperationType, TypeKind};
 
 use crate::build::{Origin, Origins, article, located};
-use crate::error::Error;
+use crate::error::{Error, Source};
 use crate::input::Measured;
 use crate::schema::*;
 use crate::ty::{DirectiveId, TypeId, TypeRef};
@@ -18,7 +18,7 @@ use crate::value::Value;
 
 /// Checks a schema whole. Also returns, for a schema with nothing wrong, how deep each
 /// default nests as it is made, by the number of what it is the default of.
-pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Box<str>]) -> (Vec<Error>, Vec<(usize, u8)>) {
+pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source]) -> (Vec<Error>, Vec<(usize, u8)>) {
     let mut checker = Checker { schema, origins, sources, errors: Vec::new(), defaults: Vec::new(), applied: Vec::new() };
     checker.roots();
     checker.applied(schema.directives(), DirectiveLocation::Schema, "the schema");
@@ -40,7 +40,7 @@ pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Box<str>]) ->
 struct Checker<'a> {
     schema: &'a Schema,
     origins: &'a Origins,
-    sources: &'a [Box<str>],
+    sources: &'a [Source],
     errors: Vec<Error>,
     /// Every default, with what a message calls it.
     defaults: Vec<(InputValueDefinition<'a>, String)>,

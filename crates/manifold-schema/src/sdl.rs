@@ -6,7 +6,8 @@
 
 use manifold_syntax::{Definition, Document, Span};
 
-use crate::build::{AppliedEntry, EnumValueEntry, FieldEntry, InputEntry, Meta, Origin, SchemaBuilder, article};
+use crate::build::{AppliedEntry, EnumValueEntry, FieldEntry, InputEntry, Meta, Origin, SchemaBuilder, mismatched};
+use crate::error::{Error, Source};
 use crate::schema::location_bit;
 use crate::ty::{DirectiveId, TypeId, TypeRef};
 use crate::value::Value;
@@ -14,9 +15,9 @@ use crate::value::Value;
 impl SchemaBuilder {
     /// Takes the definitions and extensions of `document`, the text of a type system.
     ///
-    /// Within a document the order of things does not matter. An extension extends what the
-    /// builder has by then, from this document or from what it was given before. A
-    /// definition of a built-in directive is passed over: the specification's stands.
+    /// The order of things does not matter, within a document or among several: an extension may
+    /// come before what it extends. What a type has is listed in the order in which it was
+    /// given. A definition of a built-in directive is passed over: the specification's stands.
     ///
     /// A definition of the schema says which its root types are, and no others are. An
     /// extension of a schema that was never written adds to the types with the default
@@ -24,10 +25,41 @@ impl SchemaBuilder {
     ///
     /// An operation or a fragment in the document is an error of the schema.
     pub fn document(&mut self, document: &Document) -> &mut Self {
-        let number = u32::try_from(self.sources.len()).expect("fewer than 2^32 documents");
-        self.sources.push(document.source().into());
+        let number = self.source(None, document.source());
         self.read(document, Some(number));
         self
+    }
+
+    /// Takes the texts of several files, each with the name that an error in it is to have:
+    /// a path, or what else tells it apart. Each is taken as a [`document`](Self::document) is.
+    /// One with nothing in it but comments is passed over. If some cannot be read, that is what is
+    /// wrong with the schema, and nothing else is looked at.
+    ///
+    /// ```
+    /// use manifold_schema::Schema;
+    ///
+    /// let mut b = Schema::builder();
+    /// b.files([("query.graphql", "type Query { user: User }"), ("user.graphql", "type User {\n  posts: [Post]\n}")]);
+    /// let errors = b.build().unwrap_err();
+    /// assert_eq!(errors.to_string(), "type `Post` is not defined, in user.graphql at line 2, column 11");
+    /// ```
+    pub fn files<N: AsRef<str>, T: AsRef<str>>(&mut self, files: impl IntoIterator<Item = (N, T)>) -> &mut Self {
+        for (name, text) in files {
+            let text = text.as_ref();
+            let number = self.source(Some(name.as_ref().into()), text);
+            match text.parse::<Document>() {
+                Ok(document) => self.read(&document, Some(number)),
+                Err(_) if is_blank(text) => {}
+                Err(wrong) => self.unread.push(Error::new(wrong.message()).about(number as usize, wrong.span())),
+            }
+        }
+        self
+    }
+
+    /// Keeps a text that is read, for saying where in it something is, and gives it its number.
+    fn source(&mut self, name: Option<std::sync::Arc<str>>, text: &str) -> u32 {
+        self.sources.push(Source { name, text: text.into() });
+        u32::try_from(self.sources.len() - 1).expect("fewer than 2^32 documents")
     }
 
     /// Reads `document`, which is number `number` of the texts given, or the specification's
@@ -90,15 +122,12 @@ impl SchemaBuilder {
             match definition {
                 Definition::Type(node) if node.is_extension() => {
                     let name = node.name();
-                    let target = self.type_names.get(name.as_str()).copied();
-                    let kind = target.and_then(|id| self.types[id.index()].kind);
-                    let (Some(id), Some(kind)) = (target, kind) else {
-                        self.error(at(name.span()), format!("type `{name}` is extended, and is not defined"));
-                        continue;
-                    };
+                    let id = self.mention(&name, at(name.span()));
+                    let entry = &mut self.types[id.index()];
+                    // Its definition may be still to come, and has to be of this kind then.
+                    let kind = entry.kind.unwrap_or_else(|| entry.extended.get_or_insert((node.kind(), at(name.span()))).0);
                     if kind != node.kind() {
-                        let message = format!("type `{name}` is {}, and cannot be extended as {}", article(kind), article(node.kind()));
-                        self.error(at(name.span()), message);
+                        self.error(at(name.span()), mismatched(&name, kind, node.kind()));
                         continue;
                     }
                     if let Some(one_of) = node.directives().iter().find(|directive| directive.name() == "oneOf") {
@@ -113,12 +142,8 @@ impl SchemaBuilder {
                     self.types[id.index()].meta.applied.extend(added);
                 }
                 Definition::Directive(node) if node.is_extension() => {
-                    let name = node.name();
-                    let target = self.directive_names.get(name.as_str()).copied().filter(|id| self.directives[id.index()].defined);
-                    let Some(id) = target else {
-                        self.error(at(name.span()), format!("directive `@{name}` is extended, and is not defined"));
-                        continue;
-                    };
+                    let id = self.mention_directive(&node.name(), at(node.name().span()));
+                    self.directives[id.index()].extended.get_or_insert(at(node.name().span()));
                     let applied = self.applied(node.directives(), at);
                     self.directives[id.index()].meta.applied.extend(applied);
                 }
@@ -214,6 +239,11 @@ impl SchemaBuilder {
         }
         reference
     }
+}
+
+/// Whether a text has nothing in it that the language reads: blanks, commas and comments.
+fn is_blank(text: &str) -> bool {
+    text.split(['\n', '\r']).all(|line| line.split('#').next().unwrap_or_default().chars().all(|letter| matches!(letter, ' ' | '\t' | ',' | '\u{feff}')))
 }
 
 /// What a definition of a document defined.

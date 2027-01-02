@@ -12,7 +12,7 @@ use std::sync::Arc;
 use manifold_syntax::{DirectiveLocation, OperationType, Span, TypeKind};
 
 use crate::builtin;
-use crate::error::{Error, ErrorList, locate};
+use crate::error::{Error, ErrorList, Source, locate};
 use crate::schema::*;
 use crate::ty::{DirectiveId, FieldId, TypeId, TypeRef};
 use crate::validate;
@@ -58,8 +58,10 @@ pub(crate) struct EnumValueEntry {
 
 pub(crate) struct TypeEntry {
     pub(crate) name: Box<str>,
-    /// `None` while the type has only been referred to.
+    /// `None` while the type has only been referred to, or extended.
     pub(crate) kind: Option<TypeKind>,
+    /// What it was first extended as before anything defined it, and where.
+    pub(crate) extended: Option<(TypeKind, Origin)>,
     pub(crate) built_in: bool,
     pub(crate) meta: Meta,
     /// Where the type was first referred to.
@@ -90,6 +92,8 @@ pub(crate) struct DirectiveEntry {
     pub(crate) arguments: Vec<InputEntry>,
     pub(crate) meta: Meta,
     pub(crate) mentioned: Origin,
+    /// Where it was first extended before anything defined it.
+    pub(crate) extended: Option<Origin>,
 }
 
 /// Builds a [`Schema`]: made by [`Schema::builder`], and ended by [`build`].
@@ -138,15 +142,19 @@ pub struct SchemaBuilder {
     pub(crate) roots_said: bool,
     /// Whether a text has defined the schema: only one may.
     pub(crate) schema_defined: bool,
+    /// Whether an extension of a type that nothing defines is its definition.
+    extensions_define: bool,
     pub(crate) errors: Vec<Error>,
+    /// The texts that could not be read. What else is wrong may only follow from that.
+    pub(crate) unread: Vec<Error>,
     /// What a layer above holds the schema to, once it is whole.
     checks: Vec<Verify>,
     /// The texts that were read, for saying where in them something is.
-    pub(crate) sources: Vec<Box<str>>,
+    pub(crate) sources: Vec<Source>,
 }
 
 /// A check of a whole schema, which returns what is wrong with it.
-type Verify = Box<dyn FnOnce(&Schema) -> Vec<String> + Send + Sync>;
+pub(crate) type Verify = Box<dyn FnOnce(&Schema) -> Vec<String> + Send + Sync>;
 
 impl SchemaBuilder {
     pub(crate) fn new() -> Self {
@@ -159,7 +167,9 @@ impl SchemaBuilder {
             roots: [None; 3],
             roots_said: false,
             schema_defined: false,
+            extensions_define: false,
             errors: Vec::new(),
+            unread: Vec::new(),
             checks: Vec::new(),
             sources: Vec::new(),
         };
@@ -210,6 +220,12 @@ impl SchemaBuilder {
         self
     }
 
+    /// The name of every type that was named so far, defined or not, in the order of their
+    /// numbers: the types that every schema has, and then those of this one.
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.types.iter().map(|ty| &*ty.name)
+    }
+
     /// The name of the type with number `id`.
     ///
     /// # Panics
@@ -234,6 +250,7 @@ impl SchemaBuilder {
         self.types.push(TypeEntry {
             name: name.into(),
             kind: None,
+            extended: None,
             built_in: false,
             meta: Meta::default(),
             mentioned: origin,
@@ -273,6 +290,10 @@ impl SchemaBuilder {
         }
         entry.kind = Some(kind);
         entry.meta.origin = origin;
+        if let Some((extended, at)) = entry.extended.filter(|(extended, _)| *extended != kind) {
+            let message = mismatched(&self.types[id.index()].name, kind, extended);
+            self.error(at, message);
+        }
         true
     }
 
@@ -306,6 +327,7 @@ impl SchemaBuilder {
             arguments: Vec::new(),
             meta: Meta::default(),
             mentioned: origin,
+            extended: None,
         });
         self.directive_names.insert(name.into(), id);
         id
@@ -366,6 +388,30 @@ impl SchemaBuilder {
         *root = Some((ty, origin));
     }
 
+    /// Says whether an extension of a type that nothing defines is its definition. By itself it
+    /// is an error, as the specification has it. This is for schemas that were written for a
+    /// tool that is not strict about it: with an `extend type Query` in every file, and a
+    /// `type Query` in none.
+    ///
+    /// ```
+    /// use manifold_schema::Schema;
+    ///
+    /// let mut b = Schema::builder();
+    /// b.files([("users.graphql", "extend type Query { users: Int }"), ("posts.graphql", "extend type Query { posts: Int }")]);
+    /// b.extensions_define(true);
+    /// assert_eq!(b.build()?.query_type().fields().len(), 2);
+    /// # Ok::<(), manifold_schema::ErrorList>(())
+    /// ```
+    pub fn extensions_define(&mut self, define: bool) -> &mut Self {
+        self.extensions_define = define;
+        self
+    }
+
+    /// The texts that this was given, in their order.
+    pub fn texts(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.sources.iter().map(|source| &*source.text)
+    }
+
     /// Describes the schema itself.
     pub fn description(&mut self, text: &str) -> &mut Self {
         self.schema.description = Some(text.into());
@@ -382,26 +428,61 @@ impl SchemaBuilder {
     /// it. If something is, every error comes back, not only the first.
     pub fn build(mut self) -> Result<Schema, ErrorList> {
         let checks = std::mem::take(&mut self.checks);
+        let Checked { schema, sources, .. } = self.checked()?;
+        verified(schema, checks, &sources)
+    }
+
+    /// The schema, which is right by the rules of the language, with where each part of it came
+    /// from. What a layer above holds it to is not looked at.
+    pub(crate) fn checked(mut self) -> Result<Checked, ErrorList> {
+        if !self.unread.is_empty() {
+            locate(&mut self.unread, &self.sources);
+            return Err(ErrorList::new(self.unread));
+        }
         let Assembled { mut schema, origins, mut errors, sources } = Assembler::run(self);
         let (found, depths) = validate::check(&schema, &origins, &sources);
         errors.extend(found);
-        if errors.is_empty() {
-            for (input, depth) in depths {
-                schema.inputs[input].default_depth = depth;
-            }
-            errors.extend(checks.into_iter().flat_map(|check| check(&schema)).map(Error::new));
-            if errors.is_empty() {
-                return Ok(schema);
-            }
+        if !errors.is_empty() {
+            locate(&mut errors, &sources);
+            return Err(ErrorList::new(errors));
         }
-        locate(&mut errors, &sources);
-        Err(ErrorList::new(errors))
+        for (input, depth) in depths {
+            schema.inputs[input].default_depth = depth;
+        }
+        Ok(Checked { schema, origins, sources })
     }
+
+    /// What layers above hold the schema to.
+    pub(crate) fn take_checks(&mut self) -> Vec<Verify> {
+        std::mem::take(&mut self.checks)
+    }
+}
+
+/// A schema that is right, as far as the language goes.
+pub(crate) struct Checked {
+    pub(crate) schema: Schema,
+    pub(crate) origins: Origins,
+    pub(crate) sources: Vec<Source>,
+}
+
+/// Holds `schema` to what layers above ask of it, and hands it out.
+pub(crate) fn verified(schema: Schema, checks: Vec<Verify>, sources: &[Source]) -> Result<Schema, ErrorList> {
+    let mut errors: Vec<Error> = checks.into_iter().flat_map(|check| check(&schema)).map(Error::new).collect();
+    if errors.is_empty() {
+        return Ok(schema);
+    }
+    locate(&mut errors, sources);
+    Err(ErrorList::new(errors))
+}
+
+/// What is wrong with an extension of the type `name`, which is of `kind`, as one of `extended`.
+pub(crate) fn mismatched(name: &str, kind: TypeKind, extended: TypeKind) -> String {
+    format!("type `{name}` is {}, and cannot be extended as {}", article(kind), article(extended))
 }
 
 /// An error about what came from `origin`. Where that is in its text is found when the
 /// errors are handed out.
-pub(crate) fn located(_sources: &[Box<str>], origin: Origin, message: impl Into<String>) -> Error {
+pub(crate) fn located(_sources: &[Source], origin: Origin, message: impl Into<String>) -> Error {
     let error = Error::new(message);
     match origin {
         Some((document, span)) => error.about(document as usize, span),
@@ -674,15 +755,15 @@ pub(crate) struct Assembled {
     pub(crate) schema: Schema,
     pub(crate) origins: Origins,
     pub(crate) errors: Vec<Error>,
-    pub(crate) sources: Vec<Box<str>>,
+    pub(crate) sources: Vec<Source>,
 }
 
 /// Lays what a builder holds out in the tables of a schema, valid or not.
-struct Assembler {
+pub(crate) struct Assembler {
     schema: Schema,
     origins: Origins,
     errors: Vec<Error>,
-    sources: Vec<Box<str>>,
+    sources: Vec<Source>,
 }
 
 /// The reason an element is deprecated for, if `@deprecated` is applied to it.
@@ -696,8 +777,23 @@ fn deprecation(applied: &[AppliedEntry]) -> Option<Box<str>> {
 }
 
 impl Assembler {
-    fn run(builder: SchemaBuilder) -> Assembled {
-        let SchemaBuilder { types, type_names, directives, directive_names, schema: meta, roots, roots_said, errors, sources, .. } = builder;
+    pub(crate) fn run(builder: SchemaBuilder) -> Assembled {
+        let SchemaBuilder { mut types, type_names, directives, directive_names, schema: meta, roots, roots_said, extensions_define, mut errors, sources, .. } = builder;
+        // What was extended and never defined is defined by that, or is said to be wrong here,
+        // and is laid out as if it were: so it is one error, and not one for each use.
+        for entry in &mut types {
+            let (None, Some((kind, at))) = (entry.kind, entry.extended) else { continue };
+            (entry.kind, entry.meta.origin) = (Some(kind), at);
+            if !extensions_define {
+                let message = format!("type `{}` is extended, and is not defined: define it, or let extensions define (`extensions_define`)", entry.name);
+                errors.push(located(&sources, at, message));
+            }
+        }
+        for entry in directives.iter().filter(|entry| !entry.defined) {
+            if let Some(at) = entry.extended {
+                errors.push(located(&sources, at, format!("directive `@{}` is extended, and is not defined", entry.name)));
+            }
+        }
         let schema = Schema {
             types: Vec::with_capacity(types.len()),
             fields: Vec::new(),
