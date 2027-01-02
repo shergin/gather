@@ -42,7 +42,9 @@ impl<'a> Representation<'a> {
     /// that is not there, or is null, is read by an `Option`, and is an error for any other
     /// type.
     ///
-    /// A field that is an object is not read this way but gone into: [`within`](Self::within).
+    /// A field that is an object is not read this way but gone into: [`within`](Self::within),
+    /// [`maybe_within`](Self::maybe_within), and for a list of them
+    /// [`each_within`](Self::each_within).
     pub fn read<T: InputType>(&self, name: &str) -> Result<T, Failure> {
         let (ty, given) = self.field(name)?;
         let made = match given {
@@ -54,14 +56,77 @@ impl<'a> Representation<'a> {
 
     /// The object that the field named `name` is, for the fields that are in it: of a key
     /// `"id organization { id }"` the second is `user.within("organization")?.read("id")`. It is an
-    /// error if the field is not there, is null or is a list; those are in
-    /// [`value`](Self::value).
+    /// error if there is none, as a key always has one. Where there may be none, this is
+    /// [`maybe_within`](Self::maybe_within).
     pub fn within(&self, name: &str) -> Result<Representation<'a>, Failure> {
-        let (ty, given) = self.field(name)?;
-        match given {
-            Some(value @ Value::Object(_)) if ty.depth() == 0 => Ok(Representation { schema: self.schema, ty: ty.named(), value }),
+        self.maybe_within(name)?.ok_or_else(|| self.wrong(name, "it is not an object"))
+    }
+
+    /// The object that the field named `name` is, or `None` if it is null or was not sent. This
+    /// is for an object that a field `@requires`: it may be null where it comes from, and the
+    /// router sends it only if the request asks for the field that requires it.
+    ///
+    /// ```
+    /// use manifold::federation::{Subgraph, external, requires, shareable};
+    /// use manifold::{Id, Object, Schema, resolvers};
+    ///
+    /// #[derive(Object)]
+    /// #[graphql(directives = shareable())]
+    /// struct Dimensions { weight: Option<f64> }
+    ///
+    /// #[derive(Object)]
+    /// struct Product {
+    ///     id: Id,
+    ///     #[graphql(directives = external())]
+    ///     dimensions: Option<Dimensions>,
+    /// }
+    ///
+    /// #[resolvers]
+    /// impl Product {
+    ///     #[graphql(directives = requires("dimensions { weight }"))]
+    ///     fn postage(&self) -> Option<f64> {
+    ///         self.dimensions.as_ref()?.weight.map(|kilograms| 2.0 + kilograms)
+    ///     }
+    /// }
+    ///
+    /// # #[derive(Object)] struct Query { products: i32 }
+    /// # let mut b = Schema::builder();
+    /// # let query = b.register::<Query>();
+    /// # let subgraph =
+    /// Subgraph::builder()
+    ///     .extension("id", |product| {
+    ///         let dimensions = match product.maybe_within("dimensions")? {
+    ///             Some(dimensions) => Some(Dimensions { weight: dimensions.read("weight")? }),
+    ///             None => None,
+    ///         };
+    ///         Ok(Product { id: product.read("id")?, dimensions })
+    ///     })
+    /// #   .build(b, query)?;
+    /// # Ok::<(), manifold::SchemaError>(())
+    /// ```
+    pub fn maybe_within(&self, name: &str) -> Result<Option<Representation<'a>>, Failure> {
+        match self.field(name)? {
+            (_, None | Some(Value::Null)) => Ok(None),
+            (ty, Some(value @ Value::Object(_))) if ty.depth() == 0 => Ok(Some(Representation { schema: self.schema, ty: ty.named(), value })),
             _ => Err(self.wrong(name, "it is not an object")),
         }
+    }
+
+    /// The objects of the list that the field named `name` is, in their order, or `None` if it is
+    /// null or was not sent, which is not the same as an empty list: of
+    /// `@requires(fields: "items { price }")` each is one of the items. A list with a null in it, or
+    /// with lists, is an error, and is in [`value`](Self::value).
+    pub fn each_within(&self, name: &str) -> Result<Option<Vec<Representation<'a>>>, Failure> {
+        let (ty, items) = match self.field(name)? {
+            (_, None | Some(Value::Null)) => return Ok(None),
+            (ty, Some(Value::List(items))) if ty.depth() == 1 => (ty.named(), items),
+            _ => return Err(self.wrong(name, "it is not a list of objects")),
+        };
+        let objects = items.iter().enumerate().map(|(number, value)| match value {
+            Value::Object(_) => Ok(Representation { schema: self.schema, ty, value }),
+            _ => Err(self.wrong(name, &format!("in item {}, it is not an object", number + 1))),
+        });
+        objects.collect::<Result<_, _>>().map(Some)
     }
 
     /// All of it, as it came: an object with the fields and `__typename`. It can be compared, as
