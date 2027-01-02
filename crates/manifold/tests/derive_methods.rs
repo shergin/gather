@@ -1375,8 +1375,8 @@ async fn later() {}
 struct Times;
 impl Loader for Times {
     type Key = i32;
-    type Value = std::time::Duration;
-    async fn load(&self, keys: &[i32]) -> Vec<Loaded<std::time::Duration>> { vec![] }
+    type Value = std::time::Instant;
+    async fn load(&self, keys: &[i32]) -> Vec<Loaded<std::time::Instant>> { vec![] }
 }
 struct By<T>(std::marker::PhantomData<fn() -> T>);
 impl<T: Send + Sync + 'static> Loader for By<T> {
@@ -1439,14 +1439,14 @@ const REFUSED: &[(&str, &str, &[&str])] = &[
 ];
 
 const OBJECT: &str = "this does not resolve a field of `Query` declared as `manifold::Object<Post>`";
-const NO_TYPE: &str = "`Duration` has no GraphQL type as the result of a field";
+const NO_TYPE: &str = "`Instant` has no GraphQL type as the result of a field";
 
 /// Blocks that the macro takes and the compiler refuses. It says this among other things.
 /// A method that resolves no field of the type it returns is told of at its name.
 const REFUSED_BY_THE_COMPILER: &[(&str, &str, &[&str])] = &[
     ("a_load_of_no_type", "fn a(&self, all: Lookup<Times>) -> Load<Times> { all.load(1) }", &[NO_TYPE]),
-    ("a_batch_of_no_type", "async fn a(all: Vec<&Self>) -> Vec</*^*/std::time::Duration> { vec![] }", &[NO_TYPE]),
-    ("a_load_of_a_list_of_no_type", "fn a(&self, all: Lookup<By<Vec<std::time::Duration>>>) -> Load<By<Vec<std::time::Duration>>> { all.load(1) }", &[NO_TYPE]),
+    ("a_batch_of_no_type", "async fn a(all: Vec<&Self>) -> Vec</*^*/std::time::Instant> { vec![] }", &[NO_TYPE]),
+    ("a_load_of_a_list_of_no_type", "fn a(&self, all: Lookup<By<Vec<std::time::Instant>>>) -> Load<By<Vec<std::time::Instant>>> { all.load(1) }", &[NO_TYPE]),
     // A loader says itself which keys failed, with `Loaded::Failed`.
     ("a_load_of_a_result", "fn /*^*/a(&self, all: Lookup<By<Result<Post, String>>>) -> Load<By<Result<Post, String>>> { all.load(1) }", &[OBJECT]),
     ("a_load_that_is_async", "async fn /*^*/a(&self, all: Lookup<'_, By<Post>>) -> Load<By<Post>> { all.load(1) }", &[OBJECT]),

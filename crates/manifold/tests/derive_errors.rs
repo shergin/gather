@@ -148,7 +148,7 @@ fn refused() -> Vec<Refused> {
         ),
         // Methods.
         block("a_method_that_returns_nothing", "fn /*^*/a(&self) {}", "a method that resolves a field returns the field's value; one that is no field is marked `#[graphql(skip)]`"),
-        by_the_compiler(block("a_method_that_returns_no_type", "fn a(&self) -> /*^*/std::time::Duration { todo!() }", "`Duration` has no GraphQL type as the result of a field")),
+        by_the_compiler(block("a_method_that_returns_no_type", "fn a(&self) -> /*^*/std::time::Instant { todo!() }", "`Instant` has no GraphQL type as the result of a field")),
         block(
             "an_unknown_option_of_a_method",
             "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }",
@@ -164,7 +164,7 @@ fn refused() -> Vec<Refused> {
         // An attribute of a block sees `cfg_attr` before the compiler has read it, and a derive after.
         by_the_compiler(block("an_option_under_a_condition", "#[cfg_attr(all(), /*^*/graphql(name = \"b\"))] fn a(&self) -> i32 { 1 }", "cannot find attribute `graphql` in this scope")),
         // Parameters.
-        by_the_compiler(block("a_parameter_of_no_type", "fn a(&self, d: /*^*/std::time::Duration) -> i32 { 1 }", "`Duration` has no GraphQL type as an argument")),
+        by_the_compiler(block("a_parameter_of_no_type", "fn a(&self, d: /*^*/std::time::Instant) -> i32 { 1 }", "`Instant` has no GraphQL type as an argument")),
         // The compiler names the type, and points at the attribute.
         by_the_compiler(item(
             "a_reference_to_no_context_value",
@@ -280,8 +280,8 @@ fn refused_subscriptions() -> Vec<Refused> {
         // The compiler names the type of the event, and points at the attribute.
         by_the_compiler(item(
             "events_of_no_type",
-            &format!("{SUBSCRIPTION}/*^*/#[resolvers] impl Subscription {{ fn a(&self) -> EventStream<std::time::Duration> {{ EventStream::of([]) }} }}"),
-            "`Duration` has no GraphQL type as the result of a field",
+            &format!("{SUBSCRIPTION}/*^*/#[resolvers] impl Subscription {{ fn a(&self) -> EventStream<std::time::Instant> {{ EventStream::of([]) }} }}"),
+            "`Instant` has no GraphQL type as the result of a field",
         )),
         by_the_compiler(item(
             "events_that_are_not_sync",
