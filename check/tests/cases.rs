@@ -50,7 +50,7 @@ fn the_engine_agrees_with_the_reference_on_seed_2() {
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
 fn the_cases_of_a_seed_cover_the_model_and_every_way_to_report() {
     use Point::*;
-    let cover = run_cases(3);
+    let cover = run_so_many_that(3, 3000, |_| true);
     let points = [
         NestedObject,
         ObjectList,
@@ -455,6 +455,65 @@ fn the_cases_of_a_seed_cover_every_object_without_a_position() {
     assert_eq!(missed, []);
 }
 
+/// And rules. A case in ten or so has some, and few have a request that is short of points, or whose objects
+/// are in frames that nobody sees, so more cases are looked at.
+#[test]
+#[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
+fn the_cases_of_a_seed_cover_every_way_to_meet_a_rule() {
+    use Point::*;
+    let cover = run_so_many_that(12, 6000, |bytes| Case::read(bytes).model.has_rules());
+    let points = [
+        RuledField,
+        RuledPosition,
+        SeveralRules,
+        KindDenied,
+        RuleRoot,
+        RuleRootSerial,
+        RuleOneWritten,
+        RuleOneStored,
+        RuleItemWritten,
+        RuleItemStored,
+        RuleExtendWritten,
+        RuleExtendStored,
+        RuleFiled,
+        RuleLoaded,
+        RuleAbstract,
+        RuleNeeded,
+        RuleText,
+        RuleWhole,
+        RuleBeforePure,
+        RuleBeforeStored,
+        RuleBeforeEffect,
+        RuleBeforeProvided,
+        RuleBeforeTyped,
+        RuleBeforeRecipe,
+        RuleOfPure,
+        RuleOfStored,
+        RuleOfEffect,
+        RuleOfProvides,
+        RuleOfTyped,
+        RuleOfNeeds,
+        RuleOfNeeded,
+        RuleOfCost,
+        RuleOfVague,
+        RuleSomeLeft,
+        RuleNoneLeft,
+        RuleNoPoints,
+        RuleStop,
+        RuleNotAsked,
+        RuleOtherViewer,
+        RuleReplaced,
+        ObjectsRuled,
+        KeptRule,
+        LackedViewer,
+        PlanRules,
+        RefRules,
+        RefRulesAgain,
+    ];
+    let missed: Vec<Point> = points.into_iter().filter(|point| !cover.has(*point)).collect();
+    assert_eq!(missed, []);
+}
+
 /// Whether `is` says yes to `outcome` or to something in it.
 fn has(outcome: &Outcome, is: &impl Fn(&Outcome) -> bool) -> bool {
     is(outcome) || matches!(outcome, Outcome::List(items) if items.iter().any(|item| has(item, is)))
@@ -465,7 +524,7 @@ fn has(outcome: &Outcome, is: &impl Fn(&Outcome) -> bool) -> bool {
 #[cfg_attr(miri, ignore = "needs more cases than Miri has time for")]
 fn the_cases_of_a_seed_cover_every_way_to_share_a_key() {
     use Point::*;
-    let cover = run_cases_that(7, |bytes| Case::read(bytes).model.shares_keys());
+    let cover = run_cases_that(17, |bytes| Case::read(bytes).model.shares_keys());
     let points = [
         SharedKey,
         TypedLoad,
