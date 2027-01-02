@@ -522,6 +522,53 @@ fn an_object_of_an_abstract_type_is_kept_back_when_it_arrives() {
     kit.answers("{ any { ... on Book { title } } }", &known, r#"{"any":[{},{"title":"a title"},{}]}"#, &[], &["Query.any", "signed in", "Book.title", "signed in"]);
 }
 
+/// Where one rule stands before every type that a field can return, whatever that turns out to be it will
+/// say the same. So the field is not resolved.
+#[test]
+fn a_rule_of_every_type_of_an_interface_is_asked_before_its_fields() {
+    let kit = Kit::new(|map, notes| {
+        let rule = signed_in("signed in", notes);
+        type_rule(map, "User", rule.clone());
+        // What one of them has besides is that one's own.
+        type_rule(map, "Book", signed_in("of a book", notes));
+        type_rule(map, "Book", rule);
+    });
+    let (stranger, known) = (viewer(1, false), viewer(1, true));
+    for (document, data, path) in [
+        ("{ node { id } }", r#"{"node":null}"#, r#"["node"]"#),
+        ("{ nodes { __typename } }", r#"{"nodes":null}"#, r#"["nodes"]"#),
+        ("{ any { __typename } }", r#"{"any":null}"#, r#"["any"]"#),
+    ] {
+        kit.answers(document, &stranger, data, &[&format!("{SIGN_IN} @ {path}")], &["signed in"]);
+    }
+    let ran = ["signed in", "Query.nodes", "signed in", "User.id", "of a book", "signed in", "Book.id", "signed in", "User.id"];
+    kit.answers("{ nodes { id } }", &known, r#"{"nodes":[{"id":1},{"id":50},{"id":2}]}"#, &[], &ran);
+
+    // Two rules may say the same, and nobody knows that they do.
+    let kit = Kit::new(|map, notes| {
+        type_rule(map, "User", signed_in("of a user", notes));
+        type_rule(map, "Book", signed_in("of a book", notes));
+    });
+    kit.answers("{ node { id } }", &stranger, r#"{"node":null}"#, &[&format!(r#"{SIGN_IN} @ ["node"]"#)], &["Query.node", "of a user"]);
+}
+
+/// No object is of a type that has no code yet, so it does not matter that it has no rule.
+#[test]
+fn a_type_without_code_does_not_keep_a_rule_from_being_asked_early() {
+    let schema = read("type Query { node: Node } interface Node { id: Int } type User implements Node { id: Int } type Later implements Node { id: Int }");
+    let notes = Notes::default();
+    let mut map = KernelMap::builder(schema.clone());
+    map.rows::<Root>(type_id(&schema, "Query")).rows::<User>(type_id(&schema, "User"));
+    map.pure(field_id(&schema, "Query.node"), Resolver::<Root> { name: "Query.node", notes: notes.clone(), resolve: Box::new(|_, _, out| out.one(&USERS[0])) });
+    map.pure(field_id(&schema, "User.id"), Resolver::<User> { name: "User.id", notes: notes.clone(), resolve: Box::new(|user, _, out| out.leaf(|sink| sink.int(user.id))) });
+    map.missing(field_id(&schema, "Later.id"));
+    type_rule(&mut map, "User", signed_in("signed in", &notes));
+    let service = Service::builder(map.build().unwrap_or_else(|errors| panic!("{errors}"))).query(Root).build().unwrap();
+    let kit = Kit { service, notes };
+    kit.answers("{ node { id } }", &viewer(1, false), r#"{"node":null}"#, &[&format!(r#"{SIGN_IN} @ ["node"]"#)], &["signed in"]);
+    kit.answers("{ node { id } }", &viewer(1, true), r#"{"node":{"id":1}}"#, &[], &["signed in", "Query.node", "signed in", "User.id"]);
+}
+
 // ---- A rule about the object, and rules of fields ---------------------------------------
 
 #[test]

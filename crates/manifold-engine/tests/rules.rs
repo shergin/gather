@@ -1038,6 +1038,18 @@ fn rules_that_were_replaced_need_nothing() {
     assert_eq!(plan.lacking(&Context::new().with(Team)), None);
 }
 
+/// A rule is the one that it was copied from, and no other, whatever that says.
+#[test]
+fn a_rule_is_itself_wherever_it_stands() {
+    let log = Log::default();
+    let rules = [answers_with(Ok(()), 1, &log), answers_with(Ok(()), 1, &log), yours(&log), yours(&log)];
+    for (at, one) in rules.iter().enumerate() {
+        for (other_at, other) in rules.iter().enumerate() {
+            assert_eq!(one.is(&other.clone()), at == other_at);
+        }
+    }
+}
+
 #[test]
 fn a_plan_prints_where_rules_are() {
     let mut schema = Schema::new();
