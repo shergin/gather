@@ -139,9 +139,14 @@ pub struct SchemaBuilder {
     /// Whether a text has defined the schema: only one may.
     pub(crate) schema_defined: bool,
     pub(crate) errors: Vec<Error>,
+    /// What a layer above holds the schema to, once it is whole.
+    checks: Vec<Verify>,
     /// The texts that were read, for saying where in them something is.
     pub(crate) sources: Vec<Box<str>>,
 }
+
+/// A check of a whole schema, which returns what is wrong with it.
+type Verify = Box<dyn FnOnce(&Schema) -> Vec<String> + Send + Sync>;
 
 impl SchemaBuilder {
     pub(crate) fn new() -> Self {
@@ -155,6 +160,7 @@ impl SchemaBuilder {
             roots_said: false,
             schema_defined: false,
             errors: Vec::new(),
+            checks: Vec::new(),
             sources: Vec::new(),
         };
         let definitions = builtin::DEFINITIONS.parse().expect("the specification's definitions are a document");
@@ -180,6 +186,27 @@ impl SchemaBuilder {
     /// returns `message` among its errors.
     pub fn refuse(&mut self, message: impl Into<String>) -> &mut Self {
         self.error(None, message);
+        self
+    }
+
+    /// Holds the schema to a rule of a layer above, when it is whole: what the builder was told
+    /// cannot be read back from it, and a rule about several types together has nowhere else
+    /// to look. [`build`](SchemaBuilder::build) calls `check` with the schema if nothing else is
+    /// wrong with it, and returns what it says among its errors, if it says anything.
+    ///
+    /// ```
+    /// use manifold_schema::Schema;
+    ///
+    /// let mut b = Schema::builder();
+    /// b.document(&"type Query { user: User } type User { name: String }".parse().unwrap());
+    /// b.verify(|schema| {
+    ///     let objects = schema.types().iter().filter(|ty| !ty.is_built_in() && ty.id() != schema.query_type().id());
+    ///     objects.filter(|ty| ty.field("id").is_none()).map(|ty| format!("type `{}` has no `id`", ty.name())).collect()
+    /// });
+    /// assert_eq!(b.build().unwrap_err()[0].message(), "type `User` has no `id`");
+    /// ```
+    pub fn verify(&mut self, check: impl FnOnce(&Schema) -> Vec<String> + Send + Sync + 'static) -> &mut Self {
+        self.checks.push(Box::new(check));
         self
     }
 
@@ -284,6 +311,13 @@ impl SchemaBuilder {
         id
     }
 
+    /// The names of the directives that something refers to and nothing has defined so far, in
+    /// the order they were first named: for a layer that knows what they are, and defines
+    /// those that a schema uses.
+    pub fn undefined_directives(&self) -> impl Iterator<Item = &str> + '_ {
+        self.directives.iter().filter(|directive| !directive.defined).map(|directive| &*directive.name)
+    }
+
     /// Defines the directive named `name`, without the `@`. Its arguments and locations are
     /// added to the draft this returns.
     ///
@@ -346,7 +380,8 @@ impl SchemaBuilder {
 
     /// Checks everything that was said, and hands out the schema if nothing is wrong with
     /// it. If something is, every error comes back, not only the first.
-    pub fn build(self) -> Result<Schema, ErrorList> {
+    pub fn build(mut self) -> Result<Schema, ErrorList> {
+        let checks = std::mem::take(&mut self.checks);
         let Assembled { mut schema, origins, mut errors, sources } = Assembler::run(self);
         let (found, depths) = validate::check(&schema, &origins, &sources);
         errors.extend(found);
@@ -354,7 +389,10 @@ impl SchemaBuilder {
             for (input, depth) in depths {
                 schema.inputs[input].default_depth = depth;
             }
-            return Ok(schema);
+            errors.extend(checks.into_iter().flat_map(|check| check(&schema)).map(Error::new));
+            if errors.is_empty() {
+                return Ok(schema);
+            }
         }
         locate(&mut errors, &sources);
         Err(ErrorList::new(errors))

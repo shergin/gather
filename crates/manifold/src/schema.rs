@@ -1272,6 +1272,13 @@ impl SchemaBuilder {
     /// resolver, rows of one type yielded where another type's are due, a resolver that
     /// takes its arguments as another type than its field has them.
     pub fn build(mut self) -> Result<Schema, SchemaError> {
+        self.lower();
+        self.finish()
+    }
+
+    /// Gives the schema as data every field that was declared, with its arguments and its
+    /// directives: the last thing it is told.
+    pub(crate) fn lower(&mut self) {
         for (interface, name, like) in std::mem::take(&mut self.alike) {
             match self.fields.iter().find(|field| field.on == like && field.name == name) {
                 Some(field) => {
@@ -1318,6 +1325,10 @@ impl SchemaBuilder {
                 let _ = draft.deprecated(reason);
             }
         }
+    }
+
+    /// Builds the schema, which has every field, and then its code.
+    pub(crate) fn finish(self) -> Result<Schema, SchemaError> {
         let schema = Arc::new(self.data.build().map_err(SchemaError::Schema)?);
         let mut map = KernelMap::builder(schema.clone());
         map.introspection(self.introspection);
