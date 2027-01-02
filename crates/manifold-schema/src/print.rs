@@ -15,9 +15,20 @@ struct Printer<'a, 'f, 'g> {
     /// Whether nothing is written yet: a definition after the first starts after an empty
     /// line.
     first: bool,
+    /// The coordinates of what is not written.
+    without: &'a [&'a str],
 }
 
 impl<'a> Printer<'a, '_, '_> {
+    fn has_field(&self, field: FieldDefinition<'a>) -> bool {
+        !self.without.iter().any(|coordinate| coordinate.split_once('.') == Some((field.parent().name(), field.name())))
+    }
+
+    /// Whether `ty` is written. A type whose fields are all left out is left out with them.
+    fn has_type(&self, ty: TypeDefinition<'a>) -> bool {
+        !self.without.contains(&ty.name()) && (ty.fields().is_empty() || ty.fields().iter().any(|field| self.has_field(field)))
+    }
+
     fn gap(&mut self) -> fmt::Result {
         if !std::mem::replace(&mut self.first, false) {
             self.out.write_str("\n\n")?;
@@ -85,23 +96,28 @@ impl<'a> Printer<'a, '_, '_> {
     /// The schema itself, where it says more than the names of its root types do.
     fn schema_definition(&mut self) -> fmt::Result {
         let schema = self.schema;
-        let root_name = |operation| schema.root(operation).map(TypeDefinition::name);
+        let root_name = |operation| schema.root(operation).filter(|root| self.has_type(*root)).map(TypeDefinition::name);
         let by_default = DEFAULT_NAMES.iter().all(|&(operation, name)| match root_name(operation) {
             Some(root) => root == name,
-            None => schema.type_named(name).is_none(),
+            None => schema.type_named(name).is_none_or(|ty| !self.has_type(ty)),
         });
+        let roots: Vec<(OperationType, &str)> = DEFAULT_NAMES.iter().filter_map(|&(operation, _)| Some((operation, root_name(operation)?))).collect();
         if by_default && schema.description().is_none() && schema.directives().is_empty() {
             return Ok(());
         }
         self.gap()?;
+        // A definition of a schema has a query type. Without it, this adds to a schema that is
+        // defined elsewhere, or nowhere.
+        if by_default && roots.first().is_none_or(|(operation, _)| *operation != OperationType::Query) {
+            self.out.write_str("extend schema")?;
+            return self.directives(schema.directives());
+        }
         self.description(schema.description(), "")?;
         self.out.write_str("schema")?;
         self.directives(schema.directives())?;
         self.out.write_str(" {")?;
-        for (operation, _) in DEFAULT_NAMES {
-            if let Some(name) = root_name(operation) {
-                write!(self.out, "\n{STEP}{operation}: {name}")?;
-            }
+        for (operation, name) in roots {
+            write!(self.out, "\n{STEP}{operation}: {name}")?;
         }
         self.out.write_str("\n}")
     }
@@ -155,7 +171,7 @@ impl<'a> Printer<'a, '_, '_> {
             }
             TypeKind::Object | TypeKind::Interface => {
                 self.out.write_str(" {")?;
-                for field in ty.fields() {
+                for field in ty.fields().iter().filter(|field| self.has_field(*field)).collect::<Vec<_>>() {
                     write!(self.out, "\n{STEP}")?;
                     self.description(field.description(), STEP)?;
                     self.out.write_str(field.name())?;
@@ -188,6 +204,30 @@ impl<'a> Printer<'a, '_, '_> {
     }
 }
 
+/// The text of a schema, or of a part of it.
+struct Text<'a> {
+    schema: &'a Schema,
+    without: &'a [&'a str],
+}
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut printer = Printer { schema: self.schema, out: f, first: true, without: self.without };
+        printer.schema_definition()?;
+        for directive in self.schema.directive_definitions() {
+            if !self.without.iter().any(|coordinate| coordinate.strip_prefix('@') == Some(directive.name())) {
+                printer.directive(directive)?;
+            }
+        }
+        for ty in self.schema.types() {
+            if printer.has_type(ty) {
+                printer.ty(ty)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The schema in the language of a type system: the schema itself if it says more than the
 /// default names of its root types do, then its directives, then its types, each in the
 /// order of their numbers. For a schema read from one text that is the order written, with
@@ -198,14 +238,39 @@ impl<'a> Printer<'a, '_, '_> {
 /// written as an extension. The text reads back as a schema that says the same.
 impl fmt::Display for Schema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer { schema: self, out: f, first: true };
-        printer.schema_definition()?;
-        for directive in self.directive_definitions() {
-            printer.directive(directive)?;
-        }
-        for ty in self.types() {
-            printer.ty(ty)?;
-        }
-        Ok(())
+        Text { schema: self, without: &[] }.fmt(f)
+    }
+}
+
+impl Schema {
+    /// The schema's text, as `{}` writes it, without the definitions that `coordinates` name: a
+    /// type as `User`, a field of an object type or an interface as `User.name`, a directive as
+    /// `@key`. This is for a reader who has those already: what refers to them is written as it
+    /// is, so the text may not read back as a schema by itself.
+    ///
+    /// A type whose every field is left out is left out too. Where that is the query type, what is
+    /// applied to the schema is written as an extension of it.
+    ///
+    /// ```
+    /// use manifold_schema::Schema;
+    ///
+    /// let schema: Schema = "
+    ///     directive @owner(team: String!) on OBJECT
+    ///     type Query { health: String user: User }
+    ///     type User @owner(team: \"accounts\") { name: String }
+    /// ".parse()?;
+    ///
+    /// assert_eq!(schema.without(&["@owner", "Query.health"]).to_string(), "\
+    /// type Query {
+    ///   user: User
+    /// }
+    ///
+    /// type User @owner(team: \"accounts\") {
+    ///   name: String
+    /// }");
+    /// # Ok::<(), manifold_schema::ErrorList>(())
+    /// ```
+    pub fn without<'a>(&'a self, coordinates: &'a [&'a str]) -> impl fmt::Display + 'a {
+        Text { schema: self, without: coordinates }
     }
 }
