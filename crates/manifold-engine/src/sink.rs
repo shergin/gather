@@ -38,6 +38,10 @@ pub enum ErrorKind {
     /// A kernel failed the value: a resolver returned an error, a load failed, a field that
     /// this one needs failed.
     Failed,
+    /// A rule said no: the field, or the object that would be here, is not for this request to
+    /// read. Every error that a rule fails with is of this kind, and has what it failed with as its
+    /// source ([`RuleKernel`](crate::RuleKernel)).
+    Denied,
     /// A null where the declared type has none.
     Null,
     /// A leaf that its declared type cannot represent: an `Int` outside the 32-bit range,

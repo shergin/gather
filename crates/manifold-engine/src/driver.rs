@@ -23,8 +23,9 @@ use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::observe::{Kept, Observer, Work, WorkKind, part};
 use crate::owners::OwnerSet;
-use crate::plan::{FieldKind, Plan, Pos};
+use crate::plan::{Field, FieldKind, Plan, Pos};
 use crate::row::{AnyRow, Row, RowType};
+use crate::rule::ask_of;
 use crate::scope::{Env, Shared};
 use crate::spare::Spare;
 use crate::store::{Store, Value};
@@ -434,6 +435,13 @@ impl<'s> Driver<'s> {
             self.admit();
             return;
         }
+        let target = match field.asks_of.is_empty() {
+            true => target,
+            false => match self.let_in(target, field) {
+                Some(target) => target,
+                None => return,
+            },
+        };
         match field.kind {
             FieldKind::Effect(kernel) => {
                 // An effect is paid for before it starts: so much for every parent.
@@ -472,6 +480,33 @@ impl<'s> Driver<'s> {
             FieldKind::Provided => unreachable!("a provided field has no work of its own"),
         }
         self.admit();
+    }
+
+    /// Asks the rules of `field` about each object of a frame. One that is told no fails, at
+    /// everything that the field's effect would have reported for it. Returns the frame of the
+    /// others, for the kernel to be given and for the request to be charged for, or nothing if
+    /// there are none.
+    #[inline(never)]
+    fn let_in(&mut self, target: Target, field: &Field) -> Option<Target> {
+        let mut let_in = Vec::with_capacity(target.len as usize);
+        for index in 0..target.len {
+            let number = self.core.store.framed(target.first + index);
+            let (row, _) = self.core.store.row(number);
+            let Err(failure) = ask_of(&field.asks_of, row, self.core.env.context) else {
+                let_in.push(number);
+                continue;
+            };
+            let mut frame = Frame { core: &mut self.core, target };
+            for provided in 0..field.provides.len() {
+                let _ = frame.provided(provided).at(index as usize).fail(failure.clone());
+            }
+            let _ = frame.at(index as usize).fail(failure);
+        }
+        match let_in.len() as u32 {
+            0 => None,
+            all if all == target.len => Some(target),
+            len => Some(Target { first: self.core.store.part(&let_in), len, ..target }),
+        }
     }
 
     /// Starts every waiting effect whose needed columns are complete. Returns whether any

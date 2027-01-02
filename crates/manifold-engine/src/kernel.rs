@@ -206,8 +206,8 @@ impl KernelSet {
             kernel.describe(&mut manifest);
             needed.extend(manifest.context);
         }
-        needed.retain(|requirement| !context.has(requirement.id) && seen.insert(requirement.id));
-        needed.iter().map(|requirement| format!("the context has no {} `{}`", requirement.what, (requirement.name)())).collect()
+        needed.retain(|requirement| seen.insert(requirement.id));
+        Manifest { context: needed, ..Manifest::default() }.lacking(context)
     }
 
     pub(crate) fn id(&self) -> u32 {
@@ -286,6 +286,12 @@ impl Manifest {
         if let Some(other) = self.args.replace(asked) {
             assert!(other.id == asked.id, "a resolver takes arguments of one type, not `{}` and `{}`", (other.name)(), (asked.name)());
         }
+    }
+
+    /// What `context` lacks of the values that were asked for, each as a sentence.
+    pub fn lacking(&self, context: &Context) -> Vec<String> {
+        let lacking = self.context.iter().filter(|requirement| !context.has(requirement.id));
+        lacking.map(|requirement| format!("the context has no {} `{}`", requirement.what, (requirement.name)())).collect()
     }
 
     /// The type of the arguments that were asked for, if any were: what whoever gives a

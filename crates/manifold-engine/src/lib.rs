@@ -21,6 +21,7 @@
 //! |---|---|
 //! | `plan` | positions, their fields and what is stored: immutable tables |
 //! | `kernel` | the two kernel traits, batchers, and the table that holds kernels |
+//! | `rule` | what has to say yes before something is read |
 //! | `row` | objects with their Rust type erased, checked when read |
 //! | `owners` | the values a request keeps until it ends |
 //! | `store` | what the resolve phase found: one table of rows, a slot per stored field |
@@ -46,6 +47,7 @@ mod observe;
 mod owners;
 mod plan;
 mod row;
+mod rule;
 mod scope;
 mod sink;
 mod spare;
@@ -62,6 +64,7 @@ pub use observe::{Observer, Span, Work, WorkKind};
 pub use owners::{KeptId, OwnerSet};
 pub use plan::{Field, FieldId, FieldRef, ObjectId, Place, Plan, PlanBuilder, Pos, Recipe, When};
 pub use row::{AnyRow, Row, RowType};
+pub use rule::{ObjectRule, RequestRule, RuleKernel};
 pub use scope::Context;
 pub use sink::{Bubble, ErrorKind, Failure, Flow, Sink, Source};
 pub use tasks::Task;

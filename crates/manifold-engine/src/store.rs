@@ -77,7 +77,8 @@ pub(crate) struct Store<'s> {
     rows: Vec<Stored<'s>>,
     /// Every slot. A row's slots are consecutive.
     slots: Vec<Slot>,
-    /// Row numbers, frame by frame.
+    /// Row numbers, frame by frame: every row in the frame that it arrived for, and again in each
+    /// part of that frame that was made for one field.
     frames: Vec<u32>,
     /// By position: the first and the last of its rows that are in no frame yet.
     waiting: Vec<(u32, u32)>,
@@ -186,14 +187,23 @@ impl<'s> Store<'s> {
     /// starts in the list of frames, and how many rows it has.
     pub(crate) fn open(&mut self, pos: Pos) -> (u32, u32) {
         let start = self.frames.len();
-        // Every row ends up in exactly one frame, so this is all the room the list still needs.
-        self.frames.reserve(self.rows.len() - start);
+        // Every row ends up in one frame, so this is all the room the list still needs, but for
+        // parts of frames. Those that were made already are more than rows, and count against it.
+        self.frames.reserve(self.rows.len().saturating_sub(start));
         let mut row = std::mem::replace(&mut self.waiting[pos.index()], (NONE, NONE)).0;
         while row != NONE {
             self.frames.push(row);
             row = self.rows[row as usize].next;
         }
         (start as u32, (self.frames.len() - start) as u32)
+    }
+
+    /// Makes a frame of `rows`, which are some of the rows of another frame, for the work of one
+    /// field. Returns where it starts in the list of frames.
+    pub(crate) fn part(&mut self, rows: &[u32]) -> u32 {
+        let start = self.frames.len();
+        self.frames.extend_from_slice(rows);
+        u32::try_from(start).expect("too many rows in the frames of one scope")
     }
 
     /// The row number at place `at` of the list of frames.

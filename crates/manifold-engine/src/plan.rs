@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::json::write_json_str;
 use crate::kernel::{KernelId, KernelSet, Manifest, Requirement};
 use crate::row::{Row, RowType};
+use crate::rule::{Asking, ObjectRule, RequestRule, RuleKernel, ask_all};
 use crate::scope::Context;
 use crate::sink::{Cur, Failure, Seg, Step};
 use crate::ty::{Enumeration, Ty};
@@ -140,6 +141,11 @@ pub struct Field {
     /// For a field whose arguments depend on the request: how they are made, and the number
     /// of the cell a scope keeps them in.
     pub(crate) recipe: Option<(Box<dyn Makes>, u32)>,
+    /// The rules that stand before the field and ask about the request. Once the plan is built they
+    /// are a part of the recipe, and none are here.
+    asks: Vec<Arc<dyn RequestRule>>,
+    /// Those that ask about the object that the field is of.
+    pub(crate) asks_of: Vec<Arc<dyn ObjectRule>>,
     /// What the kernel made of the selection below this field when the plan was built.
     pub(crate) artifact: Option<Box<dyn Any + Send + Sync>>,
     /// The type of arguments the kernel reads, checked against `args` when the plan is
@@ -170,6 +176,9 @@ pub struct Field {
     /// Whether the field's results are stored, so that the writer reads them and does not
     /// compute the field.
     pub(crate) stored: bool,
+    /// Whether the writer has nothing to do for the field but to call its kernel: it is pure, it is
+    /// not stored, and no rule asks about its object first.
+    pub(crate) plain: bool,
     /// The column that holds the field's results, if it is stored.
     pub(crate) col: usize,
     pub(crate) seg: Seg,
@@ -209,6 +218,8 @@ pub(crate) struct Position {
     pub(crate) object: ObjectId,
     /// The type of the position's rows.
     pub(crate) rows: RowType,
+    /// What has to say yes before an object is here, if anything does.
+    pub(crate) rules: Option<Arc<[RuleKernel]>>,
     pub(crate) fields: Vec<Field>,
     /// While the plan is built: every occurrence of a field, in selection order, with its
     /// condition.
@@ -240,6 +251,24 @@ impl Position {
         if self.rows != ty {
             wrong_rows(self.rows, ty);
         }
+    }
+
+    /// Why `row` may not be here, if a rule of the position says no. This is asked wherever an
+    /// object comes to a position, in whichever way it does, before it is a row of the store or
+    /// any of it is written.
+    #[inline]
+    pub(crate) fn refuses(&self, row: Row<'_>, context: &Context) -> Option<Failure> {
+        match &self.rules {
+            None => None,
+            Some(rules) => self.asked(rules, row, context),
+        }
+    }
+
+    #[inline(never)]
+    fn asked(&self, rules: &[RuleKernel], row: Row<'_>, context: &Context) -> Option<Failure> {
+        // A row of another type is a mistake of its kernel, and is told as one.
+        self.admit_row(row);
+        ask_all(rules, row, context).err()
     }
 
     /// Panics if `row` is not of the type this position holds.
@@ -280,8 +309,7 @@ pub struct Plan {
     id: u32,
     /// The kernel set the plan was built against.
     kernels: u32,
-    /// The context values that kernels and recipes need, each with the first field that
-    /// needs it.
+    /// The context values that kernels, recipes and rules need, each with what needs it first.
     requirements: Vec<(Requirement, Box<str>)>,
     /// How many fields have a recipe for their arguments.
     cells: u32,
@@ -449,6 +477,15 @@ impl Plan {
         &self.name
     }
 
+    /// Notes the context values that `manifest` asks for, and that `by` needs them.
+    fn require(&mut self, manifest: Manifest, by: impl Fn() -> String) {
+        for requirement in manifest.context {
+            if !self.requirements.iter().any(|(known, _)| known.id == requirement.id) {
+                self.requirements.push((requirement, by().into()));
+            }
+        }
+    }
+
     /// The number of positions.
     pub fn positions(&self) -> usize {
         self.positions.len()
@@ -469,8 +506,8 @@ impl Plan {
     /// executing with it would panic with, or `None` if it has them all. For a caller that
     /// wants to know before the first execution, as one that serves a subscription does.
     pub fn lacking(&self, context: &Context) -> Option<String> {
-        let (lacking, field) = self.requirements.iter().find(|(requirement, _)| !context.has(requirement.id))?;
-        Some(format!("the request has no {} `{}`, which field `{field}` needs", lacking.what, (lacking.name)()))
+        let (lacking, by) = self.requirements.iter().find(|(requirement, _)| !context.has(requirement.id))?;
+        Some(format!("the request has no {} `{}`, which {by} needs", lacking.what, (lacking.name)()))
     }
 }
 
@@ -546,8 +583,47 @@ impl PlanBuilder {
 
     /// A new position for objects of type `object`, whose rows are of Rust type `rows`.
     pub fn position(&mut self, object: ObjectId, rows: RowType) -> Pos {
-        self.plan.positions.push(Position { object, rows, fields: Vec::new(), occurrences: Vec::new(), entries: Vec::new(), work: Vec::new(), width: 0, guarded: false, stored: false });
+        self.plan.positions.push(Position {
+            object,
+            rows,
+            rules: None,
+            fields: Vec::new(),
+            occurrences: Vec::new(),
+            entries: Vec::new(),
+            work: Vec::new(),
+            width: 0,
+            guarded: false,
+            stored: false,
+        });
         Pos { index: u32::try_from(self.plan.positions.len() - 1).expect("too many positions"), plan: self.plan.id }
+    }
+
+    /// Says what has to say yes before an object is at `at`: each of `rules` is asked about every
+    /// object that comes there, in their order, until one says no. An object that is told no is not
+    /// there: what would have been the object is an error of kind
+    /// [`ErrorKind::Denied`](crate::ErrorKind), and a null if the type has one. Nothing below it
+    /// runs, and it takes nothing of the request's budget.
+    ///
+    /// However an object comes there, it is asked about: from a field, in a list, as one of the
+    /// object types of an abstract field, shared by several rows, or as the object that the
+    /// operation starts at, whose response then has no data.
+    ///
+    /// Panics if one of them asks about rows of another type than the position has. Given again,
+    /// these are in the place of those before.
+    #[track_caller]
+    pub fn rules(&mut self, at: Pos, rules: impl Into<Arc<[RuleKernel]>>) {
+        self.plan.own(at);
+        let rules = rules.into();
+        let rows = self.plan.positions[at.index()].rows;
+        for rule in &*rules {
+            if let Some(asked) = rule.row_type() {
+                assert!(asked == rows, "the position holds rows of type `{}`, the rule asks about `{}`", rows.name(), asked.name());
+            }
+            let mut manifest = Manifest::default();
+            rule.describe(&mut manifest);
+            self.plan.require(manifest, || format!("a rule about `{}`", rows.name()));
+        }
+        self.plan.positions[at.index()].rules = (!rules.is_empty()).then_some(rules);
     }
 
     /// Adds a field to position `at`, declared as `ty` and resolved by `kernel`.
@@ -574,15 +650,13 @@ impl PlanBuilder {
             pure.describe(&mut manifest);
             (FieldKind::Pure(kernel.index), pure.child_type())
         };
-        for requirement in manifest.context {
-            if !self.plan.requirements.iter().any(|(known, _)| known.id == requirement.id) {
-                self.plan.requirements.push((requirement, key.into()));
-            }
-        }
+        let args = manifest.args;
+        let artifact = manifest.artifact;
+        self.plan.require(manifest, || format!("field `{key}`"));
         let id = self.add(at, key, ty, kind);
         let field = self.field_mut(id);
-        field.wants_args = manifest.args;
-        field.wants_artifact = manifest.artifact;
+        field.wants_args = args;
+        field.wants_artifact = artifact;
         field.child_type = child_type;
         FieldRef { builder: self, id }
     }
@@ -616,6 +690,8 @@ impl PlanBuilder {
             children: Vec::new(),
             args: None,
             recipe: None,
+            asks: Vec::new(),
+            asks_of: Vec::new(),
             artifact: None,
             wants_args: None,
             given_args: None,
@@ -629,6 +705,7 @@ impl PlanBuilder {
             start: When::NEVER,
             run: When::ALWAYS,
             stored: false,
+            plain: false,
             col: 0,
             seg,
         });
@@ -751,6 +828,7 @@ impl PlanBuilder {
                     FieldKind::Effect(_) | FieldKind::Provided => true,
                     FieldKind::Pure(_) => field.children.iter().any(|child| below[child.index()]),
                 };
+                field.plain = matches!(field.kind, FieldKind::Pure(_)) && !field.stored && field.asks_of.is_empty();
                 if let FieldKind::Pure(_) = field.kind {
                     field.start = if field.stored { field.run } else { When::NEVER };
                 }
@@ -782,18 +860,25 @@ impl PlanBuilder {
             }
             position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
         }
-        let Plan { positions, requirements: known, cells, .. } = &mut self.plan;
-        for field in positions.iter_mut().flat_map(|position| &mut position.fields) {
-            let Some((recipe, cell)) = &mut field.recipe else { continue };
-            *cell = *cells;
-            *cells += 1;
-            let mut manifest = Manifest::default();
-            recipe.describe(&mut manifest);
-            for requirement in manifest.context {
-                if !known.iter().any(|(other, _)| other.id == requirement.id) {
-                    known.push((requirement, field.name.clone()));
-                }
+        let mut needed = Vec::new();
+        for field in self.plan.positions.iter_mut().flat_map(|position| &mut position.fields) {
+            if !field.asks.is_empty() {
+                let (rules, then) = (std::mem::take(&mut field.asks), field.recipe.take().map(|(recipe, _)| recipe));
+                field.recipe = Some((Box::new(Asking { rules, then }), 0));
             }
+            let mut manifest = Manifest::default();
+            field.asks_of.iter().for_each(|rule| rule.describe(&mut manifest));
+            if let Some((recipe, cell)) = &mut field.recipe {
+                *cell = self.plan.cells;
+                self.plan.cells += 1;
+                recipe.describe(&mut manifest);
+            }
+            if !manifest.context.is_empty() {
+                needed.push((manifest, field.name.clone()));
+            }
+        }
+        for (manifest, field) in needed {
+            self.plan.require(manifest, || format!("field `{field}`"));
         }
         if !self.enumerations.is_empty() {
             self.plan.enumerations = Some(self.enumerations.into());
@@ -971,6 +1056,38 @@ impl FieldRef<'_> {
         self
     }
 
+    /// Says what has to say yes before the field is read, besides what was said before: each of
+    /// `rules` is asked, those about the request first, until one says no.
+    ///
+    /// Those about the request are asked once for a scope, before the field's arguments are made.
+    /// A no fails the field for every object, as arguments that cannot be made do: its kernel is
+    /// not called, and nothing is charged. Those about an object are asked about each that the field
+    /// is of. The ones that are told no fail, and the kernel is called for the others, if there are
+    /// any: a frame that an effect is started on has only those, and only those are paid for.
+    ///
+    /// The error is of kind [`ErrorKind::Denied`](crate::ErrorKind). What an effect provides besides
+    /// its own field stands behind the rules of the effect too. A provided field may have rules about
+    /// the request, which then stand before all of the effect, and none about an object.
+    ///
+    /// Panics if one of them asks about rows of another type than the field's position has.
+    #[track_caller]
+    pub fn rules(mut self, rules: impl IntoIterator<Item = RuleKernel>) -> Self {
+        let rows = self.builder.plan.positions[self.id.pos.index()].rows;
+        let field = self.field();
+        for rule in rules {
+            match rule {
+                RuleKernel::Request(rule) => field.asks.push(rule),
+                RuleKernel::Object(rule) => {
+                    let asked = rule.row_type();
+                    assert!(asked == rows, "field `{}` is of rows of type `{}`, the rule asks about `{}`", field.name, rows.name(), asked.name());
+                    assert!(field.kind != FieldKind::Provided, "field `{}` is provided by an effect, and that is what a rule about its object stands before", field.name);
+                    field.asks_of.push(rule);
+                }
+            }
+        }
+        self
+    }
+
     /// What the field's kernel made of the selection below it when the plan was built: a
     /// statement it compiled, the columns it will fetch. It is plain data, kept with the
     /// plan, and the kernel reads it back with [`FieldCx::artifact`](crate::FieldCx::artifact).
@@ -1004,7 +1121,11 @@ impl fmt::Display for Plan {
     /// objects go, and its condition if it has one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (pos, position) in self.positions.iter().enumerate() {
-            writeln!(f, "P{pos} object {} rows {}", position.object.0, position.rows.name())?;
+            write!(f, "P{pos} object {} rows {}", position.object.0, position.rows.name())?;
+            if let Some(rules) = &position.rules {
+                write!(f, "  rules {}", rules.len())?;
+            }
+            writeln!(f)?;
             for (index, field) in position.fields.iter().enumerate() {
                 let how = match field.kind {
                     FieldKind::Pure(kernel) if field.stored => format!("pure K{kernel}, gathered"),
@@ -1025,6 +1146,9 @@ impl fmt::Display for Plan {
                 }
                 if !field.run.on(When::ALWAYS_BIT) {
                     write!(f, "  if {}", field.run)?;
+                }
+                if !field.asks_of.is_empty() {
+                    write!(f, "  asks of each")?;
                 }
                 if field.artifact.is_some() {
                     write!(f, "  artifact")?;

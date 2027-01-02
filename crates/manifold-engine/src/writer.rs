@@ -7,6 +7,7 @@ use crate::frame::{ItemList, Object, What, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::plan::{Entry, Field, FieldKind, NoChild, Plan, Pos, Position};
 use crate::row::{AnyRow, Row, RowType};
+use crate::rule::ask_of;
 use crate::scope::Env;
 use crate::sink::{Bubble, Cur, ErrorKind, Flow, Raised, Seg, Sink};
 use crate::store::{Slot, Store, Value};
@@ -117,7 +118,7 @@ impl Walk<'_> {
         sink.mark = start;
         let field = &position.fields[usize::from(entry.field)];
         match field.kind {
-            FieldKind::Pure(kernel) if !field.stored => {
+            FieldKind::Pure(kernel) if field.plain => {
                 let cx = FieldCx { field, env: self.env };
                 match cx.failed() {
                     // Arguments that could not be made for this request fail the field, and
@@ -126,6 +127,7 @@ impl Walk<'_> {
                     None => self.kernels.pure_at(kernel).resolve(row, cx, Yield::write(sink, self, field)),
                 }
             }
+            FieldKind::Pure(kernel) if !field.stored => self.asked(sink, field, kernel, row),
             _ => self.stored(sink, field, stored),
         }?;
         // A kernel that returned without a value and without a violation.
@@ -133,6 +135,18 @@ impl Walk<'_> {
             return sink.no_value(entry.cur, start);
         }
         Ok(())
+    }
+
+    /// A pure field that rules ask about its object before, as `entry` writes one that none do.
+    /// Kept out of line, for the same reason as `stored`.
+    #[inline(never)]
+    fn asked(&self, sink: &mut Sink, field: &Field, kernel: u32, row: Row<'_>) -> Flow {
+        let cx = FieldCx { field, env: self.env };
+        let failure = cx.failed().cloned().or_else(|| ask_of(&field.asks_of, row, self.env.context).err());
+        match failure {
+            Some(failure) => Yield::write(sink, self, field).fail(failure),
+            None => self.kernels.pure_at(kernel).resolve(row, cx, Yield::write(sink, self, field)),
+        }
     }
 
     /// Entry `index` of the root position, for a root object that is written one field at a
@@ -166,7 +180,13 @@ impl Walk<'_> {
     fn object(&self, sink: &mut Sink, field: &Field, object: Object<'_>) -> Flow {
         match object.what {
             What::Lent(row) => match self.plan.child_for(field, object.object, || Some(row.row_type())) {
-                Ok(pos) => self.fields(sink, pos, row, None),
+                Ok(pos) => match self.plan.pos(pos).refuses(row, self.env.context) {
+                    None => self.fields(sink, pos, row, None),
+                    Some(failure) => {
+                        sink.record(failure.into());
+                        Err(Bubble::new())
+                    }
+                },
                 Err(error) => {
                     sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
                     Err(Bubble::new())
@@ -395,6 +415,8 @@ impl<'i> Listing<'i> {
     pub(crate) fn objects<C: AnyRow>(&mut self, objects: &[C]) -> Flow {
         let (walk, field, item) = (self.walk, self.field, self.item);
         let child = if item.is_object() && item.depth() == 0 { walk.plan.child_for(field, None, || Some(RowType::of::<C>())).ok() } else { None };
+        // Where rules ask about each object, each comes there by itself.
+        let child = child.filter(|pos| walk.plan.pos(*pos).rules.is_none());
         for object in objects {
             if self.broken {
                 break;
@@ -402,7 +424,7 @@ impl<'i> Listing<'i> {
             self.begin();
             let flow = match child {
                 Some(pos) => walk.level(self.sink, item.nullable(0), |sink| walk.fields(sink, pos, Row::of(object), None)),
-                // Each of them is told why it does not fit.
+                // Each of them is told why it does not fit, or may not be there.
                 None => walk.one(self.sink, field, object.into()),
             };
             self.broken = flow.is_err();

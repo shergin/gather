@@ -16,7 +16,7 @@ use crate::owners::OwnerSet;
 use crate::plan::{FieldKind, Place, Plan, Pos, When};
 use crate::row::Row;
 use crate::scope::{Context, Env, Made, Shared};
-use crate::sink::{ErrorKind, RawError, Sink, Source, Step};
+use crate::sink::{Bubble, ErrorKind, Failure, RawError, Sink, Source, Step};
 use crate::writer::{Open, Walk, cut_entry};
 
 static NO_CONTEXT: Context = Context::new();
@@ -353,6 +353,16 @@ fn respond(plan: &Plan, mut sink: Sink, bits: u64, cut: Option<Cut>, spent: u64)
     Response { data: sink.out, errors: sink.errors.into_iter().map(locate).collect(), cut, unlisted, spent }
 }
 
+/// The response where a rule says that the root object is not for the request to read: there are
+/// no data, and nothing ran.
+#[cold]
+fn refused(plan: &Plan, mut sink: Sink, bits: u64, failure: Failure) -> Response {
+    let root = Open::root(&mut sink);
+    sink.record(failure.into());
+    root.close_root(&mut sink, Err(Bubble::new()));
+    respond(plan, sink, bits, None, 0)
+}
+
 /// Executes `plan` against `root`, the single object at position `at`. The root is given by
 /// reference, or as a [`Row`] by a caller that has it erased already. (A reference to a
 /// `Box<dyn AnyRow>` is a reference to the box, which is a row type of its own: pass
@@ -419,6 +429,9 @@ async fn observed<'a, F: Future<Output = Response>>(plan: &'a Plan, observer: Op
 async fn run<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: Row<'a>, request: Request<'a>) -> Response {
     let bits = request.conditions | When::ALWAYS_BIT;
     let mut sink = sink_for(plan, &request);
+    if let Some(failure) = plan.pos(at).refuses(root, request.context) {
+        return refused(plan, sink, bits, failure);
+    }
     if !plan.pos(at).stored {
         let made = Made::new(plan.cells());
         let env = Env::new(request.context, bits, &made, None);
@@ -480,6 +493,9 @@ async fn run_serial<'a>(kernels: &'a KernelSet, plan: &'a Plan, at: Pos, root: R
     let bits = request.conditions | When::ALWAYS_BIT;
     let position = plan.pos(at);
     let mut sink = sink_for(plan, &request);
+    if let Some(failure) = position.refuses(root, request.context) {
+        return refused(plan, sink, bits, failure);
+    }
     let object = Open::root(&mut sink);
     let mut flow = Ok(());
     // Why the request was cut short, once it was, and what is left of its budget: the points

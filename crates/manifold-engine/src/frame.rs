@@ -322,9 +322,10 @@ impl<'s> Frame<'_, 's> {
     /// rows come to share one child, and the work below it runs once.
     ///
     /// `None` if the field has no position for such an object, if the request does not want
-    /// the field, or if it has no room for another object ([`Budget`](crate::Budget)) or is
-    /// cut short already, whatever room is left. Handing the same object to a `Yield` does
-    /// what is due in each case.
+    /// the field, if a rule says that the object is not for it to read
+    /// ([`PlanBuilder::rules`](crate::PlanBuilder::rules)), or if it has no room for another
+    /// object ([`Budget`](crate::Budget)) or is cut short already, whatever room is left. Handing
+    /// the same object to a `Yield` does what is due in each case.
     ///
     /// A row that was filed already stays the row it is. It is given back if this field
     /// holds it, which is if the position it was filed at is one of this field's, and
@@ -349,7 +350,10 @@ impl<'s> Frame<'_, 's> {
                     return None;
                 }
                 let pos = self.core.plan.child_for(field, object.object, || Some(row.row_type())).ok()?;
-                // Nor for an object the request has no room for.
+                // Nor for an object that a rule says no to, or that the request has no room for.
+                if !self.core.over && self.core.plan.pos(pos).refuses(row, self.core.env.context).is_some() {
+                    return None;
+                }
                 if !self.core.room(1) {
                     return None;
                 }
@@ -578,11 +582,16 @@ impl<'s> Frame<'_, 's> {
         match self.core.plan.child_for(self.field(), object.object, || Some(row.row_type())) {
             // The request has no room for the object: nothing is stored, and the field is
             // one the request did not get to.
-            Ok(_) if !self.core.room(1) => (UNSET, None),
-            Ok(pos) => {
-                let row = self.core.arrive(pos, row);
-                (Slot { value: Value::One(row), errors: 0 }, Some(row))
-            }
+            Ok(_) if self.core.over => (UNSET, None),
+            Ok(pos) => match self.core.plan.pos(pos).refuses(row, self.core.env.context) {
+                // It is not there, and takes none of the room.
+                Some(failure) => (self.failed(failure.into()), None),
+                None if !self.core.room(1) => (UNSET, None),
+                None => {
+                    let row = self.core.arrive(pos, row);
+                    (Slot { value: Value::One(row), errors: 0 }, Some(row))
+                }
+            },
             Err(error) => (self.mistaken(error.at(self.field())), None),
         }
     }
@@ -991,6 +1000,16 @@ impl<'i, 'a> ItemList<'i, 'a> {
                     return Ok(());
                 }
                 match frame.core.plan.child_for(field, None, || Some(RowType::of::<C>())) {
+                    // Where rules ask about each object, each comes there by itself.
+                    Ok(pos) if frame.core.plan.pos(pos).rules.is_some() => {
+                        for object in objects {
+                            let (slot, fresh) = frame.one(*level, object.into());
+                            match fresh {
+                                Some(row) => filing.rows(frame.core, row, 1),
+                                None => filing.item(frame.core, slot),
+                            }
+                        }
+                    }
                     // All of them or none: without room for them, the list is not there.
                     Ok(pos) => {
                         if frame.core.room(objects.len()) {
