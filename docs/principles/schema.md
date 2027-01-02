@@ -55,6 +55,6 @@ two schemas is good for.
 it. The schema as data is the `Schema` of `manifold::data`, which is the crate `manifold-schema`.
 `Schema::definition` gives it, and a text in the schema language is parsed into the same type.
 
-A schema read from `.graphql` files cannot yet be served with the Rust types held to it. Today a
-test compares the two with `changes_to`, a method of the schema as data. This section may rot; the
-rest must not.
+`SchemaBuilder::files` takes `.graphql` files as the schema that is served, and `build` holds the
+Rust types to it. `changes_to`, a method of the schema as data, compares two schemas in a test. This
+section may rot; the rest must not.

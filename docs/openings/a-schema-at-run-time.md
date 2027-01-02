@@ -50,8 +50,8 @@ impl Typed for Dynamic {
 This is from `crates/manifold/tests/dynamic_schema.rs`, which goes one level lower: it makes its
 plans by hand, with `Operation::builder`.
 
-Not there yet: a server whose schema is the `.graphql` files themselves, with the Rust types held to
-them.
+The schema can be the text of `.graphql` files too, read when the server starts.
+`SchemaBuilder::files` takes the texts, and the types that are added after that are held to them.
 
 This section may rot; the rest must not.
 

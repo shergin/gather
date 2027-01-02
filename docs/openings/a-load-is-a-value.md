@@ -31,8 +31,10 @@ observer how many there were. It also looks for the loaders of a query before an
 
 A resolver that needs the value itself can await it. Its key joins the same queue.
 
-There are limits. A key that becomes known after a call has gone out goes with a later one. And a
-field that loads one object is always nullable, because the loader may find nothing.
+There are limits. A key that becomes known after a call has gone out goes with a later one. A loader
+may take only so many keys at once, and then there is more than one call. And a loader may find
+nothing, so a field that loads one object is nullable. A resolver can promise that there always is
+one. Then the field is not nullable, and finding nothing is an error.
 
 ## Spelled today
 
@@ -44,7 +46,8 @@ fn author(&self, authors: Lookup<AuthorById>) -> Load<AuthorById> {
 
 `AuthorById` implements `Loader`. Its `load` takes the keys and returns a `Loaded` for each:
 `Found`, `Missing` or `Failed`. `Lookup::load` makes the `Load`, and `Lookup::get` is the form to
-await. The [README](../../README.md#walkthrough) has the whole program.
+await. `Lookup::find` makes a `Find`, which is a load with that promise. `Loader::MOST` is how many
+keys a loader takes at once. The [README](../../README.md#walkthrough) has the whole program.
 
 This section may rot; the rest must not.
 

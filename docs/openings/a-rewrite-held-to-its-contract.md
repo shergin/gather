@@ -47,7 +47,10 @@ assert!(changes.iter().all(|change| change.impact() < Impact::Breaking), "{chang
 `coordinate` such as `User.name`, and a `message`. [`examples/server`](../../examples/server/) has
 this test, and a second one that fails if its contract file is out of date.
 
-Not there yet: serving the schema from the `.graphql` files themselves.
+The old files can also be the schema that the new server serves. `SchemaBuilder::files` takes them,
+and `build` names every place where the Rust types do not fit. `SchemaBuilder::missing` lists what
+has no code yet, so the rewrite can go one type at a time. The comparison is then for the next
+version of the files.
 
 This section may rot; the rest must not.
 

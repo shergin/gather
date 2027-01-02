@@ -24,8 +24,9 @@ At that moment the groups are as complete as they can be without waiting longer.
 them and goes on.
 
 Frames come first, because the objects in them may ask for more keys. Loaders are called when there
-are no more frames to start. Keys for one loader share a call, wherever in the query they came from.
-Objects that come later do not hold the earlier ones back.
+are no more frames to start. Keys for one loader share a call, wherever in the query they came from,
+unless there are more than the loader takes at once. Objects that come later do not hold the earlier
+ones back.
 
 ## Consequences
 
