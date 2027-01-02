@@ -870,3 +870,22 @@ fn files_without_introspection() {
     assert!(refused.contains("errors") && !refused.contains("data"), "{refused}");
     data(&service, "{ __typename }", r#"{"__typename":"Query"}"#);
 }
+
+/// That extensions define can be said where the files are given, or of the schema as data, which has no
+/// other use for it. What is missing can be a constant.
+#[test]
+fn extensions_that_define_said_in_either_place() {
+    const MISSING: &[&str] = &["Query.later"];
+    let built = |say: fn(&mut SchemaBuilder)| {
+        let mut b = Schema::builder();
+        b.files([("query.graphql", "extend type Query { now: Boolean later: Boolean }")]);
+        say(&mut b);
+        b.missing(MISSING);
+        let query = b.object::<()>("Query");
+        b.field(query, "now", BOOLEAN, |_: &()| true);
+        b.build().map(|schema| schema.definition().query_type().fields().len()).map_err(|error| error.to_string())
+    };
+    assert_eq!(built(|b| _ = b.files([("", ""); 0]).extensions_define(true)), Ok(2));
+    assert_eq!(built(|b| _ = b.data().extensions_define(true)), Ok(2));
+    assert!(built(|_| {}).unwrap_err().contains("is extended, and is not defined"));
+}

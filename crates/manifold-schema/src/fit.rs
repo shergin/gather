@@ -24,6 +24,8 @@ impl SchemaBuilder {
     /// - an argument and a field of an input object are of the same type in both, and take null
     ///   wherever the schema does. The code may take more: `Int` where the schema has `Int!`;
     /// - a default is the schema's. The code has the same one, or none;
+    /// - an input object that is `@oneOf` in the code is one in the schema. The other way round it need
+    ///   not be: the code takes any number of its fields then, and is given one;
     /// - operations start where the schema says. The code says the same, or nothing.
     ///
     /// What the code says for readers is not looked at, descriptions, deprecations and directives,
@@ -39,7 +41,8 @@ impl SchemaBuilder {
     /// the schema's, it has to have given the same: it names the types of `contract` first, in
     /// their order ([`names`](SchemaBuilder::names)). If it did not, that is an error.
     ///
-    /// A scalar takes what its [check](crate::TypeDraft::check) in the code takes, also in the
+    /// That [extensions define](SchemaBuilder::extensions_define) can be said to either of the two. A
+    /// scalar takes what its [check](crate::TypeDraft::check) in the code takes, also in the
     /// defaults of `contract`, and the schema is held to what either builder was told to
     /// [`verify`](SchemaBuilder::verify).
     ///
@@ -65,22 +68,32 @@ impl SchemaBuilder {
                 same.check = ty.check.clone().or(same.check.take());
             }
         }
+        // The code has no extensions of its own to say this of.
+        contract.extensions_define |= self.extensions_define;
         let mut checks = contract.take_checks();
         checks.extend(self.take_checks());
         let Checked { schema, origins, sources } = contract.checked()?;
-        let Assembled { schema: code, origins: said, errors, .. } = Assembler::run(self);
+        self.read_whole()?;
+        // Which root types the code says, in a definition of its schema or in an extension.
+        let told = self.roots.map(|root| root.is_some());
+        // What is wrong with the code by itself is about its own texts.
+        let Assembled { schema: code, mut errors, sources: own, .. } = Assembler::run(self);
+        locate(&mut errors, &own);
 
         let missing: Vec<String> = missing.into_iter().map(|name| name.as_ref().to_owned()).collect();
-        let mut fit = Fit { schema: &schema, code: &code, origins: &origins, sources: &sources, missing: missing.iter().map(String::as_str).collect(), errors };
+        let mut fit = Fit { schema: &schema, code: &code, origins: &origins, sources: &sources, missing: missing.iter().map(String::as_str).collect(), errors: Vec::new() };
         fit.missing(&missing);
-        fit.roots(said.roots_said);
+        fit.roots(told);
         fit.types();
-        fit.numbers();
-        let mut errors = fit.errors;
+        if errors.is_empty() {
+            fit.numbers();
+        }
+        let mut misfits = fit.errors;
+        locate(&mut misfits, &sources);
+        errors.extend(misfits);
         if errors.is_empty() {
             return verified(schema, checks, &sources);
         }
-        locate(&mut errors, &sources);
         Err(ErrorList::new(errors))
     }
 }
@@ -126,6 +139,7 @@ impl<'a> Fit<'a> {
             let (ty, field) = name.split_once('.').map_or((&**name, None), |(ty, field)| (ty, Some(field)));
             let object = self.schema.type_named(ty).filter(|ty| !ty.is_built_in());
             let problem = match (object, field) {
+                (None, _) if self.schema.type_named(ty).is_some() => format!("`{ty}` is built in"),
                 (None, _) => format!("the schema has no type `{ty}`"),
                 (Some(object), _) if object.kind() != TypeKind::Object => {
                     format!("`{ty}` is {}: what can be missing is an object type, or a field of one", article(object.kind()))
@@ -140,11 +154,11 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// Where operations start. `said` is whether the code says it, and does not leave it to the
+    /// Where operations start. `told` is of which the code says it, and does not leave it to the
     /// names of its types.
-    fn roots(&mut self, said: bool) {
+    fn roots(&mut self, told: [bool; 3]) {
         for (operation, called) in [(OperationType::Query, "queries"), (OperationType::Mutation, "mutations"), (OperationType::Subscription, "subscriptions")] {
-            let (root, own) = (self.schema.root(operation), self.code.root(operation).filter(|_| said));
+            let (root, own) = (self.schema.root(operation), self.code.root(operation).filter(|_| told[root_index(operation)]));
             match (root, own) {
                 (Some(root), Some(own)) if root.name() != own.name() => {
                     self.wrong(self.origins.roots[root_index(operation)], format!("{called} start at `{}` in the schema, and at `{}` in the code", root.name(), own.name()));
@@ -275,7 +289,7 @@ impl<'a> Fit<'a> {
         let has = |ty: TypeDefinition<'a>, name: &str| ty.possible_types().iter().any(|object| object.name() == name);
         for object in ty.possible_types() {
             let (name, at) = (object.name(), self.origins.types[object.id().index()]);
-            if has(own, name) {
+            if has(own, name) && (self.in_code(name).is_some() || self.is_missing(name)) {
                 continue;
             }
             match self.in_code(name) {
@@ -300,6 +314,11 @@ impl<'a> Fit<'a> {
             Given::ByTheCode => Levels(own).non_null_where(Levels(ty)),
             Given::ByAClient => Levels(ty).non_null_where(Levels(own)),
         };
+        let name = self.schema.type_definition(ty.named()).name();
+        if same && self.in_code(name).is_none() && !self.is_missing(name) {
+            self.wrong(origin, format!("{what} is of type `{name}`, which is not in the code"));
+            return false;
+        }
         if same && fits {
             return true;
         }

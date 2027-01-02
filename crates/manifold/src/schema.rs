@@ -1029,8 +1029,8 @@ impl SchemaBuilder {
     /// #     }
     /// # }
     /// ```
-    pub fn missing<N: Into<String>>(&mut self, names: impl IntoIterator<Item = N>) -> &mut Self {
-        self.missing.extend(names.into_iter().map(Into::into));
+    pub fn missing<N: AsRef<str>>(&mut self, names: impl IntoIterator<Item = N>) -> &mut Self {
+        self.missing.extend(names.into_iter().map(|name| name.as_ref().to_owned()));
         self
     }
 

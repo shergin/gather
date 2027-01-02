@@ -143,7 +143,7 @@ pub struct SchemaBuilder {
     /// Whether a text has defined the schema: only one may.
     pub(crate) schema_defined: bool,
     /// Whether an extension of a type that nothing defines is its definition.
-    extensions_define: bool,
+    pub(crate) extensions_define: bool,
     pub(crate) errors: Vec<Error>,
     /// The texts that could not be read. What else is wrong may only follow from that.
     pub(crate) unread: Vec<Error>,
@@ -291,6 +291,13 @@ impl SchemaBuilder {
         entry.kind = Some(kind);
         entry.meta.origin = origin;
         if let Some((extended, at)) = entry.extended.filter(|(extended, _)| *extended != kind) {
+            // That is the one mistake, and what the extension adds is not looked at.
+            entry.meta.applied.retain(|applied| applied.origin.is_none());
+            entry.interfaces.retain(|(_, origin)| origin.is_none());
+            entry.members.retain(|(_, origin)| origin.is_none());
+            entry.fields.retain(|field| field.meta.origin.is_none());
+            entry.values.retain(|value| value.meta.origin.is_none());
+            entry.inputs.retain(|input| input.meta.origin.is_none());
             let message = mismatched(&self.types[id.index()].name, kind, extended);
             self.error(at, message);
         }
@@ -443,10 +450,7 @@ impl SchemaBuilder {
     /// The schema, which is right by the rules of the language, with where each part of it came
     /// from. What a layer above holds it to is not looked at.
     pub(crate) fn checked(mut self) -> Result<Checked, ErrorList> {
-        if !self.unread.is_empty() {
-            locate(&mut self.unread, &self.sources);
-            return Err(ErrorList::new(self.unread));
-        }
+        self.read_whole()?;
         let Assembled { mut schema, origins, mut errors, sources } = Assembler::run(self);
         let (found, depths) = validate::check(&schema, &origins, &sources);
         errors.extend(found);
@@ -458,6 +462,16 @@ impl SchemaBuilder {
             schema.inputs[input].default_depth = depth;
         }
         Ok(Checked { schema, origins, sources })
+    }
+
+    /// Nothing, if every text could be read.
+    pub(crate) fn read_whole(&mut self) -> Result<(), ErrorList> {
+        let mut unread = std::mem::take(&mut self.unread);
+        if unread.is_empty() {
+            return Ok(());
+        }
+        locate(&mut unread, &self.sources);
+        Err(ErrorList::new(unread))
     }
 
     /// What layers above hold the schema to.
@@ -749,6 +763,8 @@ pub(crate) struct Origins {
     pub(crate) inputs: Vec<Origin>,
     pub(crate) enum_values: Vec<Origin>,
     pub(crate) directives: Vec<Origin>,
+    /// The directives that are extended and not defined, which has been told.
+    pub(crate) extended: Vec<DirectiveId>,
     pub(crate) applied: Vec<Origin>,
     /// Beside the schema's list of types: where a type is said to be implemented, or to be
     /// a member.
@@ -797,8 +813,10 @@ impl Assembler {
                 errors.push(located(&sources, at, message));
             }
         }
-        for entry in directives.iter().filter(|entry| !entry.defined) {
+        let mut extended = Vec::new();
+        for (index, entry) in directives.iter().enumerate().filter(|(_, entry)| !entry.defined) {
             if let Some(at) = entry.extended {
+                extended.push(DirectiveId::new(index));
                 errors.push(located(&sources, at, format!("directive `@{}` is extended, and is not defined", entry.name)));
             }
         }
@@ -819,7 +837,7 @@ impl Assembler {
             description: meta.description,
             schema_directives: Run::default(),
         };
-        let mut assembler = Assembler { schema, origins: Origins::default(), errors, sources };
+        let mut assembler = Assembler { schema, origins: Origins { extended, ..Origins::default() }, errors, sources };
         assembler.origins.type_lists.resize(types.len(), None);
         assembler.origins.schema = meta.origin;
         assembler.origins.roots_said = roots_said;

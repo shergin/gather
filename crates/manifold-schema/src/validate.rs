@@ -199,7 +199,7 @@ impl<'a> Checker<'a> {
         // One that was never defined is reported where it is applied, or here if it is
         // applied nowhere.
         if !record.defined {
-            if !self.schema.applied.iter().any(|applied| applied.directive == directive.id()) {
+            if !self.origins.extended.contains(&directive.id()) && !self.schema.applied.iter().any(|applied| applied.directive == directive.id()) {
                 self.error(origin, format!("directive `@{name}` is not defined"));
             }
             return;

@@ -117,7 +117,7 @@ impl User {
 fn schema(missing: &[&str]) -> Result<Schema, SchemaError> {
     let mut b = Schema::builder();
     b.files([("user.graphql", USER), ("post.graphql", POST)]);
-    b.missing(missing.iter().copied());
+    b.missing(missing);
     b.register::<Query>();
     b.build()
 }
