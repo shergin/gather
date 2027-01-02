@@ -2172,7 +2172,8 @@ impl Run {
         if wanted != size {
             self.fault(Class::Loads, format!("the observer was told of a call of a loader with {size} keys, and {wanted} were asked for since its last call"));
         }
-        self.settles(waited);
+        // Also if it is refused: what waited has had its turn, and the request may go around again.
+        self.starts_waiting("the observer was told of the call of a loader", waited);
         let calls = &mut *lock(&self.calls);
         calls.lull = None;
         let refused = !calls.meter.is_closed() && !calls.meter.covers(u64::from(cost(desk)) * size as u64);
