@@ -318,6 +318,11 @@ fn compile(cargo: &str, how: &str, root: &Path, name: &str) -> Output {
 /// not, and says what it is to say. `how` is `check`, or `build` for what is wrong only where code
 /// is made of it.
 fn refuses(how: &str, name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&str, &str, &[&str])]) {
+    refuses_with(how, name, features, "", before, right, wrong);
+}
+
+/// The same for programs that depend on other crates too: the lines of `dependencies`.
+fn refuses_with(how: &str, name: &str, features: &[&str], dependencies: &str, before: &str, right: &str, wrong: &[(&str, &str, &[&str])]) {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     if !Command::new(&cargo).arg("--version").output().is_ok_and(|output| output.status.success()) {
         eprintln!("skipped: `{cargo}` does not run here, and this test has it check programs");
@@ -329,8 +334,9 @@ fn refuses(how: &str, name: &str, features: &[&str], before: &str, right: &str, 
     // Programs of an earlier version of this test are not to be found by `cargo`.
     let _ = fs::remove_dir_all(&programs);
     fs::create_dir_all(&programs).unwrap();
-    let manifest =
-        format!("[package]\nname = \"cases\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nmanifold = {{ path = {library:?}, features = {features:?} }}\n\n[workspace]\n");
+    let manifest = format!(
+        "[package]\nname = \"cases\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nmanifold = {{ path = {library:?}, features = {features:?} }}\n{dependencies}\n[workspace]\n"
+    );
     fs::write(root.join("Cargo.toml"), manifest).unwrap();
     // The versions this test itself was built with, which are there without a network.
     if let Ok(lock) = fs::read(library.join("../../Cargo.lock")) {
@@ -395,6 +401,55 @@ fn main() {
         ("a_get_of_no_keys", r#"b.field(query, "none", BOOLEAN, async |query: &Query, few: Lookup<'_, Few<0>>| few.get(query.id).await.is_ok());"#, SAID),
     ];
     refuses("build", "takes_no_keys", &[], BEFORE, RIGHT, &WRONG);
+}
+
+/// What a type of another crate is asked for, if it is no scalar: because the feature is not on, as that of
+/// `uuid` is not here, or because its values do not say which moment they are.
+#[test]
+fn types_that_are_no_scalars_do_not_compile() {
+    const DEPENDENCIES: &str = "chrono = { version = \"0.4\", default-features = false }\nuuid = { version = \"1\", default-features = false }\n";
+    const BEFORE: &str = r#"
+#![allow(dead_code, unused_imports)]
+use chrono::{DateTime, NaiveDateTime, Utc};
+use manifold::*;
+use std::time::{Duration, SystemTime};
+use uuid::Uuid;
+
+fn main() {
+    let mut b = Schema::builder();
+"#;
+    const RIGHT: &str = r#"
+    #[derive(Object)] struct Query { at: DateTime<Utc>, #[graphql(skip)] local: NaiveDateTime, #[graphql(skip)] id: Uuid }
+    #[resolvers] impl Query {
+        fn wait(&self, #[graphql(default = "PT1S")] long: Duration) -> Duration { long }
+        fn local(&self) -> DateTime<Utc> { self.local.and_utc() }
+        fn id(&self) -> String { self.id.to_string() }
+    }
+    b.register_scalar_as::<DateTime<Utc>>("DateTime");
+    b.register::<Query>();"#;
+    const FEATURE: &str = "a type of `chrono`, `jiff`, `rust_decimal`, `time`, `url` or `uuid` is a scalar with the feature of `manifold` that has the crate's name";
+    const WRONG: [(&str, &str, &[&str]); 7] = [
+        ("a_field_of_a_crate_without_its_feature", "#[derive(Object)] struct Query { id: Uuid }", &["`Uuid` has no GraphQL type as the result of a field", FEATURE]),
+        (
+            "an_argument_of_a_crate_without_its_feature",
+            "#[derive(Object)] struct Query; #[resolvers] impl Query { fn find(&self, id: Uuid) -> bool { id.is_nil() } }",
+            &["`Uuid` has no GraphQL type as an argument", FEATURE],
+        ),
+        (
+            "a_field_that_is_a_local_time",
+            "#[derive(Object)] struct Query { at: NaiveDateTime }",
+            &["`NaiveDateTime` has no GraphQL type as the result of a field", "a local time is given its offset first"],
+        ),
+        ("an_argument_that_is_a_local_time", "#[derive(InputObject, Clone)] struct Since { at: Option<NaiveDateTime> }", &["`NaiveDateTime` has no GraphQL type as an argument"]),
+        ("a_time_of_the_system", "#[derive(Object)] struct Query { at: SystemTime }", &["`SystemTime` has no GraphQL type as the result of a field"]),
+        (
+            "a_default_that_is_no_text",
+            "#[derive(Object)] struct Query; #[resolvers] impl Query { fn wait(&self, #[graphql(default = Duration::ZERO)] long: Duration) -> Duration { long } }",
+            &["`Value: From<Duration>` is not satisfied"],
+        ),
+        ("a_name_for_what_is_no_scalar", r#"b.register_scalar_as::<String>("Text");"#, &["String: ScalarType` is not satisfied"]),
+    ];
+    refuses_with("check", "is_no_scalar", &["chrono"], DEPENDENCIES, BEFORE, RIGHT, &WRONG);
 }
 
 /// What an entity of a subgraph is found or made as.
