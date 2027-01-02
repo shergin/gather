@@ -499,7 +499,8 @@ impl SubgraphBuilder {
         let (objects, mut names): (Vec<TypeId>, Vec<String>) = named.into_iter().filter(|(_, object)| contract.names().any(|name| name == object)).unzip();
         // The router goes by the files, and may ask for one that is missing beside others that are
         // there. It is in the union, or the whole request would be refused.
-        names.extend(contract.types_with("key").filter(|name| missing.iter().any(|missing| missing == name)).map(str::to_owned));
+        let absent: Vec<String> = contract.types_with("key").filter(|name| missing.iter().any(|missing| missing == name)).map(str::to_owned).collect();
+        names.extend(absent.into_iter().filter(|name| !objects.iter().any(|object| contract.name(*object) == name)));
 
         let mut added = format!("type _Service {{ sdl: String! }} extend type {root} {{ _service: _Service! }}");
         if !names.is_empty() {
