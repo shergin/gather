@@ -331,7 +331,11 @@ fn a_type_that_only_the_code_has() {
     b.register_enum::<Color>();
     b.register_input_object::<Filter>();
     b.register_scalar::<Day>();
-    let only = |what: &str| format!("{what} is in the code, and not in the schema");
+    let only = |what: &str| {
+        // The Rust type of a scalar may be another crate's, so it is said how its name is changed.
+        let renamed = if what.starts_with("scalar") { ": if it has another name there, `register_scalar_as` gives it that" } else { "" };
+        format!("{what} is in the code, and not in the schema{renamed}")
+    };
     assert_eq!(schema_errors(b), ["enum `Color`", "input object `Filter`", "interface `Pet`", "scalar `Day`", "type `Cat`", "union `Found`"].map(only));
 }
 
