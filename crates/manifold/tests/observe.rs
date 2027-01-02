@@ -319,6 +319,70 @@ fn a_call_without_the_points_is_over_at_once() {
     }
 }
 
+/// A loader that takes two keys at most, for 3 points each. A call waits for its first key.
+struct Pairs(Arc<Gate>);
+
+impl Loader for Pairs {
+    type Key = i64;
+    type Value = User;
+    const MOST: usize = 2;
+    const COST: u32 = 3;
+
+    async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
+        self.0.wait(keys[0]).await;
+        keys.iter().map(|&key| find_user(key)).collect()
+    }
+}
+
+/// Keys that go out in several calls are told of call by call, each with the keys that it has, and each
+/// is over when it has come back.
+#[test]
+fn each_call_of_a_loader_that_takes_few_keys() {
+    let op = posts_plan(|b, post| {
+        let user = users(b);
+        b.field(post, "author", user.object(), author::<Pairs>);
+    });
+    let (gate, seen) = (Arc::<Gate>::default(), Seen::default());
+    let (context, root) = (Context::new().with(Pairs(gate.clone())), posts(&[1, 2, 3, 2, 4, 5]));
+    let mut request = Stepped::new(op.start(&root, Request::new(&context).observer(&seen)));
+    request.expect_parked();
+    let (two, one) = (batch::<Pairs>(2), batch::<Pairs>(1));
+    assert_eq!(seen.works(), [OPERATION, "Effect author 6", &two, &two, &one]);
+    assert_eq!(seen.open(), [OPERATION, &two, &two, &one]);
+    gate.open(5);
+    request.expect_parked();
+    assert_eq!(seen.open(), [OPERATION, &two, &two]);
+    gate.open(1);
+    request.expect_parked();
+    assert_eq!(seen.open(), [OPERATION, &two]);
+    gate.open(3);
+    assert!(request.expect_done().errors.is_empty());
+    drop(request);
+    assert_eq!((seen.works().len(), seen.open().len()), (5, 0));
+}
+
+/// The call that there are not the points for is told of with the keys that it would have had, and is over
+/// at once. Of those after it nothing is told: they are never tried.
+#[test]
+fn a_call_without_the_points_between_others() {
+    let op = posts_plan(|b, post| {
+        let user = users(b);
+        b.field(post, "author", user.object(), author::<Pairs>);
+    });
+    let (gate, seen) = (Arc::<Gate>::default(), Seen::default());
+    let (context, root) = (Context::new().with(Pairs(gate.clone())), posts(&[1, 2, 3, 4, 5, 6, 7]));
+    let mut request = Stepped::new(op.start(&root, Request::new(&context).observer(&seen).budget(Budget { points: 17, ..Budget::UNLIMITED })));
+    request.expect_parked();
+    let two = batch::<Pairs>(2);
+    assert_eq!(seen.works(), [OPERATION, "Effect author 7", &two, &two, &two]);
+    assert_eq!(seen.open(), [OPERATION, &two, &two]);
+    gate.open(1);
+    gate.open(3);
+    assert_eq!(request.expect_done().cut, Some(Cut::Points));
+    drop(request);
+    assert_eq!((seen.works().len(), seen.open().len()), (5, 0));
+}
+
 /// The call, and the resolver that waits for it, end when the loader panics, and so does all when a
 /// request is dropped.
 #[test]
