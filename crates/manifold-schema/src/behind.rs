@@ -136,12 +136,19 @@ pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source], behi
         let name = directive.name();
         errors.push(located(sources, *origin, format!("directive `@{name}` is applied to {called}{more}, and the code has no rule for it: {NEEDED}")));
     }
-    // One that clients write is applied nowhere here, and what they write it for would not happen.
+    // One that clients write is applied nowhere here, and what they write it for would not happen. Nor can a
+    // rule be behind one that is for nobody else.
     if all {
-        let said = |directive: &DirectiveDefinition<'_>| directive.is_built_in() || behind.contains_key(directive.name()) || unknown.iter().any(|(known, ..)| known.id() == directive.id());
-        for directive in schema.directive_definitions().iter().filter(|directive| !said(directive) && directive.locations().any(is_for_clients)) {
-            let message = format!("directive `@{}` is for documents to apply, and nothing is done for one that does: it is to be `ignored`", directive.name());
-            errors.push(located(sources, origins.directives[directive.id().index()], message));
+        for directive in schema.directive_definitions().iter().filter(|directive| !directive.is_built_in() && directive.locations().any(is_for_clients)) {
+            let settled = match behind.get(directive.name()) {
+                Some(Behind::Ignored) => true,
+                Some(_) => !directive.locations().all(is_for_clients),
+                None => unknown.iter().any(|(known, ..)| known.id() == directive.id()),
+            };
+            if !settled {
+                let message = format!("directive `@{}` is for documents to apply, and nothing is done for one that does: it is to be `ignored`", directive.name());
+                errors.push(located(sources, origins.directives[directive.id().index()], message));
+            }
         }
     }
     errors

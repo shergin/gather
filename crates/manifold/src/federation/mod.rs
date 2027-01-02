@@ -373,6 +373,12 @@ impl SubgraphBuilder {
     /// or its type is [`missing`](SchemaBuilder::missing), and the other way round. What the code
     /// says with the other directives of this module is not looked at.
     ///
+    /// The directives of the federation need not be [`ignored`](SchemaBuilder::ignored). Those that say who may
+    /// read something, `@authenticated`, `@requiresScopes` and `@policy`, are a router's to enforce. One of them
+    /// can be given a [rule](SchemaBuilder::directive) here as well. What the last two take is of a scalar that
+    /// the code then has too, by the name that it has in the files: `federation__Scope` or `federation__Policy`,
+    /// if they do not define it themselves.
+    ///
     /// ```
     /// use manifold::federation::Subgraph;
     /// use manifold::{Id, Object, Schema, resolvers};
@@ -435,6 +441,11 @@ impl SubgraphBuilder {
             Self::entities(b, query, &set, objects);
         }
 
+        // By its name such a directive would be the schema's own then, and no router would know of it.
+        let own: Vec<&str> = directive::OF_THE_ROUTER.into_iter().filter(|name| files.is_none() && b.enforces(name)).collect();
+        for name in own {
+            b.data().refuse(format!("directive `@{name}` is the federation's, and a router enforces it: a rule that is to hold here too is given to the type or the field itself"));
+        }
         let label = b.gives("override", "label");
         // From here on the schema has every directive that anything of it was given.
         b.lower();
@@ -492,6 +503,8 @@ impl SubgraphBuilder {
     fn complete<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &EntitySet) -> Option<Files> {
         let root = b.data().name(query.id()).to_owned();
         let named: Vec<(TypeId, String)> = set.objects().into_iter().map(|object| (object, b.data().name(object).to_owned())).collect();
+        // A rule for a directive of the federation may have named a scalar that it takes.
+        let of_the_code: Vec<String> = b.data().names().map(str::to_owned).collect();
         let (contract, missing) = b.contract()?;
         let text = contract.texts().collect::<Vec<_>>().join("\n");
         let missing = missing.to_vec();
@@ -507,13 +520,16 @@ impl SubgraphBuilder {
             added += &format!(" union _Entity = {} scalar _Any extend type {root} {{ _entities({}: [_Any!]!): [_Entity]! }}", names.join(" | "), Entities::ARGUMENT);
         }
         // What an extension extends may be in another subgraph, and the query type always is. The
-        // code has that one already, which no file may have: it is named before the rest.
+        // code has that one already, which no file may have: it is named before the rest, and so are
+        // the scalars of the federation that the code has, in the order in which it does.
+        let first: Vec<String> = of_the_code.into_iter().filter(|name| (*name == root || directive::is_scalar(name)) && !contract.names().any(|known| known == name)).collect();
+        first.iter().for_each(|name| _ = contract.named(name));
         contract.extensions_define(true).named(&root);
         // A name of the code that is none in the language is not in the files, which is said of it.
         if added.parse::<data::Document>().is_ok() {
             contract.files([(directive::ADDED, added)]);
         }
-        let known = directive::define_in_files(contract);
+        let known = directive::define_in_files(contract, &first);
         b.ignore_others(known);
         Some(Files { text, missing, objects, has_entities: !names.is_empty() })
     }

@@ -525,7 +525,7 @@ fn refused_directives() -> Vec<Refused> {
         item("no_directives_of_an_argument", "#[derive(Arguments)] struct Page { #[graphql(/*^*/directives)] x: i32 }", NO_LIST),
         of_block("no_directives_of_a_method", "#[graphql(/*^*/directives)] fn a(&self) -> i32 { 1 }", NO_LIST),
         of_block("no_directives_of_a_parameter", "fn a(&self, #[graphql(/*^*/directives)] n: i32) -> i32 { 1 }", NO_LIST),
-        item("directives_in_parentheses", "#[derive(Object)] struct Query { #[graphql(directives/*^*/(key()))] x: i32 }", "a comma is expected between options"),
+        item("directives_in_parentheses", "#[derive(Object)] struct Query { #[graphql(directives/*^*/(key()))] x: i32 }", "what `directives` is given comes after a `=`: `directives = ..`"),
         item("directives_that_are_left_out", "#[derive(Object)] struct Query { #[graphql(/*^*/directives = )] x: i32 }", "`directives` is given nothing after its `=`"),
         // Two lists, and one where nothing of the schema is.
         list("directives_said_twice", "#[derive(Object)] #[graphql(directives = [key()])] #[graphql(/*^*/directives = [key()])] struct Query { x: i32 }", TWICE),
@@ -614,7 +614,7 @@ fn refused_rules() -> Vec<Refused> {
         own("an_empty_list_of_rules_of_a_type", "#[derive(Object)] #[graphql(/*^*/rule = [])] struct Query { x: i32 }", NO_RULE),
         own("a_list_of_rules_with_a_hole", "#[derive(Object)] struct Query { #[graphql(/*^*/rule = [staff, , staff])] x: i32 }", NO_RULE),
         own("a_rule_that_is_left_out", "#[derive(Object)] struct Query { #[graphql(/*^*/rule = )] x: i32 }", "`rule` is given nothing after its `=`"),
-        own("a_rule_in_parentheses", "#[derive(Object)] struct Query { #[graphql(rule/*^*/(staff))] x: i32 }", "a comma is expected between options"),
+        own("a_rule_in_parentheses", "#[derive(Object)] struct Query { #[graphql(rule/*^*/(staff))] x: i32 }", "what `rule` is given comes after a `=`: `rule = ..`"),
         own("rules_without_a_list", "#[derive(Object)] struct Query { #[graphql(rule = staff, /*^*/own)] x: i32 }", "`own` is not an option here"),
         // Two, and one where nothing of the schema is.
         own("a_rule_said_twice", "#[derive(Object)] struct Query { #[graphql(rule = staff)] #[graphql(/*^*/rule = staff)] x: i32 }", TWICE),
@@ -637,7 +637,11 @@ fn refused_rules() -> Vec<Refused> {
             &format!("{QUERY}#[resolvers] #[graphql(/*^*/rule = staff)] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"),
             "`graphql` says nothing of a block: what a method is to the schema is said on the method",
         ),
-        own("a_rule_of_a_union", "#[derive(Union)] #[graphql(/*^*/rule = staff)] enum Found { Post(Post) }", "`rule` is not an option here: there is `name`, `description`, `directives`"),
+        own(
+            "a_rule_of_a_union",
+            "#[derive(Union)] #[graphql(/*^*/rule = staff)] enum Found { Post(Post) }",
+            "a union has no rules: they stand before its object types, or before the fields that return it",
+        ),
         own("a_rule_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/rule = staff)] enum Color { Red }", "`rule` is not an option here: there is `name`, `description`, `directives`"),
         own(
             "a_rule_of_an_input",
@@ -1305,7 +1309,6 @@ fn rules_that_are_rust_compile() {
 
 /// The comma in what a closure says that it returns is not one between options.
 #[test]
-#[ignore = "`Cursor::up_to_comma` reads the parameters of a closure as one thing, and not what it returns"]
 fn a_closure_that_says_what_it_returns_compiles() {
     check_accepted(
         "accepted_closures",

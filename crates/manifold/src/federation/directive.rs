@@ -221,13 +221,21 @@ pub(super) const LABEL: u32 = 7;
 
 /// The directives of the federation that say who may read something, which a router enforces and not a
 /// subgraph. Files that define one of these names themselves have one of their own.
-const OF_THE_ROUTER: [&str; 3] = ["authenticated", "policy", "requiresScopes"];
+pub(super) const OF_THE_ROUTER: [&str; 3] = ["authenticated", "policy", "requiresScopes"];
+
+/// Whether `name` is that of a scalar that a directive of the federation takes, as a schema has it that
+/// does not import it.
+pub(super) fn is_scalar(name: &str) -> bool {
+    DEFINITIONS.iter().any(|definition| definition.scalar == Some(name))
+}
 
 /// Gives the schema of files the definitions of the directives of the federation that they use and do
 /// not define. What version they are written for is theirs to say, with a `@link` or without one, so
 /// each is as the newest has it. Returns the names of all that are the federation's there, and that
-/// nothing here has to enforce.
-pub(super) fn define_in_files(data: &mut data::SchemaBuilder) -> Vec<String> {
+/// nothing here has to enforce. The types `named` are there by their names, and not because the files have
+/// them.
+pub(super) fn define_in_files(data: &mut data::SchemaBuilder, named: &[String]) -> Vec<String> {
+    let only_named = named;
     let undefined: Vec<&str> = data.undefined_directives().collect();
     let known = DEFINITIONS.iter().map(|definition| definition.name).chain(["extends", "link"]);
     let known: Vec<&str> = known.filter(|name| data.directive_names().any(|named| named == *name) && (undefined.contains(name) || !OF_THE_ROUTER.contains(name))).collect();
@@ -241,7 +249,7 @@ pub(super) fn define_in_files(data: &mut data::SchemaBuilder) -> Vec<String> {
     }
     // Files that define one directive may have the scalar that another one takes.
     let mut scalars: Vec<&str> = Vec::new();
-    let has = |scalar: &str| data.names().any(|name| name == scalar);
+    let has = |scalar: &str| data.names().any(|name| name == scalar) && !only_named.iter().any(|name| name == scalar);
     for Definition { name, scalar, rest, .. } in DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)) {
         text += &match *name {
             "shareable" => format!("directive @{name} repeatable{rest}\n"),

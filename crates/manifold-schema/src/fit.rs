@@ -10,7 +10,6 @@ use crate::change::{Levels, called};
 use crate::error::{Error, ErrorList, Source, locate};
 use crate::schema::*;
 use crate::ty::TypeRef;
-use crate::value::Value;
 
 impl SchemaBuilder {
     /// Builds the schema that `contract` is the builder of, and holds this one to it: what a
@@ -215,7 +214,13 @@ impl<'a> Fit<'a> {
                 }
             }
             for own in own.fields() {
-                let Some(field) = ty.field(own.name()) else { continue };
+                let Some(field) = ty.field(own.name()) else {
+                    // An object type is told of a field that the schema does not have, and an interface is not.
+                    for applied in own.directives().iter().filter(means_something).filter(|_| ty.kind() == TypeKind::Interface) {
+                        self.wrong(None, format!("field `{}.{}` has `{applied}` in the code, and is not in the schema", ty.name(), own.name()));
+                    }
+                    continue;
+                };
                 for applied in own.directives().iter().filter(means_something) {
                     if !self.applies(field.directives(), applied) {
                         let message = format!("field `{}.{}` has `{applied}` in the code, and not in the schema", ty.name(), field.name());
@@ -226,15 +231,21 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// Whether one of `directives`, which the schema applies, says the same as `own`, which the code does.
+    /// Whether one of `directives`, which the schema applies, says the same as `own`, which the code does. An
+    /// argument of the code's that the schema does not know, or a value that is none of its type, is the
+    /// same as nothing.
     fn applies(&self, directives: List<'a, Directive<'a>>, own: Directive<'_>) -> bool {
-        let made = |value: Option<&Value>, ty| value.and_then(|value| self.schema.coerce(value, ty, &|_| None).ok().flatten());
-        directives.iter().any(|applied| {
+        directives.iter().filter(|applied| applied.name() == own.name()).any(|applied| {
+            let arguments = applied.definition().arguments();
+            let known = |argument: Argument<'_>| arguments.iter().any(|known| known.name() == argument.name());
             let same = |argument: InputValueDefinition<'_>| {
-                let of = |applied: Directive<'_>| made(applied.argument(argument.name()).or(argument.default_value()), argument.ty());
-                of(applied) == of(own)
+                let made = |applied: Directive<'_>| match applied.argument(argument.name()).or(argument.default_value()) {
+                    Some(value) => self.schema.coerce(value, argument.ty(), &|_| None).map_err(drop),
+                    None => Ok(None),
+                };
+                matches!((made(applied), made(own)), (Ok(applied), Ok(own)) if applied == own)
             };
-            applied.name() == own.name() && applied.definition().arguments().iter().all(same)
+            own.arguments().iter().all(known) && arguments.iter().all(same)
         })
     }
 

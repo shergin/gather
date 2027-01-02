@@ -777,7 +777,6 @@ fn rules_of_code_behind_files() {
 /// The fields that code gives an interface need not be those of the files. A rule of one that the files do not
 /// have would stand before nothing, and that is told.
 #[test]
-#[ignore = "`SchemaBuilder::finish` passes over a field that the schema does not have, with its rules"]
 fn a_rule_of_a_field_that_the_interface_has_not() {
     let mut b = from("type Query { cat: Cat } interface Node { id: Int } type Cat implements Node { id: Int secret: Int }");
     let (query, node, cat) = (b.object::<()>("Query"), b.interface("Node"), b.object::<i32>("Cat"));
@@ -971,11 +970,11 @@ fn ignored_and_missing_without_files() {
         say(&mut b);
         schema_errors(b)
     };
-    let ignored = "something is said to be ignored, and there are no files that have it";
-    let missing = "something is said to be missing, and there are no files that have it";
-    assert_eq!(build(|b| _ = b.ignored(["goField"])), [ignored]);
-    assert_eq!(build(|b| _ = b.missing(["@hasRole"])), [missing]);
-    assert_eq!(build(|b| _ = b.missing(["@hasRole"]).ignored(["goField", "goTag"])), [ignored, missing]);
+    let said = |name: &str, what: &str| format!("`{name}` is said to be {what}, and there are no files that have it");
+    let (field, tag, role) = (said("goField", "ignored"), said("goTag", "ignored"), said("@hasRole", "missing"));
+    assert_eq!(build(|b| _ = b.ignored(["goField"])), [&*field]);
+    assert_eq!(build(|b| _ = b.missing(["@hasRole"])), [&*role]);
+    assert_eq!(build(|b| _ = b.missing(["@hasRole"]).ignored(["goField", "goTag"])), [role, field, tag]);
 }
 
 // ---- Rules that do not go together --------------------------------------------------------------
@@ -994,17 +993,17 @@ fn two_rules_for_one_directive() {
         say(&mut b, reader, loan);
         b.build().map(drop).map_err(|error| error.to_string())
     };
-    let twice = Err("directive `@d` is given two rules for one type: it has one for all of them, or one for each".to_owned());
+    let twice = |what: &str| Err(format!("directive `@d` is given a rule for {what}, and has one already: it has one for every type, or one for each"));
     assert_eq!(build(|b, _, _| _ = b.directive("d", staff)), Ok(()));
     assert_eq!(build(|b, reader, loan| _ = b.directive_on(reader, "d", |_: &Reader| true).directive_on(loan, "d", |_: &Loan| true)), Ok(()));
     // One about the request may be given for a type too.
     assert_eq!(build(|b, reader, loan| _ = b.directive_on(reader, "d", staff).directive_on(loan, "d", |_: &Loan| true)), Ok(()));
-    assert_eq!(build(|b, _, _| _ = b.directive("d", staff).directive("@d", staff)), twice);
-    assert_eq!(build(|b, reader, _| _ = b.directive("d", staff).directive_on(reader, "d", |_: &Reader| true)), twice);
+    assert_eq!(build(|b, _, _| _ = b.directive("d", staff).directive("@d", staff)), twice("every type"));
+    assert_eq!(build(|b, reader, _| _ = b.directive("d", staff).directive_on(reader, "d", |_: &Reader| true)), twice("`Reader`"));
     // The first stands, and is held to where the directive is applied.
     let first = |found: Result<(), String>| found.map_err(|errors| errors.lines().next().unwrap().to_owned());
-    assert_eq!(first(build(|b, reader, _| _ = b.directive_on(reader, "d", |_: &Reader| true).directive("d", staff))), twice);
-    assert_eq!(first(build(|b, _, loan| _ = b.directive_on(loan, "d", |_: &Loan| true).directive_on(loan, "d", |_: &Loan| true))), twice);
+    assert_eq!(first(build(|b, reader, _| _ = b.directive_on(reader, "d", |_: &Reader| true).directive("d", staff))), twice("every type"));
+    assert_eq!(first(build(|b, _, loan| _ = b.directive_on(loan, "d", |_: &Loan| true).directive_on(loan, "d", |_: &Loan| true))), twice("`Loan`"));
 }
 
 /// The rules of one directive take its arguments, each all of them, and each once.

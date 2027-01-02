@@ -348,14 +348,12 @@ fn a_rule_with_the_scopes_of_the_files() {
 
 /// And where they do not, so that the scalar that it takes is the federation's to define.
 #[test]
-#[ignore = "the code names the scalar when it is given the rule, and `SubgraphBuilder::complete` adds it to the files after types of its own, so that it has two numbers"]
 fn a_rule_with_the_scopes_of_the_router() {
     scopes_are_asked_for(SCOPES);
 }
 
 /// And beside entities, whose key has a scalar of its own that the code never names.
 #[test]
-#[ignore = "the same: the scalar has one number in the code and another in the files"]
 fn a_rule_with_the_scopes_of_the_router_beside_a_key() {
     let text = "type Query { ok: Boolean @requiresScopes(scopes: [[\"read\"]]) } type Secret @key(fields: \"id\") { id: ID! text: String @authenticated }";
     let mut b = from(text);
@@ -411,10 +409,9 @@ fn directives_of_the_federation_in_the_code() {
     assert_eq!(build("type Query { ok: Boolean @authenticated }", true), open.map(|rules: String| rules.replacen("open", "@authenticated", 1)));
 }
 
-/// A rule here does not take the directive away from the router: the text that a graph is composed of is the
-/// same with it and without.
+/// A rule for a directive of the router would make it one of the schema's own, which no router knows of. So it is
+/// refused, and a rule that is to hold here too is given to the field.
 #[test]
-#[ignore = "`SchemaBuilder::lower` defines every directive that has a rule, so that the federation's becomes one of the schema's own, and is not imported"]
 fn a_rule_for_a_directive_of_the_router_without_files() {
     #[derive(Object)]
     #[graphql(name = "Query")]
@@ -422,16 +419,26 @@ fn a_rule_for_a_directive_of_the_router_without_files() {
         #[graphql(directives = authenticated())]
         ok: Option<bool>,
     }
-    let text = |rule: bool| {
+    for name in ["authenticated", "requiresScopes", "policy"] {
         let mut b = Schema::builder();
         let query = b.register::<Root>();
-        if rule {
-            b.directive("authenticated", staff);
-        }
-        Subgraph::builder().build(b, query).unwrap_or_else(|error| panic!("{error}")).sdl().to_owned()
-    };
-    assert!(text(false).contains(r#"import: ["@authenticated"]"#));
-    assert_eq!(text(true), text(false));
+        b.directive(name, staff);
+        let wrong = Subgraph::builder().build(b, query).unwrap_err().to_string();
+        let told = format!("directive `@{name}` is the federation's, and a router enforces it: a rule that is to hold here too is given to the type or the field itself");
+        assert!(wrong.lines().any(|line| line == told), "{wrong}");
+    }
+
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Both {
+        #[graphql(directives = authenticated(), rule = staff)]
+        ok: Option<bool>,
+    }
+    let mut b = Schema::builder();
+    let query = b.register::<Both>();
+    let subgraph = Subgraph::builder().build(b, query).unwrap_or_else(|error| panic!("{error}"));
+    assert!(subgraph.sdl().contains(r#"import: ["@authenticated"]"#));
+    assert!(subgraph.schema().rules().open().all(|field| field != "Query.ok"));
 }
 
 /// In a subgraph that Rust types make a directive of the router is the router's, and nothing is closed here.

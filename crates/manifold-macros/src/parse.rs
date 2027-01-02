@@ -199,6 +199,17 @@ impl Cursor {
                         break;
                     }
                 }
+                // What it says that it returns may have commas in angle brackets. It ends at the braces of
+                // the body, which a closure has that says so.
+                if self.is_punct('-') {
+                    while let Some(token) = self.bump() {
+                        let body = matches!(&token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace);
+                        found.push(token);
+                        if body {
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
             if let TokenTree::Punct(punct) = &token {
@@ -389,6 +400,7 @@ impl Attributes {
                     value => Some(value),
                 },
                 false if list.is_empty() || list.eat_punct(',') => None,
+                false if list.is_group(Delimiter::Parenthesis) => return Err(Error::new(list.span(), format!("what `{name}` is given comes after a `=`: `{name} = ..`"))),
                 false => return Err(Error::new(list.span(), "a comma is expected between options")),
             };
             self.options.push(Setting { name, value });

@@ -236,14 +236,6 @@ impl fmt::Display for Text<'_> {
     }
 }
 
-/// The schema in the language of a type system: the schema itself if it says more than the
-/// default names of its root types do, then its directives, then its types, each in the
-/// order of their numbers. For a schema read from one text that is the order written, with
-/// each extension merged into what it extends; for one built in code it is the order things
-/// were first named in.
-///
-/// What is built in is left out, but for the directives a schema applies to it, which are
-/// written as an extension. The text reads back as a schema that says the same.
 /// The directive as it is applied, with the arguments that are written: `@hasRole(role: ADMIN)`.
 impl fmt::Display for Directive<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -259,6 +251,14 @@ impl fmt::Display for Directive<'_> {
     }
 }
 
+/// The schema in the language of a type system: the schema itself if it says more than the
+/// default names of its root types do, then its directives, then its types, each in the
+/// order of their numbers. For a schema read from one text that is the order written, with
+/// each extension merged into what it extends; for one built in code it is the order things
+/// were first named in.
+///
+/// What is built in is left out, but for the directives a schema applies to it, which are
+/// written as an extension. The text reads back as a schema that says the same.
 impl fmt::Display for Schema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Text { schema: self, without: &[] }.fmt(f)

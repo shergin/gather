@@ -406,7 +406,7 @@ fn what_is_missing_without_files() {
     let mut b = Schema::builder();
     b.register::<Query>();
     b.missing(["Query.age"]);
-    assert_eq!(schema_errors(b), ["something is said to be missing, and there are no files that have it"]);
+    assert_eq!(schema_errors(b), ["`Query.age` is said to be missing, and there are no files that have it"]);
     let mut b = Schema::builder();
     b.register::<Query>();
     b.missing([""; 0]);

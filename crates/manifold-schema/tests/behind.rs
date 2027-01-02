@@ -355,7 +355,6 @@ fn directives_for_documents() {
 /// A rule is asked for what a schema applies, and never for what a document does. So one that only documents
 /// apply cannot have a rule, and there is nothing that could be closed until it has one.
 #[test]
-#[ignore = "`behind::check` looks at a directive for documents only if nothing at all is said of it"]
 fn directives_for_documents_that_are_enforced() {
     let text = with_query("directive @d on FIELD");
     for said in [Enforced, on(&["Query"]), Missing] {
@@ -591,7 +590,6 @@ fn a_directive_that_only_the_code_applies() {
 /// The fields that the code gives an interface are not held to those of the files. One that has a rule there is
 /// told of all the same: nothing would ask it.
 #[test]
-#[ignore = "`Fit::applied` passes over a field that the schema does not have, and nothing else tells of one of an interface"]
 fn a_directive_on_a_field_that_the_interface_has_not() {
     let files = files("directive @has on FIELD_DEFINITION interface I { a: Int } type T implements I { a: Int b: Int } type Query { q: Int }");
     let mut code = code(&files, "directive @has on FIELD_DEFINITION interface I { a: Int b: Int @has } type T implements I { a: Int b: Int } type Query { q: Int }");
@@ -645,7 +643,6 @@ fn the_arguments_of_a_directive_that_both_apply() {
 /// What the code gives an argument that the directive does not have, or that is no value of it, is not what the
 /// files say either.
 #[test]
-#[ignore = "`Fit::applies` looks at the arguments of the definition alone, and takes a value that is none for one that is left out"]
 fn arguments_of_the_code_that_are_none() {
     let wrong: Vec<&str> = ["@has(rol: ADMIN)", "@has(n: \"x\")", "@has(of: [null])", "@has(role: NOBODY)"]
         .into_iter()

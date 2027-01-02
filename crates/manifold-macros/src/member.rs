@@ -65,6 +65,9 @@ fn derive(input: TokenStream, interface: bool) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
+    if let Some(option) = attributes.option("rule").filter(|_| !interface) {
+        return Err(Error::new(option.name.span(), "a union has no rules: they stand before its object types, or before the fields that return it"));
+    }
     attributes.only(if interface { &["name", "description", "directives", "rule", "fields"] } else { &["name", "description", "directives"] })?;
     item.visibility();
     let no_enum = format!("`{derive}` is derived for an `enum` whose values each hold a row of one object type: `enum Found<'a> {{ User(&'a User), Post(&'a Post) }}`");

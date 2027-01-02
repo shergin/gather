@@ -12,6 +12,9 @@
 //! * **It takes** context values by reference ([`Resource`]), up to four, after the object if it asks
 //!   about one. A rule that a directive stands for also takes the directive's arguments, as one value
 //!   ([`Args`]).
+//!   A type that is a row is not also the one who asks: if a `User` is both, the compiler cannot tell which a
+//!   `&User` is meant to be, and says that it needs a type. The context value is then a type of its own,
+//!   `struct Viewer(User)`.
 //! * **It returns** whether it says yes: a `bool`, or a `Result` of one or of nothing, whose error says
 //!   why not. Only a yes lets anything through, so an error that says that the question could not be
 //!   answered is a no too.
@@ -364,9 +367,9 @@ pub mod form {
 #[diagnostic::on_unimplemented(
     message = "this is not a rule about a `{P}`",
     label = "not a rule here",
-    note = "a rule is a function of a `&{P}` and references to context values, or of those alone, that returns `bool` or a `Result`, and is not `async`",
+    note = "a rule is a function that takes a `&{P}` first and then up to four references to context values, or those alone, returns `bool` or a `Result`, and is not `async`",
     note = "a context value is of a type that implements `Resource`",
-    note = "where `()` is asked about there is no object: a directive that asks about one is given for its type, with `SchemaBuilder::directive_on`"
+    note = "about a `()` is where no one object type is known, and only the request can be asked about: a directive is given a rule about an object with `SchemaBuilder::directive_on`, and an interface by its object types"
 )]
 pub trait Rule<P, Form> {
     /// The rule as a builder keeps it.

@@ -1431,8 +1431,8 @@ impl SchemaBuilder {
     /// of it, for a directive that asks about the object: `rule` takes a reference to it first. Applied to the
     /// type it asks about the object itself, and applied to a field about the object that has the field.
     ///
-    /// This is said for each type that the schema applies the directive to. One that it is applied to and that
-    /// there is no rule for is an error of the schema.
+    /// This is said for each object type that the schema applies the directive to, or to an interface that it
+    /// implements. One that there is no rule for is an error of the schema.
     #[track_caller]
     pub fn directive_on<P, Form>(&mut self, on: Type<Object<P>>, name: &str, rule: impl Rule<P, Form>) -> &mut Self {
         self.own(on.builder);
@@ -1456,7 +1456,8 @@ impl SchemaBuilder {
             Some((_, known)) => {
                 let twice = self.rules.directives.iter().any(|rule| *rule.name == *name && (rule.on == on || rule.on.is_none() || on.is_none()));
                 if twice {
-                    self.data.refuse(format!("directive `@{name}` is given two rules for one type: it has one for all of them, or one for each"));
+                    let what = on.map_or("every type".to_owned(), |on| format!("`{}`", self.data.name(on)));
+                    self.data.refuse(format!("directive `@{name}` is given a rule for {what}, and has one already: it has one for every type, or one for each"));
                     return;
                 }
                 let same = known.len() == list.arguments.len() && known.iter().zip(&list.arguments).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.default == b.default);
@@ -1637,11 +1638,17 @@ impl SchemaBuilder {
         Some((self.contract.as_mut()?, &self.missing))
     }
 
+    /// Whether a rule was given for the directive named `name`.
+    #[cfg(feature = "federation")]
+    pub(crate) fn enforces(&self, name: &str) -> bool {
+        self.enforced.iter().any(|(known, _)| **known == *name)
+    }
+
     /// Says that the directives `names` of the files are somebody else's to enforce, but for those that are
     /// given a rule here all the same, or are said to be missing.
     #[cfg(feature = "federation")]
     pub(crate) fn ignore_others(&mut self, names: Vec<String>) {
-        let said = |name: &String| self.enforced.iter().any(|(known, _)| **known == **name) || self.missing.iter().any(|missing| missing.strip_prefix('@') == Some(name));
+        let said = |name: &String| self.enforces(name) || self.missing.iter().any(|missing| missing.strip_prefix('@') == Some(name));
         let others: Vec<String> = names.into_iter().filter(|name| !said(name)).collect();
         self.ignored.extend(others);
     }
@@ -1733,8 +1740,8 @@ impl SchemaBuilder {
             }
             None => {
                 let mut data = self.data;
-                for (_, what) in [(&self.missing, "missing"), (&self.ignored, "ignored")].into_iter().filter(|(names, _)| !names.is_empty()) {
-                    data.refuse(format!("something is said to be {what}, and there are no files that have it"));
+                for (names, what) in [(&self.missing, "missing"), (&self.ignored, "ignored")] {
+                    names.iter().for_each(|name| _ = data.refuse(format!("`{name}` is said to be {what}, and there are no files that have it")));
                 }
                 data.build()
             }
@@ -1756,7 +1763,14 @@ impl SchemaBuilder {
         }
         for field in self.fields {
             // The schema was built from these very fields, or holds them to its own.
-            let Some(id) = schema.type_definition(field.on).field(&field.name).map(|field| field.id()) else { continue };
+            let on = schema.type_definition(field.on);
+            let Some(id) = on.field(&field.name).map(|field| field.id()) else {
+                // It is of an interface, whose fields the files say. A rule of it would hold for nothing.
+                if !field.rules.is_empty() {
+                    map.refuse(format!("field `{}.{}` has a rule in the code, and is not in the schema", on.name(), field.name));
+                }
+                continue;
+            };
             if !field.rules.is_empty() {
                 rules.fields.entry((field.on, field.name)).or_default().extend(field.rules);
             }
