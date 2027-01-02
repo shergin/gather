@@ -66,7 +66,7 @@ impl<'a> Representation<'a> {
 
     /// All of it, as it came: an object with the fields and `__typename`. It can be compared, as
     /// any [`Value`] can, so a copy of it can be the key of a loader. (The order of the fields
-    /// counts then. A router keeps to one.)
+    /// counts then. A router keeps to one within a request, and may have another in the next.)
     pub fn value(&self) -> &'a Value {
         self.value
     }

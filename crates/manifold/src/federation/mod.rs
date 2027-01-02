@@ -99,6 +99,46 @@
 //! `overrides("users").argument("label", "percent(5)")`. Nothing defines them or imports them by
 //! hand: [`SubgraphBuilder::build`] does that for those that the schema uses.
 //!
+//! A directive of one's own stays in the subgraph, unless the graph is told to keep it: it has a
+//! specification, which is linked, and `@composeDirective` names it. Both are said of the schema
+//! itself, as data:
+//!
+//! ```
+//! use manifold::data::DirectiveLocation;
+//! use manifold::federation::Subgraph;
+//! use manifold::{Directive, Object, Schema};
+//!
+//! #[derive(Object)]
+//! #[graphql(directives = Directive::new("internal"))]
+//! struct Query { carriers: i32 }
+//!
+//! let mut b = Schema::builder();
+//! let query = b.register::<Query>();
+//! b.data().directive("internal").location(DirectiveLocation::Object);
+//! let (link, compose) = (b.data().directive_named("link"), b.data().directive_named("composeDirective"));
+//! b.data().apply(link).argument("url", "https://example.com/internal/v1.0").argument("import", vec!["@internal"]);
+//! b.data().apply(compose).argument("name", "@internal");
+//!
+//! let subgraph = Subgraph::builder().build(b, query)?;
+//! assert!(subgraph.sdl().contains(r#"@composeDirective(name: "@internal")"#));
+//! # Ok::<(), manifold::SchemaError>(())
+//! ```
+//!
+//! # Behind a router
+//!
+//! A subgraph is served as any schema is. Three things that `manifold::server` does unless it is
+//! told otherwise are meant for the clients of a server, and a router is not like them:
+//!
+//! - **It lists 64 errors of an answer**, and counts the others in one more. A router gives each
+//!   error to the entity that it is at, and that last one, which is at none, to every entity. An
+//!   entity that failed and is not listed looks to it like one that is not there. So a subgraph
+//!   lists them all: `Handler::builder(endpoint).budget(Budget::UNLIMITED)`.
+//! - **It takes a body of 1 MiB**, which is about 30,000 entities with a short key. A router asks for
+//!   all that it needs at one place of a request at once: `HandlerBuilder::body` says how much that
+//!   may be.
+//! - **It does not read a compressed body**, which a router sends if it was told to. A layer around
+//!   the server does, such as `RequestDecompressionLayer` of `tower-http`.
+//!
 //! Anyone who can send a subgraph a request can read its whole schema from `_service`, also
 //! where [`introspection`](crate::SchemaBuilder::introspection) is off, and ask `_entities` for
 //! any entity by its key. Such a server is for the router to reach, and not for its clients; and
