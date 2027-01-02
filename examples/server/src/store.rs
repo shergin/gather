@@ -36,13 +36,15 @@ impl Store {
         self.tables.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Looks several rows up at once, as one query of a database would.
-    pub fn look_up<R>(&self, query: impl FnOnce(&Tables) -> R) -> R {
+    /// The rows of a table that are `wanted`, as one query of a database finds them: in the order
+    /// of the table, whatever they were asked for by, and with nothing in the place of one that is
+    /// not there.
+    pub fn select<V>(&self, table: fn(&Tables) -> &[Arc<V>], wanted: impl Fn(&V) -> bool) -> Vec<Arc<V>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        query(&self.read())
+        table(&self.read()).iter().filter(|row| wanted(row)).cloned().collect()
     }
 
-    /// How many times [`look_up`](Store::look_up) was called.
+    /// How many times [`select`](Store::select) was called.
     pub fn lookups(&self) -> usize {
         self.lookups.load(Ordering::Relaxed)
     }

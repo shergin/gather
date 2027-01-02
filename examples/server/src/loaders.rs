@@ -1,13 +1,15 @@
 //! Lookups by key. What the objects of a request ask of one loader goes out in one call.
 //!
-//! What is found is the store's own rows, each in the `Arc` that it is kept in.
+//! What is found is the store's own rows, each in the `Arc` that it is kept in. The store has an
+//! order of its own for them, and a loader answers in the order of its keys: `one_by_key` and
+//! `all_by_key` see to that.
 
 use std::sync::Arc;
 
 use manifold::{Id, Loaded, Loader};
 
 use crate::schema::{Author, Book, Reader, Review};
-use crate::store::{Store, Tables};
+use crate::store::Store;
 
 pub struct AuthorById(pub Arc<Store>);
 pub struct BookById(pub Arc<Store>);
@@ -15,25 +17,13 @@ pub struct BooksByAuthor(pub Arc<Store>);
 pub struct ReaderById(pub Arc<Store>);
 pub struct ReviewsByBook(pub Arc<Store>);
 
-/// Finds a row for each key.
-fn find<V>(store: &Store, ids: &[Id], row: impl for<'t> Fn(&'t Tables, &Id) -> Option<&'t Arc<V>>) -> Vec<Loaded<Arc<V>>> {
-    store.look_up(|tables| ids.iter().map(|id| row(tables, id).cloned().map_or(Loaded::Missing, Loaded::Found)).collect())
-}
-
-/// Finds the rows of a table that belong to each key: none of them, if there are none.
-fn find_all<V>(store: &Store, ids: &[Id], table: fn(&Tables) -> &[Arc<V>], belongs: fn(&V) -> &Id) -> Vec<Loaded<Vec<Arc<V>>>> {
-    store.look_up(|tables| {
-        let of = |id: &Id| table(tables).iter().filter(|row| belongs(row) == id).cloned().collect();
-        ids.iter().map(|id| Loaded::Found(of(id))).collect()
-    })
-}
-
 impl Loader for AuthorById {
     type Key = Id;
     type Value = Arc<Author>;
 
     async fn load(&self, ids: &[Id]) -> Vec<Loaded<Arc<Author>>> {
-        find(&self.0, ids, Tables::author)
+        let authors = self.0.select(|tables| &tables.authors, |author| ids.contains(&author.id));
+        Loaded::one_by_key(ids, authors, |author| author.id.clone())
     }
 }
 
@@ -42,7 +32,8 @@ impl Loader for BookById {
     type Value = Arc<Book>;
 
     async fn load(&self, ids: &[Id]) -> Vec<Loaded<Arc<Book>>> {
-        find(&self.0, ids, Tables::book)
+        let books = self.0.select(|tables| &tables.books, |book| ids.contains(&book.id));
+        Loaded::one_by_key(ids, books, |book| book.id.clone())
     }
 }
 
@@ -51,7 +42,8 @@ impl Loader for BooksByAuthor {
     type Value = Vec<Arc<Book>>;
 
     async fn load(&self, authors: &[Id]) -> Vec<Loaded<Vec<Arc<Book>>>> {
-        find_all(&self.0, authors, |tables| &tables.books, |book| &book.author_id)
+        let books = self.0.select(|tables| &tables.books, |book| authors.contains(&book.author_id));
+        Loaded::all_by_key(authors, books, |book| book.author_id.clone())
     }
 }
 
@@ -60,7 +52,8 @@ impl Loader for ReaderById {
     type Value = Arc<Reader>;
 
     async fn load(&self, ids: &[Id]) -> Vec<Loaded<Arc<Reader>>> {
-        find(&self.0, ids, Tables::reader)
+        let readers = self.0.select(|tables| &tables.readers, |reader| ids.contains(&reader.id));
+        Loaded::one_by_key(ids, readers, |reader| reader.id.clone())
     }
 }
 
@@ -72,6 +65,7 @@ impl Loader for ReviewsByBook {
     const COST: u32 = 1;
 
     async fn load(&self, books: &[Id]) -> Vec<Loaded<Vec<Arc<Review>>>> {
-        find_all(&self.0, books, |tables| &tables.reviews, |review| &review.book_id)
+        let reviews = self.0.select(|tables| &tables.reviews, |review| books.contains(&review.book_id));
+        Loaded::all_by_key(books, reviews, |review| review.book_id.clone())
     }
 }
