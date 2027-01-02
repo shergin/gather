@@ -90,7 +90,11 @@ struct Undeclared(i32);
 fn service() -> Service {
     let mut b = Schema::builder();
     b.register::<Query>();
-    b.build().unwrap_or_else(|error| panic!("{error}")).serve().query(Query).build().unwrap()
+    built(b, Query)
+}
+
+fn built(b: SchemaBuilder, query: impl AnyRow) -> Service {
+    b.build().unwrap_or_else(|error| panic!("{error}")).serve().query(query).build().unwrap()
 }
 
 /// What is said of an `Arc<Store>` that is not there. Where the standard library has `Arc` is
@@ -144,4 +148,58 @@ fn a_request_panics_for_what_the_service_said() {
     assert_eq!(run("{ plain user(id: 1) { id } }").unwrap(), br#"{"data":{"plain":1,"user":{"id":1}}}"#);
     let panic = run("{ plain host }").unwrap_err();
     assert_eq!(panic.downcast_ref::<String>().unwrap(), "the request has no context value of type `lacking::Cdn`, which field `host` needs");
+}
+
+/// What only a rule takes is known as well, wherever the rule stands, and whether it asks about an object or
+/// about the request. A request panics for it if it selects what the rule stands before.
+#[test]
+fn what_rules_take() {
+    struct Viewer;
+    struct Hours;
+    struct Site;
+    struct Lock;
+    impl Resource for Viewer {}
+    impl Resource for Hours {}
+    impl Resource for Site {}
+    impl Resource for Lock {}
+    #[derive(Object)]
+    struct Loan {
+        id: i32,
+        #[graphql(rule = |_: &Loan, _: &Viewer| true)]
+        fine: i32,
+    }
+    #[derive(Object)]
+    struct Query {
+        #[graphql(rule = [|_: &Viewer| true, |_: &Hours| true], directives = Directive::new("locked"))]
+        loan: Loan,
+        #[graphql(rule = |_: &Cdn| true)]
+        ok: bool,
+    }
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let loan = b.register::<Loan>();
+    b.rule(loan, |_: &Loan, _: &Site| true).directive("locked", |_: &Lock| true);
+    let service = built(b, Query { loan: Loan { id: 1, fine: 2 }, ok: true });
+    let lacks = |name: &str| format!("the context has no context value of type `{name}`");
+    let mut expected = [type_name::<Viewer>(), type_name::<Hours>(), type_name::<Site>(), type_name::<Lock>(), type_name::<Cdn>()].map(lacks);
+    expected.sort();
+    let mut lacking = service.lacking(&Context::new());
+    lacking.sort();
+    assert_eq!(lacking, expected, "each of them once");
+    let some = Context::new().with(Viewer).with(Hours).with(Lock);
+    let mut lacking = service.lacking(&some);
+    lacking.sort();
+    assert_eq!(lacking, [lacks(type_name::<Cdn>()), lacks(type_name::<Site>())]);
+
+    let run = |document: &str| {
+        let run = catch_unwind(AssertUnwindSafe(|| block_on(service.execute(document, None, None, Request::new(&some))).to_json()));
+        run.map(|json| String::from_utf8(json).unwrap()).map_err(|panic| panic.downcast_ref::<String>().unwrap().clone())
+    };
+    assert_eq!(run("{ __typename }"), Ok(r#"{"data":{"__typename":"Query"}}"#.to_owned()));
+    assert_eq!(run("{ ok }"), Err(format!("the request has no context value of type `{}`, which field `ok` needs", type_name::<Cdn>())));
+    assert_eq!(run("{ loan { id } }"), Err(format!("the request has no context value of type `{}`, which a rule about `{}` needs", type_name::<Site>(), type_name::<Loan>())));
+    let all = some.with(Site).with(Cdn("cdn"));
+    assert_eq!(service.lacking(&all), [""; 0]);
+    let reply = block_on(service.execute("{ ok loan { id fine } }", None, None, Request::new(&all)));
+    assert_eq!(String::from_utf8(reply.to_json()).unwrap(), r#"{"data":{"ok":true,"loan":{"id":1,"fine":2}}}"#);
 }
