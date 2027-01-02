@@ -643,6 +643,12 @@ fn a_link_or_a_key_of_the_schemas_own() {
         Subgraph::builder().extension("name", |lead| Ok(Lead { name: lead.read("name")? }))
     };
     assert_eq!(wrong(extension), [of("key")]);
+    // Nor is one that takes something else told that it has no `fields`.
+    let of_another_argument = |b: &mut SchemaBuilder, _| {
+        b.data().directive("key").location(DirectiveLocation::Object).argument("name", STRING.written());
+        entities()
+    };
+    assert_eq!(wrong(of_another_argument), [of("key")]);
 }
 
 /// Where nothing is found by a key, `@key` is as free as any other name.
@@ -666,6 +672,15 @@ type Query @key(name: "a") @shareable {
   ok: Int!
 }"#
     );
+    // What it has as its `fields` is its own affair too.
+    for fields in ["anything at all", "ok", "}{"] {
+        let subgraph = right(|b, query| {
+            b.data().directive("key").location(DirectiveLocation::Object).argument("fields", STRING.written());
+            b.apply(query, Directive::new("key").argument("fields", fields));
+            Subgraph::builder()
+        });
+        assert!(subgraph.sdl().contains(&format!("type Query @key(fields: {fields:?}) {{")), "{}", subgraph.sdl());
+    }
 }
 
 /// A link of the schema's own, and `@composeDirective` for what it links, are said of the schema

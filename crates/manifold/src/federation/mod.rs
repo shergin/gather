@@ -306,8 +306,8 @@ impl SubgraphBuilder {
     ///   [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
     /// - a `query` that is not where queries start;
-    /// - a schema that defines a directive `@link` or `@key` of its own. Any other directive of the
-    ///   federation that a schema defines itself is its own.
+    /// - a schema that defines a directive `@link` of its own, or where it has entities a `@key`.
+    ///   Any other directive of the federation that a schema defines itself is its own.
     pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {
         let b = &mut schema;
         let mut entities = Vec::with_capacity(self.entities.len());
@@ -318,7 +318,10 @@ impl SubgraphBuilder {
             match text.parse::<Key>() {
                 Ok(key) => {
                     let directive = data.directive_named("key");
-                    data.ty(ty).apply(directive).argument("fields", &*text);
+                    // A `@key` of the schema's own is refused, and not held to this use of it.
+                    if data.undefined_directives().any(|name| name == "key") {
+                        data.ty(ty).apply(directive).argument("fields", &*text);
+                    }
                     entities.push(Entity { ty, name, text, key, find });
                 }
                 Err(problem) => _ = data.refuse(format!("key `{text}` of `{name}`: {problem}")),
@@ -336,9 +339,11 @@ impl SubgraphBuilder {
         defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
         defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));
 
+        // A `@key` that is not defined here is the schema's own, and says nothing of entities.
+        let keyed = defined.iter().any(|name| name == "@key");
         let held = set.clone();
         b.data().verify(move |schema| {
-            let mut wrong = held.wrong_in(schema);
+            let mut wrong = if keyed { held.wrong_in(schema) } else { Vec::new() };
             if schema.query_type().id() != query.id() {
                 wrong.push(format!("queries start at `{}`, and a subgraph answers at `{root}`", schema.query_type().name()));
             }
