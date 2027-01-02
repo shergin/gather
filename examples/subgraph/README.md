@@ -28,6 +28,8 @@ entity, so a server like this is for the router, and not for the clients of the 
 `products` is not here. This is what the example takes it to have:
 
 ```graphql
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key", "@shareable"])
+
 type Product @key(fields: "id") {
   id: ID!
   name: String!
@@ -70,7 +72,7 @@ curl -s http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' \
 ```
 
 ```text
-{"data":{"_service":{"sdl":"schema @link(url: \"https://specs.apollo.dev/federation/v2.7\",
+{"data":{"_service":{"sdl":"schema @link(url: \"https://specs.apollo.dev/federation/v2.0\",
 ```
 
 Entities, by what the router knows of them. It sends a list of representations, each with the name
@@ -132,8 +134,9 @@ subgraphs:
       file: reviews.graphql
 ```
 
-That is how it is meant to go. It has not been done yet: no graph has been composed with this
-subgraph, and no router has asked it for anything.
+The text of `products` above and the one that the program prints have been composed with Apollo's
+composition library, version 2.14.5 of `@apollo/composition`. Rover itself has not been tried, and no
+router has asked this server for anything yet.
 
 ## Tests
 

@@ -581,9 +581,9 @@ directive `reference` and is neither of the two above.
 Anyone who can send the server a request can read it, and ask for any entity by its key, so such a
 server is for the router to reach, and not for the clients of the graph.
 
-Composition is not here, and neither is a router: both are other programs. What this writes follows
-the specification of subgraphs. No graph has been composed with it yet, and no router has asked it
-for anything.
+Composition is not here, and neither is a router: both are other programs. Subgraphs written by this
+module have been composed with Apollo's composition library, version 2.14.5 of `@apollo/composition`.
+No router has asked one for anything yet.
 [`examples/subgraph`](https://github.com/shergin/manifold/tree/HEAD/examples/subgraph) takes the
 reviews of a shop over from an older server, and is served with `manifold::server`.
 
