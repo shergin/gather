@@ -21,7 +21,7 @@ entity, so a server like this is for the router, and not for the clients of the 
 |---|---|
 | `src/schema.rs` | the types with their directives, and the entities with their keys: what the example is about |
 | `src/store.rs` | the data, and the loaders that find the entities in it |
-| `src/lib.rs` | the handler, with the loaders that each request is given |
+| `src/lib.rs` | the handler, with the loaders that each request is given, and with every error in its answers |
 | `src/main.rs` | the address, the server until Ctrl-C, and `sdl` |
 | `tests/schema.graphql` | the contract: the schema's text, which the graph is composed from |
 
@@ -97,7 +97,9 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -d '{
 
 The entities are in the order of the representations. There is no `review-9`, so that one is null. A
 representation that is wrong is null too, and has an error at its place: one of a type that is no
-entity here, or one without the fields of a key.
+entity here, or one without the fields of a key. However many have an error, all of them are listed,
+and not the first 64, which is what a server does unless it is told otherwise: a router gives each
+error to its entity, and takes one that is null without an error for one that is not there.
 
 Each loader writes a line to standard error when it is called. These are the lines of that request.
 The products themselves need none, and the reviews of all three are one call:
@@ -135,8 +137,9 @@ subgraphs:
 ```
 
 The text of `products` above and the one that the program prints have been composed with Apollo's
-composition library, version 2.14.5 of `@apollo/composition`. Rover itself has not been tried, and no
-router has asked this server for anything yet.
+composition library, version 2.14.5 of `@apollo/composition`, together with a subgraph for the
+accounts. This server has answered in that graph behind the Apollo Router, versions 2.16.1 and
+2.19.2. Rover itself has not been tried.
 
 ## Tests
 
@@ -144,7 +147,7 @@ router has asked this server for anything yet.
 cargo test -p manifold-subgraph
 ```
 
-`tests/http.rs` sends the two requests of a router to a server on a free port. `tests/service.rs`
+`tests/http.rs` sends the requests of a router to a server on a free port. `tests/service.rs`
 counts the calls of the loaders without a connection, and holds `tests/schema.graphql` to the text
 that the types make. If that test fails, it says how the file is written anew. Whether the change
 breaks the graph is for composition to say, which knows the other subgraphs.

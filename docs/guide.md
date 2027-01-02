@@ -554,7 +554,7 @@ The router finds an object of such a type by its key, in one of two ways:
 
 - **An `entity`** is what this server has. A [loader](#writing-resolvers) finds it, or says that it
   is missing, and the function beside it makes the loader's key of what the router sends. However
-  many are asked for by one key of their type, they are one call of the loader.
+  many a request asks for by one key of their type, they are one call of the loader.
 - **An `extension`** is what another subgraph has and this one adds fields to. The function makes
   the object itself of what the router sends, and nothing is looked up for it. What its fields need
   they load, as those of any object do.
@@ -569,9 +569,18 @@ directive `reference` and is neither of the two above.
 Anyone who can send the server a request can read it, and ask for any entity by its key, so such a
 server is for the router to reach, and not for the clients of the graph.
 
+A router is not like the other clients of `manifold::server`. Unless it is told otherwise, the
+server lists 64 errors of an answer, and to a router an entity that is null without an error is one
+that is not there. So a subgraph lists them all:
+`Handler::builder(endpoint).budget(Budget::UNLIMITED)`. The server also takes a body of 1 MiB at
+most, and none that is compressed. The documentation of `manifold::federation` says what to do about
+that, under "Behind a router".
+
 Composition is not here, and neither is a router: both are other programs. Subgraphs written by this
 module have been composed with Apollo's composition library, version 2.14.5 of `@apollo/composition`.
-No router has asked one for anything yet.
+One of them passes Apollo's compatibility suite for subgraph libraries, version 3.0.1, but for
+federated tracing, which is not there. The suite was run with the Apollo Router, versions 2.16.1 and
+2.19.2.
 [`examples/subgraph`](https://github.com/shergin/manifold/tree/HEAD/examples/subgraph) takes the
 reviews of a shop over from an older server, and is served with `manifold::server`.
 
@@ -937,6 +946,7 @@ for each request from its context, when the field is first resolved; the documen
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
 - Composition of a federated graph, and a router. `manifold::federation` makes a subgraph, and the
   rest is for other tools.
+- Federated tracing: how long each field of a subgraph took, in its answer, for a router that asks.
 - TLS in `manifold::server`, and WebSockets over HTTP/2. A proxy before it ends TLS.
 - A panic policy in the engine. A panic in a resolver unwinds through the request.
 - The writer as an explicit stack. It is recursive now, and how deep it goes is bounded when a plan

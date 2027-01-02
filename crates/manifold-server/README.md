@@ -140,6 +140,12 @@ that:
 
 The time of a request begins at the handler. How long a layer kept it waiting before is not counted.
 
+The body of a request may be compressed too, as its `Content-Encoding` says. The handler reads no
+such body, and answers with 415. `RequestDecompressionLayer` of `tower-http`, with its feature
+`decompression-gzip`, is put on like the others. It reads the body on the way, and takes the header
+away. The [bound on a body](#settings) is then for what comes out of the layer, and not for what was
+sent, so a short body that comes out too long is answered with 413.
+
 ## In a server that is there
 
 A `Handler` is a `tower_service::Service` and a `hyper::service::Service`, for a request with any
@@ -485,10 +491,12 @@ them. Each operation of a WebSocket has the whole budget, and so has each event 
 
 Unless you give one it is `BUDGET`, which bounds the errors and nothing else: an answer lists 64 of
 them, and says in one more how many there are besides. Without that a list of a thousand items that
-all fail is answered with a thousand errors. What a point is worth, and how much an honest answer
-has, is for the schema to say, so there is no other bound. Give one to a server that is open to
-everyone. A budget that you give takes the place of `BUDGET` whole, so begin from it:
-`budget(Budget { points: 1_000, ..BUDGET })`. With `..Budget::UNLIMITED` every error is listed.
+all fail is answered with a thousand errors. The router of a federated graph is to have those: it
+gives each to the entity that it is of, so a subgraph has `budget(Budget::UNLIMITED)`. What a point
+is worth, and how much an honest answer has, is for the schema to say, so there is no other bound.
+Give one to a server that is open to everyone. A budget that you give takes the place of `BUDGET`
+whole, so begin from it: `budget(Budget { points: 1_000, ..BUDGET })`. With `..Budget::UNLIMITED`
+every error is listed.
 
 ## Settings
 
@@ -520,12 +528,13 @@ the pings of `keep_alive`, however many requests are on it or none, and a WebSoc
 closed or its client is gone. `Server::connections(0)` panics.
 
 A request may be answered without its body: refused by the gate, with 503 for a gate that is late,
-with 500 for one that panicked, with 413, and with 404 at another path. Over HTTP/1.1 the rest of
-the body is read first, and thrown away. A connection that is closed while its client still sends is
-reset, and the client may see that and not the answer. At most 16 MiB are read so, for at most 5
-seconds. Nothing is read if `Content-Length` says that there is more than that, nor for a client
-that sent `Expect: 100-continue` and was not asked for its body. A 408, for a body that did not come
-in time, is sent without that, and a client that still sends may miss it.
+with 500 for one that panicked, with 415 for a body that is compressed, with 413, and with 404 at
+another path. Over HTTP/1.1 the rest of the body is read first, and thrown away. A connection that
+is closed while its client still sends is reset, and the client may see that and not the answer. At
+most 16 MiB are read so, for at most 5 seconds. Nothing is read if `Content-Length` says that there
+is more than that, nor for a client that sent `Expect: 100-continue` and was not asked for its body.
+A 408, for a body that did not come in time, is sent without that, and a client that still sends may
+miss it.
 
 The requests of a connection of HTTP/2 share it. A body that is not read yet, because the gate takes
 its time, takes up 256 KiB at most, and all that are on their way on one connection 4 MiB together.
@@ -640,7 +649,8 @@ handler is mounted in.
   `tower-http`, answers the preflight requests of a browser and adds the headers. CORS does not hold
   for WebSockets, and the `Origin` of one is the gate's to check.
 - **`HEAD`.** It is answered with 405 too. A layer can answer it.
-- **Compression.** A layer, `CompressionLayer` of `tower-http`, or a proxy.
+- **Compression.** A layer, `CompressionLayer` of `tower-http`, or a proxy. A request that is
+  compressed is answered with 415, unless a [layer](#layers) reads it.
 - **HTTP/3.** A proxy.
 - **WebSockets over HTTP/2.** A WebSocket is opened with HTTP/1.1, and a proxy before the server has
   to open it so too.
