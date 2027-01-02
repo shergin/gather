@@ -164,7 +164,28 @@ to the files and returns everything that does not fit, each with its place in th
 - **A default** is the one of the files, and the code need not say it again. If it does, it says the
   same.
 
-Descriptions, deprecations and directives of the Rust types are not looked at.
+Descriptions, deprecations and directives of the Rust types are not looked at. Their
+[rules](#rules) hold as they do without files.
+
+**A directive** that the files apply does something, or is said to do nothing. Otherwise a
+permission that is written in them could be lost, and nothing would tell. So `build` refuses each
+that nothing is said of, with the place where it is applied first. There are three things to say:
+
+- `b.directive("hasRole", has_role)` gives it [a rule](#a-directive-that-is-a-rule).
+- `b.ignored(["team"])` says that it does nothing here. It is for somebody else who reads the files,
+  a tool or a client, or for the server that they were written for.
+- `b.missing(["@own"])`, with the `@`, says that its rule is not written yet. What the files apply
+  it to is then kept from everybody.
+
+Both lists are held to be exact. A name that the files do not define is refused, and so is one that
+has a rule. A directive that clients write in their documents does nothing here, so one that the
+files define for that has to be ignored. What the specification defines need not be named. In a
+subgraph neither do the directives of the federation. Those that say who may read something, such as
+`@authenticated`, are for the router to enforce.
+
+It is the files that apply a directive. If a Rust type applies one that stands for a rule, and the
+files do not apply it there, the rule is not asked. Only [the list of rules](#the-list-of-rules)
+shows that.
 
 **To move one type at a time**, name what is not there yet with `missing`: an object type, `Post`,
 or a field of one, `Query.search`. Clients see the whole schema, and what is missing is an error for
@@ -486,9 +507,9 @@ says how many, and what is beyond that goes out in further calls, which do not w
 
 **Context values** and loaders are given to the request. A type that is a context value says so with
 `Resource`. An `Arc` of one is one too, taken as `&Arc<Store>`. If an operation selects a field
-whose resolver takes one that the request does not bring, that is a panic, before any resolver runs.
-`Service::lacking` tells a server so when it starts: it lists everything that the schema's resolvers
-take and a given context does not have.
+whose resolver or [rule](#rules) takes one that the request does not bring, that is a panic, before
+any resolver runs. `Service::lacking` tells a server so when it starts: it lists everything that the
+schema's resolvers and rules take and a given context does not have.
 
 **Arguments** of a method are its parameters by name, or one value that it takes as `Args<A>`. For a
 function that is given to `SchemaBuilder::field`, the field is told its arguments:
@@ -582,10 +603,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 is no type of the schema, such as the store in `struct Query<S: Store>`, is left out of a name that
 is given without braces.
 
-**A directive** of the schema's own is applied with `#[graphql(directives = [..])]`, to a type, a field,
-an argument or a value of an enum. Each is a `Directive`, which is a value that a function can make:
-`fn key(fields: &str) -> Directive { Directive::new("key").argument("fields", fields) }`. What the
-directive is, and where it may stand, is said once, with `SchemaBuilder::data`.
+**A directive** of the schema's own is applied with `#[graphql(directives = [..])]`, to a type, a
+field, an argument or a value of an enum. Each is a `Directive`, which is a value that a function
+can make: `fn key(fields: &str) -> Directive { Directive::new("key").argument("fields", fields) }`.
+What the directive is, and where it may stand, is said once, with `SchemaBuilder::data`. Such a
+directive is a remark, and does nothing. One that does something stands for [a
+rule](#a-directive-that-is-a-rule).
 
 **A cost** is what a field takes from a request's budget for each object. Only a field that is not
 pure can have one. See [Limits](#limits).
@@ -596,6 +619,300 @@ reference or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README o
 has the options of the macros. Interfaces, unions, enums, input objects and scalars are derived from
 Rust types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
+
+## Rules
+
+A rule says who may read what. It is a question with a yes or a no for an answer, asked before
+something is read. It does not see what is read, and does not change it: what makes another value of
+something is a resolver. A rule is written as a resolver is, and its form is read from its
+signature:
+
+| Written as | Asks about | Is asked at a field |
+|---|---|---|
+| `fn(&Viewer, ..)` | the request | once, before anything is done for the field |
+| `fn(&Reader, &Viewer, ..)` | the object that the field is of | for each object |
+
+```rust
+use futures::executor::block_on;
+use manifold::{Context, ErrorKind, Object, Reply, Request, Resource, Schema, resolvers};
+
+/// Who is asking: a context value, which the host gives each request.
+struct Viewer { id: i32, librarian: bool }
+
+impl Resource for Viewer {}
+
+/// About the request.
+fn librarian(viewer: &Viewer) -> Result<(), &'static str> {
+    if viewer.librarian { Ok(()) } else { Err("this is for librarians") }
+}
+
+/// About a reader: for themselves, and for librarians.
+fn own(reader: &Reader, viewer: &Viewer) -> bool {
+    viewer.librarian || viewer.id == reader.id
+}
+
+/// About a loan: for who has the book, and for librarians.
+fn borrower(loan: &Loan, viewer: &Viewer) -> bool {
+    viewer.librarian || viewer.id == loan.reader
+}
+
+#[derive(Object)]
+struct Reader {
+    id: i32,
+    #[graphql(rule = own)]
+    email: Option<String>,
+}
+
+/// The rule stands before every loan, in whichever way it is reached.
+#[derive(Object)]
+#[graphql(rule = borrower)]
+struct Loan { id: i32, #[graphql(skip)] reader: i32 }
+
+#[derive(Object)]
+struct Query {
+    #[graphql(skip)]
+    readers: Vec<Reader>,
+    #[graphql(skip)]
+    loans: Vec<Loan>,
+}
+
+#[resolvers]
+impl Query {
+    fn reader(&self, id: i32) -> Option<&Reader> {
+        self.readers.iter().find(|reader| reader.id == id)
+    }
+
+    fn loan(&self, id: i32) -> Option<&Loan> {
+        self.loans.iter().find(|loan| loan.id == id)
+    }
+
+    #[graphql(rule = librarian)]
+    fn loans(&self) -> Option<&[Loan]> { Some(&self.loans) }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let schema = b.build()?;
+    // Which fields no rule stands before.
+    let open: Vec<&str> = schema.rules().open().collect();
+    assert_eq!(open, ["Query.reader", "Query.loan", "Reader.id"]);
+
+    let reader = |id, email: &str| Reader { id, email: Some(email.into()) };
+    let readers = vec![reader(1, "ada@example.com"), reader(2, "bob@example.com")];
+    let loans = vec![Loan { id: 7, reader: 2 }];
+    let service = schema.serve().query(Query { readers, loans }).build()?;
+
+    let context = Context::new().with(Viewer { id: 1, librarian: false });
+    let document = "{
+        mine: reader(id: 1) { email }
+        other: reader(id: 2) { id email }
+        loan(id: 7) { __typename id }
+        loans { id }
+    }";
+    let reply = block_on(service.execute(document, None, None, Request::new(&context)));
+    let Reply::Answered(response) = reply else { unreachable!() };
+    assert_eq!(
+        String::from_utf8(response.data)?,
+        concat!(
+            r#"{"mine":{"email":"ada@example.com"},"other":{"id":2,"email":null},"#,
+            r#""loan":null,"loans":null}"#
+        )
+    );
+    assert!(response.errors.iter().all(|error| error.kind == ErrorKind::Denied));
+    let messages: Vec<&str> = response.errors.iter().map(|error| &*error.message).collect();
+    assert_eq!(messages, ["not allowed", "not allowed", "this is for librarians"]);
+    Ok(())
+}
+```
+
+**A rule takes** references to context values, up to four, after the object if it asks about one. It
+does not take the arguments of a field. **It returns** a `bool`, or a `Result<(), E>` or
+`Result<bool, E>` whose error says why not. Only a yes lets anything through. An error that says
+that the question could not be answered is a no too.
+
+**A rule is given** to a field with `#[graphql(rule = own)]` on a member of a struct or on a method,
+and to a type with the same on the struct. An `enum` that derives `Interface` takes one too, about
+the request. A builder is told with `rule`: `b.field(..).rule(own)` for a field, and
+`b.rule(reader, own)` for a type. Several are a list, `rule = [signed_in, own]`. All of them have to
+say yes, those of the field and those of its type. There is no "or" for rules: that is a function
+with `||` in it.
+
+**What a rule says no to** is null, with an error of kind `ErrorKind::Denied`, whatever the rule
+failed with. What it failed with is the `source` of the error, for the code that gives an error its
+[extensions](#extensions). A `false` is the message "not allowed". The resolver of a field is not
+called for an object that it says no to, and nothing is charged for that object. A batch is given
+the others. At a field of the subscription type a rule is asked when a subscription is opened, which
+is refused if it says no, and then for each event.
+
+Where null may not be, it moves up, as any null does: if `email` were a `String!`, a no would take
+the whole reader away. So a field with a rule is best nullable. A member of a struct is an `Option`
+then, and a method returns one. A `Load` of a list makes a field that is never null. An `async`
+method that returns what `get` gives, `Result<Option<&'a Vec<Loan>>, Failure>`, makes one that may
+be.
+
+### A rule on a type
+
+It holds for every object of the type, in whichever way one is reached: as a field, in a list, as
+one of an interface or a union, from a load, as an event of a subscription, as an entity of a
+federated graph, or as the object that an operation starts at. Both kinds of rule are asked about
+each object that arrives. One that is told no is not there, and neither its id nor its `__typename`
+is told.
+
+A rule on an interface holds for each object type that implements it, also where one is returned as
+itself. So does a rule on a field of an interface, for that field of each of them. A union has no
+rules. They stand before its object types, or before the fields that return it.
+
+A rule about the request is also asked before each field that is declared as the type. If it says
+no, the field's resolver is not called: nothing is looked up, and a mutation does not run. A field
+that is declared as an interface or a union is resolved first, since it is not known before what it
+returns.
+
+### What a rule does not do
+
+- **It makes no list shorter.** An item that it says no to is null, with an error, and in a
+  `[Loan!]` it takes the whole list with it. To leave out what somebody may not see is the work of
+  the resolver that finds the list.
+- **It takes nothing back.** A rule about an object that a mutation returns is asked when the
+  mutation has happened, and then what it did is done. What must not happen takes a rule on the
+  field of the mutation.
+- **It does not hide that there is something.** An error for one id and null for another tell which
+  of them exists. Where that is not to be told, the resolver returns `None`.
+- **It does not wait.** A rule is no `async` function and takes no `Lookup`. What takes a lookup for
+  the request, such as the roles of the caller, is for the host to find before the request runs:
+  with `manifold::server`, in the [gate](#over-http), which is `async`. What takes a lookup for one
+  object is for the resolver.
+
+### A directive that is a rule
+
+`SchemaBuilder::directive` says which rule a directive stands for. Wherever the schema applies the
+directive, the rule holds: at an object type, at a field of one, and at an interface or a field of
+one for each object type that implements it. The rule takes the arguments that the directive is
+applied with as one value:
+
+```rust
+use futures::executor::block_on;
+use manifold::{
+    Args, Arguments, Context, Enum, Object, Request, Resource, Schema, SchemaBuilder, SchemaError,
+};
+
+const LIBRARY: &str = r#"
+directive @hasRole(role: Role!) on FIELD_DEFINITION | OBJECT
+directive @own on OBJECT
+directive @team(name: String!) on FIELD_DEFINITION
+enum Role { READER LIBRARIAN }
+type Query {
+  books: Int! @team(name: "catalogue")
+  lent: Int @hasRole(role: LIBRARIAN)
+  latest: Loan
+}
+type Loan @own { id: Int! }
+"#;
+
+#[derive(Enum, Clone, Copy, PartialEq, PartialOrd)]
+enum Role { Reader, Librarian }
+
+struct Viewer { role: Role }
+
+impl Resource for Viewer {}
+
+#[derive(Arguments)]
+struct HasRole { role: Role }
+
+fn has_role(Args(asked): Args<HasRole>, viewer: &Viewer) -> bool {
+    viewer.role >= asked.role
+}
+
+#[derive(Object)]
+struct Query { books: i32, lent: i32, latest: Option<Loan> }
+
+#[derive(Object)]
+struct Loan { id: i32 }
+
+fn schema(say: impl FnOnce(&mut SchemaBuilder)) -> Result<Schema, SchemaError> {
+    let mut b = Schema::builder();
+    b.files([("library.graphql", LIBRARY)]);
+    b.directive("hasRole", has_role);
+    say(&mut b);
+    b.register::<Query>();
+    b.build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The files apply two directives that nothing is said of.
+    assert_eq!(
+        schema(|_| {}).unwrap_err().to_string(),
+        "directive `@team` is applied to field `Query.books`, and the code has no rule for it: \
+         it needs one, or is to be `missing` or `ignored`, in library.graphql at line 7, column 15\n\
+         directive `@own` is applied to type `Loan`, and the code has no rule for it: \
+         it needs one, or is to be `missing` or `ignored`, in library.graphql at line 11, column 11"
+    );
+
+    let schema = schema(|b| {
+        // For a tool that reads the files. It does nothing here.
+        b.ignored(["team"]);
+        // Its rule is not written yet.
+        b.missing(["@own"]);
+    })?;
+    assert_eq!(
+        schema.rules().to_string(),
+        "Query.books: open\n\
+         Query.lent: @hasRole(role: LIBRARIAN)\n\
+         Query.latest: open\n\
+         Loan: @own\n\
+         Loan.id: @own\n"
+    );
+
+    let query = Query { books: 12, lent: 3, latest: Some(Loan { id: 7 }) };
+    let service = schema.serve().query(query).build()?;
+    let context = Context::new().with(Viewer { role: Role::Librarian });
+    let document = "{ books lent latest { id } }";
+    let reply = block_on(service.execute(document, None, None, Request::new(&context)));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"errors":[{"message":"nothing enforces `@own` yet","#,
+            r#""locations":[{"line":1,"column":14}],"path":["latest"]}],"#,
+            r#""data":{"books":12,"lent":3,"latest":null}}"#
+        )
+    );
+    Ok(())
+}
+```
+
+The files define the directive, and the rule has to take the arguments that they give it. In a
+schema that Rust types make, `directive` defines it, and a type or a field applies it as [any
+other](#writing-resolvers), here with a function that makes it:
+
+```rust,ignore
+fn for_role(role: Role) -> Directive { Directive::new("hasRole").argument("role", role) }
+
+#[graphql(directives = for_role(Role::Librarian))]
+fn lend(&self, book: Id) -> Option<Loan> { .. }
+```
+
+The rule of a directive asks about the request. One that asks about an object is given for each type
+that the directive is applied to, or that has a field that it is applied to:
+`b.directive_on(loan, "own", borrower)`. If one of them has none, that is an error of `build`. So is
+a directive with a rule that the schema applies where no rule can stand, such as at an argument.
+
+### The list of rules
+
+`Schema::rules()` has every object type that a rule stands before, and every field of every object
+type, each with the names of its rules. Written with `{}` it is a line for each, as above. A rule is
+called by the directive as it is applied, or by the path of its function. So a function is better
+here than a closure, whose path says little. `RuleList::open` gives the fields alone that no rule
+stands before.
+
+A list that is kept in the repository is what a review reads, and a test holds the schema to it:
+
+```rust,ignore
+assert_eq!(schema.rules().to_string(), include_str!("rules.txt"));
+```
+
+A field that somebody adds without a rule fails that test as `open`, and somebody has to say that it
+is meant to be. What a field returns is not said at the field: `Query.latest` is open above, and a
+`Loan` is not.
 
 ## Subscriptions
 
@@ -728,7 +1045,7 @@ crate that `manifold::http` is, has examples, and says what it does and does not
 
 [`examples/server`](https://github.com/shergin/manifold/tree/HEAD/examples/server) is a small
 lending library, served with `manifold::server`. It uses every part of the typed front end: each
-derive, each form of a resolver, loaders, context values, a subscription, limits and codes of
+derive, each form of a resolver, loaders, context values, rules, a subscription, limits and codes of
 errors. `cargo run -p manifold-example` starts it, and its README has requests to send.
 [`examples/rick-and-morty`](https://github.com/shergin/manifold/tree/HEAD/examples/rick-and-morty)
 is a public API that exists, rewritten: its real data, the answers that it gives, and a Dockerfile.
@@ -1065,15 +1382,15 @@ has one that writes a log, and one for `tracing`.
   without a field that its interface declares, and a kernel written by hand for rows of another
   type.
 - **An error says what kind of thing it is, and has the value it came from.** `Error::kind` tells a
-  failure of a resolver from a null where none may be, from a number that its type cannot represent,
-  and from a mistake of a resolver or a plan. A resolver can say otherwise of its own failure, with
-  `Failure::of_kind`. A resolver fails with any value that implements `Display`, `Send` and `Sync` and
-  borrows nothing: as the `E` of its `Result`, or of a `Result` in a list, or made a `Failure` by
-  `?`, where it may fail with several. What the value displays is the message, and the value itself
-  is kept, for the code that writes the response to make [extensions](#extensions) of, or to log:
-  `Error::source` gives it back. A `String` and a `&'static str` are a message and nothing else. The
-  rows of a batch that failed as a whole share one value, and so do the objects that asked a loader
-  for a key that failed.
+  failure of a resolver from what a rule said no to, from a null where none may be, from a number
+  that its type cannot represent, and from a mistake of a resolver or a plan. A resolver can say
+  otherwise of its own failure, with `Failure::of_kind`. A resolver fails with any value that
+  implements `Display`, `Send` and `Sync` and borrows nothing: as the `E` of its `Result`, or of a
+  `Result` in a list, or made a `Failure` by `?`, where it may fail with several. What the value
+  displays is the message, and the value itself is kept, for the code that writes the response to
+  make [extensions](#extensions) of, or to log: `Error::source` gives it back. A `String` and a
+  `&'static str` are a message and nothing else. The rows of a batch that failed as a whole share
+  one value, and so do the objects that asked a loader for a key that failed.
 - **An error says where its field is.** `Reply::to_json` writes the message, the line and the column
   of the field in the document as `locations`, and the `path` in the response. A field that is
   selected several times is where the first selection is that the request includes. The `extensions`
@@ -1095,11 +1412,11 @@ use futures::executor::block_on;
 use manifold::{Error, Object, Request, Schema, Value, resolvers};
 
 /// The error of an application.
-struct Denied { code: &'static str }
+struct Closed { code: &'static str }
 
-impl fmt::Display for Denied {
+impl fmt::Display for Closed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "this is not yours to read")
+        write!(f, "the library is closed today")
     }
 }
 
@@ -1108,15 +1425,15 @@ struct Query { version: i32 }
 
 #[resolvers]
 impl Query {
-    fn secret(&self) -> Result<Option<String>, Denied> {
-        Err(Denied { code: "FORBIDDEN" })
+    fn lend(&self) -> Result<Option<String>, Closed> {
+        Err(Closed { code: "CLOSED" })
     }
 }
 
 /// The code of an error that has one.
 fn extensions(error: &Error) -> Option<Value> {
-    let denied = error.source::<Denied>()?;
-    Some([("code", denied.code)].into())
+    let closed = error.source::<Closed>()?;
+    Some([("code", closed.code)].into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1124,15 +1441,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     b.register::<Query>();
     let service = b.build()?.serve().query(Query { version: 7 }).build()?;
 
-    let reply = block_on(service.execute("{ version secret }", None, None, Request::default()));
+    let reply = block_on(service.execute("{ version lend }", None, None, Request::default()));
     let own = Value::from([("server", "north")]);
     assert_eq!(
         String::from_utf8(reply.to_json_with(&extensions, Some(&own)))?,
         concat!(
-            r#"{"errors":[{"message":"this is not yours to read","#,
-            r#""locations":[{"line":1,"column":11}],"path":["secret"],"#,
-            r#""extensions":{"code":"FORBIDDEN"}}],"#,
-            r#""data":{"version":7,"secret":null},"#,
+            r#"{"errors":[{"message":"the library is closed today","#,
+            r#""locations":[{"line":1,"column":11}],"path":["lend"],"#,
+            r#""extensions":{"code":"CLOSED"}}],"#,
+            r#""data":{"version":7,"lend":null},"#,
             r#""extensions":{"server":"north"}}"#
         )
     );
@@ -1204,8 +1521,9 @@ for each request from its context, when the field is first resolved; the documen
 ## Not there yet
 
 - Incremental delivery: `@defer` and `@stream`.
-- Rules on a field or a type, such as who may read it, and directives of the schema's own that run
-  code. A gate decides for a request, and a resolver for its field.
+- Rules that wait: `async` ones, and ones that ask a loader.
+- Rules about the arguments of a field, and about the values of an input object.
+- A schema that looks different to different callers.
 - Ready scalars for the types of common crates, such as dates and UUIDs.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
