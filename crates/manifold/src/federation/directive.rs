@@ -199,6 +199,10 @@ const DEFINITIONS: [Definition; 18] = [
     ),
 ];
 
+/// What the first version of the federation has, and marks a type with that is another subgraph's.
+/// `extend type` says the same.
+const EXTENDS: &str = "directive @extends on OBJECT | INTERFACE\n";
+
 /// The directive that says which version of the federation a schema is written for, with the
 /// types that it takes.
 const LINK: &str = "
@@ -211,6 +215,33 @@ const LINK: &str = "
 pub(super) const INTERFACE_KEY: u32 = 3;
 /// The version 2 that has the argument `label` of `@override` first.
 pub(super) const LABEL: u32 = 7;
+
+/// Gives the schema of files the definitions of the directives of the federation that they use and do
+/// not define. What version they are written for is theirs to say, with a `@link` or without one, so
+/// each is as the newest has it.
+pub(super) fn define_in_files(data: &mut data::SchemaBuilder) {
+    let named: Vec<&str> = data.undefined_directives().collect();
+    let mut text = String::new();
+    if named.contains(&"link") {
+        text += LINK;
+    }
+    if named.contains(&"extends") {
+        text += EXTENDS;
+    }
+    let mut scalars = Vec::new();
+    for Definition { name, scalar, rest, .. } in DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)) {
+        text += &match *name {
+            "shareable" => format!("directive @{name} repeatable{rest}\n"),
+            "tag" => format!("directive @{name}{rest} | SCHEMA\n"),
+            _ => format!("directive @{name}{rest}\n"),
+        };
+        scalars.extend(scalar.filter(|scalar| !scalars.contains(scalar)));
+    }
+    scalars.iter().for_each(|scalar| text += &format!("scalar {scalar}\n"));
+    if !text.is_empty() {
+        data.document(&text.parse().expect("the definitions are a document"));
+    }
+}
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation
 /// that it uses, and links the first version that has them all, which is `least` at least. A directive that the schema

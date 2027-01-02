@@ -190,6 +190,9 @@ impl Subgraph {
     /// `_Entity`, since whoever reads this has those definitions.
     /// [`Schema::definition`] has them.
     ///
+    /// A schema that is made of files ([`SchemaBuilder::files`]) has their texts here, one after
+    /// another, as they are.
+    ///
     /// An input object that is `@oneOf` brings the definition of that, without which a graph is
     /// not composed. The graph's own clients are not told of it all the same: to them it is an
     /// input object whose fields are all optional.
@@ -356,6 +359,51 @@ impl SubgraphBuilder {
     ///   it: there is no such type in the graph then;
     /// - a schema that defines a directive `@link` of its own, or where it has entities a `@key`.
     ///   Any other directive of the federation that a schema defines itself is its own.
+    ///
+    /// # A subgraph that is files
+    ///
+    /// The schema may be one of files ([`SchemaBuilder::files`]), as they are written for the
+    /// federation: with its directives, which they need not define, for its second version with a
+    /// `@link` or for its first without one. An `extend type` in them needs no definition, since
+    /// that is in another subgraph, and the query type need not be in them at all. No `@link` is
+    /// added, and what the graph is composed of is the files.
+    ///
+    /// Each `@key` there has to have an entity or an extension here, unless it is not `resolvable`
+    /// or its type is [`missing`](SchemaBuilder::missing), and the other way round. What the code
+    /// says with the other directives of this module is not looked at.
+    ///
+    /// ```
+    /// use manifold::federation::Subgraph;
+    /// use manifold::{Id, Object, Schema, resolvers};
+    ///
+    /// #[derive(Object)]
+    /// struct Query;
+    ///
+    /// #[derive(Object)]
+    /// struct User { id: Id, email: String }
+    ///
+    /// #[resolvers]
+    /// impl User {
+    ///     fn avatar(&self) -> String {
+    ///         format!("https://example.com/{}.png", self.email)
+    ///     }
+    /// }
+    ///
+    /// let text = r#"extend type User @key(fields: "id") {
+    ///     id: ID! @external
+    ///     email: String! @external
+    ///     avatar: String! @requires(fields: "email")
+    /// }"#;
+    ///
+    /// let mut b = Schema::builder();
+    /// b.files([("avatars.graphql", text)]);
+    /// let query = b.register::<Query>();
+    /// let subgraph = Subgraph::builder()
+    ///     .extension("id", |user| Ok(User { id: user.read("id")?, email: user.read::<Option<_>>("email")?.unwrap_or_default() }))
+    ///     .build(b, query)?;
+    /// assert_eq!(subgraph.sdl(), text);
+    /// # Ok::<(), manifold::SchemaError>(())
+    /// ```
     pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {
         let b = &mut schema;
         let mut entities = Vec::with_capacity(self.entities.len());
@@ -377,44 +425,84 @@ impl SubgraphBuilder {
         }
         let set = Arc::new(EntitySet { entities, schema: OnceLock::new() });
         let service = Arc::new(Service(OnceLock::new()));
+        // The schema of files has to have what this adds too, and before the code has it: a type
+        // has its number from there.
+        let files = Self::complete(b, query, &set);
         Self::fields(b, query, &set, &service);
 
         let label = b.gives("override", "label");
         // From here on the schema has every directive that anything of it was given.
         b.lower();
+        let root = b.data().name(query.id()).to_owned();
+        if let Some((text, missing)) = files {
+            Self::hold(b, root, set.clone(), true, missing);
+            return Self::finish(schema.finish()?, text, &set, &service);
+        }
         // Two things need a later version than the directive has that says them: a label, if the
         // schema does not define an `@override` of its own, and a key on an interface.
         let label = (label && b.data().undefined_directives().any(|name| name == "override")).then_some(directive::LABEL);
         let interface_key = set.entities.iter().any(|entity| entity.find.is_interface()).then_some(directive::INTERFACE_KEY);
         let mut defined = directive::define(b.data(), !set.entities.is_empty(), interface_key.max(label).unwrap_or(0));
-        let root = b.data().name(query.id()).to_owned();
         defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
         defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));
 
         // A `@key` that is not defined here is the schema's own, and says nothing of entities.
         let keyed = defined.iter().any(|name| name == "@key");
-        let held = set.clone();
+        Self::hold(b, root, set.clone(), keyed, Vec::new());
+        let schema = schema.finish()?;
+        let defined: Vec<&str> = defined.iter().map(String::as_str).collect();
+        let text = schema.definition().without(&defined).to_string();
+        Self::finish(schema, text, &set, &service)
+    }
+
+    /// Holds the schema to what a graph asks of one that answers at `root`, and its keys to the
+    /// entities, if they are `keyed` by the federation's directive.
+    fn hold(b: &mut SchemaBuilder, root: String, set: Arc<EntitySet>, keyed: bool, missing: Vec<String>) {
         b.data().verify(move |schema| {
-            let mut wrong = if keyed { held.wrong_in(schema) } else { Vec::new() };
-            if schema.query_type().id() != query.id() {
+            let mut wrong = if keyed { set.wrong_in(schema, &missing) } else { Vec::new() };
+            if schema.query_type().name() != root {
                 wrong.push(format!("queries start at `{}`, and a subgraph answers at `{root}`", schema.query_type().name()));
             } else {
                 wrong.extend(wrong_roots(schema));
             }
             wrong
         });
+    }
 
-        let schema = schema.finish()?;
-        let defined: Vec<&str> = defined.iter().map(String::as_str).collect();
-        let mut text = schema.definition().without(&defined).to_string();
+    /// Gives what answers requests the schema and its text, which are there only now.
+    fn finish(schema: Schema, mut text: String, set: &EntitySet, service: &Service) -> Result<Subgraph, SchemaError> {
         // The language has this one, and composition takes it only from a text that defines it.
-        if schema.definition().types().iter().any(|ty| ty.is_one_of()) {
-            text += "\n\ndirective @oneOf on INPUT_OBJECT";
+        const ONE_OF: &str = "directive @oneOf";
+        if schema.definition().types().iter().any(|ty| ty.is_one_of()) && !text.contains(ONE_OF) {
+            text += &format!("\n\n{ONE_OF} on INPUT_OBJECT");
         }
         let sdl: Arc<str> = text.into();
         let first = set.schema.set(schema.definition().clone()).is_ok() && service.0.set(sdl.clone()).is_ok();
         assert!(first, "a subgraph is of one schema");
         Ok(Subgraph { schema, sdl })
+    }
+
+    /// Adds to the schema of files, if there is one, what every subgraph has: the two fields that a
+    /// router asks for, and the definitions of the directives of the federation that the files use.
+    /// Returns their text, and what of them is missing.
+    fn complete<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &EntitySet) -> Option<(String, Vec<String>)> {
+        let root = b.data().name(query.id()).to_owned();
+        let objects: Vec<String> = set.objects().into_iter().map(|object| b.data().name(object).to_owned()).collect();
+        let (contract, missing) = b.contract()?;
+        let text = contract.texts().collect::<Vec<_>>().join("\n");
+        let mut added = format!("type _Service {{ sdl: String! }} extend type {root} {{ _service: _Service! }}");
+        if !objects.is_empty() {
+            added += &format!(" union _Entity = {} scalar _Any extend type {root} {{ _entities({}: [_Any!]!): [_Entity]! }}", objects.join(" | "), Entities::ARGUMENT);
+        }
+        // What an extension extends may be in another subgraph, and the query type always is.
+        // The code has the query type already, which no file may have: it is named before the rest.
+        contract.extensions_define(true).named(&root);
+        // A name of the code that is none in the language is not in the files, which is said of it.
+        if let Ok(added) = added.parse() {
+            contract.document(&added);
+        }
+        directive::define_in_files(contract);
+        Some((text, missing.to_vec()))
     }
 
     /// Adds the two fields that a router asks a subgraph for, with the types that they take.

@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 
 use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Scope, Yield};
 use manifold_plan::ArgumentSet;
-use manifold_schema::{self as data, Json, TypeId, TypeKind, TypeRef, Value};
+use manifold_schema::{self as data, Json, TypeDefinition, TypeId, TypeKind, TypeRef, Value};
 
 use super::key::Key;
 use crate::load::{Get, Loader, Lookup};
@@ -281,31 +281,41 @@ impl EntitySet {
     }
 
     /// What is wrong with the keys of `schema`, as far as it takes the whole schema to see it.
-    pub(super) fn wrong_in(&self, schema: &data::Schema) -> Vec<String> {
+    /// The types named in `missing` have no code yet, and cannot be found by theirs.
+    pub(super) fn wrong_in(&self, schema: &data::Schema, missing: &[String]) -> Vec<String> {
         let mut wrong = Vec::new();
+        let is_missing = |ty: TypeDefinition<'_>| missing.iter().any(|missing| missing == ty.name());
         for ty in schema.types() {
             let mut keys: Vec<Key> = Vec::new();
+            let absent = is_missing(ty) || ty.kind() == TypeKind::Interface && !missing.is_empty() && ty.possible_types().iter().all(is_missing);
             for applied in ty.directives().iter().filter(|directive| directive.name() == "key") {
                 let Some(text) = applied.argument("fields").and_then(Value::as_str) else { continue };
-                let key = match text.parse::<Key>().and_then(|key| key.fits(schema, ty).map(|()| key)) {
+                let problem = |problem| format!("key `{text}` of `{}`: {problem}", ty.name());
+                let key = match text.parse::<Key>() {
                     Ok(key) => key,
-                    Err(problem) => {
-                        wrong.push(format!("key `{text}` of `{}`: {problem}", ty.name()));
+                    Err(why) => {
+                        wrong.push(problem(why));
                         continue;
                     }
                 };
                 let resolvable = applied.argument("resolvable").and_then(Value::as_bool) != Some(false);
-                if keys.contains(&key) {
+                if let Err(why) = key.fits(schema, ty) {
+                    wrong.push(problem(why));
+                } else if keys.contains(&key) {
                     wrong.push(format!("type `{}` has the key `{text}` twice", ty.name()));
                 } else if !resolvable && ty.kind() == TypeKind::Interface {
                     wrong.push(format!(
                         "`{}` is an interface, and a `reference` is an object type: to refer to an interface of another subgraph, it has the directive `interface_object` too",
                         ty.name()
                     ));
-                } else if resolvable && !self.finds(ty.id(), &key) {
+                } else if resolvable && !absent && !self.finds(ty.id(), &key) {
                     wrong.push(format!("type `{}` has the key `{text}`, and is no entity by it: it is to be one, or a `reference`", ty.name()));
                 }
                 keys.push(key);
+            }
+            // The schema of files has the keys that are written there, and no others.
+            for entity in self.entities.iter().filter(|entity| entity.ty == ty.id() && !keys.contains(&entity.key)) {
+                wrong.push(format!("`{}` is an entity by `{}` in the code, and has no such `@key` in the schema", ty.name(), entity.text));
             }
         }
         // Another subgraph that has an interface as one object asks for it by its key, and is
