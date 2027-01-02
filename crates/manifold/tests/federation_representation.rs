@@ -192,6 +192,34 @@ fn a_field_that_is_absent_or_null() {
     assert_eq!(null, Err(("field `roles` of a representation of `Sample`: `[Role]!` cannot be null".to_owned(), false)));
 }
 
+/// A `Maybe` tells one that was not sent from one that is null, of whatever type, and takes and
+/// refuses what an `Option` does otherwise.
+#[test]
+fn a_field_that_was_not_sent_or_is_null() {
+    fn all<T: InputType + Debug>(name: &'static str, value: &str) -> [Result<String, (String, bool)>; 3] {
+        ["".to_owned(), format!(r#","{name}":null"#), format!(r#","{name}":{value}"#)].map(|given| read(&given, move |sample| sample.read::<Maybe<T>>(name)))
+    }
+    let right = |given: &str| [Ok("Omitted".to_owned()), Ok("Null".to_owned()), Ok(format!("Given({given})"))];
+    assert_eq!(all::<i32>("count", "3"), right("3"));
+    assert_eq!(all::<String>("text", r#""a""#), right(r#""a""#));
+    assert_eq!(all::<Role>("role", r#""BOSS""#), right("Admin"));
+    assert_eq!(all::<Day>("day", r#""today""#), right("Day(0)"));
+    assert_eq!(all::<Vec<i32>>("numbers", "4"), right("[4]"));
+    assert_eq!(field::<Vec<Maybe<Role>>>("roles", r#"["GUEST", null]"#), Ok("[Given(Guest), Null]".to_owned()));
+    for (name, value) in [("count", r#""3""#), ("role", "1"), ("day", r#""tomorrow""#)] {
+        let wrong = (field::<Maybe<u32>>(name, value), field::<Option<u32>>(name, value));
+        assert!(wrong.0.is_err() && wrong.0 == wrong.1, "{wrong:?}");
+    }
+    // Where the type of the field has no null, one that is there is an error, and absent is absent.
+    assert_eq!(read("", |sample| sample.read::<Maybe<Vec<Role>>>("roles")), Ok("Omitted".to_owned()));
+    let null = read(r#","roles":null"#, |sample| sample.read::<Maybe<Vec<Role>>>("roles"));
+    assert_eq!(null, Err(("field `roles` of a representation of `Sample`: `[Role]!` cannot be null".to_owned(), false)));
+    // In an object that is a field.
+    let given = r#","home":{"role":null}"#;
+    assert_eq!(read(given, |sample| sample.within("home")?.read::<Maybe<Role>>("role")), Ok("Null".to_owned()));
+    assert_eq!(read(given, |sample| sample.within("home")?.read::<Maybe<String>>("name")), Ok("Omitted".to_owned()));
+}
+
 /// What no field of the type is called is a mistake of who reads it, whatever the representation
 /// has. A field of objects is no value to be read.
 #[test]
