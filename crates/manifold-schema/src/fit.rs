@@ -10,6 +10,7 @@ use crate::change::{Levels, called};
 use crate::error::{Error, ErrorList, Source, locate};
 use crate::schema::*;
 use crate::ty::TypeRef;
+use crate::value::Value;
 
 impl SchemaBuilder {
     /// Builds the schema that `contract` is the builder of, and holds this one to it: what a
@@ -30,12 +31,13 @@ impl SchemaBuilder {
     /// - operations start where the schema says. The code says the same, or nothing.
     ///
     /// What the code says for readers is not looked at, descriptions, deprecations and the directives
-    /// that it applies, nor are the fields that it gives an interface. The code need not be a schema by
+    /// that it applies and does not enforce, nor are the fields that it gives an interface. The code need not be a schema by
     /// itself.
     ///
     /// A directive that the schema applies and that the specification does not define has to have a
     /// rule in the code ([`enforce`](SchemaBuilder::enforce)), which takes the arguments that it has,
-    /// as the resolver of a field does. What one does that nobody enforces cannot be seen from outside,
+    /// as the resolver of a field does. Where the code applies one of those itself, the schema has to
+    /// apply it too, with the same arguments. What one does that nobody enforces cannot be seen from outside,
     /// so it is not passed over, unless the code says that it does nothing
     /// ([`ignore`](SchemaBuilder::ignore)).
     ///
@@ -152,6 +154,7 @@ impl<'a> Fit<'a> {
             let object = self.schema.type_named(ty).filter(|ty| !ty.is_built_in());
             let problem = match (object, field) {
                 (None, _) if self.schema.type_named(ty).is_some() => format!("`{ty}` is built in"),
+                (None, None) if self.schema.directive_named(ty).is_some() => format!("the schema has no type `{ty}`, and the directive is `@{ty}`"),
                 (None, _) => format!("the schema has no type `{ty}`"),
                 (Some(object), _) if object.kind() != TypeKind::Object => {
                     format!("`{ty}` is {}: what can be missing is an object type, or a field of one", article(object.kind()))
@@ -195,7 +198,44 @@ impl<'a> Fit<'a> {
             };
             self.wrong(None, format!("`@{name}` cannot be {what}: {problem}"));
         }
+        self.applied(&behind);
         self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, &self.missing, true));
+    }
+
+    /// The directives with a rule that the code applies, which the schema has to apply to the same. What
+    /// is written there is what holds, so a rule that is asked for in the code alone would be lost.
+    fn applied(&mut self, behind: &HashMap<Box<str>, Behind>) {
+        let (schema, code) = (self.schema, self.code);
+        let means_something = |applied: &Directive<'_>| matches!(behind.get(applied.name()), Some(Behind::Code(_) | Behind::Missing));
+        for own in code.types().iter().filter(|own| matches!(own.kind(), TypeKind::Object | TypeKind::Interface) && !own.is_built_in()) {
+            let Some(ty) = schema.type_named(own.name()) else { continue };
+            for applied in own.directives().iter().filter(means_something) {
+                if !self.applies(ty.directives(), applied) {
+                    self.wrong(self.origins.types[ty.id().index()], format!("type `{}` has `{applied}` in the code, and not in the schema", ty.name()));
+                }
+            }
+            for own in own.fields() {
+                let Some(field) = ty.field(own.name()) else { continue };
+                for applied in own.directives().iter().filter(means_something) {
+                    if !self.applies(field.directives(), applied) {
+                        let message = format!("field `{}.{}` has `{applied}` in the code, and not in the schema", ty.name(), field.name());
+                        self.wrong(self.origins.fields[field.id().index()], message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether one of `directives`, which the schema applies, says the same as `own`, which the code does.
+    fn applies(&self, directives: List<'a, Directive<'a>>, own: Directive<'_>) -> bool {
+        let made = |value: Option<&Value>, ty| value.and_then(|value| self.schema.coerce(value, ty, &|_| None).ok().flatten());
+        directives.iter().any(|applied| {
+            let same = |argument: InputValueDefinition<'_>| {
+                let of = |applied: Directive<'_>| made(applied.argument(argument.name()).or(argument.default_value()), argument.ty());
+                of(applied) == of(own)
+            };
+            applied.name() == own.name() && applied.definition().arguments().iter().all(same)
+        })
     }
 
     /// Where operations start. `told` is of which the code says it, and does not leave it to the

@@ -6,7 +6,7 @@
 //!
 //! | Written as | Asks about | Is asked |
 //! |---|---|---|
-//! | `fn(&Viewer, ..)` | the request | once, before anything is done for the field |
+//! | `fn(&Viewer, ..)` | the request | once at a field, before anything is done for it |
 //! | `fn(&Reader, &Viewer, ..)` | the object | for each object |
 //!
 //! * **It takes** context values by reference ([`Resource`]), up to four, after the object if it asks
@@ -96,9 +96,11 @@
 //! It is asked about each object of the type, however one is reached: as a field, in a list, as one of an
 //! interface or a union, from a load, as an event of a subscription, as an entity of a federated graph, or
 //! as the object that an operation starts at. An object that it says no to is not there, and neither its
-//! id nor its `__typename` is told. One that asks about the request is asked before the fields that return
-//! the type too, so that nothing is looked up in vain. On an interface it holds for each object type that
-//! implements it.
+//! id nor its `__typename` is told. On an interface it holds for each object type that implements it.
+//!
+//! One that asks about the request is asked before the fields that return the type too, so that nothing is
+//! looked up in vain, and then again for each object. A field of an interface or a union may return several
+//! types. It is asked before such a field if it stands before all of them.
 //!
 //! A rule is about reading. What a mutation has done is done, whoever may see the result: what must not
 //! happen takes a rule on the mutation's field. And a rule never makes a list shorter: to leave out what
@@ -363,6 +365,7 @@ pub mod form {
     message = "this is not a rule about a `{P}`",
     label = "not a rule here",
     note = "a rule is a function of a `&{P}` and references to context values, or of those alone, that returns `bool` or a `Result`, and is not `async`",
+    note = "a context value is of a type that implements `Resource`",
     note = "where `()` is asked about there is no object: a directive that asks about one is given for its type, with `SchemaBuilder::directive_on`"
 )]
 pub trait Rule<P, Form> {
@@ -528,6 +531,7 @@ impl Given {
     /// they are asked: what an interface has before what the type has, and what is applied before what is
     /// given in code. Returns the list of them.
     pub(crate) fn give(&self, map: &mut KernelMapBuilder, schema: &data::Schema) -> RuleList {
+        let mut made = HashMap::new();
         for (ty, _) in &self.types {
             let ty = schema.type_definition(*ty);
             if !matches!(ty.kind(), TypeKind::Object | TypeKind::Interface) {
@@ -538,7 +542,7 @@ impl Given {
         for ty in schema.types().iter().filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in()) {
             let mut of_type = Vec::new();
             for from in ty.interfaces().iter().chain([ty]) {
-                self.applied(map, schema, from.directives(), ty, ty.name(), &mut of_type);
+                self.applied(map, schema, &mut made, from.directives(), ty, ty.name(), &mut of_type);
                 of_type.extend(self.types.iter().filter(|(on, _)| *on == from.id()).map(|(_, rule)| rule.clone()));
             }
             of_type.iter().for_each(|rule| _ = map.type_rule(ty.id(), rule.kernel.clone()));
@@ -550,7 +554,7 @@ impl Given {
                 let mut of_field = Vec::new();
                 for from in ty.interfaces().iter().chain([ty]) {
                     let Some(field) = from.field(field.name()) else { continue };
-                    self.applied(map, schema, field.directives(), ty, &coordinate, &mut of_field);
+                    self.applied(map, schema, &mut made, field.directives(), ty, &coordinate, &mut of_field);
                     of_field.extend(self.fields.get(&(from.id(), field.name().into())).into_iter().flatten().cloned());
                 }
                 of_field.iter().for_each(|rule| _ = map.field_rule(field.id(), rule.kernel.clone()));
@@ -561,11 +565,26 @@ impl Given {
     }
 
     /// Adds to `rules` what `directives` stand for where they are applied to `object`, or to a field of it.
-    fn applied(&self, map: &mut KernelMapBuilder, schema: &data::Schema, directives: data::List<'_, data::Directive<'_>>, object: TypeDefinition<'_>, what: &str, rules: &mut Vec<Standing>) {
+    /// What is the same wherever it is applied is `made` once, and is then known to be one rule.
+    #[allow(clippy::too_many_arguments)]
+    fn applied(
+        &self,
+        map: &mut KernelMapBuilder,
+        schema: &data::Schema,
+        made: &mut HashMap<Box<str>, RuleKernel>,
+        directives: data::List<'_, data::Directive<'_>>,
+        object: TypeDefinition<'_>,
+        what: &str,
+        rules: &mut Vec<Standing>,
+    ) {
         for applied in directives.iter().filter(|applied| !applied.definition().is_built_in()) {
             let name = applied.to_string().into_boxed_str();
             // What an interface applies, its object types are often written with too.
             if rules.iter().any(|known| known.name == name) {
+                continue;
+            }
+            if let Some(kernel) = made.get(&name) {
+                rules.push(Standing { name, kernel: kernel.clone() });
                 continue;
             }
             let rule = self.directives.iter().find(|rule| *rule.name == *applied.name() && rule.on.is_none_or(|on| on == object.id()));
@@ -581,6 +600,9 @@ impl Given {
                 // A remark for who reads the schema.
                 None => continue,
             };
+            if rule.is_none_or(|rule| rule.on.is_none()) {
+                made.insert(name.clone(), kernel.clone());
+            }
             rules.push(Standing { name, kernel });
         }
     }
@@ -598,8 +620,8 @@ fn arguments_of(schema: &data::Schema, applied: data::Directive<'_>) -> Result<A
 
 /// Who may read what: for each object type and each of its fields, the rules that hold for it.
 ///
-/// It is what a review reads, and what a test can hold: written with `{}` it is a line for each, and a
-/// field that no rule stands before is `open`. So a field that somebody adds and gives no rule shows up in
+/// It is what a review reads, and what a test can hold: written with `{}` it is a line for each, as a file
+/// has them, and a field that no rule stands before is `open`. So a field that somebody adds and gives no rule shows up in
 /// the test as open, which is the moment to ask whether it is meant to be.
 ///
 /// ```
@@ -630,7 +652,8 @@ fn arguments_of(schema: &data::Schema, applied: data::Directive<'_>) -> Result<A
 /// ```
 ///
 /// A rule is called by its directive as it is applied, or by the path of its function. What a field returns
-/// is not said at the field: `Query.loans` above is open, and a `Loan` is not.
+/// is not said at the field: `Query.loans` above is open, and a `Loan` is not. Nor is what somebody else
+/// enforces, as a router does with `@authenticated`.
 #[derive(Clone, Debug, Default)]
 pub struct RuleList {
     entries: Vec<Entry>,
@@ -652,8 +675,8 @@ impl Entry {
 
 impl RuleList {
     /// Each object type that rules stand before, by its name, and each field of every object type, as
-    /// `Type.field`, with the names of the rules that hold for it in the order they are asked. Those of a
-    /// field begin with those of its type.
+    /// `Type.field`, with the names of the rules that hold for it: those of its type, and then its own, each
+    /// in the order they were given. (At a field those about the request are asked first.)
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[Box<str>])> {
         self.entries.iter().map(|entry| (&*entry.coordinate, &*entry.rules))
     }

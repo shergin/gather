@@ -85,6 +85,15 @@ impl RuleKernel {
         }
     }
 
+    /// Whether the two are one rule, which is shared, and not two that may say the same.
+    pub fn is(&self, other: &RuleKernel) -> bool {
+        match (self, other) {
+            (RuleKernel::Request(one), RuleKernel::Request(other)) => Arc::ptr_eq(one, other),
+            (RuleKernel::Object(one), RuleKernel::Object(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
+    }
+
     /// Asks the rule, of `row` if it is one that asks about an object.
     fn ask(&self, row: Row<'_>, context: &Context) -> Result<(), Failure> {
         match self {

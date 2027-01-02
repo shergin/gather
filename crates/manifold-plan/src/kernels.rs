@@ -62,7 +62,7 @@ pub struct KernelMap {
     /// is there.
     type_rules: Box<[Option<Arc<[RuleKernel]>>]>,
     /// By the number of a field: what has to say yes before the field is read. Those of its own, and
-    /// then those of the object type that it returns which ask about the request.
+    /// then those which ask about the request and stand before everything that it can return.
     field_rules: Box<[Vec<RuleKernel>]>,
     /// By the number of a field, for the fields of the subscription type: the kernel that
     /// opens a subscription to the field.
@@ -415,7 +415,8 @@ impl KernelMapBuilder {
     /// error and no object, not even its `__typename`.
     ///
     /// A rule that asks about the request is also asked before any field that is declared as the
-    /// type, so that nothing is looked up for a request that may see none of it.
+    /// type, so that nothing is looked up for a request that may see none of it. Where the same rule is
+    /// given for every object type of an interface or a union, it is asked before the fields of that too.
     ///
     /// It is for object types only. One that is meant for an interface is said of each object type
     /// that implements it.
@@ -593,15 +594,22 @@ impl KernelMapBuilder {
             return Err(ErrorList::new(self.errors));
         }
         // A rule about the request that stands before a type is asked before each field that returns
-        // it, after the field's own.
+        // it, after the field's own. So is one that stands before every type that a field of an
+        // interface or a union can return.
         for field in resolved(&schema).flat_map(|ty| ty.fields()) {
-            let of_type = self.type_rules[field.ty().named().index()].iter().filter(|rule| matches!(rule, RuleKernel::Request(_)));
-            let of_type: Vec<RuleKernel> = of_type.cloned().collect();
-            if !of_type.is_empty() {
+            let returns = schema.type_definition(field.ty().named());
+            let mut objects = objects_of(returns).filter(|object| object.id() == returns.id() || !self.rows[object.id().index()].is_some_and(is_nobody));
+            let Some(first) = objects.next() else { continue };
+            let mut before = self.type_rules[first.id().index()].clone();
+            before.retain(|rule| matches!(rule, RuleKernel::Request(_)));
+            for object in objects {
+                before.retain(|rule| self.type_rules[object.id().index()].iter().any(|other| rule.is(other)));
+            }
+            if !before.is_empty() {
                 if self.field_rules.len() <= field.id().index() {
                     self.field_rules.resize_with(field.id().index() + 1, Vec::new);
                 }
-                self.field_rules[field.id().index()].extend(of_type);
+                self.field_rules[field.id().index()].extend(before);
             }
         }
         // The query type has its rows, or the map would not be built.

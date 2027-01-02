@@ -1343,6 +1343,7 @@ impl SchemaBuilder {
     /// or as the object that an operation starts at. Where it says no there is an error of kind
     /// [`ErrorKind::Denied`](crate::ErrorKind) and no object, not even its `__typename`. One that asks about
     /// the request is asked before each field that is declared as the type too, and then nothing is looked up.
+    /// So is one that stands before every object type that a field of an interface or a union can return.
     ///
     /// Given for an interface it holds for each object type that implements it. A union has no rules: they
     /// stand before the fields that return it, or before its object types.

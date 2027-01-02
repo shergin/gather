@@ -164,8 +164,8 @@ to the files and returns everything that does not fit, each with its place in th
 - **A default** is the one of the files, and the code need not say it again. If it does, it says the
   same.
 
-Descriptions, deprecations and directives of the Rust types are not looked at. Their
-[rules](#rules) hold as they do without files.
+Descriptions and deprecations of the Rust types are not looked at, nor are their directives, but for
+those that stand for a rule. Their [rules](#rules) hold as they do without files.
 
 **A directive** that the files apply does something, or is said to do nothing. Otherwise a
 permission that is written in them could be lost, and nothing would tell. So `build` refuses each
@@ -183,9 +183,8 @@ files define for that has to be ignored. What the specification defines need not
 subgraph neither do the directives of the federation. Those that say who may read something, such as
 `@authenticated`, are for the router to enforce.
 
-It is the files that apply a directive. If a Rust type applies one that stands for a rule, and the
-files do not apply it there, the rule is not asked. Only [the list of rules](#the-list-of-rules)
-shows that.
+It is the files that apply a directive. If a Rust type applies one that stands for a rule, the files
+have to apply it there too, with the same arguments. `build` refuses it otherwise.
 
 **To move one type at a time**, name what is not there yet with `missing`: an object type, `Post`,
 or a field of one, `Query.search`. Clients see the whole schema, and what is missing is an error for
@@ -765,8 +764,9 @@ rules. They stand before its object types, or before the fields that return it.
 
 A rule about the request is also asked before each field that is declared as the type. If it says
 no, the field's resolver is not called: nothing is looked up, and a mutation does not run. A field
-that is declared as an interface or a union is resolved first, since it is not known before what it
-returns.
+that is declared as an interface or a union may return several types. The rule is asked before it if
+it stands before all of them, as one on the interface does. Otherwise the field is resolved first,
+since it is not known before what it returns.
 
 ### What a rule does not do
 

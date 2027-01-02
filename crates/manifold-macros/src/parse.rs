@@ -180,7 +180,8 @@ impl Cursor {
     }
 
     /// The same for an expression, where a `<` is a bracket after `::` or as the first
-    /// token, and says "less" or shifts anywhere else.
+    /// token, and says "less" or shifts anywhere else. A comma between the bars of a closure is one of
+    /// its parameters'.
     pub(crate) fn expression(&mut self) -> Vec<TokenTree> {
         self.up_to_comma(true)
     }
@@ -188,6 +189,18 @@ impl Cursor {
     fn up_to_comma(&mut self, expression: bool) -> Vec<TokenTree> {
         let (mut found, mut depth, mut arrow) = (Vec::new(), 0usize, false);
         while let Some(token) = self.bump() {
+            let begins = found.last().is_none_or(|last: &TokenTree| matches!(&*last.to_string(), "move" | "async"));
+            if expression && begins && matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '|') {
+                found.push(token);
+                while let Some(token) = self.bump() {
+                    let closes = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '|');
+                    found.push(token);
+                    if closes {
+                        break;
+                    }
+                }
+                continue;
+            }
             if let TokenTree::Punct(punct) = &token {
                 match punct.as_char() {
                     ',' if depth == 0 => break,
