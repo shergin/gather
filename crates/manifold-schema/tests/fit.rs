@@ -774,7 +774,7 @@ fn what_cannot_be_missing() {
     misfits(file, says, &names, &expected.iter().map(String::as_str).collect::<Vec<_>>());
     // What every schema has is none of this one's.
     for (name, ty) in [("Int", "Int"), ("__Type", "__Type"), ("__Type.name", "__Type")] {
-        misfit_without(file, says, &["T.b", name], &format!("`{name}` cannot be missing: the schema has no type `{ty}`"));
+        misfit_without(file, says, &["T.b", name], &format!("`{name}` cannot be missing: `{ty}` is built in"));
     }
 }
 
@@ -991,7 +991,6 @@ fn errors_of_the_code() {
 
 /// What is wrong with a text of the code is told by its place there, and not by one in the files.
 #[test]
-#[ignore = "the place is looked up in the files"]
 fn errors_in_the_texts_of_the_code() {
     let files = contract("type Query { a: Int } type T { a: Int }");
     let mut own = Schema::builder();
@@ -1007,7 +1006,6 @@ fn errors_in_the_texts_of_the_code() {
 /// A text of the code that cannot be read is told of: what it says is not known, also if all else
 /// fits.
 #[test]
-#[ignore = "it is passed over"]
 fn a_text_of_the_code_that_cannot_be_read() {
     let files = contract("type Query { a: Int }");
     let mut own = code(&files, "type Query { a: Int }");
@@ -1019,7 +1017,6 @@ fn a_text_of_the_code_that_cannot_be_read() {
 /// A type that something in the code leads to is in the code, or is said to be missing. This is so
 /// of every kind of type, and of every way to lead to one.
 #[test]
-#[ignore = "nothing is said of it"]
 fn types_that_the_code_names_and_does_not_have() {
     for (file, says) in [
         ("type Query { x: X } type X { a: Int }", "type Query { x: X }"),
@@ -1038,7 +1035,6 @@ fn types_that_the_code_names_and_does_not_have() {
 
 /// Code that adds to where operations start says where they do, as code that says all of it does.
 #[test]
-#[ignore = "what an extension says is passed over"]
 fn a_root_type_that_an_extension_of_the_code_says() {
     let types = "type A { a: Int } type B { a: Int } type Query { a: Int }";
     misfit(&format!("schema {{ query: Query ‹mutation: A› }} {types}"), &format!("extend schema {{ mutation: B }} {types}"), "mutations start at `A` in the schema, and at `B` in the code");

@@ -383,7 +383,7 @@ fn what_cannot_be_missing() {
         ("Color.RED", "`Color` is an enum: what can be missing is an object type, or a field of one"),
         ("Day", "`Day` is a scalar: what can be missing is an object type, or a field of one"),
         ("By.id", "`By` is an input object: what can be missing is an object type, or a field of one"),
-        ("__Type", "the schema has no type `__Type`"),
+        ("__Type", "`__Type` is built in"),
         ("Int", "the schema has no type `Int`"),
     ] {
         assert_eq!(wrong(&[name]), [format!("`{name}` cannot be missing: {problem}")], "{name}");

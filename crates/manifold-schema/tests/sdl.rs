@@ -510,7 +510,6 @@ fn extensions_of_nothing_and_of_another_kind() {
 
 /// An extension of a directive that nothing defines is one mistake, and one error.
 #[test]
-#[ignore = "the directive is also said to be not defined, at the same place"]
 fn an_extension_of_a_directive_that_is_not_there() {
     refused("type Query { a: Int } extend directive @‹d› @deprecated", "`@d` is extended, and is not defined");
     refused_together(&["type Query { a: Int } extend directive @‹d› @deprecated", "extend directive @d @deprecated"], "`@d` is extended, and is not defined");
@@ -519,7 +518,6 @@ fn an_extension_of_a_directive_that_is_not_there() {
 /// An extension that comes before a definition of another kind is one error, whatever it adds to
 /// the type.
 #[test]
-#[ignore = "what it adds is also said to be what the kind cannot have"]
 fn an_early_extension_of_another_kind() {
     let others = "type Query { a: Int } type A { a: Int } directive @d on SCALAR | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT";
     let kinds = [
