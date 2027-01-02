@@ -163,6 +163,9 @@ to the files and returns everything that does not fit, each with its place in th
   can be given for it.
 - **A default** is the one of the files, and the code need not say it again. If it does, it says the
   same.
+- **A scalar** that the files define has a Rust type behind it too. That may be [a type of a common
+  crate](#scalars), which is given [the name](#another-name-for-a-scalar) that the files have, or [one
+  of your own](#a-scalar-of-your-own).
 
 Descriptions and deprecations of the Rust types are not looked at, nor are their directives, but for
 those that stand for a rule. Their [rules](#rules) hold as they do without files.
@@ -618,6 +621,296 @@ reference or by value, lists, `Option`, `Result`, `Box` and `Arc`. The [README o
 has the options of the macros. Interfaces, unions, enums, input objects and scalars are derived from
 Rust types, with `Interface`, `Union`, `Enum`, `InputObject` and `Scalar`, or declared with
 `SchemaBuilder`. `Arguments` is derived for a struct of arguments.
+
+## Scalars
+
+The types of some common crates are scalars: a field returns one, and an argument is one, as with an
+`i32`. Each crate has a feature of its name, and none is on by default:
+
+```sh
+cargo add manifold --features chrono,uuid,rust_decimal
+```
+
+| Scalar | Written as | Feature | Types |
+|---|---|---|---|
+| `Time` | `"2027-01-02T15:04:05.25Z"` | `chrono` | `DateTime<Utc>`, `DateTime<FixedOffset>` |
+| | | `jiff` | `Timestamp` |
+| | | `time` | `OffsetDateTime`, `UtcDateTime` |
+| `Date` | `"2027-01-02"` | `chrono` | `NaiveDate` |
+| | | `jiff` | `civil::Date` |
+| | | `time` | `Date` |
+| `Duration` | `"P1DT2H30M"` | none | `std::time::Duration` |
+| | | `chrono` | `TimeDelta`, which is also `chrono::Duration` |
+| | | `jiff` | `SignedDuration` |
+| | | `time` | `Duration` |
+| `UUID` | `"550e8400-e29b-41d4-a716-446655440000"` | `uuid` | `Uuid` |
+| `URL` | `"https://example.com/"` | `url` | `Url` |
+| `Decimal` | `"12.50"` | `rust_decimal` | `Decimal` |
+
+```rust
+use std::time::Duration;
+
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use futures::executor::block_on;
+use manifold::{Object, Request, Schema, resolvers};
+use rust_decimal::Decimal;
+use uuid::Uuid;
+
+#[derive(Object)]
+struct Query { #[graphql(skip)] posts: Vec<Post> }
+
+#[derive(Object)]
+struct Post { id: Uuid, published: DateTime<Utc>, reading: Duration, price: Decimal }
+
+#[resolvers]
+impl Query {
+    fn post(&self, id: Uuid) -> Option<&Post> {
+        self.posts.iter().find(|post| post.id == id)
+    }
+
+    /// The posts of this day and of those after it.
+    fn since(&self, day: NaiveDate) -> Vec<&Post> {
+        self.posts.iter().filter(|post| post.published.date_naive() >= day).collect()
+    }
+
+    /// The posts that take no longer to read.
+    fn short(&self, #[graphql(default = "PT5M")] most: Duration) -> Vec<&Post> {
+        self.posts.iter().filter(|post| post.reading <= most).collect()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.register::<Query>();
+    let schema = b.build()?;
+    let definition = schema.definition().to_string();
+    assert!(definition.contains("since(day: Date!): [Post!]!"));
+    assert!(definition.contains(r#"short(most: Duration! = "PT5M"): [Post!]!"#));
+
+    let post = Post {
+        id: "550e8400-e29b-41d4-a716-446655440000".parse()?,
+        published: Utc.with_ymd_and_hms(2027, 1, 2, 15, 4, 5).unwrap(),
+        reading: Duration::from_secs(90 * 60),
+        price: Decimal::new(1250, 2),
+    };
+    let service = schema.serve().query(Query { posts: vec![post] }).build()?;
+
+    let document = "query ($day: Date!) {
+        since(day: $day) { id published reading price }
+        short { id }
+    }";
+    let day = r#"{ "day": "2027-01-02" }"#;
+    let reply = block_on(service.execute(document, None, Some(day), Request::default()));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"data":{"since":[{"id":"550e8400-e29b-41d4-a716-446655440000","#,
+            r#""published":"2027-01-02T15:04:05Z","reading":"PT1H30M","price":"12.50"}],"#,
+            r#""short":[]}}"#
+        )
+    );
+
+    // There is no such day, so the request is refused and nothing runs.
+    let document = r#"{ since(day: "2027-02-30") { id } }"#;
+    let reply = block_on(service.execute(document, None, None, Request::default()));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"errors":[{"message":"`\"2027-02-30\"` is not a value of `Date!`: "#,
+            r#"it is not a date, such as `2027-01-02`","locations":[{"line":1,"column":14}]}]}"#
+        )
+    );
+    Ok(())
+}
+```
+
+The application depends on the crates too, at the version that Manifold has: `chrono` 0.4, `jiff` 1,
+`rust_decimal` 1, `time` 0.3, `url` 2, `uuid` 1. Without the feature, or with another version, the
+compiler says that the type "has no GraphQL type".
+
+A scalar is written in one way, whichever type it comes from, and one schema may have several of
+them. A value that any of them has is then a value of the scalar. Where it is given to one that has
+it not, that is an error of the field: `-PT1M` to a `std::time::Duration`, in a schema that has a
+`TimeDelta` too.
+
+What may be different from what you expect:
+
+- **A `Time` needs its offset.** A text without one is refused. A time is written with the offset
+  that the value has, and with `Z` for none: a `DateTime<Utc>` is in UTC, whatever was given for it.
+  A type that has no offset is no scalar, such as `NaiveDateTime`, since nobody can say which moment
+  it is. The resolver says it, with `at.and_utc()`. A `DateTime<Local>` is returned as `at.to_utc()`
+  or `at.fixed_offset()`.
+- **A `Duration` has days, and nothing above them.** A day is 24 hours. Ten days are written `P10D`,
+  and 36 hours `P1DT12H`. Weeks are read: `P1W3D` is ten days. Years and months are refused, since
+  not all of them are as long. So are `"30s"` and `30`.
+- **A `Decimal` is a string**, since many clients read a number of JSON as a float, and lose digits.
+  It is read from a string or from a number, and keeps its digits: `12.50` is not `12.5`. One with
+  more digits than the type has room for is refused, and not rounded.
+- **A `URL` is normalized.** `https://example.com` comes back as `https://example.com/`. One without
+  its scheme is refused.
+- **A default is its text**, as `"PT5M"` above, and not a value of the Rust type. `build` refuses one
+  that the scalar does not read.
+
+### Another name for a scalar
+
+Clients name a scalar where they declare a variable, so a schema that they know keeps its names. If
+its [files](#starting-from-schema-files) have a `DateTime` and a `Uuid`, `register_scalar_as` gives
+the Rust types those names:
+
+```rust
+use chrono::{DateTime, Utc};
+use manifold::{Object, Schema};
+use uuid::Uuid;
+
+const BLOG: &str = "
+scalar DateTime
+scalar Uuid
+type Query { latest: Post! }
+type Post { id: Uuid!  published: DateTime! }
+";
+
+#[derive(Object)]
+struct Query { latest: Post }
+
+#[derive(Object)]
+struct Post { id: Uuid, published: DateTime<Utc> }
+
+fn main() -> Result<(), manifold::SchemaError> {
+    let mut b = Schema::builder();
+    b.files([("blog.graphql", BLOG)]);
+    b.register_scalar_as::<DateTime<Utc>>("DateTime");
+    b.register_scalar_as::<Uuid>("Uuid");
+    b.register::<Query>();
+    b.build()?;
+    Ok(())
+}
+```
+
+It comes after the files, and before the first type that has such a value. Each Rust type is told its
+name: a `DateTime<FixedOffset>` in the same schema is a `Time` until it is told too. Only the name is
+another. The values are written as the table has them. A schema without files is told in the same way.
+
+A Rust type has one name in a schema. If the files have a `DateTime` and a `Timestamp`, one of them
+is [a type of your own](#a-scalar-of-your-own) around a `DateTime<Utc>`, which reads with
+`ScalarType::read(value).map(Timestamp)` and writes with `ScalarType::write(&self.0, sink)`.
+
+`ID` is built in, and is no name for another type. If a row has a `Uuid` and the files have
+`id: ID!`, a method makes the one from the other: `fn id(&self) -> Id { Id(self.id.to_string()) }`.
+
+### A scalar of your own
+
+For any other type, and for another way to write one of these, derive `Scalar` and implement
+`ScalarType`: the name, how a value is read and how it is written. These are two that schemas often
+have, an integer of 64 bits and a value of any shape:
+
+```rust
+use futures::executor::block_on;
+use manifold::{Flow, Object, Request, Scalar, ScalarType, Schema, Sink, Value, resolvers};
+
+const COUNTER: &str = "
+scalar Int64
+scalar Any
+type Query { views(more: Int64! = 0): Int64!  echo(value: Any): Any }
+";
+
+#[derive(Scalar, Clone)]
+struct Int64(i64);
+
+impl ScalarType for Int64 {
+    const NAME: &'static str = "Int64";
+
+    fn read(value: &Value) -> Result<Int64, String> {
+        let number = match value {
+            Value::Int(digits) | Value::String(digits) => digits.parse().ok(),
+            _ => None,
+        };
+        number.map(Int64).ok_or("it is not an integer of 64 bits".to_owned())
+    }
+
+    fn write(&self, sink: &mut Sink) -> Flow {
+        sink.int(self.0)
+    }
+}
+
+#[derive(Scalar, Clone)]
+struct Any(Value);
+
+impl ScalarType for Any {
+    const NAME: &'static str = "Any";
+
+    fn read(value: &Value) -> Result<Any, String> {
+        Ok(Any(value.clone()))
+    }
+
+    fn write(&self, sink: &mut Sink) -> Flow {
+        sink.json(&json(&self.0))
+    }
+}
+
+/// `value` as JSON. Written with `{}` it is a literal of the schema's language.
+fn json(value: &Value) -> String {
+    match value {
+        Value::Enum(name) => format!("\"{name}\""),
+        Value::List(items) => {
+            let items: Vec<String> = items.iter().map(json).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(fields) => {
+            let field = |(name, value): &(Box<str>, Value)| {
+                format!("{}:{}", Value::String(name.clone()), json(value))
+            };
+            let fields: Vec<String> = fields.iter().map(field).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        // The rest is the same in both.
+        plain => plain.to_string(),
+    }
+}
+
+#[derive(Object)]
+struct Query { #[graphql(skip)] views: i64 }
+
+#[resolvers]
+impl Query {
+    fn views(&self, more: Int64) -> Int64 { Int64(self.views + more.0) }
+
+    fn echo(&self, value: Option<Any>) -> Option<Any> { value }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    b.files([("counter.graphql", COUNTER)]);
+    b.register::<Query>();
+    let query = Query { views: 9_007_199_254_740_992 };
+    let service = b.build()?.serve().query(query).build()?;
+
+    let document = "query ($any: Any) { views(more: 1) echo(value: $any) }";
+    let any = r#"{ "any": { "tags": ["a \"b\"", null], "size": 1.50 } }"#;
+    let reply = block_on(service.execute(document, None, Some(any), Request::default()));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        concat!(
+            r#"{"data":{"views":9007199254740993,"#,
+            r#""echo":{"tags":["a \"b\"",null],"size":1.50}}}"#
+        )
+    );
+    Ok(())
+}
+```
+
+**`Int` has 32 bits**, as the specification has it. A resolver may return an `i64` for one, and a
+number that does not fit is an error of the field. So a number that may be larger has its own scalar.
+This one is written as a number. A client that reads the numbers of JSON as floats, as JavaScript
+does, loses digits beyond 2^53: the number above is one less there. For such clients write it as a
+string, `sink.str(&self.0.to_string())`. It is read from either.
+
+**Any value** is read as the `Value` that it is, and written as JSON, which `Sink::json` checks. A
+`Map` is the same with a `read` that refuses what is no `Value::Object`. For a `serde_json::Value`,
+`read` is `serde_json::from_str(&json(value))`, and `write` is `sink.json(&self.0.to_string())`.
+
+The [README of
+`manifold-macros`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-macros/README.md#enums-scalars-input-objects-and-arguments)
+says what else `ScalarType` has: the URL of a specification, and a description.
 
 ## Rules
 
@@ -1524,7 +1817,8 @@ for each request from its context, when the field is first resolved; the documen
 - Rules that wait: `async` ones, and ones that ask a loader.
 - Rules about the arguments of a field, and about the values of an input object.
 - A schema that looks different to different callers.
-- Ready scalars for the types of common crates, such as dates and UUIDs.
+- Ready scalars for an integer of 64 bits and for JSON of any shape. Both are [written in the
+  guide](#a-scalar-of-your-own). Nor are there any for a time without an offset and for a time of day.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
 - Composition of a federated graph, and a router. `manifold::federation` makes a subgraph, and the
