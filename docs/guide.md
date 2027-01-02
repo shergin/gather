@@ -745,7 +745,8 @@ What may be different from what you expect:
   not all of them are as long. So are `"30s"` and `30`.
 - **A `Decimal` is a string**, since many clients read a number of JSON as a float, and lose digits.
   It is read from a string or from a number, and keeps its digits: `12.50` is not `12.5`. One with
-  more digits than the type has room for is refused, and not rounded.
+  more digits than the type has room for is refused, and not rounded. A whole number that comes as a
+  number in the variables loses its zeros, so `12.00` is `12`, and a string keeps them.
 - **A `URL` is normalized.** `https://example.com` comes back as `https://example.com/`. One without
   its scheme is refused.
 - **A default is its text**, as `"PT5M"` above, and not a value of the Rust type. `build` refuses one
