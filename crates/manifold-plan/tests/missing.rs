@@ -164,6 +164,13 @@ fn a_type_without_rows() {
     assert_eq!(ask(&service, "{ dog { name owner __typename } }"), failed("Query.dog", 3, r#"["dog"]"#, r#"{"dog":null}"#));
 }
 
+/// A kernel that says of what type its rows are fits a union and an interface with a missing type in
+/// it, which has no rows that could be of another.
+#[test]
+fn kernels_that_say_what_they_yield_beside_a_missing_type() {
+    assert_eq!(ask(&without_dogs(true), "{ dog { name } }"), failed("Query.dog", 3, r#"["dog"]"#, r#"{"dog":null}"#));
+}
+
 /// The same where a kernel says that its rows are of one type: they are those of the other object
 /// types, and the missing one has none.
 #[test]
