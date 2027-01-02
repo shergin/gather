@@ -21,12 +21,14 @@ one more than a request has.
 | File | What is in it |
 |---|---|
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
+| `src/rules.rs` | who is asking, and who may read what: a loan is for the reader who has the book, and lending is for librarians |
 | `src/loaders.rs` | lookups by key, one call for all the objects that ask: for one row, and for all the rows that belong to a key. The store answers in an order of its own, and the loaders put that in the order of the keys |
 | `src/date.rs` | `Date`, a scalar of the schema's own |
 | `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
 | `src/main.rs` | the address, and the server until Ctrl-C |
 | `tests/schema.graphql` | the contract: the schema that clients are written for, which tests hold the types to |
+| `tests/rules.txt` | the rules that stand before each type and each field, as they were reviewed, which a test holds the schema to |
 
 `App` in `src/app.rs` is the application as `manifold::server` sees it, a `Gate`. Its `admit` is
 asked about each request before the body is read, and answers with the context that resolvers read,
@@ -36,9 +38,9 @@ an observer as well, `Times` in the same file, which is told of its work and wri
 took.
 
 `app::library` puts the handler together. It asks `Service::lacking` whether the context that
-requests are given has every context value and loader that a resolver takes, and fails with the list
-of what it lacks. The viewer is added for each request, so the check is made with a context that has
-one.
+requests are given has every context value and loader that a resolver or a rule takes, and fails
+with the list of what it lacks. The viewer is added for each request, so the check is made with a
+context that has one.
 
 ## Requests
 
@@ -94,8 +96,9 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Autho
 out. A rating cannot be null, and `"rating": null` is refused with the code `CANNOT_BE_NULL`. Where
 the two mean the same, as in `NewReview`, a field is an `Option<T>`.
 
-A field that this reader may not see. The rest is answered, and the error has a code. The resolver
-fails with a `Problem`, the example's own type. What that displays is the message, and
+A field that this reader may not see. The rest is answered, and the error has a code. `email` is a
+plain member of the struct `Reader`, with a [rule](#who-may-read-what) before it. The rule fails with
+a `Problem`, the example's own type, as resolvers do. What that displays is the message, and
 `app::library` reads the code from the value:
 
 ```sh
@@ -136,6 +139,63 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Autho
 
 ```text
 no reader is known by this `Authorization`
+```
+
+## Who may read what
+
+The rules are functions in `src/rules.rs` that say yes or no. `src/schema.rs` gives them to what they
+stand before:
+
+| Rule | Asks about | Stands before |
+|---|---|---|
+| `own` | the reader that the field is of | `Reader.email` and `Reader.loans` |
+| `borrower` | the loan | every `Loan`, in whichever way it is reached |
+| `librarian` | the request | `Query.loans`, the loans of all readers |
+| `@hasRole(role: ..)` | the request | each mutation, where the schema itself says who it is for |
+
+What `reader-2` has at home, and a loan of `reader-3` by its id. `Query.node` knows nothing of rules,
+and the one on `Loan` holds there too:
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer reader-2' \
+  -d '{ "query": "{ me { loans { id due book { title } } } node(id: \"loan-2\") { id } }" }'
+```
+
+```json
+{"errors":[{"message":"this is not for you to see","locations":[{"line":1,"column":42}],"path":["node"],"extensions":{"code":"FORBIDDEN"}}],"data":{"me":{"loans":[{"id":"loan-1","due":"2027-01-15","book":{"title":"The Last Man"}}]},"node":null}}
+```
+
+The error says that there is a `loan-2`. An id that nothing has is null without one. `Reader.loans`
+has a rule of its own, though each loan has one, so that nobody hears whether a reader has any. What
+it says no to is not looked up either.
+
+Lending is for librarians. The rule is asked before the mutation runs, so nothing is lent here:
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer reader-2' \
+  -d '{ "query": "mutation { lend(book: \"book-1\", reader: \"reader-2\", due: \"2027-02-01\") { id } }" }'
+```
+
+```json
+{"errors":[{"message":"this is for librarians","locations":[{"line":1,"column":12}],"path":["lend"],"extensions":{"code":"FORBIDDEN"}}],"data":{"lend":null}}
+```
+
+With `Bearer reader-1`, a librarian, it is:
+
+```json
+{"data":{"lend":{"id":"loan-3"}}}
+```
+
+`tests/rules.txt` is the list of every type and field with the rules that hold for it. A field that
+somebody adds without a rule is `open` there, and a test fails until the list says so too. These are
+five of its lines:
+
+```text
+Reader.id: open
+Reader.name: open
+Reader.email: manifold_example::rules::own
+Reader.loans: manifold_example::rules::own
+Loan: manifold_example::rules::borrower
 ```
 
 ## Events
@@ -257,10 +317,11 @@ cargo test -p manifold-example
 `tests/http.rs` starts servers on free ports and speaks HTTP and WebSockets to them.
 `tests/service.rs` runs requests without a connection. It counts the calls of the loaders, and
 checks what the server is told of a request: its points, whether it was cut short, and why a field
-failed.
+failed. `tests/rules.rs` asks for loans as a reader who has the book, as one who has not, as a
+librarian and as nobody, and holds the schema to `tests/rules.txt`.
 
-It also compares the contract in `tests/schema.graphql` with the schema that the types make
-(`Schema::changes_to`). One test fails if the types break a client of the contract, and prints the
+`tests/service.rs` also compares the contract in `tests/schema.graphql` with the schema that the
+types make (`Schema::changes_to`). One test fails if the types break a client of the contract, and prints the
 changes that do. A server that takes the place of another needs that test, with the schema of the
 other server as the contract. A second test fails if anything is different at all, down to a
 description, so that the contract does not go stale.
