@@ -272,6 +272,43 @@ fn a_name_that_is_the_same_again() {
     assert_eq!(built(b).definition().to_string().matches("scalar ").count(), 3);
 }
 
+/// It is the name of one scalar, and not of every one that is called alike: another specification, or none,
+/// makes another one, which has its own name.
+#[test]
+fn a_name_for_one_of_two_scalars() {
+    macro_rules! clock {
+        ($name:ident, $specified:expr) => {
+            #[derive(Scalar)]
+            struct $name;
+
+            impl ScalarType for $name {
+                const NAME: &'static str = "Time";
+                const SPECIFIED_BY: Option<&'static str> = $specified;
+
+                fn read(_: &Value) -> Result<$name, String> {
+                    Ok($name)
+                }
+
+                fn write(&self, sink: &mut Sink) -> Flow {
+                    sink.str("noon")
+                }
+            }
+        };
+    }
+    clock!(Clock, Some("https://example.com/clock"));
+    clock!(Plain, None);
+    fn beside<T: ScalarType>() {
+        let mut b = empty();
+        b.register_scalar_as::<DateTime<Utc>>("DateTime");
+        let (clock, time) = (b.register_scalar::<T>(), b.register_scalar::<Timestamp>());
+        let names = [clock, time].map(|ty| b.data().name(ty.id()).to_owned());
+        assert_eq!(names, ["Time", "DateTime"]);
+        built(b);
+    }
+    beside::<Clock>();
+    beside::<Plain>();
+}
+
 /// Two Rust types of the scalar may be two scalars, if both are said to be. A value of the one is then no
 /// value of the other.
 #[test]
