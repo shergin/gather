@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use manifold::{Args, Arguments, Enum, EventStream, Failure, Id, InputObject, Interface, Load, Lookup, Object, Resource, Union, resolvers};
+use manifold::{Args, Arguments, Enum, EventStream, Failure, Id, InputObject, Interface, Load, Lookup, Maybe, Object, Resource, Union, resolvers};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::Shelf;
@@ -92,14 +92,14 @@ impl Reader {
     fn email(&self, viewer: &Viewer) -> Result<Option<&str>, Problem> {
         let asking = viewer.known()?;
         if asking.id != self.id && !asking.librarian {
-            return Err(Problem::Forbidden);
+            return Err(Problem::Forbidden("this is not for you to see"));
         }
         Ok(Some(&self.email))
     }
 }
 
 /// What a reader thought of a book.
-#[derive(Object)]
+#[derive(Object, Clone)]
 pub struct Review {
     pub id: Id,
     /// From 1 to 5.
@@ -249,19 +249,75 @@ pub struct NewReview {
     finished: Option<Date>,
 }
 
+/// What is to be different. What is left out stays as it is.
+// A `Maybe` tells null from what was left out. Here they are two things: `finished: null` takes the
+// day away. The other two cannot be null, and an `Option` would take null for left out and say
+// nothing. Everywhere else in this schema the two mean the same, and an `Option` is enough: a review
+// is added without a day whether `finished` is null or not there.
+#[derive(InputObject, Clone)]
+pub struct ReviewChanges {
+    /// From 1 to 5. It cannot be null.
+    rating: Maybe<i32>,
+    /// It cannot be null.
+    text: Maybe<String>,
+    /// Null takes the day away.
+    finished: Maybe<Date>,
+}
+
+impl ReviewChanges {
+    /// What becomes of `review`.
+    fn made(self, review: &Review) -> Result<Review, Problem> {
+        let mut review = review.clone();
+        if let Some(rating) = not_null("rating", self.rating)? {
+            review.rating = rated(rating)?;
+        }
+        if let Some(text) = not_null("text", self.text)? {
+            review.text = text;
+        }
+        match self.finished {
+            Maybe::Omitted => {}
+            Maybe::Null => review.finished = None,
+            Maybe::Given(day) => review.finished = Some(day),
+        }
+        Ok(review)
+    }
+}
+
+/// What was given for `field`, if anything was.
+fn not_null<T>(field: &'static str, given: Maybe<T>) -> Result<Option<T>, Problem> {
+    match given {
+        Maybe::Omitted => Ok(None),
+        Maybe::Null => Err(Problem::Null(field)),
+        Maybe::Given(value) => Ok(Some(value)),
+    }
+}
+
+fn rated(rating: i32) -> Result<i32, Problem> {
+    if (1..=5).contains(&rating) { Ok(rating) } else { Err(Problem::Invalid("a rating is from 1 to 5")) }
+}
+
 #[resolvers]
 impl Mutation {
     /// Adds a review by the reader who is asking.
     fn add_review(&self, review: NewReview, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Problem> {
         let reader = viewer.known()?;
-        if !(1..=5).contains(&review.rating) {
-            return Err(Problem::Invalid("a rating is from 1 to 5"));
-        }
-        if store.read().book(&review.book).is_none() {
-            return Err(Problem::NotFound(review.book));
-        }
         let NewReview { book, rating, text, finished } = review;
+        let rating = rated(rating)?;
+        if store.read().book(&book).is_none() {
+            return Err(Problem::NotFound(book));
+        }
         Ok(store.add_review(|id| Review { id, rating, text, finished, book_id: book, reader_id: reader.id.clone() }))
+    }
+
+    /// Changes a part of a review, for the reader who wrote it.
+    fn change_review(&self, id: Id, changes: ReviewChanges, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Problem> {
+        let reader = viewer.known()?;
+        store.change_review(&id, |review| {
+            if review.reader_id != reader.id {
+                return Err(Problem::Forbidden("this is not your review"));
+            }
+            changes.made(review)
+        })
     }
 }
 
@@ -309,9 +365,11 @@ impl Viewer {
 #[derive(Debug)]
 pub enum Problem {
     Unauthenticated,
-    Forbidden,
+    Forbidden(&'static str),
     NotFound(Id),
     Invalid(&'static str),
+    /// The field of this name was given null, and always has a value.
+    Null(&'static str),
 }
 
 impl Problem {
@@ -319,9 +377,10 @@ impl Problem {
     pub fn code(&self) -> &'static str {
         match self {
             Problem::Unauthenticated => "UNAUTHENTICATED",
-            Problem::Forbidden => "FORBIDDEN",
+            Problem::Forbidden(_) => "FORBIDDEN",
             Problem::NotFound(_) => "NOT_FOUND",
             Problem::Invalid(_) => "INVALID",
+            Problem::Null(_) => "CANNOT_BE_NULL",
         }
     }
 }
@@ -330,9 +389,9 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Problem::Unauthenticated => f.write_str("this is for readers who say who they are"),
-            Problem::Forbidden => f.write_str("this is not for you to see"),
             Problem::NotFound(id) => write!(f, "there is no `{id}`"),
-            Problem::Invalid(why) => f.write_str(why),
+            Problem::Forbidden(why) | Problem::Invalid(why) => f.write_str(why),
+            Problem::Null(field) => write!(f, "`{field}` cannot be null: leave it out, and it stays as it is"),
         }
     }
 }

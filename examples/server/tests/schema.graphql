@@ -101,6 +101,8 @@ interface Node {
 type Mutation {
   """Adds a review by the reader who is asking."""
   addReview(review: NewReview!): Review!
+  """Changes a part of a review, for the reader who wrote it."""
+  changeReview(id: ID!, changes: ReviewChanges!): Review!
 }
 
 input NewReview {
@@ -108,6 +110,16 @@ input NewReview {
   """From 1 to 5."""
   rating: Int!
   text: String! = ""
+  finished: Date
+}
+
+"""What is to be different. What is left out stays as it is."""
+input ReviewChanges {
+  """From 1 to 5. It cannot be null."""
+  rating: Int
+  """It cannot be null."""
+  text: String
+  """Null takes the day away."""
   finished: Date
 }
 

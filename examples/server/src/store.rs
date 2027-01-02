@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use manifold::{Id, Resource};
 use tokio::sync::broadcast;
 
-use crate::schema::{Author, Book, Genre, Reader, Review};
+use crate::schema::{Author, Book, Genre, Problem, Reader, Review};
 
 /// The store. Resolvers take it from the context and each loader holds it for itself, all of
 /// them as one `Arc<Store>`.
@@ -36,6 +36,10 @@ impl Store {
         self.tables.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn write(&self) -> RwLockWriteGuard<'_, Tables> {
+        self.tables.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The rows of a table that are `wanted`, as one query of a database finds them: in the order
     /// of the table, whatever they were asked for by, and with nothing in the place of one that is
     /// not there.
@@ -51,13 +55,22 @@ impl Store {
 
     /// Keeps a review, under an id that `review` is told, and tells whoever listens.
     pub fn add_review(&self, review: impl FnOnce(Id) -> Review) -> Arc<Review> {
-        let mut tables = self.tables.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut tables = self.write();
         let review = Arc::new(review(Id(format!("review-{}", tables.reviews.len() + 1))));
         tables.reviews.push(review.clone());
         // Told under the lock, so that reviews are heard of in their order. It fails if nobody
         // listens, and that is fine.
         let _ = self.added.send(review.clone());
         review
+    }
+
+    /// Puts what `change` makes of a review in its place. An answer that has the row as it was
+    /// keeps it.
+    pub fn change_review(&self, id: &Id, change: impl FnOnce(&Review) -> Result<Review, Problem>) -> Result<Arc<Review>, Problem> {
+        let mut tables = self.write();
+        let review = tables.reviews.iter_mut().find(|review| review.id == *id).ok_or_else(|| Problem::NotFound(id.clone()))?;
+        *review = Arc::new(change(review)?);
+        Ok(review.clone())
     }
 
     /// The reviews that are added from now on. A listener that falls more than 64 behind

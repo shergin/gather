@@ -21,7 +21,7 @@ one more than a request has.
 | File | What is in it |
 |---|---|
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
-| `src/loaders.rs` | lookups by key, one call for all the objects that ask: for one row, and for all the rows that belong to a key |
+| `src/loaders.rs` | lookups by key, one call for all the objects that ask: for one row, and for all the rows that belong to a key. The store answers in an order of its own, and the loaders put that in the order of the keys |
 | `src/date.rs` | `Date`, a scalar of the schema's own |
 | `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
@@ -77,6 +77,22 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Autho
 ```json
 {"data":{"addReview":{"id":"review-4","finished":"2026-12-30","book":{"title":"Frankenstein","averageRating":4}}}}
 ```
+
+A mutation that changes a part of something, for the reader who wrote the review. What is left out
+stays as it is, and null takes the day away:
+
+```sh
+curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -H 'Authorization: Bearer reader-2' \
+  -d '{ "query": "mutation ($changes: ReviewChanges!) { changeReview(id: \"review-4\", changes: $changes) { rating finished } }", "variables": { "changes": { "finished": null } } }'
+```
+
+```json
+{"data":{"changeReview":{"rating":3,"finished":null}}}
+```
+
+`ReviewChanges` in `src/schema.rs` has its fields as `Maybe<T>`, which tells null from what was left
+out. A rating cannot be null, and `"rating": null` is refused with the code `CANNOT_BE_NULL`. Where
+the two mean the same, as in `NewReview`, a field is an `Option<T>`.
 
 A field that this reader may not see. The rest is answered, and the error has a code. The resolver
 fails with a `Problem`, the example's own type. What that displays is the message, and
@@ -200,7 +216,7 @@ answered with the whole budget.
 The server writes its log to standard error, which is the terminal that `cargo run` was started in.
 There is a line for each reply: who asked, what it was charged, how many errors there were, and why
 it was cut short, if it was. Before it there is one for each call of a loader and one for the
-operation, as each ends, with how long it took. These are the first five requests above, and one for
+operation, as each ends, with how long it took. These are the first six requests above, and one for
 more copies than 1,000 points pay for:
 
 ```text
@@ -213,6 +229,8 @@ reader-2: manifold_example::loaders::BookById, keys: 1, time: 11.5µs
 reader-2: manifold_example::loaders::ReviewsByBook, keys: 1, time: 7.8µs
 reader-2: mutation, time: 169.2µs
 reader-2: points: 2, errors: 0
+reader-2: mutation, time: 64.1µs
+reader-2: points: 0, errors: 0
 reader-2: query, time: 24.0µs
 reader-2: points: 0, errors: 1
 nobody: refused at Validation, errors: 1

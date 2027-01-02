@@ -189,3 +189,53 @@ async fn the_types_stand_behind_the_contract() {
     let _ = held.execute(add, None, None, Request::new(&contexts[1])).await;
     assert_eq!(String::from_utf8(events.next().await.unwrap().to_json()).unwrap(), r#"{"data":{"reviewAdded":{"rating":1,"book":{"title":"The Last Man"}}}}"#);
 }
+
+/// What `reader` is answered who gives `changes` of a review that reader-2 wrote.
+async fn change(library: &Handler<App>, reader: &str, changes: &str) -> Response {
+    let app = library.gate();
+    let context = app.context(app.store.read().reader(&reader.into()).cloned());
+    let document = format!("mutation {{ changeReview(id: \"review-1\", changes: {changes}) {{ rating text finished }} }}");
+    match library.endpoint().service().execute(&document, None, None, Request::new(&context)).await {
+        Reply::Answered(response) => response,
+        refused => panic!("it is a request that can run: {refused:?}"),
+    }
+}
+
+/// Each change is made of what the one before it left.
+#[tokio::test]
+async fn what_is_left_out_stays_and_null_takes_it_away() {
+    let library = sample();
+    for (changes, review) in [
+        ("{}", r#"{"rating":5,"text":"It is alive.","finished":null}"#),
+        (r#"{ finished: "2026-12-30" }"#, r#"{"rating":5,"text":"It is alive.","finished":"2026-12-30"}"#),
+        (r#"{ rating: 4, text: "" }"#, r#"{"rating":4,"text":"","finished":"2026-12-30"}"#),
+        ("{ finished: null }", r#"{"rating":4,"text":"","finished":null}"#),
+    ] {
+        let response = change(&library, "reader-2", changes).await;
+        assert!(response.errors.is_empty(), "{changes}: {:?}", response.errors);
+        assert_eq!(String::from_utf8(response.data).unwrap(), format!(r#"{{"changeReview":{review}}}"#), "{changes}");
+    }
+}
+
+/// It is not taken for left out, and what is right beside it is not done either.
+#[tokio::test]
+async fn null_for_what_cannot_be_null_is_refused() {
+    let library = sample();
+    for (changes, field) in [(r#"{ text: "Changed.", rating: null }"#, "rating"), ("{ rating: 1, text: null }", "text")] {
+        let response = change(&library, "reader-2", changes).await;
+        assert!(matches!(response.errors[0].source(), Some(Problem::Null(name)) if *name == field), "{changes}: {:?}", response.errors);
+    }
+    let review = run(&library, r#"{ node(id: "review-1") { ... on Review { rating text } } }"#).await;
+    assert_eq!(review, r#"{"data":{"node":{"rating":5,"text":"It is alive."}}}"#);
+}
+
+/// A librarian, `reader-1`, may not do it either.
+#[tokio::test]
+async fn only_who_wrote_a_review_changes_it() {
+    let library = sample();
+    for (reader, code) in [("reader-1", "FORBIDDEN"), ("reader-3", "FORBIDDEN"), ("nobody", "UNAUTHENTICATED")] {
+        let response = change(&library, reader, "{ rating: 1 }").await;
+        assert_eq!(response.errors[0].source().map(Problem::code), Some(code), "{reader}: {:?}", response.errors);
+    }
+    assert_eq!(run(&library, r#"{ node(id: "review-1") { ... on Review { rating } } }"#).await, r#"{"data":{"node":{"rating":5}}}"#);
+}

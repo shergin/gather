@@ -167,6 +167,27 @@ async fn a_mutation_that_is_not_right_changes_nothing() {
     check(&ask(server, "", r#"{ node(id: "review-4") { id } }"#, "null").await, 200, r#"{"data":{"node":null}}"#);
 }
 
+/// A client sends the variables that it has, and a variable that it does not send is left out.
+#[tokio::test]
+async fn a_part_of_a_review_is_changed() {
+    let server = sample().await;
+    let document = r#"mutation ($rating: Int, $finished: Date) {
+        changeReview(id: "review-1", changes: { rating: $rating, finished: $finished }) { rating text finished }
+    }"#;
+    let changed = |review: &str| format!(r#"{{"data":{{"changeReview":{review}}}}}"#);
+    let given = ask(server, BOB, document, r#"{"finished":"2026-12-30"}"#).await;
+    check(&given, 200, &changed(r#"{"rating":5,"text":"It is alive.","finished":"2026-12-30"}"#));
+    let left_out = ask(server, BOB, document, r#"{"rating":4}"#).await;
+    check(&left_out, 200, &changed(r#"{"rating":4,"text":"It is alive.","finished":"2026-12-30"}"#));
+    let null = ask(server, BOB, document, r#"{"finished":null}"#).await;
+    check(&null, 200, &changed(r#"{"rating":4,"text":"It is alive.","finished":null}"#));
+
+    let refused = ask(server, BOB, document, r#"{"rating":null}"#).await;
+    let message = "`rating` cannot be null: leave it out, and it stays as it is";
+    let error = format!(r#"{{"message":"{message}","locations":[{{"line":2,"column":9}}],"path":["changeReview"],"extensions":{{"code":"CANNOT_BE_NULL"}}}}"#);
+    check(&refused, 294, &format!(r#"{{"errors":[{error}],"data":null}}"#));
+}
+
 #[tokio::test]
 async fn a_request_that_is_not_right_is_refused() {
     let server = sample().await;
