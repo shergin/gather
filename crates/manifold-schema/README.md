@@ -81,7 +81,8 @@ introspection.
   `__schema` and `__type` are fields of the schema that no type lists: `TypeDefinition::selects`
   finds them.
 - A schema does not change once it is built.
-- The values of a custom scalar are not checked: only the code of the scalar knows what they are.
+- The values of a custom scalar are not checked, unless it is given a check (`TypeDraft::check`):
+  only the code of the scalar knows what they are.
 
 ## Status
 
