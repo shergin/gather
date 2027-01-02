@@ -505,6 +505,15 @@ fn a_no_takes_as_much_with_it_as_it_must() {
     }
 }
 
+/// A field of the root that is never null leaves no data, and is told of itself.
+#[test]
+fn a_no_at_a_field_of_the_root_that_is_never_null() {
+    for stored in [false, true] {
+        let guarded = Guarded::pure(stored, Ty::OBJECT.non_null(), object(|node: &Node| &node.kids[0]));
+        guarded.holds(&node(9, &[1]), &[1], "null", &[(1, r#"["to"]"#.to_owned())], &[1]);
+    }
+}
+
 /// An item that may not be read is a null with an error, and takes a list that has no nulls. It never
 /// makes the list shorter.
 #[test]
