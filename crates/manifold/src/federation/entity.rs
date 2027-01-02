@@ -56,15 +56,18 @@ impl<'a> Representation<'a> {
 
     /// The object that the field named `name` is, for the fields that are in it: of a key
     /// `"id organization { id }"` the second is `user.within("organization")?.read("id")`. It is an
-    /// error if there is none, as a key always has one. Where there may be none, this is
-    /// [`maybe_within`](Self::maybe_within).
+    /// error if there is none.
+    ///
+    /// This is for an object of the key, which is always sent. One that a field `@requires` is read
+    /// with [`maybe_within`](Self::maybe_within), also where its type has no null: it is not sent
+    /// unless the request asks for that field.
     pub fn within(&self, name: &str) -> Result<Representation<'a>, Failure> {
         self.maybe_within(name)?.ok_or_else(|| self.wrong(name, "it is not an object"))
     }
 
     /// The object that the field named `name` is, or `None` if it is null or was not sent. This
-    /// is for an object that a field `@requires`: it may be null where it comes from, and the
-    /// router sends it only if the request asks for the field that requires it.
+    /// is for an object that a field `@requires`: the router sends it only if the request asks for
+    /// the field that requires it, and it may be null where it comes from.
     ///
     /// ```
     /// use manifold::federation::{Subgraph, external, requires, shareable};
@@ -113,9 +116,19 @@ impl<'a> Representation<'a> {
     }
 
     /// The objects of the list that the field named `name` is, in their order, or `None` if it is
-    /// null or was not sent, which is not the same as an empty list: of
-    /// `@requires(fields: "items { price }")` each is one of the items. A list with a null in it, or
+    /// null or was not sent, which is not the same as an empty list. A list with a null in it, or
     /// with lists, is an error, and is in [`value`](Self::value).
+    ///
+    /// ```
+    /// use manifold::Failure;
+    /// use manifold::federation::Representation;
+    ///
+    /// /// What `@requires(fields: "items { price }")` brings of an order.
+    /// fn prices(order: Representation<'_>) -> Result<Option<Vec<f64>>, Failure> {
+    ///     let Some(items) = order.each_within("items")? else { return Ok(None) };
+    ///     items.iter().map(|item| item.read("price")).collect::<Result<_, _>>().map(Some)
+    /// }
+    /// ```
     pub fn each_within(&self, name: &str) -> Result<Option<Vec<Representation<'a>>>, Failure> {
         let (ty, items) = match self.field(name)? {
             (_, None | Some(Value::Null)) => return Ok(None),
