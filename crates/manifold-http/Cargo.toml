@@ -12,9 +12,9 @@ readme = "README.md"
 
 [dependencies]
 # Published together with the crates below it, whose interfaces still change.
-manifold-syntax = { version = "=0.2.2", path = "../manifold-syntax" }
-manifold-plan = { version = "=0.2.2", path = "../manifold-plan" }
-manifold-engine = { version = "=0.2.2", path = "../manifold-engine" }
+manifold-syntax = { version = "=0.3.0", path = "../manifold-syntax" }
+manifold-plan = { version = "=0.3.0", path = "../manifold-plan" }
+manifold-engine = { version = "=0.3.0", path = "../manifold-engine" }
 # Reads the JSON of a request's body: a lexer that this crate drives.
 hifijson = { version = "0.5", default-features = false, features = ["alloc"] }
 
@@ -24,7 +24,7 @@ hifijson = { version = "0.5", default-features = false, features = ["alloc"] }
 # dev-dependency that has only a path out of what it publishes.
 manifold = { path = "../manifold" }
 # Gives a scalar of the tests' schema its check.
-manifold-schema = { version = "=0.2.2", path = "../manifold-schema" }
+manifold-schema = { version = "=0.3.0", path = "../manifold-schema" }
 
 [lints]
 workspace = true
