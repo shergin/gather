@@ -1276,6 +1276,13 @@ impl SchemaBuilder {
         self.finish()
     }
 
+    /// Whether the directive named `directive` is applied to a field with something given for
+    /// `argument`. It is asked before the fields are lowered.
+    #[cfg(feature = "federation")]
+    pub(crate) fn gives(&self, directive: &str, argument: &str) -> bool {
+        self.fields.iter().flat_map(|field| &field.directives).any(|applied| applied.gives(directive, argument))
+    }
+
     /// Gives the schema as data every field that was declared, with its arguments and its
     /// directives: the last thing it is told.
     pub(crate) fn lower(&mut self) {

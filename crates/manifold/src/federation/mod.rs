@@ -111,7 +111,7 @@ mod key;
 use std::sync::{Arc, OnceLock};
 
 use manifold_engine::{AnyRow, Failure, RowType};
-use manifold_schema::TypeId;
+use manifold_schema::{self as data, OperationType, TypeId};
 
 use crate::load::Loader;
 use crate::resolve::{Member, Object};
@@ -149,6 +149,10 @@ impl Subgraph {
     /// to them, and the `@link`. What the federation itself defines is left out, from `@key` to
     /// `_Entity`, since whoever reads this has those definitions.
     /// [`Schema::definition`] has them.
+    ///
+    /// An input object that is `@oneOf` brings the definition of that, without which a graph is
+    /// not composed. The graph's own clients are not told of it all the same: to them it is an
+    /// input object whose fields are all optional.
     pub fn sdl(&self) -> &str {
         &self.sdl
     }
@@ -306,6 +310,10 @@ impl SubgraphBuilder {
     ///   [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
     /// - a `query` that is not where queries start;
+    /// - a type named `Query`, `Mutation` or `Subscription` that is not where those start, since a
+    ///   graph goes by the names;
+    /// - a query type with no field but the two that this adds, if another type has a field of
+    ///   it: there is no such type in the graph then;
     /// - a schema that defines a directive `@link` of its own, or where it has entities a `@key`.
     ///   Any other directive of the federation that a schema defines itself is its own.
     pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {
@@ -331,10 +339,13 @@ impl SubgraphBuilder {
         let service = Arc::new(Service(OnceLock::new()));
         Self::fields(b, query, &set, &service);
 
+        // Two things need a later version than the directive has that says them.
+        let interface_key = set.entities.iter().any(|entity| entity.find.is_interface()).then_some(directive::INTERFACE_KEY);
+        let label = b.gives("override", "label").then_some(directive::LABEL);
+        let least = interface_key.max(label).unwrap_or(0);
         // From here on the schema has every directive that anything of it was given.
         b.lower();
-        let interface_key = set.entities.iter().any(|entity| entity.find.is_interface());
-        let mut defined = directive::define(b.data(), !set.entities.is_empty(), interface_key);
+        let mut defined = directive::define(b.data(), !set.entities.is_empty(), least);
         let root = b.data().name(query.id()).to_owned();
         defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
         defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));
@@ -346,13 +357,20 @@ impl SubgraphBuilder {
             let mut wrong = if keyed { held.wrong_in(schema) } else { Vec::new() };
             if schema.query_type().id() != query.id() {
                 wrong.push(format!("queries start at `{}`, and a subgraph answers at `{root}`", schema.query_type().name()));
+            } else {
+                wrong.extend(wrong_roots(schema));
             }
             wrong
         });
 
         let schema = schema.finish()?;
         let defined: Vec<&str> = defined.iter().map(String::as_str).collect();
-        let sdl: Arc<str> = schema.definition().without(&defined).to_string().into();
+        let mut text = schema.definition().without(&defined).to_string();
+        // The language has this one, and composition takes it only from a text that defines it.
+        if schema.definition().types().iter().any(|ty| ty.is_one_of()) {
+            text += "\n\ndirective @oneOf on INPUT_OBJECT";
+        }
+        let sdl: Arc<str> = text.into();
         let first = set.schema.set(schema.definition().clone()).is_ok() && service.0.set(sdl.clone()).is_ok();
         assert!(first, "a subgraph is of one schema");
         Ok(Subgraph { schema, sdl })
@@ -388,4 +406,24 @@ impl Service {
     fn sdl(&self) -> &str {
         self.0.get().expect("a schema that answers requests is built")
     }
+}
+
+/// What is wrong with the root types of `schema`, where a graph is composed of it. Composition
+/// finds them by their names, and has no query type of a subgraph that says nothing of its own
+/// there.
+fn wrong_roots(schema: &data::Schema) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (operation, name) in [(OperationType::Query, "Query"), (OperationType::Mutation, "Mutation"), (OperationType::Subscription, "Subscription")] {
+        if schema.type_named(name).is_some_and(|ty| schema.root(operation).is_none_or(|root| root.id() != ty.id())) {
+            wrong.push(format!("type `{name}` is not where {operation} operations start, and a graph goes by the name: it has to have another"));
+        }
+    }
+    let query = schema.query_type();
+    if query.fields().iter().all(|field| ["_service", "_entities"].contains(&field.name())) {
+        for field in schema.types().iter().flat_map(|ty| ty.fields()).filter(|field| field.ty().named() == query.id()) {
+            let (ty, field, query) = (field.parent().name(), field.name(), query.name());
+            wrong.push(format!("`{ty}.{field}` is of `{query}`, which has no field of its own, and is not in the graph then: it has to have one"));
+        }
+    }
+    wrong
 }

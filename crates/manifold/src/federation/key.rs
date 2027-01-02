@@ -17,7 +17,8 @@ impl Key {
     }
 
     /// Whether `ty`, a type of `schema`, can have this key, or what is wrong: a field that it
-    /// has not, or one that no key can have. Composition refuses the same.
+    /// has not, or one that no key can have. Composition refuses the same, but for a list, which
+    /// the federation's documentation forbids and its composition lets pass.
     pub(super) fn fits(&self, schema: &Schema, ty: TypeDefinition<'_>) -> Result<(), String> {
         for (name, inner) in &self.0 {
             let coordinate = format_args!("`{}.{name}`", ty.name());
@@ -45,10 +46,11 @@ impl FromStr for Key {
 
     fn from_str(text: &str) -> Result<Key, String> {
         let is_name = |word: &str| !word.starts_with(|first: char| first.is_ascii_digit()) && word.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
-        let spaced = text.replace('{', " { ").replace('}', " } ").replace(',', " ");
+        let spaced = text.replace('{', " { ").replace('}', " } ");
         // Every selection that is open, from the key itself to the one that is being read.
         let mut open = vec![Key::default()];
-        for word in spaced.split_whitespace() {
+        // What the language passes over, and no other blank of Unicode's.
+        for word in spaced.split([' ', '\t', '\n', '\r', ',', '\u{feff}']).filter(|word| !word.is_empty()) {
             let level = open.len();
             let current = &mut open[level - 1].0;
             match word {

@@ -61,6 +61,14 @@ impl Directive {
     }
 }
 
+#[cfg(feature = "federation")]
+impl Directive {
+    /// Whether this is the directive named `name`, with something given for `argument`.
+    pub(crate) fn gives(&self, name: &str, argument: &str) -> bool {
+        *self.name == *name && self.arguments.iter().any(|(given, _)| **given == *argument)
+    }
+}
+
 /// A directive is a list of one, where a list of them is asked for.
 impl IntoIterator for Directive {
     type Item = Directive;

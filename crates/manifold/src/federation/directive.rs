@@ -17,7 +17,9 @@ pub fn reference(fields: &str) -> Directive {
 }
 
 /// `@external`, on a field that another subgraph answers for: it is here because something of
-/// this schema [`requires`] or [`provides`] it, or has it in its key.
+/// this schema [`requires`] or [`provides`] it, or has it in its key. One that nothing uses is
+/// refused when the graph is composed. In a key it is for a type that no field here yields: the
+/// router could not go on from an object whose key it was not given.
 ///
 /// The field has to have the type that it has there. The router brings it only where something
 /// needs it, so an object here may be without one. If the type is non-null, the struct keeps an
@@ -56,8 +58,9 @@ pub fn requires(fields: &str) -> Directive {
 }
 
 /// `@provides(fields: ..)`, on a field that yields an entity: along this way this subgraph
-/// answers for these fields of it too, which are [`external`] otherwise. That the entity has such
-/// fields is checked when the graph is composed, and not here.
+/// answers for these fields of it too, which are [`external`] otherwise. In the subgraph that they
+/// belong to they have to be [`shareable`]. That the entity has such fields is checked when the
+/// graph is composed, and not here.
 pub fn provides(fields: &str) -> Directive {
     Directive::new("provides").argument("fields", fields)
 }
@@ -93,7 +96,9 @@ pub fn interface_object() -> Directive {
     Directive::new("interfaceObject")
 }
 
-/// `@authenticated`, on what the router gives to callers only that have said who they are.
+/// `@authenticated`, on what the router gives to callers only that have said who they are. On an
+/// interface, a field of one or an [`interface_object`] it is refused when the graph is composed,
+/// and so are [`requires_scopes`] and [`policy`].
 pub fn authenticated() -> Directive {
     Directive::new("authenticated")
 }
@@ -177,7 +182,8 @@ const DEFINITIONS: [Definition; 18] = [
     definition("interfaceObject", 3, None, " on OBJECT"),
     definition("key", 0, FIELD_SET, "(fields: federation__FieldSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE"),
     definition("listSize", 9, None, "(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION"),
-    definition("override", 7, None, "(from: String!, label: String) on FIELD_DEFINITION"),
+    // Its `label` is there since `LABEL`.
+    definition("override", 0, None, "(from: String!, label: String) on FIELD_DEFINITION"),
     definition("policy", 6, Some("federation__Policy"), "(policies: [[federation__Policy!]!]!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM"),
     definition("provides", 0, FIELD_SET, "(fields: federation__FieldSet!) on FIELD_DEFINITION"),
     definition("requires", 0, FIELD_SET, "(fields: federation__FieldSet!) on FIELD_DEFINITION"),
@@ -200,14 +206,16 @@ const LINK: &str = "
 ";
 
 /// The version 2 that takes a key on an interface first.
-const INTERFACE_KEY: u32 = 3;
+pub(super) const INTERFACE_KEY: u32 = 3;
+/// The version 2 that has the argument `label` of `@override` first.
+pub(super) const LABEL: u32 = 7;
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation
-/// that it uses, and links the first version that has them all. A directive that the schema
+/// that it uses, and links the first version that has them all, which is `least` at least. A directive that the schema
 /// defines itself is its own, whatever its name, but for the two that a subgraph is made with:
 /// `@link`, and where it has `entities`, `@key`. Returns the schema coordinates of what it
 /// defined.
-pub(super) fn define(data: &mut data::SchemaBuilder, entities: bool, interface_key: bool) -> Vec<String> {
+pub(super) fn define(data: &mut data::SchemaBuilder, entities: bool, least: u32) -> Vec<String> {
     let link = data.directive_named("link");
     let named: Vec<&str> = data.undefined_directives().collect();
     let used: Vec<&Definition> = DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)).collect();
@@ -221,7 +229,7 @@ pub(super) fn define(data: &mut data::SchemaBuilder, entities: bool, interface_k
     if !own.contains(&"link") {
         text += LINK;
         defined.extend(["@link", "link__Import", "link__Purpose"].map(str::to_owned));
-        let version = used.iter().map(|definition| definition.since).chain(interface_key.then_some(INTERFACE_KEY)).max().unwrap_or(0);
+        let version = used.iter().map(|definition| definition.since).fold(least, u32::max);
         let imports: Vec<Value> = used.iter().map(|definition| Value::from(format!("@{}", definition.name))).collect();
         data.apply(link).argument("url", format!("https://specs.apollo.dev/federation/v2.{version}")).argument("import", imports);
     }
