@@ -56,13 +56,14 @@
 //! ([`SchemaBuilder::field`]). [`resolve`] lists the forms a resolver takes, and [`param`]
 //! what it may take besides its parent.
 //!
-//! What serves a schema comes with a feature, and none is on by default: this crate brings no
-//! runtime unless it is asked to.
+//! What serves a schema comes with a feature, and so does what makes it a part of a federated
+//! graph. None is on by default: this crate brings no runtime unless it is asked to.
 //!
 //! | Feature | Module | What it is |
 //! |---|---|---|
 //! | `http` | `manifold::http` | GraphQL over HTTP, server-sent events and WebSockets with no I/O, for a server that is there already |
 //! | `server` | `manifold::server` | a server on tokio and hyper; it turns `http` on |
+//! | `federation` | `manifold::federation` | a schema as a subgraph of a federated graph: entities, found by their keys |
 //!
 //! Under a schema there is the plan of one operation, which can be put together by hand
 //! too, one field at a time, with [`OperationBuilder`], and run with
@@ -113,6 +114,8 @@ struct Readme;
 
 mod build;
 mod directive;
+#[cfg(feature = "federation")]
+pub mod federation;
 mod load;
 mod output;
 pub mod param;

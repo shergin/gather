@@ -1,0 +1,195 @@
+//! The directives of the federation: a function for each that is applied to a part of a
+//! schema, and their definitions, for a schema that uses them.
+
+use manifold_schema::{self as data, Value};
+
+use crate::directive::Directive;
+
+/// `@key(fields: .., resolvable: false)`, on an object type that this subgraph only refers to:
+/// the router knows such an object by `fields`, and asks another subgraph for the rest of it. A
+/// type that this subgraph finds by its key is an
+/// [`entity`](crate::federation::SubgraphBuilder::entity) instead.
+pub fn reference(fields: &str) -> Directive {
+    Directive::new("key").argument("fields", fields).argument("resolvable", false)
+}
+
+/// `@external`, on a field that another subgraph answers for: it is here because something of
+/// this schema [`requires`] or [`provides`] it, or has it in its key.
+pub fn external() -> Directive {
+    Directive::new("external")
+}
+
+/// `@requires(fields: ..)`, on a field of an entity whose resolver needs these fields of the
+/// entity, which are [`external`]. The router brings them in the entity's representation, and
+/// the entity's loader has them from there.
+pub fn requires(fields: &str) -> Directive {
+    Directive::new("requires").argument("fields", fields)
+}
+
+/// `@provides(fields: ..)`, on a field that yields an entity: along this way this subgraph
+/// answers for these fields of it too, which are [`external`] otherwise.
+pub fn provides(fields: &str) -> Directive {
+    Directive::new("provides").argument("fields", fields)
+}
+
+/// `@shareable`, on a field that other subgraphs answer for too, each with the same value, or on
+/// an object type of which that is true of every field.
+pub fn shareable() -> Directive {
+    Directive::new("shareable")
+}
+
+/// `@override(from: ..)`, on a field that this subgraph answers for from now on, in the place of
+/// the subgraph named `from`, which may still have it. With the argument `label` it does so for
+/// a part of the requests: `overrides("users").argument("label", "percent(5)")`.
+pub fn overrides(from: &str) -> Directive {
+    Directive::new("override").argument("from", from)
+}
+
+/// `@inaccessible`, on a part of the schema that is for the other subgraphs, and that the graph's
+/// clients do not see.
+pub fn inaccessible() -> Directive {
+    Directive::new("inaccessible")
+}
+
+/// `@tag(name: ..)`, on a part of the schema that the graph's tools are to know by a name.
+pub fn tag(name: &str) -> Directive {
+    Directive::new("tag").argument("name", name)
+}
+
+/// `@interfaceObject`, on an object type that is an interface in another subgraph: the fields that
+/// it has here are then fields of every object type that implements the interface there. It is
+/// an entity like any other, by the key that the interface has.
+pub fn interface_object() -> Directive {
+    Directive::new("interfaceObject")
+}
+
+/// `@authenticated`, on what the router gives to callers only that have said who they are.
+pub fn authenticated() -> Directive {
+    Directive::new("authenticated")
+}
+
+/// `@requiresScopes(scopes: ..)`, on what the router gives to callers only that have every scope of
+/// one of these lists.
+pub fn requires_scopes(scopes: Vec<Vec<&str>>) -> Directive {
+    Directive::new("requiresScopes").argument("scopes", scopes)
+}
+
+/// `@policy(policies: ..)`, on what the router gives to callers only that meet every policy of one of
+/// these lists.
+pub fn policy(policies: Vec<Vec<&str>>) -> Directive {
+    Directive::new("policy").argument("policies", policies)
+}
+
+/// `@cost(weight: ..)`, on what the router is to count as this much when it estimates what an
+/// operation costs. What a field costs in this server's own budget is another thing, and is
+/// said with `#[graphql(cost = ..)]`.
+pub fn cost(weight: i32) -> Directive {
+    Directive::new("cost").argument("weight", weight)
+}
+
+/// `@listSize`, on a field that is a list, for the same estimate. What it says is in its arguments,
+/// none of which has to be given: `list_size().argument("slicingArguments", vec!["first"])`.
+pub fn list_size() -> Directive {
+    Directive::new("listSize")
+}
+
+/// `@cacheTag(format: ..)`, on a field of the query type or an entity: what the router's cache knows
+/// the answer by, for when it is to forget it.
+pub fn cache_tag(format: &str) -> Directive {
+    Directive::new("cacheTag").argument("format", format)
+}
+
+/// `@context(name: ..)`, on a type whose fields the fields below it may ask for under this name,
+/// with [`from_context`].
+pub fn context(name: &str) -> Directive {
+    Directive::new("context").argument("name", name)
+}
+
+/// `@fromContext(field: ..)`, on an argument that the router gives the value of a field above it:
+/// `from_context("$user { currency }")`. The argument is one that may be null.
+pub fn from_context(field: &str) -> Directive {
+    Directive::new("fromContext").argument("field", field)
+}
+
+/// A directive of the federation, as a schema that uses it defines it.
+struct Definition {
+    name: &'static str,
+    /// The version 2 that has it as it is here first.
+    since: u32,
+    /// A scalar that its arguments are of. A schema has it under the name of what is not
+    /// imported.
+    scalar: Option<&'static str>,
+    /// What follows its name.
+    rest: &'static str,
+}
+
+const fn definition(name: &'static str, since: u32, scalar: Option<&'static str>, rest: &'static str) -> Definition {
+    Definition { name, since, scalar, rest }
+}
+
+const FIELD_SET: Option<&str> = Some("federation__FieldSet");
+
+/// Every directive of the federation that a schema applies, in the order of their names.
+///
+/// Composition takes a definition that says less than its own, with fewer places or an optional
+/// argument left out, and none that says more. So where the versions differ, what is here is
+/// true of every version from `since` on: `@shareable` may be repeated since 2.2, and cannot be
+/// here; `@tag` may stand on a schema in later versions, and cannot here.
+const DEFINITIONS: [Definition; 18] = [
+    definition("authenticated", 5, None, " on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM"),
+    definition("cacheTag", 12, None, "(format: String!) repeatable on FIELD_DEFINITION | OBJECT"),
+    definition("composeDirective", 1, None, "(name: String!) repeatable on SCHEMA"),
+    definition("context", 8, None, "(name: String!) repeatable on OBJECT | INTERFACE | UNION"),
+    definition("cost", 9, None, "(weight: Int!) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR"),
+    definition("external", 0, None, " on FIELD_DEFINITION | OBJECT"),
+    definition("fromContext", 8, Some("federation__ContextFieldValue"), "(field: federation__ContextFieldValue) on ARGUMENT_DEFINITION"),
+    definition("inaccessible", 0, None, " on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION"),
+    definition("interfaceObject", 3, None, " on OBJECT"),
+    definition("key", 0, FIELD_SET, "(fields: federation__FieldSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE"),
+    definition("listSize", 9, None, "(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION"),
+    definition("override", 7, None, "(from: String!, label: String) on FIELD_DEFINITION"),
+    definition("policy", 6, Some("federation__Policy"), "(policies: [[federation__Policy!]!]!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM"),
+    definition("provides", 0, FIELD_SET, "(fields: federation__FieldSet!) on FIELD_DEFINITION"),
+    definition("requires", 0, FIELD_SET, "(fields: federation__FieldSet!) on FIELD_DEFINITION"),
+    definition("requiresScopes", 5, Some("federation__Scope"), "(scopes: [[federation__Scope!]!]!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM"),
+    definition("shareable", 0, None, " on OBJECT | FIELD_DEFINITION"),
+    definition(
+        "tag",
+        0,
+        None,
+        "(name: String!) repeatable on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION",
+    ),
+];
+
+/// The directive that says which version of the federation a schema is written for, with the
+/// types that it takes.
+const LINK: &str = "
+    directive @link(url: String!, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+    scalar link__Import
+    enum link__Purpose { SECURITY EXECUTION }
+";
+
+/// The version 2 that takes a key on an interface first.
+const INTERFACE_KEY: u32 = 3;
+
+/// Gives a schema that has everything but that the definitions of the directives of the federation
+/// that it uses, and links the first version that has them all. A directive that the schema
+/// defines itself is its own, whatever its name.
+pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) {
+    let named: Vec<&str> = data.undefined_directives().collect();
+    let used: Vec<&Definition> = DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)).collect();
+    let mut text = LINK.to_owned();
+    for (at, Definition { name, scalar, rest, .. }) in used.iter().enumerate() {
+        text += &format!("directive @{name}{rest}\n");
+        // Two directives may take the same scalar.
+        if let Some(scalar) = scalar.filter(|scalar| used[..at].iter().all(|before| before.scalar != Some(*scalar))) {
+            text += &format!("scalar {scalar}\n");
+        }
+    }
+    data.document(&text.parse().expect("the definitions are a document"));
+
+    let version = used.iter().map(|definition| definition.since).chain(interface_key.then_some(INTERFACE_KEY)).max().unwrap_or(0);
+    let imports: Vec<Value> = used.iter().map(|definition| Value::from(format!("@{}", definition.name))).collect();
+    let link = data.directive_named("link");
+    data.apply(link).argument("url", format!("https://specs.apollo.dev/federation/v2.{version}")).argument("import", imports);
+}

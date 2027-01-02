@@ -1,0 +1,337 @@
+//! Entities, found by what the router knows of them.
+
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Yield};
+use manifold_plan::ArgumentSet;
+use manifold_schema::{self as data, Json, TypeId, TypeRef, Value};
+
+use super::Subgraph;
+use super::key::Key;
+use crate::load::{Get, Loader, Lookup};
+use crate::resolve::{Member, Object};
+use crate::schema::{InterfaceType, ObjectType};
+use crate::types::{InputType, OutputType};
+
+// ---------------------------------------------------------------------------------------
+// What the router sends for one entity.
+// ---------------------------------------------------------------------------------------
+
+/// What the router knows of one entity: the fields of its key, and those that a field of it
+/// `@requires`, if the request asks for that one. What
+/// [`entity`](super::SubgraphBuilder::entity) is given makes the loader's key of it.
+///
+/// It is a small value, and is passed as one.
+#[derive(Clone, Copy, Debug)]
+pub struct Representation<'a> {
+    schema: &'a data::Schema,
+    /// The type that it is of, whose fields say what is in it.
+    ty: TypeId,
+    value: &'a Value,
+}
+
+impl<'a> Representation<'a> {
+    /// The field named `name`, as a `T`.
+    ///
+    /// The router sends JSON, and what it has there is made the value that the field's type in
+    /// the schema says it is, as a variable of that type is: an `ID` that came as a number is
+    /// its digits, and a string where the field is of an enum is the value of that name. A field
+    /// that is not there, or is null, is read by an `Option`, and is an error for any other
+    /// type.
+    ///
+    /// A field that is an object is not read this way but gone into: [`within`](Self::within).
+    pub fn read<T: InputType>(&self, name: &str) -> Result<T, Failure> {
+        let (ty, given) = self.field(name)?;
+        let made = match given {
+            Some(given) => self.schema.coerce(Json(given), ty, &|_| None).map_err(|mismatch| self.wrong(name, &mismatch.problem))?,
+            None => None,
+        };
+        T::read(made.as_ref()).map_err(|problem| self.wrong(name, &problem))
+    }
+
+    /// The object that the field named `name` is, for the fields that are in it: of a key
+    /// `"id organization { id }"` the second is `user.within("organization")?.read("id")`. It is an
+    /// error if the field is not there, is null or is a list; those are in
+    /// [`value`](Self::value).
+    pub fn within(&self, name: &str) -> Result<Representation<'a>, Failure> {
+        let (ty, given) = self.field(name)?;
+        match given {
+            Some(value @ Value::Object(_)) if ty.depth() == 0 => Ok(Representation { schema: self.schema, ty: ty.named(), value }),
+            _ => Err(self.wrong(name, "it is not an object")),
+        }
+    }
+
+    /// All of it, as it came: an object with the fields and `__typename`. It can be compared, as
+    /// any [`Value`] can, so a copy of it can be the key of a loader.
+    pub fn value(&self) -> &'a Value {
+        self.value
+    }
+
+    /// The type of the field named `name`, and what is sent for it.
+    fn field(&self, name: &str) -> Result<(TypeRef, Option<&'a Value>), Failure> {
+        let ty = self.schema.type_definition(self.ty);
+        match ty.field(name) {
+            Some(field) => Ok((field.ty(), self.value.get(name))),
+            // Nobody's data, but the code that reads it.
+            None => Err(Failure::from(format!("`{}` has no field `{name}` to read from a representation", ty.name())).of_kind(ErrorKind::Mistake)),
+        }
+    }
+
+    fn wrong(&self, name: &str, problem: &str) -> Failure {
+        format!("field `{name}` of a representation of `{}`: {problem}", self.schema.type_definition(self.ty).name()).into()
+    }
+}
+
+/// The check of the scalar `_Any`. What else is wrong with a representation is wrong with one
+/// entity; without a type it is none.
+pub(super) fn is_representation(value: &Value) -> Result<(), String> {
+    match value.get("__typename") {
+        Some(Value::String(_)) => Ok(()),
+        _ => Err("it is not an object with the name of its type as `__typename`".to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What a loader of entities finds.
+// ---------------------------------------------------------------------------------------
+
+/// A kind of type that can be an entity, whose objects a loader finds as `V`: an object type,
+/// found as its rows or as an `Arc` or a `Box` of one, or an interface, found as a value of the
+/// enum that it is.
+#[diagnostic::on_unimplemented(
+    message = "a loader that finds `{V}` does not find an entity",
+    note = "it finds one row of an object type, `User` or `Arc<User>`, or a value of an enum that derives `Interface`",
+    note = "what a key does not find is `Loaded::Missing`, and no `Option` is needed for it"
+)]
+pub trait EntityKind<V> {
+    /// Whether the type is an interface, and the object found is one of its object types.
+    const INTERFACE: bool;
+
+    /// Yields the object that was found.
+    fn lend<'a>(found: &'a V, out: Yield<'_, 'a>) -> Flow;
+}
+
+impl<T: ObjectType> EntityKind<T> for Object<T> {
+    const INTERFACE: bool = false;
+
+    fn lend<'a>(found: &'a T, out: Yield<'_, 'a>) -> Flow {
+        out.one(found)
+    }
+}
+
+impl<T: ObjectType> EntityKind<Arc<T>> for Object<T> {
+    const INTERFACE: bool = false;
+
+    fn lend<'a>(found: &'a Arc<T>, out: Yield<'_, 'a>) -> Flow {
+        out.one(&**found)
+    }
+}
+
+impl<T: ObjectType> EntityKind<Box<T>> for Object<T> {
+    const INTERFACE: bool = false;
+
+    fn lend<'a>(found: &'a Box<T>, out: Yield<'_, 'a>) -> Flow {
+        out.one(&**found)
+    }
+}
+
+impl<I: InterfaceType> EntityKind<I> for Member {
+    const INTERFACE: bool = true;
+
+    fn lend<'a>(found: &'a I, out: Yield<'_, 'a>) -> Flow {
+        found.lend_object(out)
+    }
+}
+
+/// The kind of what the loader `L` finds.
+type Found<L> = <<L as Loader>::Value as OutputType>::Kind;
+
+// ---------------------------------------------------------------------------------------
+// Finding them.
+// ---------------------------------------------------------------------------------------
+
+/// A type with a key, and what finds its objects by it.
+pub(super) struct Entity {
+    pub(super) ty: TypeId,
+    pub(super) name: String,
+    /// The key as it is written.
+    pub(super) text: Box<str>,
+    pub(super) key: Key,
+    pub(super) find: Box<dyn Find>,
+}
+
+/// Finds entities of one type by one of its keys.
+pub(super) trait Find: Send + Sync {
+    fn is_interface(&self) -> bool;
+
+    fn describe(&self, manifest: &mut Manifest);
+
+    /// Begins to find every one of `representations`. Nothing is asked for before it is polled.
+    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>) -> Box<dyn Finding<'s> + 's>;
+}
+
+/// Entities of one type while they are looked for, and after that: as many as there were
+/// representations, and in their order.
+pub(super) trait Finding<'s>: Send {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+
+    /// Yields the entity at `index`, once all are found.
+    fn lend(&self, index: usize, out: Yield<'_, 's>) -> Flow;
+}
+
+/// Finds entities with the loader `L`, whose key `F` makes of a representation.
+pub(super) struct ByKey<L, F>(F, PhantomData<fn() -> L>);
+
+impl<L, F> ByKey<L, F> {
+    pub(super) fn new(read: F) -> Self {
+        ByKey(read, PhantomData)
+    }
+}
+
+impl<L, F> Find for ByKey<L, F>
+where
+    L: Loader,
+    L::Value: OutputType,
+    Found<L>: EntityKind<L::Value>,
+    F: Fn(Representation<'_>) -> Result<L::Key, Failure> + Send + Sync,
+{
+    fn is_interface(&self) -> bool {
+        Found::<L>::INTERFACE
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.context_as::<L>("loader");
+    }
+
+    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>) -> Box<dyn Finding<'s> + 's> {
+        let loader = Lookup::<L>::of(cx);
+        let sought = |representation| match (self.0)(representation) {
+            Ok(key) => Sought::Asked(loader.get(key)),
+            Err(failure) => Sought::Known(Err(failure)),
+        };
+        Box::new(Gets::<L>(representations.into_iter().map(sought).collect()))
+    }
+}
+
+/// What one representation comes to.
+enum Sought<'s, L: Loader> {
+    Asked(Get<'s, L>),
+    Known(Result<Option<&'s L::Value>, Failure>),
+}
+
+struct Gets<'s, L: Loader>(Vec<Sought<'s, L>>);
+
+impl<'s, L> Finding<'s> for Gets<'s, L>
+where
+    L: Loader,
+    L::Value: OutputType,
+    Found<L>: EntityKind<L::Value>,
+{
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut all = Poll::Ready(());
+        // Every one is polled, also after one that waits: that is what asks for its key, in time
+        // for the loader's next call.
+        for sought in &mut self.0 {
+            if let Sought::Asked(get) = sought {
+                match Pin::new(get).poll(cx) {
+                    Poll::Ready(found) => *sought = Sought::Known(found),
+                    Poll::Pending => all = Poll::Pending,
+                }
+            }
+        }
+        all
+    }
+
+    fn lend(&self, index: usize, out: Yield<'_, 's>) -> Flow {
+        match &self.0[index] {
+            Sought::Known(Ok(Some(found))) => Found::<L>::lend(found, out),
+            Sought::Known(Ok(None)) => out.null(),
+            Sought::Known(Err(failure)) => out.fail(failure.clone()),
+            Sought::Asked(_) => unreachable!("an entity is yielded when all are found"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The field.
+// ---------------------------------------------------------------------------------------
+
+/// The kernel of `Query._entities`.
+pub(super) struct Entities {
+    pub(super) subgraph: Arc<Subgraph>,
+    /// The rows of the query type, which nothing here reads.
+    pub(super) query: RowType,
+}
+
+/// Where the entity of one representation is: which of the findings, and its index there. Or
+/// what is wrong with the representation.
+type Place = Result<(usize, usize), Failure>;
+
+impl Entities {
+    pub(super) const ARGUMENT: &'static str = "representations";
+
+    /// Hands out `representations` to what finds their entities, those of one type and one key
+    /// together.
+    fn sort<'s>(&'s self, representations: &'s [Value], cx: FieldCx<'s>) -> (Vec<Place>, Vec<Box<dyn Finding<'s> + 's>>) {
+        let schema = self.subgraph.schema();
+        let entities = &self.subgraph.entities;
+        let mut sorted: Vec<Vec<Representation<'s>>> = entities.iter().map(|_| Vec::new()).collect();
+        let places = representations.iter().map(|value| {
+            let name = value.get("__typename").and_then(Value::as_str).unwrap_or_default();
+            let of_type = || entities.iter().enumerate().filter(|(_, entity)| entity.name == name);
+            match of_type().find(|(_, entity)| entity.key.is_in(value)) {
+                Some((number, entity)) => {
+                    sorted[number].push(Representation { schema, ty: entity.ty, value });
+                    Ok((number, sorted[number].len() - 1))
+                }
+                // The name is the router's, and may be anything.
+                None if of_type().next().is_none() => Err(format!("`{name:.60}` is no entity of this subgraph").into()),
+                None => {
+                    let keys: Vec<String> = of_type().map(|(_, entity)| format!("`{}`", entity.text)).collect();
+                    Err(format!("a representation of `{name}` has the fields of none of its keys: {}", keys.join(", ")).into())
+                }
+            }
+        });
+        let places = places.collect();
+        (places, entities.iter().zip(sorted).map(|(entity, representations)| entity.find.find(representations, cx)).collect())
+    }
+}
+
+impl EffectKernel for Entities {
+    fn parent(&self) -> Option<RowType> {
+        Some(self.query)
+    }
+
+    fn child(&self) -> Option<RowType> {
+        None
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        manifest.args::<ArgumentSet>();
+        self.subgraph.entities.iter().for_each(|entity| entity.find.describe(manifest));
+    }
+
+    fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
+        let representations = cx.args::<ArgumentSet>().get(Self::ARGUMENT).and_then(Value::as_list).unwrap_or_default();
+        let (places, mut findings) = self.sort(representations, cx);
+        let found = async move {
+            // All of them are asked for before any of them is waited for.
+            std::future::poll_fn(|cx| findings.iter_mut().fold(Poll::Ready(()), |all, finding| if finding.poll(cx).is_pending() { Poll::Pending } else { all })).await;
+            findings
+        };
+        frame.once(found, move |frame, findings| {
+            for row in 0..frame.len() {
+                // Whatever goes wrong is stored with the row, and raised when it is written.
+                let _ = frame.at(row).list(|items| {
+                    places.iter().try_for_each(|place| match place {
+                        Ok((finding, index)) => findings[*finding].lend(*index, items.item()),
+                        Err(failure) => items.item().fail(failure.clone()),
+                    })
+                });
+            }
+        });
+    }
+}
