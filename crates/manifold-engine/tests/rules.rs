@@ -1036,7 +1036,6 @@ fn rules_that_are_given_again_replace_the_others() {
 
 /// A rule that stands nowhere any more needs nothing from a request.
 #[test]
-#[ignore = "`PlanBuilder::rules` notes what rules need when it is called, and keeps that for those that are replaced"]
 fn rules_that_were_replaced_need_nothing() {
     let mut schema = Schema::new();
     let root = schema.position::<Node>();
@@ -1074,9 +1073,9 @@ fn a_plan_prints_where_rules_are() {
     let expected = [
         "P0 object 0 rows rules::rules_kit::Node",
         // The type is the declared one.
-        "to: Object effect E0 -> P1 costs 3 if c0 asks of each",
+        "to: Object effect E0 -> P1 costs 3 if c0 asks once asks of each",
         // What asks about the request is a part of how the arguments are made, and is not shown.
-        "asks: Int pure K0",
+        "asks: Int pure K0 asks once",
         "P1 object 1 rows rules::rules_kit::Node rules 2",
         "id: Int pure K1 asks of each",
     ];

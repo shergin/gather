@@ -512,7 +512,8 @@ struct State<L: Loader> {
 /// The scope's queue for loader `L`. It is shared between the driver and `get` futures,
 /// which may be polled on any thread, so its state is behind a lock. No resolver, loader or
 /// waker runs while the lock is held. The key type's own `Eq`, `Hash`, `Clone` and `Drop`
-/// do, and must not reach for a loader.
+/// do, and must not reach for a loader. So do the rules of what was found, which are asked as
+/// it arrives, and are handed nothing that they could reach one with.
 pub(crate) struct Queue<L: Loader> {
     state: Mutex<State<L>>,
 }

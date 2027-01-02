@@ -641,7 +641,10 @@ impl KernelMapBuilder {
         let schema = self.schema.clone();
         let mut wrong = |what: String, object: TypeId, rule: &RuleKernel| {
             let (Some(asked), Some(rows)) = (rule.row_type(), self.rows[object.index()]) else { return };
-            if asked != rows {
+            if is_nobody(rows) {
+                let name = schema.type_definition(object).name();
+                self.errors.push(Error::new(format!("a rule of {what} asks about rows of type `{}`, and every field of `{name}` is missing", asked.name())));
+            } else if asked != rows {
                 let message = format!("a rule of {what} asks about rows of type `{}`, and `{}` has rows of type `{}`", asked.name(), schema.type_definition(object).name(), rows.name());
                 self.errors.push(Error::new(message));
             }

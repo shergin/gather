@@ -242,7 +242,6 @@ fn several_edits() {
 /// Of a type that the code does not have and that nothing in it leads to, nothing has to be said: neither
 /// that it is missing, nor that it has no rule.
 #[test]
-#[ignore = "the directives of a type that is out of reach are held against the code's rules unless the type is said to be missing"]
 fn a_type_out_of_reach_needs_no_rule() {
     let directive = "directive @own on FIELD_DEFINITION";
     let mut contract = Schema::builder();

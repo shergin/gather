@@ -198,7 +198,9 @@ impl<'a> Fit<'a> {
             self.wrong(None, format!("`@{name}` cannot be {what}: {problem}"));
         }
         self.applied(&behind);
-        self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, &self.missing, true));
+        // What the code does not have is told of where something leads to it, and has nothing to keep.
+        let gone = schema.types().iter().map(|ty| ty.name()).filter(|name| self.in_code(name).is_none()).collect();
+        self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, &gone, true));
     }
 
     /// The directives with a rule that the code applies, which the schema has to apply to the same. What

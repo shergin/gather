@@ -23,7 +23,7 @@ use crate::frame::{Frame, Scope, Target, Yield};
 use crate::kernel::{FieldCx, KernelSet};
 use crate::observe::{Kept, Observer, Work, WorkKind, part};
 use crate::owners::OwnerSet;
-use crate::plan::{Field, FieldKind, Plan, Pos};
+use crate::plan::{Field, FieldKind, Plan, Pos, Position};
 use crate::row::{AnyRow, Row, RowType};
 use crate::rule::ask_of;
 use crate::scope::{Env, Shared};
@@ -123,7 +123,13 @@ impl<'s> Core<'s> {
     #[inline]
     #[track_caller]
     pub(crate) fn arrive(&mut self, pos: Pos, row: Row<'s>) -> u32 {
-        let position = self.plan.pos(pos);
+        self.arrive_at(pos, self.plan.pos(pos), row)
+    }
+
+    /// The same, for a caller that has looked the position up.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn arrive_at(&mut self, pos: Pos, position: &Position, row: Row<'s>) -> u32 {
         position.admit_row(row);
         let (number, newly_waiting) = self.store.arrive(pos, position.width, row);
         if newly_waiting {

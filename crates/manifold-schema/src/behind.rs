@@ -86,6 +86,10 @@ fn is_for_clients(location: DirectiveLocation) -> bool {
 /// said, a directive that nothing is said of is wrong by itself: told once, where it is applied first.
 pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source], behind: &HashMap<Box<str>, Behind>, gone: &HashSet<&str>, all: bool) -> Vec<Error> {
     let mut errors = Vec::new();
+    let mut built_in: Vec<&str> = behind.iter().filter(|(_, behind)| matches!(behind, Behind::Code(_))).map(|(name, _)| &**name).collect();
+    built_in.retain(|name| schema.directive_named(name).is_some_and(|directive| directive.is_built_in()));
+    built_in.sort_unstable();
+    errors.extend(built_in.iter().map(|name| located(sources, None, format!("directive `@{name}` is built in, and does what the specification says: no rule is behind it"))));
     // The directives that nothing is behind: where each is first, and in how many places it is.
     let mut unknown: Vec<(DirectiveDefinition<'_>, Origin, String, usize)> = Vec::new();
     each_applied(schema, |applied, place| {

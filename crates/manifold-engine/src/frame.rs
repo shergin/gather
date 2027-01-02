@@ -586,16 +586,21 @@ impl<'s> Frame<'_, 's> {
         match self.core.plan.child_for(self.field(), object.object, || Some(row.row_type())) {
             // The request has no room for the object: nothing is stored, and the field is
             // one the request did not get to.
-            Ok(_) if self.core.over => (UNSET, None),
-            Ok(pos) => match self.core.plan.pos(pos).refuses(row, self.core.env.context) {
-                // It is not there, and takes none of the room.
-                Some(failure) => (self.failed(failure.into()), None),
-                None if !self.core.room(1) => (UNSET, None),
-                None => {
-                    let row = self.core.arrive(pos, row);
-                    (Slot { value: Value::One(row), errors: 0 }, Some(row))
+            Ok(pos) => {
+                let position = self.core.plan.pos(pos);
+                // One that a rule says no to is not there, and takes none of the room. Nobody is asked
+                // once the request is over.
+                if position.rules.is_some() && !self.core.over {
+                    if let Some(failure) = position.refuses(row, self.core.env.context) {
+                        return (self.failed(failure.into()), None);
+                    }
                 }
-            },
+                if !self.core.room(1) {
+                    return (UNSET, None);
+                }
+                let row = self.core.arrive_at(pos, position, row);
+                (Slot { value: Value::One(row), errors: 0 }, Some(row))
+            }
             Err(error) => (self.mistaken(error.at(self.field())), None),
         }
     }

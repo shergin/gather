@@ -66,7 +66,7 @@ pub const FITTING: [(&str, Edit); 17] = [
 ];
 
 /// The kinds of edit after which the code does not fit, whatever it was before.
-pub const MISFITTING: [(&str, Edit); 39] = [
+pub const MISFITTING: [(&str, Edit); 40] = [
     ("a field is null more often", Code::null_more_often),
     ("an input takes null less often", Code::takes_null_less_often),
     ("a field is of another type", Code::field_of_another_type),
@@ -102,11 +102,17 @@ pub const MISFITTING: [(&str, Edit); 39] = [
     ("nothing is said of a directive", Code::nothing_said_of_a_directive),
     ("a directive has rules, and none for a type that it is applied to", Code::no_rule_for_a_type),
     ("a directive has a rule, and is applied where none can stand", Code::rule_where_none_can_stand),
+    ("a directive that only clients apply is missing", Code::rule_for_what_clients_apply),
     ("two things are said of a directive", Code::two_things_said_of_a_directive),
     ("something is said of a directive that the schema has not", Code::said_of_no_directive),
     ("the rule of a directive takes other arguments", Code::rule_with_other_arguments),
     ("a directive with a rule is applied in the code alone", Code::applied_in_the_code_alone),
 ];
+
+/// Whether the directive named `name` is for operations and for nothing of a schema.
+fn for_clients_alone(file: &File, name: &str) -> bool {
+    file.outline.directives.iter().any(|directive| directive.name == name && directive.locations.iter().all(|location| is_in_operations(*location)))
+}
 
 /// What becomes of a thing that has a name.
 #[derive(Clone, Copy)]
@@ -598,8 +604,11 @@ impl Code {
     }
 
     fn rule_missing(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
-        // One that is applied to nothing, or that only clients apply, can be missing too.
-        let name = random.pick(&["own", "own", "role", "role", "tag", "label"]);
+        // One that is applied to nothing can be missing too, if it is not for clients alone.
+        let name = random.pick(&["own", "own", "role", "role", "label"]);
+        if for_clients_alone(file, name) {
+            return None;
+        }
         self.stands(file, name, None);
         self.missing.push(format!("@{name}"));
         FITS
@@ -832,6 +841,17 @@ impl Code {
             }
         }
         (count > 0).then_some(Misfits::Exactly(count))
+    }
+
+    /// Nobody is asked about what a client writes, so nothing can be closed by it.
+    fn rule_for_what_clients_apply(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let name = random.pick(&["tag", "slow"]);
+        if !for_clients_alone(file, name) {
+            return None;
+        }
+        self.stands(file, name, None);
+        self.missing.push(format!("@{name}"));
+        ONE
     }
 
     fn two_things_said_of_a_directive(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {

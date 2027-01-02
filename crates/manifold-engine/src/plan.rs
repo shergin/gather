@@ -144,6 +144,8 @@ pub struct Field {
     /// The rules that stand before the field and ask about the request. Once the plan is built they
     /// are a part of the recipe, and none are here.
     asks: Vec<Arc<dyn RequestRule>>,
+    /// Whether there were any, for who prints the plan.
+    asks_once: bool,
     /// Those that ask about the object that the field is of.
     pub(crate) asks_of: Vec<Arc<dyn ObjectRule>>,
     /// What the kernel made of the selection below this field when the plan was built.
@@ -619,9 +621,6 @@ impl PlanBuilder {
             if let Some(asked) = rule.row_type() {
                 assert!(asked == rows, "the position holds rows of type `{}`, the rule asks about `{}`", rows.name(), asked.name());
             }
-            let mut manifest = Manifest::default();
-            rule.describe(&mut manifest);
-            self.plan.require(manifest, || format!("a rule about `{}`", rows.name()));
         }
         self.plan.positions[at.index()].rules = (!rules.is_empty()).then_some(rules);
     }
@@ -691,6 +690,7 @@ impl PlanBuilder {
             args: None,
             recipe: None,
             asks: Vec::new(),
+            asks_once: false,
             asks_of: Vec::new(),
             artifact: None,
             wants_args: None,
@@ -865,8 +865,16 @@ impl PlanBuilder {
             position.guarded = position.entries.iter().any(|entry| entry.when != When::ALWAYS || entry.earlier != 0);
         }
         let mut needed = Vec::new();
+        for position in &self.plan.positions {
+            for rule in position.rules.iter().flat_map(|rules| rules.iter()) {
+                let mut manifest = Manifest::default();
+                rule.describe(&mut manifest);
+                needed.push((manifest, format!("a rule about `{}`", position.rows.name())));
+            }
+        }
         for field in self.plan.positions.iter_mut().flat_map(|position| &mut position.fields) {
             if !field.asks.is_empty() {
+                field.asks_once = true;
                 let (rules, then) = (std::mem::take(&mut field.asks), field.recipe.take().map(|(recipe, _)| recipe));
                 field.recipe = Some((Box::new(Asking { rules, then }), 0));
             }
@@ -878,11 +886,11 @@ impl PlanBuilder {
                 recipe.describe(&mut manifest);
             }
             if !manifest.context.is_empty() {
-                needed.push((manifest, field.name.clone()));
+                needed.push((manifest, format!("field `{}`", field.name)));
             }
         }
-        for (manifest, field) in needed {
-            self.plan.require(manifest, || format!("field `{field}`"));
+        for (manifest, by) in needed {
+            self.plan.require(manifest, || by.clone());
         }
         if !self.enumerations.is_empty() {
             self.plan.enumerations = Some(self.enumerations.into());
@@ -1154,6 +1162,9 @@ impl fmt::Display for Plan {
                 }
                 if !field.run.on(When::ALWAYS_BIT) {
                     write!(f, "  if {}", field.run)?;
+                }
+                if field.asks_once {
+                    write!(f, "  asks once")?;
                 }
                 if !field.asks_of.is_empty() {
                     write!(f, "  asks of each")?;

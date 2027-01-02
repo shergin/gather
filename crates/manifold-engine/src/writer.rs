@@ -80,18 +80,17 @@ impl Walk<'_> {
     /// resolve phase ran. `data` is `null` if a non-null violation reaches the root.
     pub(crate) fn root(&self, sink: &mut Sink, pos: Pos, row: Row<'_>, stored: Option<u32>) {
         sink.cur = Cur { ty: Ty::OBJECT, seg: Seg::NONE };
-        if self.fields(sink, pos, row, stored).is_err() {
+        if self.fields(sink, self.plan.pos(pos), row, stored).is_err() {
             sink.out.clear();
             sink.out.extend_from_slice(b"null");
         }
     }
 
     /// The fields of one object, in emission order.
-    fn fields(&self, sink: &mut Sink, pos: Pos, row: Row<'_>, stored: Option<u32>) -> Flow {
+    fn fields(&self, sink: &mut Sink, position: &Position, row: Row<'_>, stored: Option<u32>) -> Flow {
         if sink.out.len() > sink.room {
             return sink.overflow();
         }
-        let position = self.plan.pos(pos);
         let open = Open::new(sink);
         let mut flow = Ok(());
         for entry in &position.entries {
@@ -180,13 +179,16 @@ impl Walk<'_> {
     fn object(&self, sink: &mut Sink, field: &Field, object: Object<'_>) -> Flow {
         match object.what {
             What::Lent(row) => match self.plan.child_for(field, object.object, || Some(row.row_type())) {
-                Ok(pos) => match self.plan.pos(pos).refuses(row, self.env.context) {
-                    None => self.fields(sink, pos, row, None),
-                    Some(failure) => {
-                        sink.record(failure.into());
-                        Err(Bubble::new())
+                Ok(pos) => {
+                    let position = self.plan.pos(pos);
+                    match position.refuses(row, self.env.context) {
+                        None => self.fields(sink, position, row, None),
+                        Some(failure) => {
+                            sink.record(failure.into());
+                            Err(Bubble::new())
+                        }
                     }
-                },
+                }
                 Err(error) => {
                     sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
                     Err(Bubble::new())
@@ -202,7 +204,7 @@ impl Walk<'_> {
                     None => Err(NoChild::Elsewhere),
                 };
                 match held {
-                    Ok((object, pos)) => self.fields(sink, pos, object, Some(row.0)),
+                    Ok((object, pos)) => self.fields(sink, self.plan.pos(pos), object, Some(row.0)),
                     Err(error) => {
                         sink.record(Raised::new(ErrorKind::Mistake, error.at(field)));
                         Err(Bubble::new())
@@ -263,7 +265,7 @@ impl Walk<'_> {
     #[inline]
     fn row(&self, sink: &mut Sink, store: &Store<'_>, row: u32) -> Flow {
         let (object, pos) = store.row(row);
-        self.fields(sink, pos, object, Some(row))
+        self.fields(sink, self.plan.pos(pos), object, Some(row))
     }
 
     /// A field whose result the resolve phase stored. Kept out of line: inlined, it crowds the
@@ -416,14 +418,14 @@ impl<'i> Listing<'i> {
         let (walk, field, item) = (self.walk, self.field, self.item);
         let child = if item.is_object() && item.depth() == 0 { walk.plan.child_for(field, None, || Some(RowType::of::<C>())).ok() } else { None };
         // Where rules ask about each object, each comes there by itself.
-        let child = child.filter(|pos| walk.plan.pos(*pos).rules.is_none());
+        let child = child.map(|pos| walk.plan.pos(pos)).filter(|position| position.rules.is_none());
         for object in objects {
             if self.broken {
                 break;
             }
             self.begin();
             let flow = match child {
-                Some(pos) => walk.level(self.sink, item.nullable(0), |sink| walk.fields(sink, pos, Row::of(object), None)),
+                Some(position) => walk.level(self.sink, item.nullable(0), |sink| walk.fields(sink, position, Row::of(object), None)),
                 // Each of them is told why it does not fit, or may not be there.
                 None => walk.one(self.sink, field, object.into()),
             };
