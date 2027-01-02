@@ -476,6 +476,97 @@ errors. `cargo run -p manifold-example` starts it, and its README has requests t
 [`examples/rick-and-morty`](https://github.com/shergin/manifold/tree/HEAD/examples/rick-and-morty)
 is a public API that exists, rewritten: its real data, the answers that it gives, and a Dockerfile.
 
+## A subgraph of a federated graph
+
+In a federated graph a router answers each request out of several servers, its subgraphs. With the
+feature `federation`, which is not on by default, `manifold::federation` makes a schema one of them.
+This one takes a field over from a subgraph that is written in something else:
+
+```rust,ignore
+use std::collections::HashMap;
+
+use futures::executor::block_on;
+use manifold::federation::{Subgraph, overrides};
+use manifold::{Context, Id, Loaded, Loader, Object, Request, Schema, resolvers};
+
+#[derive(Object)]
+struct Query { version: i32 }
+
+/// A product. The subgraph `products` has the rest of it.
+#[derive(Object)]
+struct Product { id: Id, #[graphql(skip)] stars: Vec<i32> }
+
+#[resolvers]
+impl Product {
+    /// The router asked `products` for this until now.
+    #[graphql(directives = overrides("products"))]
+    fn rating(&self) -> f64 {
+        f64::from(self.stars.iter().sum::<i32>()) / self.stars.len() as f64
+    }
+}
+
+struct ProductById { stars: HashMap<&'static str, Vec<i32>> }
+
+impl Loader for ProductById {
+    type Key = Id;
+    type Value = Product;
+
+    async fn load(&self, ids: &[Id]) -> Vec<Loaded<Product>> {
+        let find = |id: &Id| match self.stars.get(id.0.as_str()) {
+            Some(stars) => Loaded::Found(Product { id: id.clone(), stars: stars.clone() }),
+            None => Loaded::Missing,
+        };
+        ids.iter().map(find).collect()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = Schema::builder();
+    let query = b.register::<Query>();
+    let subgraph = Subgraph::builder()
+        .entity::<ProductById>("id", |product| product.read("id"))
+        .build(b, query)?;
+    // What the graph is composed from.
+    assert!(subgraph.sdl().contains(r#"rating: Float! @override(from: "products")"#));
+
+    // What a router sends.
+    let service = subgraph.into_schema().serve().query(Query { version: 1 }).build()?;
+    let document = "query ($representations: [_Any!]!) {
+        _entities(representations: $representations) { ... on Product { rating } }
+    }";
+    let variables = r#"{ "representations": [
+        { "__typename": "Product", "id": "kettle" },
+        { "__typename": "Product", "id": "teapot" }
+    ] }"#;
+    let products = ProductById { stars: HashMap::from([("kettle", vec![5, 2])]) };
+    let context = Context::new().with(products);
+    let reply = block_on(service.execute(document, None, Some(variables), Request::new(&context)));
+    assert_eq!(
+        String::from_utf8(reply.to_json())?,
+        r#"{"data":{"_entities":[{"rating":3.5},null]}}"#
+    );
+    Ok(())
+}
+```
+
+An entity is a type that the router finds by a key, and here that is a [loader](#writing-resolvers)
+with a function that makes its key of what the router sends. However many entities are asked for by
+one key of their type, they are one call of the loader. `build` takes the schema's builder and the
+query type. It adds the fields `_service` and `_entities`, defines the directives of the federation
+that the schema uses, and links the first version 2 that has them. The directives are functions,
+such as `external`, `requires`, `shareable` and `reference`, which is a key of a type that is only
+referred to.
+
+`Subgraph::sdl` is the text that a graph is composed from, and `_service` answers with the same.
+Anyone who can send the server a request can read it, and ask for any entity by its key, so such a
+server is for the router to reach, and not for the clients of the graph.
+
+Composition is not here, and neither is a router: both are other programs. What this writes follows
+the specification of subgraphs. No graph has been composed with it yet, and no router has asked it
+for anything.
+[`examples/subgraph`](https://github.com/shergin/manifold/tree/HEAD/examples/subgraph) takes the
+reviews of a shop over from an older server, and is served with `manifold::server`.
+
 ## The model
 
 Manifold runs a plan in two phases.
@@ -832,6 +923,7 @@ crates/manifold-syntax/   the lexer, the parser and the printer of GraphQL docum
 crates/manifold-engine/   the untyped core: runs a plan, knows nothing of resolvers as written
 examples/server/          a lending library on manifold::server, with every part of the typed side
 examples/rick-and-morty/  the Rick and Morty API, rewritten: a public API on its real data
+examples/subgraph/        the reviews of a shop, as a subgraph of its federated graph
 benches/                  a benchmark against hand-written executors; not part of the library
 check/                    a reference executor and a fuzzer that compares the engine with it
 ```
@@ -840,7 +932,8 @@ check/                    a reference executor and a fuzzer that compares the en
 as `manifold::engine`, `manifold-plan` as `manifold::plan`, `manifold-schema` as `manifold::data`,
 and the macros; with the feature `http`, `manifold-http` as `manifold::http`; and with the feature
 `server`, which turns `http` on, `manifold-server` as `manifold::server`. Neither of these two
-needs `manifold`, so a schema that is made without the typed side can be served with them too.
+needs `manifold`, so a schema that is made without the typed side can be served with them too. The
+feature `federation` adds `manifold::federation`, which is a module of `manifold` and no crate.
 Each crate but `manifold` has a README in its directory, and the crate documentation of
 `manifold-engine` lists its modules.
 
@@ -912,6 +1005,8 @@ all of them against all three servers, three times.
 - A load that always finds something, for a field such as `author: User!`.
 - An estimate of what a request will cost, made before it runs.
 - A server on anything but tokio and hyper. `manifold::http` is what one is made with.
+- Composition of a federated graph, and a router. `manifold::federation` makes a subgraph, and the
+  rest is for other tools.
 - TLS in `manifold::server`, and WebSockets over HTTP/2. A proxy before it ends TLS.
 - A panic policy in the engine. A panic in a resolver unwinds through the request.
 - The writer as an explicit stack. It is recursive now, and how deep it goes is bounded when a plan
