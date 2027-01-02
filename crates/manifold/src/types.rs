@@ -273,8 +273,9 @@ impl<T: InputType> InputType for Option<T> {
 /// what an [`Option`] does not tell apart, as in a mutation that changes a part of something, where
 /// what is left out stays as it is and null takes it away.
 ///
-/// It is nullable in the schema, as an `Option` is. Where there is a default, that is what is there
-/// when nothing is given, and nothing is ever [`Omitted`](Maybe::Omitted). Nor is an item of a list.
+/// It is nullable in the schema, as an `Option` is. Where there is a default, which is written as the
+/// value itself, `default = 5`, that is what is there when nothing is given, and nothing is ever
+/// [`Omitted`](Maybe::Omitted). Nor is an item of a list.
 ///
 /// ```
 /// use manifold::{InputObject, Maybe, Object, Request, Schema, resolvers};

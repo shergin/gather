@@ -172,7 +172,7 @@ pub trait Loader: Send + Sync + 'static {
 
     /// The most keys for one call, for a back end that takes no more at once. Keys that wait
     /// beyond that go out in further calls, which do not wait for one another, each charged and
-    /// observed by itself. It is at least 1, or the loader does not compile.
+    /// observed by itself. It is at least 1, or a program that asks the loader is not built.
     const MOST: usize = usize::MAX;
 
     /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order:
