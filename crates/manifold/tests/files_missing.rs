@@ -384,7 +384,7 @@ fn what_cannot_be_missing() {
         ("Day", "`Day` is a scalar: what can be missing is an object type, or a field of one"),
         ("By.id", "`By` is an input object: what can be missing is an object type, or a field of one"),
         ("__Type", "`__Type` is built in"),
-        ("Int", "the schema has no type `Int`"),
+        ("Int", "`Int` is built in"),
     ] {
         assert_eq!(wrong(&[name]), [format!("`{name}` cannot be missing: {problem}")], "{name}");
     }
