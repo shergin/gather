@@ -12,16 +12,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use manifold::{At, Operation, OperationBuilder};
+use manifold::{At, Operation};
 use manifold_engine::*;
 
 use crate::choices::Choices;
 use crate::cover::{Point, hit};
 use crate::json::Value;
-use crate::limits::Shape;
-use crate::model::{Argument, Condition, Enumerated, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Text, Via};
+use crate::limits::{Lent, Shape};
+use crate::model::{About, Argument, Condition, Enumerated, Failing, Field, Kind, Mistake, Model, Node, Obj, Outcome, Rule, Text, Via};
 use crate::reference::{self, Need};
-use crate::rig::{Awaiting, Blunder, Class, Refusal, Run, Shared, Starts, Token, Variables, Wait, Waiting};
+use crate::rig::{Awaiting, Blunder, Class, Refusal, Run, Shared, Starts, Token, Variables, Viewer, Wait, Waiting};
 use crate::typed;
 
 /// When an effect reports.
@@ -83,9 +83,19 @@ impl Way {
         self.waits[id % 4]
     }
 
-    /// The style in which the kernel delivers `field` of `node` whole, if it does.
-    fn style(&self, model: &Model, node: &Node, field: usize) -> Option<u8> {
+    /// The style in which the kernel delivers `field` of `node` whole, if it does: not where rules are asked about
+    /// what is in it, unless it `smuggles`.
+    fn style(&self, model: &Model, node: &Node, field: usize, smuggles: bool) -> Option<u8> {
         let style = self.whole?;
+        if model.is_guarded(node.position, field) {
+            // An effect that needs the field would read that it failed, and the model does not know. And a null
+            // for something that failed below is taken, and would say what has not failed in this run.
+            let is_sound = || match reference::part(model, node, field) {
+                (Some(Value::Null), errors) => errors.is_empty(),
+                (value, _) => value.is_some(),
+            };
+            return (smuggles && !model.positions[node.position].fields[field].links.needed && is_sound()).then_some(style);
+        }
         // An effect that needs a field of objects does not learn of a violation below them. From
         // the same value as text it does, so that the way would show.
         let failed = |whole| reference::need(model, node, field, whole) == Need::Failed;
@@ -171,6 +181,10 @@ struct Source<'r, 'a> {
     any: Option<&'a Obj>,
     /// A row for where one is handed over that the field has no position for.
     row: Option<RowId>,
+    /// The object that was to be that row, if a rule says no to it.
+    stray: Option<&'a Obj>,
+    /// Whether rules are asked about the objects, or about what is below them.
+    guarded: bool,
     form: u8,
     stored: bool,
 }
@@ -296,6 +310,12 @@ impl Rendering {
         self.ways.iter().flatten().any(|way| matches!(way.mode, Mode::TypedLoad | Mode::TypedGet | Mode::TypedBatch))
     }
 
+    /// Whether some kernel would deliver a field whole as text where rules are asked about what is in it.
+    pub fn may_smuggle(&self, model: &Model) -> bool {
+        let fields = |position: usize| model.positions[position].fields.iter().enumerate();
+        self.ways.iter().enumerate().any(|(position, ways)| fields(position).any(|(index, field)| ways[index].whole.is_some() && !field.links.needed && model.is_guarded(position, index)))
+    }
+
     /// Whether the text of the response is the engine's alone.
     pub fn is_exact(&self) -> bool {
         self.ways.iter().flatten().all(|way| way.whole.is_none())
@@ -324,7 +344,7 @@ impl Rendering {
     /// The text that a field of `node` is delivered as, objects and all, if it is.
     pub fn text(&self, model: &Model, node: &Node, field: usize) -> Option<String> {
         let way = &self.ways[node.position][field];
-        let style = way.style(model, node, field)?;
+        let style = way.style(model, node, field, false)?;
         Some(reference::part(model, node, field).0.unwrap_or(Value::Null).to_json(style & 7))
     }
 
@@ -433,13 +453,25 @@ impl Rendering {
     }
 
     fn build_with(&self, model: &Model, mistyped: Option<(usize, usize)>) -> Built {
-        let mut maker = if self.builder { Maker::Typed(Operation::builder()) } else { Maker::Plain(KernelSet::new(), PlanBuilder::new()) };
+        let ruled = model.positions.iter().any(|position| !position.rules.is_empty());
+        let mut maker = if self.builder { Maker::Typed(typed::Builder::new(ruled)) } else { Maker::Plain(KernelSet::new(), PlanBuilder::new()) };
         maker.title(self.title(model));
         let enums: Vec<Ty> = model.enums.iter().map(|of| maker.enumeration(of)).collect();
         let count = model.positions.len();
         let places: Vec<Handle> = (0..count).map(|place| maker.position(ObjectId(self.place(place) as u32))).collect();
         let handles: Vec<Handle> = (0..count).map(|position| places[self.place(position)]).collect();
         let at: Vec<Pos> = handles.iter().map(|handle| handle.0).collect();
+        for (index, position) in model.positions.iter().enumerate().filter(|_| ruled) {
+            if (index + model.nodes).is_multiple_of(3) {
+                // What is given first must not count.
+                hit(Point::RuleReplaced);
+                maker.rules(at[index], vec![RuleKernel::request(Replaced)]);
+            } else if position.rules.is_empty() {
+                continue;
+            }
+            hit(Point::PlanRules);
+            maker.rules(at[index], position.rules.iter().enumerate().map(|(number, rule)| Asks::kernel(*rule, number, Before::Position(index))).collect());
+        }
         for (index, position) in model.positions.iter().enumerate() {
             let mut ids: Vec<FieldId> = Vec::with_capacity(position.fields.len());
             let work = position.work(|when| when.holds(model.conditions));
@@ -482,7 +514,11 @@ impl Rendering {
                     None => maker.kernel(handles[index], &spec),
                 };
                 hit(Point::RefArtifact);
-                let mut added = give_arguments(added, spec, field).artifact(Address(index, entry.field));
+                // Whether the rules or the arguments are given first makes no difference.
+                let rules_first = way.form & 0x20 != 0;
+                let added = if rules_first { give_rules(added, &spec, field) } else { added };
+                let added = give_arguments(added, spec.clone(), field).artifact(Address(index, entry.field));
+                let mut added = if rules_first { added } else { give_rules(added, &spec, field) };
                 if field.cost > 0 && field.links.provided_by.is_none() && way.mode != Mode::Pure {
                     hit(Point::RefCost);
                     added = added.cost(field.cost);
@@ -528,7 +564,7 @@ type Handle = (Pos, Option<At<Obj>>);
 /// What a plan is built with: the engine's builder, or the typed crate's.
 enum Maker {
     Plain(KernelSet, PlanBuilder),
-    Typed(OperationBuilder),
+    Typed(typed::Builder),
 }
 
 impl Maker {
@@ -539,10 +575,16 @@ impl Maker {
                 (plan.position(object, RowType::of::<Obj>()), None)
             }
             Maker::Typed(builder) => {
-                hit(Point::BuilderPositionOf);
-                let at = builder.position_of::<Obj>(object);
-                (at.pos(), Some(at))
+                let (pos, at) = builder.position(object);
+                (pos, Some(at))
             }
+        }
+    }
+
+    fn rules(&mut self, at: Pos, rules: Vec<RuleKernel>) {
+        match self {
+            Maker::Plain(_, plan) => plan.rules(at, rules),
+            Maker::Typed(builder) => builder.rules(at, rules),
         }
     }
 
@@ -560,10 +602,7 @@ impl Maker {
                 hit(Point::PlanEnumeration);
                 plan.enumeration(Enumeration::new(of.name, values))
             }
-            Maker::Typed(builder) => {
-                hit(Point::BuilderEnumeration);
-                builder.enumeration(of.name, values)
-            }
+            Maker::Typed(builder) => builder.enumeration(of.name, values),
         }
     }
 
@@ -577,7 +616,6 @@ impl Maker {
                 plan.field(kernels, pos, &spec.key, spec.ty, kernel)
             }
             Maker::Typed(builder) => {
-                hit(Point::BuilderField);
                 let at = at.expect("the builder made the position");
                 match (is_pure, spec.way.form >> 7) {
                     (true, 0) => builder.field(at, &spec.key, spec.ty, PureField(spec.clone())),
@@ -591,7 +629,6 @@ impl Maker {
 
     /// A field with a resolver of the typed crate.
     fn resolver(&mut self, (_, at): Handle, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'_> {
-        hit(Point::BuilderField);
         let Maker::Typed(builder) = self else { unreachable!("only the typed crate's builder takes resolvers") };
         typed::add(builder, at.expect("the builder made the position"), spec, field, children)
     }
@@ -602,10 +639,7 @@ impl Maker {
                 hit(Point::PlanProvided);
                 plan.provided(pos, &spec.key, spec.ty, by)
             }
-            Maker::Typed(builder) => {
-                hit(Point::BuilderProvided);
-                builder.provided(at.expect("the builder made the position"), &spec.key, spec.ty, by)
-            }
+            Maker::Typed(builder) => builder.provided(at.expect("the builder made the position"), &spec.key, spec.ty, by),
         }
     }
 
@@ -615,10 +649,7 @@ impl Maker {
                 hit(Point::PlanAlso);
                 plan.also(field, when);
             }
-            Maker::Typed(builder) => {
-                hit(Point::BuilderAlso);
-                builder.also(field, when);
-            }
+            Maker::Typed(builder) => builder.also(field, when),
         }
     }
 
@@ -628,10 +659,7 @@ impl Maker {
                 hit(Point::PlanNeeds);
                 plan.needs(effect, needed);
             }
-            Maker::Typed(builder) => {
-                hit(Point::BuilderNeeds);
-                builder.needs(effect, needed);
-            }
+            Maker::Typed(builder) => builder.needs(effect, needed),
         }
     }
 
@@ -641,10 +669,10 @@ impl Maker {
                 hit(Point::PlanBuild);
                 Made::Plain(kernels, plan.build())
             }
-            Maker::Typed(builder) => {
-                hit(Point::BuilderBuild);
-                Made::Typed(builder.build())
-            }
+            Maker::Typed(builder) => match builder.build() {
+                typed::Built::Own(operation) => Made::Typed(operation),
+                typed::Built::Lowered(kernels, plan) => Made::Plain(kernels, plan),
+            },
         }
     }
 }
@@ -871,7 +899,32 @@ impl Spec {
     /// Notes that `obj` is reported.
     pub(crate) fn arrives(&self, run: &Run, obj: &Obj) {
         if self.plans(obj) {
-            run.arrived(obj);
+            if !self.stored {
+                run.shows(obj.node.position);
+            }
+            if !self.is_barred(run, obj) {
+                run.arrived(obj);
+            }
+        }
+    }
+
+    /// Whether `obj`, which the field was planned for, is not there because a rule says no to it.
+    fn is_barred(&self, run: &Run, obj: &Obj) -> bool {
+        self.plans(obj) && run.model().barred(&obj.node).is_some()
+    }
+
+    /// Whether rules are asked about objects like `obj` where the field's objects go.
+    fn asks_about(&self, run: &Run, obj: &Obj) -> bool {
+        self.plans(obj) && !run.model().positions[obj.node.position].rules.is_empty()
+    }
+
+    /// Notes that `obj` is handed over at `point`, if a rule says no to it.
+    fn count_barred(&self, run: &Run, obj: &Obj, point: Point) {
+        if self.is_barred(run, obj) {
+            hit(point);
+            if self.children.len() > 1 {
+                hit(Point::RuleAbstract);
+            }
         }
     }
 
@@ -917,11 +970,24 @@ impl Spec {
             }
             Outcome::Object(index) => {
                 hit(if level == 0 { Point::YieldOne } else { Point::ItemObject });
+                self.count_barred(
+                    source.run,
+                    &source.objects[*index],
+                    match (level, source.stored) {
+                        (0, false) => Point::RuleOneWritten,
+                        (0, true) => Point::RuleOneStored,
+                        (_, false) => Point::RuleItemWritten,
+                        (_, true) => Point::RuleItemStored,
+                    },
+                );
                 out.one(self.lend(source.objects, source.given, *index))
             }
             Outcome::Text(text) => {
                 if level > 0 {
                     hit(if text.errors.is_empty() { Point::ItemText } else { Point::ItemTextErrors });
+                    if source.guarded && text.json.trim() != "null" {
+                        hit(Point::RuleText);
+                    }
                 }
                 give_text(source.run, out, text, form & 1 == 0)
             }
@@ -935,8 +1001,17 @@ impl Spec {
                 self.give_list(source, items, level, start, out)
             }
             Outcome::Mistake(Mistake::Elsewhere(_)) => {
-                hit(if level == 0 { Point::RowElsewhere } else { Point::RowElsewhereItem });
-                out.one(source.row.expect("the row was filed, or nothing is yielded"))
+                match (source.row, source.stray) {
+                    (None, Some(stray)) => {
+                        // A rule says no to it, so that it was not filed. It is of no type that the field has.
+                        hit(Point::RuleElsewhere);
+                        out.one(self.object(stray))
+                    }
+                    (row, _) => {
+                        hit(if level == 0 { Point::RowElsewhere } else { Point::RowElsewhereItem });
+                        out.one(row.expect("the row was filed, or nothing is yielded"))
+                    }
+                }
             }
             Outcome::Mistake(Mistake::Object) if source.row.is_some() => {
                 if self.is_homeless() && level == self.ty.depth() {
@@ -988,7 +1063,7 @@ impl Spec {
     /// under `level` others.
     fn give_list<'a>(&self, source: &Source<'_, 'a>, items: &[Outcome], level: u8, start: usize, out: Yield<'_, 'a>) -> Flow {
         hit(Point::YieldList);
-        let Source { run, objects, given, any, row, form, stored } = *source;
+        let Source { run, objects, given, any, row, form, stored, .. } = *source;
         // Now and then the kernel does not look at what becomes of each item, and says that all
         // is well.
         let deaf = any.is_some() && form == 2;
@@ -998,7 +1073,8 @@ impl Spec {
         // Whether item `at` is the object with number `index`, lent from where it lies.
         let lies = |at: usize, index: usize| items.get(at) == Some(&Outcome::Object(index)) && matches!(handed(index), Handed::Lent) && plain(&objects[index]);
         if stored && !self.leaf && level < self.ty.depth() {
-            self.count_items(items, |index| level + 1 < self.ty.depth() || matches!(handed(index), Handed::Filed(_)) || !self.plans(&objects[index]));
+            let is_other = |index: usize| matches!(handed(index), Handed::Filed(_)) || !self.plans(&objects[index]) || self.is_barred(run, &objects[index]);
+            self.count_items(items, |index| level + 1 < self.ty.depth() || is_other(index));
         }
         out.list(|list| {
             let mut at = 0;
@@ -1028,9 +1104,11 @@ impl Spec {
                 let Some(item) = items.get(at) else { break };
                 let extends = self.items.extends(start, at);
                 let by_item = |index: usize| {
-                    // It is about to be a row, if there is room for it.
-                    if stored && level + 1 == self.ty.depth() && self.plans(&objects[index]) && !matches!(handed(index), Handed::Filed(_)) {
-                        run.passes(1, false);
+                    // It is about to be a row, if there is room for it. Of one that rules are asked about,
+                    // the last of them tells.
+                    let object = &objects[index];
+                    if stored && level + 1 == self.ty.depth() && self.plans(object) && !self.asks_about(run, object) && !matches!(handed(index), Handed::Filed(_)) {
+                        run.passes(1, Point::ObjectsItem);
                     }
                 };
                 let mut count = 1;
@@ -1040,16 +1118,19 @@ impl Spec {
                             count += 1;
                         }
                         hit(if count == 1 { Point::ExtendOne } else { Point::ExtendMany });
-                        if stored {
-                            run.passes(count, true);
+                        let extended = &objects[*index..index + count];
+                        if stored && !self.asks_about(run, &extended[0]) {
+                            run.passes(count, Point::ObjectsExtend);
                         }
-                        list.extend(&objects[*index..index + count])
+                        let point = if stored { Point::RuleExtendStored } else { Point::RuleExtendWritten };
+                        extended.iter().for_each(|object| self.count_barred(run, object, point));
+                        list.extend(extended)
                     }
                     Outcome::Object(index) => match handed(*index) {
                         Handed::Made(kept) if extends && plain(kept) => {
                             hit(Point::ExtendOne);
-                            if stored {
-                                run.passes(1, true);
+                            if stored && !self.asks_about(run, kept) {
+                                run.passes(1, Point::ObjectsExtend);
                             }
                             list.extend(std::slice::from_ref(kept))
                         }
@@ -1121,7 +1202,7 @@ impl Spec {
 
     /// The style in which the kernel delivers the field of `obj` whole, if it does.
     fn style(&self, run: &Run, obj: &Obj) -> Option<u8> {
-        self.way.style(run.model(), &obj.node, self.field)
+        self.way.style(run.model(), &obj.node, self.field, run.smuggles)
     }
 
     /// The row of `child`, which is filed now if nobody has filed it. `None` if the field was
@@ -1135,9 +1216,13 @@ impl Spec {
             return Some(filed);
         }
         let object = if self.way.form & 8 == 0 { self.object(child) } else { self.object(frame.scope().keep(run.copy(child))) };
+        let lent = self.plans(child).then(|| Lent::new(run.model(), &child.node));
+        if let Some(lent) = lent {
+            run.with_meter(|meter, _| meter.expects(&[lent]));
+            self.count_barred(run, child, Point::RuleFiled);
+        }
         let filed = frame.file(object);
-        let planned = self.plans(child);
-        let wrong = if planned { run.with_meter(|meter, root| meter.files(root, child.node.id, filed.is_some())) } else { filed.is_some() };
+        let wrong = lent.map_or(filed.is_some(), |lent| run.with_meter(|meter, root| meter.files(root, lent, filed.is_some())));
         if wrong {
             run.fault(Class::Told, format!("{} filed an object of type {} as {filed:?}", self.name(), child.object().0));
         }
@@ -1312,10 +1397,11 @@ fn given<'r>(run: &Run, cx: FieldCx<'r>) -> &'r Given {
 }
 
 /// Whether `frame` is of a provided field that the request does not want and whose arguments cannot be
-/// made. Its effect runs, and must not ask for them.
+/// made. Its effect runs, and must not ask for them. Arguments that the plan holds are there whatever the
+/// rules of the field say, which nobody asks then.
 fn lacks_arguments(run: &Run, frame: &Frame<'_, '_>) -> bool {
     let Address(position, field) = *frame.cx().artifact::<Address>();
-    !frame.wanted() && run.model().refusal(position, field).is_some()
+    !frame.wanted() && run.model().positions[position].fields[field].takes_variable() && run.model().refusal(position, field).is_some()
 }
 
 impl Given {
@@ -1351,15 +1437,23 @@ impl Given {
         let text = self.style(run, obj).map(|style| reference::part(model, &obj.node, self.field).0.unwrap_or(Value::Null).to_json(style & 7).trim().len());
         let outcome = &*self.outcome(obj);
         let fresh = |index: usize| lent(index) && self.plans(&children[index]);
+        if self.links_needed(run) && matches!(outcome, Outcome::Object(index) if self.is_barred(run, &children[*index])) {
+            hit(Point::RuleNeeded);
+        }
         let shape = match outcome {
             _ if text.is_some() || self.children.is_empty() => Shape::Plain,
             Outcome::List(_) | Outcome::Mistake(Mistake::Objects) if self.ty.depth() > 0 => Shape::List,
             Outcome::Object(index) if self.ty.depth() == 0 && fresh(*index) => Shape::One,
             _ => Shape::Plain,
         };
-        let taken: Vec<usize> =
-            if shape == Shape::Plain { Vec::new() } else { self.landing(outcome).into_iter().filter(|index| fresh(*index)).map(|index| children[index].node.id).collect() };
+        let taken: Vec<Lent> =
+            if shape == Shape::Plain { Vec::new() } else { self.landing(outcome).into_iter().filter(|index| fresh(*index)).map(|index| Lent::new(model, &children[index].node)).collect() };
         run.with_meter(|meter, root| meter.hands(root, (obj.node.id, self.field), shape, &taken, || reference::stored_size(model, &obj.node, self.field, text)));
+    }
+
+    /// Whether an effect needs the field.
+    fn links_needed(&self, run: &Run) -> bool {
+        run.model().positions[self.position].fields[self.field].links.needed
     }
 
     /// What the field yields for `obj`.
@@ -1375,8 +1469,14 @@ impl Given {
         let children = self.objects(obj);
         self.hands(run, obj, |index| given.as_ref().is_none_or(|given| !matches!(given[index], Handed::Filed(_))));
         if let Some(style) = self.style(run, obj) {
-            let (value, errors) = reference::part(run.model(), &obj.node, self.field);
+            let (value, mut errors) = reference::part(run.model(), &obj.node, self.field);
             let value = value.unwrap_or(Value::Null);
+            if value != Value::Null && run.model().is_guarded(self.position, self.field) {
+                // The text is refused, whatever is said to have failed in it.
+                hit(Point::RuleWhole);
+                errors.clear();
+                run.smuggled(self.field, obj);
+            }
             hit(if errors.is_empty() { Point::Whole } else { Point::WholeErrors });
             run.delivered(self.field, obj);
             // Text that nests deeper than checked text may is handed over unchecked.
@@ -1393,8 +1493,11 @@ impl Given {
             None if self.way.mode != Mode::Pure && self.way.form & 8 != 0 => run.any_filed(),
             None => None,
         };
-        if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) {
-            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), row, form, stored: self.stored };
+        let first = |field: usize| -> &'a Obj { &obj.node.children[field][0] };
+        let stray = elsewhere(outcome).map(first).filter(|stray| run.model().barred(&stray.node).is_some());
+        let guarded = run.model().is_guarded(self.position, self.field);
+        if self.leaf || form != 1 || given.is_some() || is_unnamed(outcome) || stray.is_some() {
+            let source = Source { run, objects: children, given: given.as_deref(), any: Some(obj), row, stray, guarded, form, stored: self.stored };
             return self.give_value(&source, outcome, 0, self.start(obj.node.id), out);
         }
         // The kernel made every object itself.
@@ -1402,14 +1505,14 @@ impl Given {
             hit(Point::YieldKeep);
             let copies: Vec<Obj> = children.iter().map(|child| run.copy(child)).collect();
             out.keep(copies, |kept, out| {
-                let source = Source { run, objects: kept, given: None, any: None, row, form, stored: self.stored };
+                let source = Source { run, objects: kept, given: None, any: None, row, stray: None, guarded, form, stored: self.stored };
                 self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
             })
         };
         match outcome {
             Outcome::Object(_) | Outcome::List(_) => keep(out),
             _ => {
-                let source = Source { run, objects: children, given: None, any: Some(obj), row, form, stored: self.stored };
+                let source = Source { run, objects: children, given: None, any: Some(obj), row, stray, guarded, form, stored: self.stored };
                 self.give_value(&source, outcome, 0, self.start(obj.node.id), out)
             }
         }
@@ -1423,7 +1526,8 @@ impl Given {
         if !whole && *self.outcome(obj) == Outcome::Mistake(Mistake::Unreported) {
             return false;
         }
-        if !whole && elsewhere(&self.outcome(obj)).is_some_and(|field| self.filed_elsewhere(run, obj, field).is_none()) {
+        let is_lost = |field: usize| self.filed_elsewhere(run, obj, field).is_none() && run.model().barred(&obj.node.children[field][0].node).is_none();
+        if !whole && elsewhere(&self.outcome(obj)).is_some_and(is_lost) {
             // There was no room for the row, so the request is cut short, and there is nothing to yield.
             return false;
         }
@@ -1663,6 +1767,10 @@ fn answer_row<'s>(run: &'s Run, frame: &mut Frame<'_, 's>, row: usize) {
     for index in 0..spec.provides {
         hit(Point::FrameProvided);
         let mut other = frame.provided(index);
+        let Address(position, field) = *other.cx().artifact::<Address>();
+        if !other.wanted() && run.model().positions[position].fields[field].rules_about(About::Request).next().is_some() {
+            hit(Point::RuleNotAsked);
+        }
         if lacks_arguments(run, &other) {
             hit(Point::RefusedNotAsked);
             if run.makes(Blunder::Unmade) {
@@ -1962,6 +2070,149 @@ impl EffectKernel for EffectField {
                 );
             }
         }
+    }
+}
+
+// ---- Rules --------------------------------------------------------------------------------
+
+/// What a rule stands before.
+enum Before {
+    /// A field. The number of the rule is among those that ask about the same.
+    Field(Known),
+    Position(usize),
+}
+
+/// A rule of the plan.
+struct Asks {
+    rule: Rule,
+    number: usize,
+    before: Before,
+}
+
+impl Asks {
+    fn kernel(rule: Rule, number: usize, before: Before) -> RuleKernel {
+        let asks = Asks { rule, number, before };
+        match rule.about {
+            About::Request => RuleKernel::request(asks),
+            About::Object => RuleKernel::object(asks),
+        }
+    }
+
+    /// Answers, for `row` if the rule asks about an object.
+    fn answer(&self, row: Option<Row<'_>>, context: &Context) -> Result<(), Failure> {
+        let run = &*context.get::<Shared>().expect("it was checked before the request ran").0;
+        let Viewer(viewer) = context.get().expect("it was checked before the request ran");
+        if *viewer != run.model().viewer {
+            run.fault(Class::Told, format!("rule {} was asked for viewer {viewer}, and the request is of {}", self.rule.number, run.model().viewer));
+        }
+        let position = match &self.before {
+            Before::Field(spec) => spec.position,
+            Before::Position(position) => *position,
+        };
+        let obj = row.map(|row| run.model().at(row.get(), position));
+        let failing = run.model().asked(&self.rule, obj.map_or(0, |obj| obj.node.id));
+        let stopped = run.was_stopped();
+        match (&self.before, obj) {
+            (Before::Position(position), obj) => run.asks_at(*position, self.number, obj, failing.is_some()),
+            (Before::Field(spec), None) => run.asks_before(spec.position, spec.field, self.number, spec.stored, failing.is_some()),
+            (Before::Field(spec), Some(obj)) => run.asks_of(spec.position, spec.field, self.number, obj, spec.stored, failing.is_some()),
+        }
+        if !stopped && run.was_stopped() {
+            hit(Point::RuleStop);
+        }
+        let Some(failing) = failing else { return Ok(()) };
+        if let Before::Field(spec) = &self.before {
+            spec.count_denied(run, self.rule.about);
+        }
+        // Whatever it says of its kind is not heard.
+        Err(run.failure(&failing.given(), Point::KeptRule))
+    }
+}
+
+fn describe_rule(manifest: &mut Manifest) {
+    manifest.context::<Shared>();
+    manifest.context::<Viewer>();
+}
+
+impl RequestRule for Asks {
+    fn describe(&self, manifest: &mut Manifest) {
+        describe_rule(manifest);
+    }
+
+    fn ask(&self, context: &Context) -> Result<(), Failure> {
+        self.answer(None, context)
+    }
+}
+
+impl ObjectRule for Asks {
+    fn row_type(&self) -> RowType {
+        RowType::of::<Obj>()
+    }
+
+    fn describe(&self, manifest: &mut Manifest) {
+        describe_rule(manifest);
+    }
+
+    fn ask(&self, row: Row<'_>, context: &Context) -> Result<(), Failure> {
+        self.answer(Some(row), context)
+    }
+}
+
+/// A rule in whose place another one was given.
+struct Replaced;
+
+impl RequestRule for Replaced {
+    fn ask(&self, context: &Context) -> Result<(), Failure> {
+        if let Some(Shared(run)) = context.get() {
+            run.fault(Class::Rules, "a rule was asked that had been replaced".to_owned());
+        }
+        Err("this rule was replaced".into())
+    }
+}
+
+/// Gives `field` its rules: all at once, or in two parts.
+fn give_rules<'b>(field: FieldRef<'b>, spec: &Known, planned: &Field) -> FieldRef<'b> {
+    if planned.rules.is_empty() {
+        return field;
+    }
+    hit(Point::RefRules);
+    let number = |at: usize| planned.rules[..at].iter().filter(|rule| rule.about == planned.rules[at].about).count();
+    let mut rules: Vec<RuleKernel> = planned.rules.iter().enumerate().map(|(at, rule)| Asks::kernel(*rule, number(at), Before::Field(spec.clone()))).collect();
+    let more = rules.split_off(if spec.way.form & 0x40 == 0 { rules.len() } else { rules.len() / 2 });
+    let field = field.rules(rules);
+    if more.is_empty() {
+        return field;
+    }
+    hit(Point::RefRulesAgain);
+    field.rules(more)
+}
+
+impl Spec {
+    /// Notes for what field a rule about the request or about its object says no.
+    fn count_denied(&self, run: &Run, about: About) {
+        let field = &run.model().positions[self.position].fields[self.field];
+        let (is_pure, is_provided) = (self.way.mode == Mode::Pure, field.links.provided_by.is_some());
+        let points: &[(bool, Point)] = match about {
+            About::Request => &[
+                (is_pure && !is_provided && !self.stored, Point::RuleBeforePure),
+                (is_pure && !is_provided && self.stored, Point::RuleBeforeStored),
+                (!is_pure && !is_provided, Point::RuleBeforeEffect),
+                (is_provided, Point::RuleBeforeProvided),
+                (self.way.typed, Point::RuleBeforeTyped),
+                (run.model().argument(self.position, self.field).is_some_and(|argument| reference::no_arguments(field.refuses, argument).is_some()), Point::RuleBeforeRecipe),
+            ],
+            About::Object => &[
+                (is_pure && !self.stored, Point::RuleOfPure),
+                (is_pure && self.stored, Point::RuleOfStored),
+                (!is_pure, Point::RuleOfEffect),
+                (field.links.provides, Point::RuleOfProvides),
+                (self.way.typed, Point::RuleOfTyped),
+                (!field.links.needs.is_empty(), Point::RuleOfNeeds),
+                (field.links.needed, Point::RuleOfNeeded),
+                (!is_pure && field.cost > 0, Point::RuleOfCost),
+            ],
+        };
+        points.iter().filter(|(holds, _)| *holds).for_each(|(_, point)| hit(*point));
     }
 }
 

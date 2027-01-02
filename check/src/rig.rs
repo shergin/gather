@@ -14,8 +14,8 @@ use manifold_engine::{Budget, Cut, ErrorKind, Failure, Response, RowId, Scope, S
 
 use crate::cover::{Point, hit};
 use crate::ledger::{Attention, Ledger, Wrong};
-use crate::limits::{Halt, Meter, Shape, Unmade};
-use crate::model::{Argument, Entry, Failing, Model, Obj, Work};
+use crate::limits::{Halt, Lent, Meter, Shape, Unmade};
+use crate::model::{About, Entry, Failing, Model, Obj, Work};
 use crate::reference::{self, Quiet};
 use crate::typed;
 
@@ -73,6 +73,9 @@ pub enum Class {
     /// A field's arguments are not the request's, or were made for nobody, or twice, or for another
     /// scope, or not just before its kernel was called; or the kernel was called without them.
     Arguments,
+    /// A rule was asked out of its turn, or about something that there was no reason to ask about, or it
+    /// was not asked; or something went on for an object that one had said no to.
+    Rules,
     /// A loader was not called with the keys that were asked for, or twice with one.
     Loads,
     /// A plan in which nothing is stored was not written on the first poll, or opened a frame.
@@ -123,6 +126,8 @@ pub enum Blunder {
     Recipe,
     /// Arguments asked for that cannot be made, of a provided field that the request does not want.
     Unmade,
+    /// A request without the viewer that rules ask about.
+    Viewer,
 }
 
 /// The key of an object for a loader.
@@ -200,7 +205,8 @@ struct Asks {
 }
 
 impl Blunder {
-    /// Those that a case names. [`Blunder::Unmade`] is made in every case that lets it be.
+    /// Those that a case names. [`Blunder::Unmade`] and [`Blunder::Viewer`] are made in every case that lets them
+    /// be.
     pub const ALL: [Blunder; 11] = [
         Blunder::File,
         Blunder::PastTheEnd,
@@ -229,7 +235,8 @@ impl Blunder {
             Blunder::Batcher => "a field the writer computes asked for something that needs the resolve phase",
             Blunder::Variables => "the request has no context value of type `manifold_check::rig::Variables`, which field",
             Blunder::Recipe => "takes arguments of type `manifold_check::render::Given` and was given `manifold_check::render::Stranger`",
-            Blunder::Unmade => "could not be made: no arguments from",
+            Blunder::Unmade => "could not be made: ",
+            Blunder::Viewer => "the request has no context value of type `manifold_check::rig::Viewer`, which",
         }
     }
 }
@@ -566,6 +573,42 @@ struct Calls {
     unseen: bool,
     /// What was done, in order, if another run is to be held against this one.
     trace: Option<Vec<Act>>,
+    /// The rule that was asked last, if it said yes and there is another one before the same thing.
+    asking: Option<Asking>,
+    /// The objects that the rules of a field were asked about last, if its results are stored.
+    pass: Option<Pass>,
+    /// The frame that was opened last: its position, its number there, and its rows.
+    open: Option<(usize, usize, usize)>,
+    /// By object and field: how often the rules of the field let the object in, and its kernel was not called
+    /// for it since.
+    let_in: HashMap<(usize, usize), usize>,
+    /// By position: how many objects were handed to the writer for it that no rule was asked about since. Only
+    /// for positions that have rules.
+    shown: Vec<usize>,
+}
+
+/// A rule that is to be asked next.
+#[derive(Debug)]
+struct Asking {
+    stands: Stands,
+    number: usize,
+    /// What it is asked about, if that is an object and known.
+    object: Option<usize>,
+}
+
+/// The objects of one frame that the rules of a field are asked about before its kernel is called.
+struct Pass {
+    position: usize,
+    field: usize,
+    /// The number of the frame, and how many rows it has. None if nobody knows which one it is.
+    frame: Option<(usize, usize)>,
+    asked: Vec<usize>,
+    let_in: Vec<usize>,
+    /// Whether the effect of the field is to start on the objects that were let in, as far as is seen. If
+    /// something else happens, it was refused the points.
+    due: bool,
+    /// Whether it has started.
+    started: bool,
 }
 
 /// Something that a request does. Two runs of it do the same in the same order.
@@ -585,6 +628,19 @@ pub enum Act {
     Lost(usize, usize),
     /// The future with this number was polled.
     Polls(usize),
+    /// A rule was asked: what it stands before, its number there, and the object that it was asked about.
+    Asks(Stands, usize, Option<usize>),
+}
+
+/// What a rule stands before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// A field, by position and number, and it asks about the request.
+    Before(usize, usize),
+    /// A field, and it asks about the object that the field is of.
+    Of(usize, usize),
+    /// A position.
+    At(usize),
 }
 
 /// A frame that was just opened. The engine goes through the fields that start with it, in order, and does
@@ -657,7 +713,10 @@ struct Arguments {
     unseen: bool,
     /// The fields whose kernels asked for them, by position and field.
     asked: HashSet<(usize, usize)>,
-    /// The fields for which some were made, or could not be, in this scope and in all before.
+    /// The rules about the request that were asked, each by the field that it stands before and its number.
+    rules: HashSet<(usize, usize, usize)>,
+    /// The fields for which some were made, or could not be, in this scope and in all before. So are those of a
+    /// field that takes none, once all its rules about the request have said yes, or one of them no.
     made: HashSet<(usize, usize)>,
     before: HashSet<(usize, usize)>,
     /// The field for which some were just made: its kernel is called next.
@@ -694,6 +753,31 @@ struct Place {
     firsts: Vec<usize>,
     /// How many rows its frames have together.
     framed: usize,
+    /// By field, if rules ask about its object: the objects that they let in, over all its frames.
+    entered: HashMap<usize, Entered>,
+    /// By field and frame: how many objects of the frame the rules of the field let in, once they were asked
+    /// about all of them.
+    passes: HashMap<(usize, usize), usize>,
+}
+
+/// The objects that the rules of a field let in, in order, and where those of each frame start among them.
+#[derive(Default, Clone)]
+struct Entered {
+    rows: Vec<usize>,
+    firsts: Vec<usize>,
+}
+
+impl Place {
+    /// What the kernel of `field` is called for: where the objects of each frame start among all of them, and
+    /// how many there are.
+    fn frames_of(&self, field: usize) -> (&[usize], usize) {
+        self.entered.get(&field).map_or((&self.firsts, self.framed), |entered| (&entered.firsts, entered.rows.len()))
+    }
+
+    /// The objects themselves.
+    fn rows_of(&self, field: usize) -> &[usize] {
+        self.entered.get(&field).map_or(&self.arrived, |entered| &entered.rows)
+    }
 }
 
 pub struct Run {
@@ -741,6 +825,8 @@ pub struct Run {
     /// What the plan is called.
     title: String,
     refusals: [u8; 8],
+    /// See [`Manner::smuggles`].
+    pub smuggles: bool,
 }
 
 /// How a request runs, besides what its rendering says.
@@ -765,6 +851,8 @@ pub struct Manner {
     pub traced: bool,
     /// What batchers and resolvers do when the points run out. The rendering says so.
     pub refusals: [u8; 8],
+    /// Whether kernels that deliver a field whole as text do so where rules are to be asked about what is in it.
+    pub smuggles: bool,
 }
 
 /// What a batcher does when it is told that what it holds will not be started.
@@ -784,6 +872,9 @@ pub enum Refusal {
 
 /// The context value that holds the request's variables.
 pub struct Variables(pub crate::model::Variables);
+
+/// The context value that says who sent the request.
+pub struct Viewer(pub usize);
 
 /// The context value under which kernels find their run.
 pub struct Shared(pub Arc<Run>);
@@ -805,6 +896,7 @@ impl Run {
             places: vec![Place::default(); model.positions.len()],
             meter: Meter::new(manner.budget != Budget::UNLIMITED || manner.halt.is_some(), manner.budget),
             trace: manner.traced.then(Vec::new),
+            shown: vec![0; model.positions.len()],
             ..Calls::default()
         };
         let run = Run {
@@ -835,8 +927,12 @@ impl Run {
             ledger: (!manner.unwatched).then(|| Mutex::new(Ledger::new(manner.attention))),
             title,
             refusals: manner.refusals,
+            smuggles: manner.smuggles,
         };
-        run.arrived(&model.data);
+        run.with_meter(|meter, _| meter.expects(&[Lent::new(model, &model.data.node)]));
+        if model.barred(&model.data.node).is_none() {
+            run.arrived(&model.data);
+        }
         run
     }
 
@@ -1337,6 +1433,7 @@ impl Run {
         if ran > rows && (stored || !self.model.shares) {
             self.fault(Class::CalledTwice, format!("field {field} of position {position} ran {ran} times for object #{id}, which is {rows} rows"));
         }
+        self.is_let_in(position, field, obj);
     }
 
     /// Something happens to `field` of `position`. If it is another root field of a serial operation
@@ -1403,7 +1500,7 @@ impl Run {
         }
         let lacks = {
             let made = &lock(&self.calls).arguments.made;
-            let takes = |other: &usize| planned.leader(*other) == leader && self.is_prepared(position, *other) && matches!(planned.fields[*other].argument, Some(Argument::Variable(_)));
+            let takes = |other: &usize| planned.leader(*other) == leader && self.is_prepared(position, *other) && planned.fields[*other].is_prepared();
             (0..planned.fields.len()).filter(takes).find(|other| !made.contains(&(position, *other)))
         };
         if let Some(other) = lacks {
@@ -1414,10 +1511,14 @@ impl Run {
     /// Something happens to the field `at` or to one that its effect provides, or its scope ends. If
     /// arguments were made last, they were for the same effect.
     fn follows(&self, at: Option<(usize, usize)>) {
-        let (made, bound) = {
-            let mut calls = lock(&self.calls);
-            (calls.arguments.next.take(), calls.meter.bound)
+        let (made, bound, passed) = {
+            let calls = &mut *lock(&self.calls);
+            let passed = self.passes_over(calls, at);
+            (calls.arguments.next.take(), calls.meter.bound, passed)
         };
+        if let Err(text) = passed {
+            self.fault(Class::Starts, text);
+        }
         let Some((position, field)) = made.filter(|made| Some(*made) != at) else { return };
         // The points for its effect may have been refused after that.
         if self.model.positions[position].fields[field].cost == 0 || bound == u64::MAX {
@@ -1438,14 +1539,26 @@ impl Run {
     /// the request does not want are made when the effect asks for them. `stored` says that the results
     /// of the field are, and `fails` that no arguments can be made. Returns the number of the scope.
     pub fn makes_arguments(&self, position: usize, field: usize, stored: bool, fails: bool) -> usize {
+        hit(Point::ArgumentMade);
+        let planned = &self.model.positions[position].fields[field];
+        if planned.links.provided_by.is_some() {
+            hit(Point::ArgumentProvided);
+        }
+        let asked = |number| lock(&self.calls).arguments.rules.contains(&(position, field, number));
+        if !(0..planned.rules_about(About::Request).count()).all(asked) {
+            self.fault(Class::Rules, format!("the arguments of field {field} of position {position} were made before its rules were asked"));
+        }
+        self.prepares(position, field, stored, fails)
+    }
+
+    /// All is asked and made that the kernel of `field` of `position` waits for on behalf of that field, or it
+    /// `fails`: its arguments were made or could not be, or there are none and its rules about the request were
+    /// asked. What is said of arguments holds for the one as for the other.
+    fn prepares(&self, position: usize, field: usize, stored: bool, fails: bool) -> usize {
         let (at, fields) = ((position, field), &self.model.positions[position]);
         let leader = fields.leader(field);
         self.follows(Some((position, leader)));
         self.enters_scope(position, field);
-        hit(Point::ArgumentMade);
-        if leader != field {
-            hit(Point::ArgumentProvided);
-        }
         let prepared = self.is_prepared(position, field);
         if prepared && stored {
             // They are made for a field when the engine gets to it.
@@ -1621,15 +1734,21 @@ impl Run {
             place.called = vec![0; self.model.positions[position].fields.len()];
             place.tasks = place.called.clone();
         }
-        let frame = place.firsts.iter().position(|first| *first == place.called[field]);
-        let rows = frame.map(|frame| place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame]);
+        let (firsts, all) = place.frames_of(field);
+        let frame = firsts.iter().position(|first| *first == place.called[field]);
+        let rows = frame.map(|frame| firsts.get(frame + 1).copied().unwrap_or(all) - firsts[frame]);
         if rows.is_some() {
             *tasks += 1;
             place.tasks[field] = *tasks;
         }
         let task = place.tasks[field];
         place.called[field] += 1;
-        let expected = place.arrived.get(place.called[field] - 1).copied();
+        let expected = place.rows_of(field).get(place.called[field] - 1).copied();
+        // What its rules let in is known wherever it is from.
+        let opaque = self.opaque[position] && !place.entered.contains_key(&field);
+        if let Some(pass) = calls.pass.as_mut().filter(|pass| (pass.position, pass.field) == (position, field)) {
+            (pass.due, pass.started) = (false, true);
+        }
         drop(calls);
         // The engine charges for the frame before the first of its rows is resolved.
         if let Some(rows) = rows {
@@ -1637,7 +1756,7 @@ impl Run {
             self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows));
             self.paid(self.model.positions[position].fields[field].cost, rows, || format!("field {field} of position {position} started"));
         }
-        if !self.opaque[position] && expected != Some(obj.node.id) {
+        if !opaque && expected != Some(obj.node.id) {
             self.fault(Class::Frames, format!("field {field} of position {position} was resolved for object #{}, and it was the turn of {expected:?}", obj.node.id));
         }
         task
@@ -1661,7 +1780,7 @@ impl Run {
         };
         // The resolver was called for the row just now.
         let place = &calls.places[position];
-        let frame = if as_data { place.firsts.iter().rposition(|first| *first < place.called[field]).unwrap_or(0) } else { 0 };
+        let frame = if as_data { place.frames_of(field).0.iter().rposition(|first| *first < place.called[field]).unwrap_or(0) } else { 0 };
         let asks = &mut calls.asks[desk.index()];
         let client = if as_data && shared { asks.client(&self.model, (position, field)) } else { 0 };
         let ask = Ask { key: key.clone(), arrives: arrives.clone(), client, object: obj.node.id, field, at: calls.clock, frame: (position, frame), awaited: !as_data };
@@ -1669,7 +1788,7 @@ impl Run {
             asks.pending.push(ask.clone());
         }
         if as_data && (!shared || asks.filed.insert((client, key.clone()))) {
-            arrives.into_iter().for_each(|id| calls.rows[id] += 1);
+            arrives.into_iter().filter(|id| self.model.barred(&self.model.catalog[*id]).is_none()).for_each(|id| calls.rows[id] += 1);
         }
         if shared && asks.sent.contains(key) {
             hit(Point::LoaderKnown);
@@ -1690,8 +1809,8 @@ impl Run {
     pub fn asked(&self, desk: Desk, field: usize, obj: &Obj) {
         let calls = &mut *lock(&self.calls);
         let place = &calls.places[obj.node.position];
-        let called = place.called[field];
-        if called != place.framed && !place.firsts.contains(&called) {
+        let (called, (firsts, all)) = (place.called[field], place.frames_of(field));
+        if called != all && !firsts.contains(&called) {
             return;
         }
         let state = &mut calls.asks[desk.index()];
@@ -1800,16 +1919,12 @@ impl Run {
         self.starts_effect(position, field);
         self.with_ledger(|ledger| ledger.starts(WorkKind::Effect, &self.model.called(position, field), rows.len()));
         self.paid(self.model.positions[position].fields[field].cost, rows.len(), || format!("field {field} of position {position} started"));
+        self.has_what_it_needs(position, field, rows);
+        if self.is_ruled(position, field) {
+            return self.started_on(position, field, rows);
+        }
         let needs = &self.model.positions[position].fields[field].links.needs;
         let mut calls = lock(&self.calls);
-        // Nobody sees the engine fail a field for want of arguments, but only that they could not be made.
-        let (unmade, seen): (Vec<usize>, Vec<usize>) = needs.iter().copied().partition(|need| self.refusing[position][*need].is_some());
-        let unmade = unmade.into_iter().find(|need| self.refusing[position][*need].is_some_and(|refusing| !calls.arguments.made.contains(&(position, refusing))));
-        let missing: Vec<(usize, usize)> =
-            rows.iter().flat_map(|row| seen.iter().map(|need| (*row, *need))).filter(|(row, field)| calls.reported[row * Model::MOST_FIELDS + field] == 0).collect();
-        // What will still be reported is waited for.
-        let early = missing.iter().find(|(row, field)| !reference::is_unreported(&self.model, &self.model.catalog[*row], *field)).copied();
-        let busy = !calls.runnable.is_empty() || calls.places.iter().any(|place| place.waiting_since.is_some());
         let place = &mut calls.places[position];
         if place.started.is_empty() {
             place.started = vec![Vec::new(); self.model.positions[position].fields.len()];
@@ -1835,6 +1950,22 @@ impl Run {
         if let Some(text) = text {
             self.fault(Class::Frames, text);
         }
+    }
+
+    /// The engine has got to work on `field` of `position` for the objects `rows`: what an effect needs was
+    /// reported for each of them.
+    fn has_what_it_needs(&self, position: usize, field: usize, rows: &[usize]) {
+        let needs = &self.model.positions[position].fields[field].links.needs;
+        let calls = lock(&self.calls);
+        // Nobody sees the engine fail a field for want of arguments, but only that they could not be made.
+        let (unmade, seen): (Vec<usize>, Vec<usize>) = needs.iter().copied().partition(|need| self.refusing[position][*need].is_some());
+        let unmade = unmade.into_iter().find(|need| self.refusing[position][*need].is_some_and(|refusing| !calls.arguments.made.contains(&(position, refusing))));
+        let missing: Vec<(usize, usize)> =
+            rows.iter().flat_map(|row| seen.iter().map(|need| (*row, *need))).filter(|(row, field)| calls.reported[row * Model::MOST_FIELDS + field] == 0).collect();
+        // What will still be reported is waited for.
+        let early = missing.iter().find(|(row, field)| !reference::is_unreported(&self.model, &self.model.catalog[*row], *field)).copied();
+        let busy = !calls.runnable.is_empty() || calls.places.iter().any(|place| place.waiting_since.is_some());
+        drop(calls);
         if let Some(needed) = unmade {
             self.fault(Class::Needs, format!("field {field} of position {position} started before field {needed}, which it needs, had failed for want of arguments"));
         }
@@ -1915,7 +2046,10 @@ impl Calls {
             let position = model.catalog[ask.object].position;
             let children = &model.positions[position].fields[ask.field].children;
             let result = (ask.client, ask.key.clone());
-            let planned: Vec<usize> = ask.arrives.iter().copied().filter(|id| children.contains(&model.catalog[*id].position)).collect();
+            let planned: Vec<Lent> = ask.arrives.iter().map(|id| &model.catalog[*id]).filter(|node| children.contains(&node.position)).map(|node| Lent::new(model, node)).collect();
+            if ask.arrives.iter().any(|id| model.barred(&model.catalog[*id]).is_some()) {
+                hit(Point::RuleLoaded);
+            }
             let known = desk.shared && self.asks[desk.index()].made.contains(&result);
             // What another row was given already is no object more, and takes no room.
             let (shape, fresh) = match (&ask.key, &planned[..]) {
@@ -1964,6 +2098,10 @@ impl Calls {
         self.delivered.clear();
         self.asks = Default::default();
         self.places.fill(Place::default());
+        (self.asking, self.pass, self.open) = (None, None, None);
+        self.let_in.clear();
+        self.shown.fill(0);
+        self.meter.expected.clear();
         let place = &mut self.places[model.root];
         place.arrived.push(root);
         place.waiting_since = Some(0);
@@ -2231,6 +2369,9 @@ impl Run {
     /// Charges the request `points` for what a kernel or a batcher is about to do, and holds the
     /// answer against what is known of the request. `point` is hit if they are refused.
     pub fn charge(&self, scope: &mut Scope<'_, '_>, points: u64, point: Point) -> bool {
+        if let Err(text) = self.passes_over(&mut lock(&self.calls), None) {
+            self.fault(Class::Starts, text);
+        }
         let (before, covered) = self.with_meter(|meter, _| (meter.refusal(), meter.covers(points)));
         if points == 0 {
             // It goes on whatever the answer is.
@@ -2361,6 +2502,14 @@ impl Run {
             if calls.meter.is_closed() {
                 continue;
             }
+            if self.is_ruled(position, field) {
+                // Whoever got to it has seen its rules asked.
+                if !unsure {
+                    wrong = Err(format!("the rules of field {field} of position {position} were not asked on frame {frame}"));
+                }
+                self.closes(calls, Point::PointsStart);
+                continue;
+            }
             if calls.meter.covers(points) && !unsure {
                 wrong = Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it"));
             }
@@ -2375,7 +2524,8 @@ impl Run {
         let wrong = {
             let calls = &mut *lock(&self.calls);
             let there = calls.opening.is_some_and(|opening| opening.position == position && opening.next <= field);
-            self.goes_through(calls, there.then_some(field))
+            let passed = self.passes_over(calls, Some((position, field)));
+            passed.and(self.goes_through(calls, there.then_some(field)))
         };
         if let Err(text) = wrong {
             self.fault(Class::Starts, text);
@@ -2384,7 +2534,16 @@ impl Run {
 
     /// The engine is done with the frame that was opened last.
     fn gets_past_the_frame(&self) {
-        let wrong = self.goes_through(&mut lock(&self.calls), None);
+        self.gets_past_it_for(None);
+    }
+
+    /// The same, where the engine has got to the effect of the field `at`, which needs others.
+    fn gets_past_it_for(&self, at: Option<(usize, usize)>) {
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            let passed = self.passes_over(calls, at);
+            passed.and(self.goes_through(calls, None))
+        };
         if let Err(text) = wrong {
             self.fault(Class::Starts, text);
         }
@@ -2398,7 +2557,7 @@ impl Run {
                 opening.next = opening.next.max(field + 1);
             }
         } else {
-            self.gets_past_the_frame();
+            self.gets_past_it_for(Some((position, field)));
         }
         self.starts_work(|| format!("field {field} of position {position} was started"));
     }
@@ -2410,6 +2569,10 @@ impl Run {
         for (position, place) in calls.places.iter().enumerate().filter(|(_, place)| !place.frames.is_empty()) {
             for (field, planned) in self.model.positions[position].fields.iter().enumerate() {
                 if planned.links.needs.is_empty() || planned.cost == 0 || !self.work[position].starts[field] || self.starts[position][field] == Starts::Unseen {
+                    continue;
+                }
+                // Its rules are asked first, and then it is known at once.
+                if self.is_ruled(position, field) {
                     continue;
                 }
                 let started = |frame: &usize| place.started.get(field).is_some_and(|started| started.contains(frame));
@@ -2454,7 +2617,7 @@ impl Run {
             let alone = self.root_field(calls);
             let mut fields = opening.next..self.model.positions[opening.position].fields.len();
             fields.any(|field| {
-                let starts = self.starts_at_once(opening.position, field, alone) && !self.unmade_effects[opening.position][field];
+                let starts = self.starts_at_once(opening.position, field, alone) && !self.unmade_effects[opening.position][field] && !self.is_ruled(opening.position, field);
                 starts && !calls.meter.covers(self.costs(opening.position, field, opening.rows))
             })
         };
@@ -2616,7 +2779,7 @@ impl Run {
                 let leader = fields.leader(field);
                 let rows = match self.starts[position][leader] {
                     Starts::Unseen => continue,
-                    Starts::Rows => &place.arrived[..place.called.get(leader).copied().unwrap_or(0)],
+                    Starts::Rows => &place.rows_of(leader)[..place.called.get(leader).copied().unwrap_or(0)],
                     Starts::Frames => {
                         let frames = place.started.get(leader).into_iter().flatten().map(|frame| place.frames[*frame]);
                         let mut rows = frames.flat_map(|(from, len)| &place.arrived[from..][..len]);
@@ -2691,7 +2854,9 @@ impl Run {
         let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
         let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
         self.opens(&mut calls, position, rows);
-        calls.opening = Some(Opening { position, frame: calls.places[position].frames.len() - 1, rows, next: 0, closed: calls.meter.is_closed(), unsure });
+        let frame = calls.places[position].frames.len() - 1;
+        calls.open = Some((position, frame, rows));
+        calls.opening = Some(Opening { position, frame, rows, next: 0, closed: calls.meter.is_closed(), unsure });
         if calls.meter.is_closed() {
             hit(Point::ClosedFrame);
         }
@@ -2770,14 +2935,23 @@ impl Run {
             let mut total = 0;
             for (field, seen) in self.starts[index].iter().enumerate() {
                 let count = |by_field: &[usize]| by_field.get(field).copied().unwrap_or(0);
+                let ruled = self.is_ruled(index, field);
                 let (found, expected) = match seen {
                     Starts::Unseen => continue,
                     Starts::Frames => (place.started.get(field).map_or(0, Vec::len), place.frames.len()),
+                    Starts::Rows if ruled => (count(&place.called), place.entered.get(&field).map_or(0, |entered| entered.rows.len())),
                     Starts::Rows => (count(&place.called), place.framed),
                 };
                 let expected = if self.work[index].starts[field] { expected } else { 0 };
                 total += found;
-                if if alone || cut { found > expected } else { found != expected } {
+                // Where nobody knows which frames the rules were asked about, nobody knows either of which no
+                // object was left.
+                let vague = ruled && self.opaque[index] && !self.model.positions[index].fields[field].links.needs.is_empty();
+                let passes = place.passes.keys().filter(|(passed, _)| *passed == field).count();
+                if ruled && !vague && !alone && !cut && self.work[index].starts[field] && passes != place.frames.len() {
+                    wrong = Some(format!("the rules of field {field} at position {index} were asked on {passes} frames, and there are {}", place.frames.len()));
+                }
+                if if alone || cut || vague { found > expected } else { found != expected } {
                     wrong = Some(format!("the effect of field {field} at position {index} started {found} times ({seen:?}), where {expected} was right"));
                 }
             }
@@ -2785,7 +2959,11 @@ impl Run {
                 wrong = Some(format!("{total} root fields started in one scope"));
             }
         }
+        let unasked = if cut { None } else { calls.meter.expected.front().copied() };
         drop(calls);
+        if let Some((position, id)) = unasked {
+            self.fault(Class::Rules, format!("object #{id} arrived at position {position}, and no rule was asked about it"));
+        }
         if let Some(text) = wrong {
             self.fault(Class::Starts, text);
         }
@@ -2812,5 +2990,297 @@ impl Run {
             hit(Point::Meddle);
             self.bring_about(&[0], false);
         }
+    }
+}
+
+// ---- Rules -------------------------------------------------------------------------------
+
+impl Run {
+    /// Whether rules ask about the object that `field` of `position` is of, before its kernel is called.
+    fn is_ruled(&self, position: usize, field: usize) -> bool {
+        self.model.positions[position].fields[field].rules_about(About::Object).next().is_some()
+    }
+
+    /// Rule `number` of those before `stands` is asked, about `object` if that is known. They are asked one after
+    /// another, and no more once one has said no. `goes_on` says that there is another one to ask.
+    fn takes_its_turn(&self, stands: Stands, number: usize, object: Option<usize>, goes_on: bool) {
+        let before = {
+            let asking = &mut lock(&self.calls).asking;
+            let known = object.or(asking.as_ref().and_then(|asking| asking.object));
+            std::mem::replace(asking, goes_on.then_some(Asking { stands, number: number + 1, object: known }))
+        };
+        let right = match &before {
+            None => number == 0,
+            Some(asking) => (asking.stands, asking.number) == (stands, number) && (asking.object.is_none() || object.is_none() || asking.object == object),
+        };
+        if !right {
+            self.fault(Class::Rules, format!("rule {number} of {stands:?} was asked about {object:?}, and the one to ask was {before:?}"));
+        }
+    }
+
+    /// Rule `number` of `position` is asked: about `obj`, or about the request on account of an object that arrives.
+    /// `says_no` is its answer.
+    pub fn asks_at(&self, position: usize, number: usize, obj: Option<&Obj>, says_no: bool) {
+        let mut object = obj.map(|obj| obj.node.id);
+        self.acts(|| Act::Asks(Stands::At(position), number, object));
+        let writing = lock(&self.calls).writing;
+        self.steps(writing);
+        let wrong = if number > 0 {
+            None
+        } else if writing {
+            let shown = &mut lock(&self.calls).shown[position];
+            let known = *shown > 0;
+            *shown = shown.saturating_sub(1);
+            (!known).then(|| (Class::Rules, format!("the rules of position {position} were asked while the response was written, and no object was handed over for it")))
+        } else {
+            let (next, over) = self.with_meter(|meter, _| (meter.expected.pop_front(), meter.is_over()));
+            match next {
+                Some((at, id)) if at == position && object.is_none_or(|object| object == id) => {
+                    object = Some(id);
+                    None
+                }
+                None if over => Some((Class::AfterCut, format!("the rules of position {position} were asked about {object:?} after the request was over"))),
+                next => Some((Class::Rules, format!("the rules of position {position} were asked about {object:?}, and it was the turn of {next:?}"))),
+            }
+        };
+        if let Some((class, text)) = wrong {
+            self.fault(class, text);
+        }
+        let last = number + 1 == self.model.positions[position].rules.len();
+        self.takes_its_turn(Stands::At(position), number, object, !says_no && !last);
+        if last && !says_no && !writing {
+            // It is about to be a row, if there is room for it.
+            self.passes(1, Point::ObjectsRuled);
+        }
+    }
+
+    /// An object is handed to the writer for `position`, which asks its rules if it has any.
+    pub fn shows(&self, position: usize) {
+        if !self.model.positions[position].rules.is_empty() {
+            lock(&self.calls).shown[position] += 1;
+        }
+    }
+
+    /// Rule `number` of those about the request before `field` of `position` is asked: once in a scope, when the
+    /// field is first resolved there, before its arguments are made. `says_no` is its answer. `stored` says that
+    /// the results of the field are.
+    pub fn asks_before(&self, position: usize, field: usize, number: usize, stored: bool, says_no: bool) {
+        let stands = Stands::Before(position, field);
+        self.acts(|| Act::Asks(stands, number, None));
+        let planned = &self.model.positions[position];
+        self.follows(Some((position, planned.leader(field))));
+        self.enters_scope(position, field);
+        self.steps(!stored);
+        let last = number + 1 == planned.fields[field].rules_about(About::Request).count();
+        self.takes_its_turn(stands, number, None, !says_no && !last);
+        if !lock(&self.calls).arguments.rules.insert((position, field, number)) {
+            self.fault(Class::Rules, format!("rule {number} before field {field} of position {position} was asked twice in one scope"));
+        }
+        if says_no || last && !planned.fields[field].takes_variable() {
+            self.prepares(position, field, stored, says_no);
+        }
+    }
+
+    /// Rule `number` of those before `field` of `position` that ask about its object is asked about `obj`.
+    /// `says_no` is its answer. Where the results of the field are `stored`, the rules are asked about every
+    /// object of a frame, in order, before the kernel is called for those that were let in.
+    pub fn asks_of(&self, position: usize, field: usize, number: usize, obj: &Obj, stored: bool, says_no: bool) {
+        let (id, stands) = (obj.node.id, Stands::Of(position, field));
+        if !stored {
+            self.ends_work();
+        }
+        self.acts(|| Act::Asks(stands, number, Some(id)));
+        self.with_ledger(|ledger| ledger.is_outside(|| format!("the rules of field {field} of position {position} were asked")));
+        // The rules about the request and the arguments come first, for every field that the kernel answers.
+        self.runs_kernel(position, field);
+        if stored && number == 0 {
+            self.comes_to(position, field, id);
+        }
+        self.steps(!stored);
+        let last = number + 1 == self.model.positions[position].fields[field].rules_about(About::Object).count();
+        self.takes_its_turn(stands, number, Some(id), !says_no && !last);
+        if lock(&self.calls).rows[id] == 0 {
+            self.fault(Class::Rules, format!("the rules of field {field} of position {position} were asked about object #{id}, which nothing reported"));
+        }
+        if says_no || last {
+            self.decides(position, field, id, stored, !says_no);
+        }
+    }
+
+    /// The rules of `field` of `position` are asked about the object with number `id` of a frame: the next one
+    /// of the frame that they are being asked about, or the first of another.
+    fn comes_to(&self, position: usize, field: usize, id: usize) {
+        let is_open = |pass: &Pass| (pass.position, pass.field) == (position, field) && !pass.started && pass.frame.is_none_or(|(_, rows)| pass.asked.len() < rows);
+        if !lock(&self.calls).pass.as_ref().is_some_and(is_open) {
+            let waits = !self.model.positions[position].fields[field].links.needs.is_empty();
+            if !self.is_effect(position, field) {
+                self.goes_on("the rules of a field were asked");
+            } else {
+                if waits {
+                    self.gets_past_it_for(None);
+                } else {
+                    self.gets_to(position, field);
+                }
+                self.starts_work(|| format!("the rules of field {field} of position {position} were asked"));
+            }
+            let calls = &mut *lock(&self.calls);
+            let place = &calls.places[position];
+            let size = |frame: usize| place.firsts.get(frame + 1).unwrap_or(&place.framed) - place.firsts[frame];
+            let frame = if !waits {
+                // It has its turn when the frame is opened.
+                calls.open.filter(|(at, ..)| *at == position).map(|(_, frame, _)| frame)
+            } else if self.opaque[position] {
+                hit(Point::RuleOfVague);
+                None
+            } else {
+                (0..place.frames.len()).find(|frame| place.arrived.get(place.frames[*frame].0) == Some(&id) && !place.passes.contains_key(&(field, *frame)))
+            };
+            let again = frame.is_some_and(|frame| place.passes.contains_key(&(field, frame)));
+            let lost = frame.is_none() && !(waits && self.opaque[position]);
+            calls.pass = Some(Pass { position, field, frame: frame.map(|frame| (frame, size(frame))), asked: Vec::new(), let_in: Vec::new(), due: false, started: false });
+            if (lost || again) && self.ledger.is_some() {
+                let text =
+                    format!("the rules of field {field} of position {position} were asked about object #{id}, and {}", if again { "it was done with its frame" } else { "no frame has it" });
+                lock(&self.faults).push(Fault { class: Class::Rules, text });
+            }
+        }
+        // Which objects a frame has is known, but for some positions.
+        let wrong = {
+            let calls = &*lock(&self.calls);
+            let pass = calls.pass.as_ref().expect("there is one now");
+            let place = &calls.places[position];
+            let expected = pass.frame.and_then(|(frame, _)| place.arrived.get(place.frames[frame].0 + pass.asked.len())).copied();
+            (!self.opaque[position] && expected != Some(id))
+                .then(|| format!("the rules of field {field} of position {position} were asked about object #{id}, and it was the turn of {expected:?}"))
+        };
+        if let Some(text) = wrong {
+            self.fault(Class::Rules, text);
+        }
+        self.has_what_it_needs(position, field, &[id]);
+    }
+
+    /// The rules of `field` of `position` were asked about the object with number `id`, and `let_in` says what came
+    /// of it. One that is told no has failed, at every field that the effect would have reported.
+    fn decides(&self, position: usize, field: usize, id: usize, stored: bool, let_in: bool) {
+        let planned = &self.model.positions[position];
+        let calls = &mut *lock(&self.calls);
+        if let_in {
+            *calls.let_in.entry((id, field)).or_default() += 1;
+        }
+        if !stored {
+            return;
+        }
+        if !let_in {
+            let root = calls.arguments.root;
+            for other in (0..planned.fields.len()).filter(|other| planned.leader(*other) == field && self.work[position].runs[*other]) {
+                calls.meter.hands(root, (id, other), Shape::Plain, &[], || 0);
+            }
+            calls.fails(&self.model, &self.refusing, position, id, field);
+        }
+        let (is_effect, waits) = (self.is_effect(position, field), !planned.fields[field].links.needs.is_empty());
+        let Some(pass) = calls.pass.as_mut() else { return };
+        pass.asked.push(id);
+        let place = &mut calls.places[position];
+        if let_in {
+            let entered = place.entered.entry(field).or_default();
+            if pass.let_in.is_empty() {
+                entered.firsts.push(entered.rows.len());
+            }
+            entered.rows.push(id);
+            pass.let_in.push(id);
+        }
+        pass.due = is_effect && !pass.let_in.is_empty();
+        let Some((frame, _)) = pass.frame.filter(|(_, rows)| pass.asked.len() == *rows) else { return };
+        place.passes.insert((field, frame), pass.let_in.len());
+        if pass.let_in.len() < pass.asked.len() {
+            hit(if pass.let_in.is_empty() { Point::RuleNoneLeft } else { Point::RuleSomeLeft });
+        }
+        if is_effect && pass.let_in.is_empty() {
+            // The effect is done with the frame.
+            if place.started.is_empty() {
+                place.started = vec![Vec::new(); planned.fields.len()];
+            }
+            place.started[field].push(frame);
+            if let Some(opening) = calls.opening.as_mut().filter(|opening| opening.position == position && !waits) {
+                opening.next = opening.next.max(field + 1);
+            }
+        }
+    }
+
+    /// The effect of `field` of `position` starts with the objects `rows`: those of a frame that its rules let in.
+    fn started_on(&self, position: usize, field: usize, rows: &[usize]) {
+        let wrong = {
+            let calls = &mut *lock(&self.calls);
+            let pass = calls.pass.as_mut().filter(|pass| (pass.position, pass.field) == (position, field) && !pass.started);
+            match pass {
+                None => Some(format!("field {field} of position {position} started with objects {rows:?}, and its rules had not been asked")),
+                Some(pass) => {
+                    (pass.due, pass.started) = (false, true);
+                    let place = &mut calls.places[position];
+                    if place.started.is_empty() {
+                        place.started = vec![Vec::new(); self.model.positions[position].fields.len()];
+                    }
+                    let started = &mut place.started[field];
+                    // Where it is not known which frame it was, it is another one than before.
+                    let frame = pass.frame.map(|(frame, _)| frame).or_else(|| (0..place.frames.len()).find(|frame| !started.contains(frame)));
+                    started.extend(frame);
+                    let whole = pass.frame.is_none_or(|(_, rows)| pass.asked.len() == rows);
+                    (pass.let_in != rows || !whole || frame.is_none()).then(|| {
+                        format!("field {field} of position {position} started with objects {rows:?}. Its rules let in {:?} of {:?}, of frame {:?}", pass.let_in, pass.asked, pass.frame)
+                    })
+                }
+            }
+        };
+        if let Some(text) = wrong {
+            self.fault(Class::Rules, text);
+        }
+    }
+
+    /// Something else happens than that the effect of the field `at` starts. If rules had just let objects in to
+    /// the effect of another, that one was refused the points.
+    fn passes_over(&self, calls: &mut Calls, at: Option<(usize, usize)>) -> Wrong {
+        let Some(pass) = calls.pass.as_mut().filter(|pass| pass.due && Some((pass.position, pass.field)) != at) else { return Ok(()) };
+        pass.due = false;
+        let (position, field, rows) = (pass.position, pass.field, pass.let_in.len());
+        if calls.meter.is_closed() {
+            return Ok(());
+        }
+        let points = self.costs(position, field, rows);
+        let covered = calls.meter.covers(points);
+        hit(Point::RuleNoPoints);
+        let point = match self.model.positions[position].fields[field].links.needs.is_empty() {
+            _ if self.serial && position == self.model.root => Point::PointsRoot,
+            true => Point::PointsStart,
+            false => Point::PointsDeferred,
+        };
+        self.closes(calls, point);
+        if covered {
+            Err(format!("the rules of field {field} of position {position} let in {rows} objects, and it did not start, and the request had the {points} points for it"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The kernel of `field` of `position` is called for `obj`, which no rule has said no to.
+    fn is_let_in(&self, position: usize, field: usize, obj: &Obj) {
+        let id = obj.node.id;
+        if let Some(failing) = self.model.barred(&obj.node).or_else(|| self.model.denied(&obj.node, field)) {
+            self.fault(Class::Rules, format!("field {field} of position {position} ran for object #{id}, and {:?}", failing.message));
+        }
+        if !self.is_ruled(position, field) {
+            return;
+        }
+        let known = {
+            let calls = &mut *lock(&self.calls);
+            calls.let_in.get_mut(&(id, field)).filter(|times| **times > 0).map(|times| *times -= 1).is_some()
+        };
+        if !known {
+            self.fault(Class::Rules, format!("field {field} of position {position} ran for object #{id}, and its rules had not been asked"));
+        }
+    }
+
+    /// `field` of `obj` was delivered as text where rules are to be asked about what is in it.
+    pub fn smuggled(&self, field: usize, obj: &Obj) {
+        lock(&self.calls).overrides.insert((obj.node.id, field), reference::UNASKED.to_owned());
     }
 }

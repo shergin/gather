@@ -9,10 +9,10 @@
 //! left of it gives fields of the model arguments, and the request variables to take them from, and
 //! says which limits the first rendering runs with once more, what fields and loaders cost, which
 //! objects one key finds, which recipes for arguments fail, which leaves are enums, how the
-//! observer of the requests takes what it is told, and whether they run without one as well, and last
-//! what batchers and resolvers do when a request runs out of points. The
-//! model alone decides the response, so every rendering must give the same one, and it must be the one
-//! that [`mod@reference`] gives.
+//! observer of the requests takes what it is told, whether they run without one as well, what
+//! batchers and resolvers do when a request runs out of points, and last which rules stand before
+//! fields and positions, and whom they say no to. The model alone decides the response, so every
+//! rendering must give the same one, and it must be the one that [`mod@reference`] gives.
 //!
 //! | Module | What it is |
 //! |---|---|

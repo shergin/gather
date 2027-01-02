@@ -26,9 +26,14 @@ pub fn position(fields: &[(Type, Option<usize>)]) -> Position {
         refuses: None,
         cost: 0,
         own: 0,
+        rules: vec![],
         seen: Seen::default(),
     };
-    Position { fields: fields.iter().enumerate().map(field).collect(), entries: (0..fields.len()).map(|field| Entry { field, when: Some(Condition::ALWAYS), adds: true }).collect() }
+    Position {
+        fields: fields.iter().enumerate().map(field).collect(),
+        entries: (0..fields.len()).map(|field| Entry { field, when: Some(Condition::ALWAYS), adds: true }).collect(),
+        rules: vec![],
+    }
 }
 
 /// An object of position `position` that yields `fields`, each with its objects.
@@ -55,5 +60,7 @@ pub fn model(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
         keys: vec![0],
         others: Arc::default(),
         enums: vec![],
+        viewer: 0,
+        guarded: vec![],
     }
 }

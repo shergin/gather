@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use manifold_check::choices::Choices;
-use manifold_check::limits::{Halt, Limits, Meter};
+use manifold_check::limits::{Halt, Lent, Limits, Meter, Shape};
 use manifold_check::model::{Kind, Model, Node, Outcome};
 use manifold_check::reference::{Expected, Fate, Progress, execute, execute_within, stored_size};
 use manifold_engine::{Budget, Cut, ErrorKind, PathStep};
@@ -127,6 +127,32 @@ fn errors_beyond_the_budget_are_counted() {
     }
 }
 
+/// The object with number `id`, which no rule is asked about.
+fn lent(id: usize) -> Lent {
+    Lent { id, position: 1, ruled: false, barred: false }
+}
+
+/// Of five objects, rules say no to one. There is room for two.
+#[test]
+fn rules_are_asked_up_to_the_first_object_that_has_no_room() {
+    let objects = [1, 2, 3, 4, 5].map(|id| Lent { ruled: id != 2, barred: id == 1, ..lent(id) });
+    let meter = |objects| Meter::new(true, Budget { objects, ..Budget::UNLIMITED });
+    let asked = |meter: &Meter| meter.expected.iter().map(|(position, id)| (*position, *id)).collect::<Vec<_>>();
+    let mut full = meter(2);
+    full.hands(None, (0, 0), Shape::List, &objects, || 0);
+    assert!(full.is_over());
+    assert_eq!((full.gathered, asked(&full)), (0, vec![(1, 1), (1, 3), (1, 4)]));
+    full.hands(None, (0, 1), Shape::One, &objects[..1], || 0);
+    assert_eq!(asked(&full).len(), 3, "nothing is asked once the request is over");
+    let mut roomy = meter(4);
+    roomy.hands(None, (0, 0), Shape::List, &objects, || 0);
+    assert!(!roomy.is_over());
+    assert_eq!((roomy.gathered, asked(&roomy)), (4, vec![(1, 1), (1, 3), (1, 4), (1, 5)]));
+    // One that is told no needs no room, and has none when it is filed.
+    assert!(!roomy.files(None, objects[0], false) && !roomy.is_over());
+    assert!(roomy.files(None, objects[0], true));
+}
+
 #[test]
 fn charges_are_taken_in_order_until_one_is_refused() {
     let mut meter = Meter::new(true, Budget { points: 5, ..Budget::UNLIMITED });
@@ -140,10 +166,10 @@ fn charges_are_taken_in_order_until_one_is_refused() {
     assert_eq!((meter.spent, meter.refusal()), (5, Some(Cut::Points)));
     // What goes on brings objects, until there is no room for one.
     assert!(meter.is_closed() && !meter.is_over());
-    assert!(!meter.files(None, 0, true));
+    assert!(!meter.files(None, lent(0), true));
     meter.holds(None);
     assert!(meter.is_over());
-    assert!(!meter.files(None, 1, false), "an object that is not taken then is none too few");
+    assert!(!meter.files(None, lent(1), false), "an object that is not taken then is none too few");
     assert!(!Meter::new(true, Budget { points: 5, ..Budget::UNLIMITED }).pays(6));
 }
 

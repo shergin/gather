@@ -196,6 +196,9 @@ pub struct Field {
     pub cost: u32,
     /// How many points for every parent a kernel of the checker charges by itself, or its batcher.
     pub own: u32,
+    /// What stands before it, in the order in which the plan is given it. Those about the request are
+    /// asked first. A field that is provided has none about its object.
+    pub rules: Vec<Rule>,
     pub seen: Seen,
 }
 
@@ -207,6 +210,47 @@ pub enum Argument {
     Constant(i64),
     /// It is one of the request's variables, by number.
     Variable(usize),
+}
+
+/// What a rule asks about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// Who sent the request.
+    Request,
+    /// An object: the one that the field is of which the rule stands before, or the one that arrives at
+    /// its position.
+    Object,
+}
+
+/// A rule: what has to say yes before a field is read, or before an object is at a position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    /// Different for every rule of a model.
+    pub number: usize,
+    pub about: About,
+    /// Whom it says no to, a bit for each of eight: the viewers, or the objects as
+    /// [`Model::viewer`] sees them, over and over.
+    pub denies: u8,
+}
+
+impl Rule {
+    /// What the rule fails with for `viewer` and, if it asks about one, for the object with number `id`. None
+    /// if it says yes.
+    fn fails(&self, viewer: usize, id: usize) -> Option<Failing> {
+        let (who, at, id) = match self.about {
+            About::Request => ("the viewer".to_owned(), viewer, 0),
+            About::Object => (format!("#{id}"), id + viewer, id),
+        };
+        // Numbers that no other failure has.
+        let number = usize::MAX / 2 + (self.number << 16) + id;
+        (self.denies >> (at % 8) & 1 == 1).then(|| Failing { message: format!("rule {} says no to {who}", self.number), number: Some(number), kind: ErrorKind::Denied })
+    }
+}
+
+impl fmt::Debug for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} about the {} ({:08b})", self.number, if self.about == About::Request { "request" } else { "object" }, self.denies)
+    }
 }
 
 /// What some object of the model yields for a field.
@@ -273,6 +317,22 @@ impl Field {
     pub fn is_abstract(&self) -> bool {
         self.children.len() > 1
     }
+
+    /// The rules before it that ask about the request or about its object, in the order in which they are
+    /// asked.
+    pub fn rules_about(&self, about: About) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(move |rule| rule.about == about)
+    }
+
+    /// Whether the request has a part in its arguments, so that they are made when it runs.
+    pub fn takes_variable(&self) -> bool {
+        matches!(self.argument, Some(Argument::Variable(_)))
+    }
+
+    /// Whether anything is asked or made before its kernel is called for the first time in a scope.
+    pub fn is_prepared(&self) -> bool {
+        self.takes_variable() || self.rules_about(About::Request).next().is_some()
+    }
 }
 
 /// A step in the making of an emission list.
@@ -288,6 +348,8 @@ pub struct Entry {
 pub struct Position {
     pub fields: Vec<Field>,
     pub entries: Vec<Entry>,
+    /// What every object is asked about that arrives here, in order.
+    pub rules: Vec<Rule>,
 }
 
 /// What of a position is worked on, by field.
@@ -357,10 +419,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failing {
     pub message: String,
-    /// Which of the failures that kernels give it is: it says whether a value is kept, and the
+    /// Which of the failures that kernels and rules give it is: it says whether a value is kept, and the
     /// kind. `None` for one that is the engine's, or whose kind is known.
     pub number: Option<usize>,
-    /// The kind, if there is no number.
+    /// The kind, if there is no number. What a rule fails with is [`ErrorKind::Denied`], number or not.
     pub kind: ErrorKind,
 }
 
@@ -368,6 +430,11 @@ impl Failing {
     /// The failure with number `number`, without a message.
     pub fn numbered(number: usize) -> Failing {
         Failing { message: String::new(), number: Some(number), kind: ErrorKind::Failed }
+    }
+
+    /// The same as a rule gives it: of the kind that its number says.
+    pub fn given(&self) -> Failing {
+        Failing { kind: ErrorKind::Failed, ..self.clone() }
     }
 }
 
@@ -490,6 +557,11 @@ pub struct Model {
     pub others: Arc<HashMap<(usize, usize), Obj>>,
     /// The enums that the plan declares, in order. One may be there twice.
     pub enums: Vec<&'static Enumerated>,
+    /// Who sent the request, one of eight.
+    pub viewer: usize,
+    /// By position: whether a rule stands before its objects, or before anything of them or below them. A
+    /// position that is not in the list has none.
+    pub guarded: Vec<bool>,
 }
 
 impl Model {
@@ -541,6 +613,8 @@ impl Model {
             keys: (0..nodes).collect(),
             others: Arc::default(),
             enums: Vec::new(),
+            viewer: 0,
+            guarded: Vec::new(),
             data: Obj { node, token: None },
             nodes,
             shares,
@@ -659,6 +733,102 @@ impl Model {
         }
         let others = self.others.iter().map(|(at, obj)| (*at, Obj { node: naming.node(&obj.node), token: None })).collect();
         self.others = Arc::new(others);
+    }
+
+    /// Puts rules before fields and positions. This is read last of all: whether there are any, who sends the
+    /// request, how many things have some, and eight decisions and eight answers that the fields and the
+    /// positions share in turns.
+    pub fn read_rules(&mut self, choices: &mut Choices<'_>) {
+        use About::{Object, Request};
+        /// What the rules ask about that stand before one thing.
+        const LISTS: [&[About]; 8] = [&[Object], &[Request], &[Object], &[Object, Object], &[Request, Object], &[Object, Request, Object], &[Object], &[Request, Request]];
+        /// Whom they say no to.
+        const OBJECTS: [u8; 8] = [0x01, 0x11, 0x24, 0x55, 0x00, 0xfe, 0xff, 0x42];
+        const VIEWERS: [u8; 8] = [0x00, 0x11, 0x0f, 0x55, 0x00, 0x81, 0xff, 0x24];
+        if !choices.odds(210) {
+            return;
+        }
+        self.viewer = choices.below(8);
+        let (of_fields, of_positions) = choices.pick(&[(70, 0), (0, 90), (40, 60), (120, 40), (60, 140), (0, 50), (30, 0), (200, 0)]);
+        let decisions = [(); 8].map(|()| choices.byte());
+        let answers = [(); 8].map(|()| choices.byte());
+        let (mut things, mut count) = (0, 0);
+        let mut rules = |rate: u8, takes: &dyn Fn(About) -> bool| -> Vec<Rule> {
+            let (turn, round) = (things % decisions.len(), things / decisions.len());
+            things += 1;
+            // The decisions are others each time around.
+            if decisions[turn].wrapping_add((round * 83) as u8) <= 255 - rate {
+                return Vec::new();
+            }
+            let list = LISTS[usize::from(answers[(turn + round) % answers.len()] % 8)];
+            let rule = |about: &About| {
+                let (number, answer) = (count, usize::from(answers[(count + count / answers.len()) % answers.len()] >> 3));
+                count += 1;
+                let denies = if *about == Object { OBJECTS[answer % 8] } else { VIEWERS[answer % 8] };
+                Rule { number, about: *about, denies: denies.rotate_left((number + answer / 8) as u32 % 8) }
+            };
+            list.iter().filter(|about| takes(**about)).map(rule).collect()
+        };
+        let positions = Arc::get_mut(&mut self.positions).expect("the model was just made");
+        for (index, position) in positions.iter_mut().enumerate() {
+            // A rule that says no to the root leaves nothing of the case, so few have one there.
+            position.rules = rules(if index == self.root { of_positions / 4 } else { of_positions }, &|_| true);
+        }
+        for field in positions.iter_mut().flat_map(|position| &mut position.fields) {
+            let is_provided = field.links.provided_by.is_some();
+            field.rules = rules(of_fields, &|about| about == Request || !is_provided);
+        }
+        self.guard();
+        let fields = || self.positions.iter().flat_map(|position| &position.fields);
+        for (holds, point) in [
+            (fields().any(|field| !field.rules.is_empty()), Point::RuledField),
+            (self.positions.iter().any(|position| !position.rules.is_empty()), Point::RuledPosition),
+            (self.positions.iter().any(|position| position.rules.len() > 1) || fields().any(|field| field.rules.len() > 1), Point::SeveralRules),
+        ] {
+            if holds {
+                hit(point);
+            }
+        }
+    }
+
+    /// Finds out below which positions there are rules, once they are all there.
+    pub fn guard(&mut self) {
+        let ruled = |position: &Position| !position.rules.is_empty() || position.fields.iter().any(|field| !field.rules.is_empty());
+        self.guarded = self.positions.iter().map(ruled).collect();
+        // No path goes through more positions than there are.
+        for _ in 0..self.positions.len() {
+            for (index, position) in self.positions.iter().enumerate() {
+                self.guarded[index] |= position.fields.iter().flat_map(|field| &field.children).any(|child| self.guarded[*child]);
+            }
+        }
+    }
+
+    /// Whether any rule stands before anything.
+    pub fn has_rules(&self) -> bool {
+        self.guarded.contains(&true)
+    }
+
+    /// Whether a rule is asked about the objects of `field` of `position`, or about anything below them, so that
+    /// they may not be delivered as text.
+    pub fn is_guarded(&self, position: usize, field: usize) -> bool {
+        self.positions[position].fields[field].children.iter().any(|child| self.guarded.get(*child) == Some(&true))
+    }
+
+    /// What keeps `node` from being where it arrives, if a rule does: what the first of those of its position
+    /// fails with that says no.
+    pub fn barred(&self, node: &Node) -> Option<Failing> {
+        self.positions.get(node.position)?.rules.iter().find_map(|rule| rule.fails(self.viewer, node.id))
+    }
+
+    /// What the rules about `node` fail `field` with, or the field whose effect reports it, if one says no.
+    pub fn denied(&self, node: &Node, field: usize) -> Option<Failing> {
+        let position = &self.positions[node.position];
+        position.fields[position.leader(field)].rules_about(About::Object).find_map(|rule| rule.fails(self.viewer, node.id))
+    }
+
+    /// What `rule` fails with in this request, and for the object with number `id` if it asks about one.
+    pub fn asked(&self, rule: &Rule, id: usize) -> Option<Failing> {
+        rule.fails(self.viewer, id)
     }
 
     /// Whether anything has a cost.
@@ -794,6 +964,9 @@ impl Model {
     /// The kind of the error of `failing`.
     pub fn kind(&self, failing: &Failing) -> ErrorKind {
         const KINDS: [ErrorKind; 4] = [ErrorKind::Failed, ErrorKind::Null, ErrorKind::Unrepresentable, ErrorKind::Mistake];
+        if failing.kind == ErrorKind::Denied {
+            return ErrorKind::Denied;
+        }
         failing.number.map_or(failing.kind, |number| KINDS[(self.kinds >> (2 * (number % 16)) & 3) as usize])
     }
 
@@ -802,9 +975,10 @@ impl Model {
         self.variables.map(|variable| variable + 1)
     }
 
-    /// The same model for a request with other variables, if any field takes one.
+    /// The same model for a request with other variables and of another viewer, if any field takes a variable
+    /// or any rule is there to ask.
     pub fn with_other_variables(&self) -> Option<Model> {
-        let varies = self.positions.iter().flat_map(|position| &position.fields).any(|field| matches!(field.argument, Some(Argument::Variable(_))));
+        let varies = self.has_rules() || self.positions.iter().flat_map(|position| &position.fields).any(Field::takes_variable);
         varies.then(|| Model {
             positions: self.positions.clone(),
             variables: self.other_variables(),
@@ -813,6 +987,8 @@ impl Model {
             keys: self.keys.clone(),
             others: self.others.clone(),
             enums: self.enums.clone(),
+            viewer: (self.viewer + 1) % 8,
+            guarded: self.guarded.clone(),
             ..*self
         })
     }
@@ -822,13 +998,16 @@ impl Model {
         self.positions[position].fields[field].argument.map(|argument| argument.of(&self.variables))
     }
 
-    /// What the recipe of `field` of `position` fails with for the request, if it does.
+    /// What `field` of `position` fails with for the whole request, if it does: what the first of its rules
+    /// about the request says no with, or else what its recipe fails with.
     pub fn refusal(&self, position: usize, field: usize) -> Option<Failing> {
-        reference::no_arguments(self.positions[position].fields[field].refuses, self.argument(position, field)?)
+        let planned = &self.positions[position].fields[field];
+        let forbidden = planned.rules_about(About::Request).find_map(|rule| rule.fails(self.viewer, 0));
+        forbidden.or_else(|| reference::no_arguments(planned.refuses, self.argument(position, field)?))
     }
 
-    /// The field whose recipe fails `field` of `position` for the whole request, if one does: that of
-    /// the effect that reports it, which may be its own, or else the first that the same effect
+    /// The field whose rules or whose recipe fails `field` of `position` for the whole request, if one does:
+    /// that of the effect that reports it, which may be its own, or else the first that the same effect
     /// provides and the request wants.
     pub fn refusing(&self, position: usize, field: usize) -> Option<usize> {
         let planned = &self.positions[position];
@@ -843,12 +1022,13 @@ impl Model {
         first.find(|other| work.runs[*other])
     }
 
-    /// What `field` of `position` fails with for every object of the request, for want of arguments.
+    /// What `field` of `position` fails with for every object of the request, for a rule about the request or
+    /// for want of arguments.
     pub fn unmade(&self, position: usize, field: usize) -> Option<Failing> {
         self.refusal(position, self.refusing(position, field)?)
     }
 
-    /// By position and field: the field whose recipe fails it, if one does.
+    /// By position and field: the field whose rules or whose recipe fails it, if one does.
     pub fn all_refusing(&self) -> Vec<Vec<Option<usize>>> {
         self.positions.iter().enumerate().map(|(index, position)| (0..position.fields.len()).map(|field| self.refusing(index, field)).collect()).collect()
     }
@@ -1143,7 +1323,21 @@ impl Reader<'_, '_> {
             }
         }
         let doomed = self.choices.odds(self.rates.error / 4).then(|| self.failing());
-        Field { key, ty: Type { kind, non_null }, children, special, shared, doomed, links: Links::default(), argument: None, refuses: None, cost: 0, own: 0, seen: Seen::default() }
+        Field {
+            key,
+            ty: Type { kind, non_null },
+            children,
+            special,
+            shared,
+            doomed,
+            links: Links::default(),
+            argument: None,
+            refuses: None,
+            cost: 0,
+            own: 0,
+            rules: Vec::new(),
+            seen: Seen::default(),
+        }
     }
 
     /// A position for the objects of a field: a new one, or one that other fields have.
@@ -1573,7 +1767,8 @@ impl fmt::Display for Model {
             writeln!(f, "enum {place}, {}: {:?}", of.name, of.values)?;
         }
         for (index, position) in self.positions.iter().enumerate() {
-            writeln!(f, "position {index}{}", if index == self.root { ", the root" } else { "" })?;
+            write!(f, "position {index}{}", if index == self.root { ", the root" } else { "" })?;
+            writeln!(f, "{}", if position.rules.is_empty() { String::new() } else { format!(", with the rules {:?}", position.rules) })?;
             for field in &position.fields {
                 write!(f, "  {:?}: {} ({:?})", field.key, reference::type_name(&field.ty, 0), field.ty.kind)?;
                 if !field.children.is_empty() {
@@ -1599,6 +1794,9 @@ impl fmt::Display for Model {
                 if field.own > 0 {
                     write!(f, ", charges {} by itself", field.own)?;
                 }
+                if !field.rules.is_empty() {
+                    write!(f, ", with the rules {:?}", field.rules)?;
+                }
                 writeln!(f)?;
             }
             let entries = position.entries.iter().map(|entry| {
@@ -1611,7 +1809,7 @@ impl fmt::Display for Model {
             });
             writeln!(f, "  emits {}", entries.collect::<Vec<_>>().join(", "))?;
         }
-        writeln!(f, "variables {:?}", self.variables)?;
+        writeln!(f, "variables {:?}{}", self.variables, if self.has_rules() { format!(", viewer {}", self.viewer) } else { String::new() })?;
         writeln!(f, "a key costs {} where a loader is not shared, and {} where it is", self.loads[0], self.loads[1])?;
         writeln!(f, "the failures that keep a value: {:#010x}, their kinds: {:#010x}{}", self.kept, self.kinds, if self.repeats { ", given again as clones" } else { "" })?;
         writeln!(f, "data")?;
@@ -1638,6 +1836,9 @@ impl Model {
         write!(f, "{pad}object #{} at position {}", node.id, node.position)?;
         if self.key(node.id) != node.id {
             write!(f, ", which loaders know as #{}", self.key(node.id))?;
+        }
+        if let Some(failing) = self.barred(node) {
+            write!(f, ", kept away: {}", failing.message)?;
         }
         writeln!(f)?;
         for (index, outcome) in node.outcomes.iter().enumerate() {

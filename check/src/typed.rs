@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
-use manifold::engine::{Context, FieldCx, FieldRef, Flow, ObjectId, Sink};
-use manifold::{Args, At, Declared, ErrorKind, Failure, Json, Load, Loaded, Loader, Lookup, OperationBuilder, Output, OutputRef, Resource, Typed, any_of};
+use manifold::engine::{Context, Enumeration, FieldCx, FieldId, FieldRef, Flow, KernelSet, ObjectId, Plan, PlanBuilder, Pos, RowType, RuleKernel, Sink, When};
+use manifold::{Args, At, Declared, ErrorKind, Failure, Json, Load, Loaded, Loader, Lookup, Operation, OperationBuilder, Output, OutputRef, Resolver, Resource, Ty, Typed, any_of};
 use manifold::{List, Object, OneOf};
 
 use crate::cover::{Point, hit};
@@ -69,6 +69,117 @@ pub fn can_get(field: &Field) -> bool {
 /// awaits it.
 pub fn can_key(field: &Field) -> bool {
     can_resolve(field) && (can_load(field) || can_get(field))
+}
+
+// ---- Builders ---------------------------------------------------------------------------
+
+/// What takes resolvers and makes a plan of them.
+pub enum Builder {
+    /// The typed crate's own.
+    Own(OperationBuilder),
+    /// The engine's, for a plan with rules before its positions: the typed crate's has no way to give one.
+    /// That one still makes the positions as resolvers and types name them, each with the same number.
+    Lowered(Box<OperationBuilder>, KernelSet, PlanBuilder, Vec<Pos>),
+}
+
+/// What a [`Builder`] made.
+pub enum Built {
+    Own(Operation),
+    Lowered(KernelSet, Plan),
+}
+
+impl Builder {
+    /// `ruled` says that positions will have rules.
+    pub fn new(ruled: bool) -> Builder {
+        if ruled { Builder::Lowered(Box::new(Operation::builder()), KernelSet::new(), PlanBuilder::new(), Vec::new()) } else { Builder::Own(Operation::builder()) }
+    }
+
+    /// A position of the plan, and what the typed crate calls it.
+    pub fn position(&mut self, object: ObjectId) -> (Pos, At<Obj>) {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderPositionOf);
+                let at = builder.position_of::<Obj>(object);
+                (at.pos(), at)
+            }
+            Builder::Lowered(builder, _, plan, places) => {
+                let pos = plan.position(object, RowType::of::<Obj>());
+                places.push(pos);
+                (pos, builder.position_of::<Obj>(object))
+            }
+        }
+    }
+
+    pub fn rules(&mut self, at: Pos, rules: Vec<RuleKernel>) {
+        match self {
+            Builder::Own(_) => unreachable!("a plan with such rules is made by the engine's builder"),
+            Builder::Lowered(_, _, plan, _) => plan.rules(at, rules),
+        }
+    }
+
+    pub fn enumeration(&mut self, name: &str, values: impl Iterator<Item = &'static str>) -> Ty {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderEnumeration);
+                builder.enumeration(name, values)
+            }
+            Builder::Lowered(_, _, plan, _) => plan.enumeration(Enumeration::new(name, values)),
+        }
+    }
+
+    pub fn field<D: Declared, Form>(&mut self, at: At<Obj>, key: &str, ty: D, resolver: impl Resolver<Obj, D::Kind, Form>) -> FieldRef<'_> {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderField);
+                builder.field(at, key, ty, resolver)
+            }
+            Builder::Lowered(_, kernels, plan, places) => {
+                let kernel = kernels.add(resolver.kernel());
+                let field = plan.field(kernels, places[at.pos().index()], key, ty.ty(), kernel);
+                ty.children().into_iter().fold(field, |field, child| field.child(places[child.index()]))
+            }
+        }
+    }
+
+    pub fn provided(&mut self, at: At<Obj>, key: &str, ty: Ty, by: FieldId) -> FieldRef<'_> {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderProvided);
+                builder.provided(at, key, ty, by)
+            }
+            Builder::Lowered(_, _, plan, places) => plan.provided(places[at.pos().index()], key, ty, by),
+        }
+    }
+
+    pub fn also(&mut self, field: FieldId, when: When) {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderAlso);
+                builder.also(field, when);
+            }
+            Builder::Lowered(_, _, plan, _) => plan.also(field, when),
+        }
+    }
+
+    pub fn needs(&mut self, effect: FieldId, needed: FieldId) {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderNeeds);
+                builder.needs(effect, needed);
+            }
+            Builder::Lowered(_, _, plan, _) => plan.needs(effect, needed),
+        }
+    }
+
+    pub fn build(self) -> Built {
+        match self {
+            Builder::Own(builder) => {
+                hit(Point::BuilderBuild);
+                Built::Own(builder.build())
+            }
+            Builder::Lowered(_, kernels, plan, _) => Built::Lowered(kernels, plan.build()),
+        }
+    }
 }
 
 // ---- Leaves -----------------------------------------------------------------------------
@@ -251,7 +362,7 @@ fn seen<'a>(spec: &Spec, run: &'a Run, rows: Vec<&'a Obj>) -> Vec<&'a Obj> {
 /// same type: a pure one, an `async` one per object, and two batches.
 macro_rules! resolvers {
     ($add:ident, $kind:ty, $ret:ty, |$spec:ident, $run:ident, $obj:ident| $value:expr) => {
-        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
             fn read<'a>($spec: &'a Given, $run: &'a Run, $obj: &'a Obj) -> $ret {
                 $value
             }
@@ -414,7 +525,7 @@ resolvers!(any_rows_or_error, List<List<OneOf<Obj>>>, Result<Option<Vec<Row<'a>>
 
 /// Adds `field` with a resolver of the kind that its way names. `children` are the positions of
 /// its objects.
-pub(crate) fn add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'b> {
+pub(crate) fn add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, field: &Field, children: &[At<Obj>]) -> FieldRef<'b> {
     let non_null = &field.ty.non_null;
     let form = spec.way.form;
     // Whether a null and a failure have to be told, and which of the two are.
@@ -786,7 +897,8 @@ async fn get<'a, const SHARED: bool, const COST: u32>(
         spec.arrives(run, spec.lands(run, child));
     }
     run.reported(spec.field, obj);
-    spec.hands(run, obj, |_| true);
+    // The call may have failed as a whole.
+    spec.hands(run, obj, |_| found.is_ok());
     found
 }
 
@@ -824,7 +936,8 @@ async fn get_list<'a, const SHARED: bool, const COST: u32>(
         found.iter().flatten().for_each(|child| spec.arrives(run, spec.lands(run, child)));
     }
     run.reported(spec.field, obj);
-    spec.hands(run, obj, |_| true);
+    // The call may have failed as a whole.
+    spec.hands(run, obj, |_| found.is_ok());
     found
 }
 
@@ -863,8 +976,8 @@ pub fn with_loaders(context: Context, run: &Arc<Run>, waits: [Wait; 2], costs: [
 
 macro_rules! add_loads {
     ($add:ident, $kind:ty) => {
-        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
-            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
                 match spec.way.mode {
                     Mode::TypedLoad => builder.field(at, &spec.key, ty, load::<SHARED, COST>),
                     _ => builder.field(at, &spec.key, ty, get::<SHARED, COST>),
@@ -877,8 +990,8 @@ macro_rules! add_loads {
 
 macro_rules! add_list_loads {
     ($add:ident, $kind:ty) => {
-        fn $add<'b>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
-            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut OperationBuilder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+        fn $add<'b>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
+            fn go<'b, const SHARED: bool, const COST: u32>(builder: &'b mut Builder, at: At<Obj>, spec: &Known, ty: impl Declared<Kind = $kind>) -> FieldRef<'b> {
                 match spec.way.mode {
                     Mode::TypedLoad => builder.field(at, &spec.key, ty, load_list::<SHARED, COST>),
                     _ => builder.field(at, &spec.key, ty, get_list::<SHARED, COST>),

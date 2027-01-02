@@ -60,6 +60,25 @@
 //! the field and no recipe before it failed. If the request does not want it, they are made when the
 //! effect asks for them, and to ask where they cannot be made is a mistake that panics.
 //!
+//! Rules. A rule is a question with a yes or a no for an answer, about the request or about an object. What
+//! the first one says no with that does is the error, of kind `Denied`, and no other is asked after it.
+//!
+//! * Before a field, those about the request are asked first, once, and then the field's arguments are made.
+//!   A no is a reason like any other why it has none: all that is said above of a recipe that fails holds for
+//!   it, for its effect, for the fields that one provides, and for who needs them.
+//! * Those about the object that a field is of are asked after that, of each object by itself. The field fails
+//!   where one says no, whatever the object holds, and so do all fields that its effect provides, and whatever
+//!   becomes of the fields that it needs. No kernel is called with that object, and nothing is charged for it.
+//!   A provided field has no such rules of its own.
+//! * Before a position, all are asked about every object that arrives there, in order. An object that is told
+//!   no is not there: the error is at its place, at which there is a null or a violation, as for any other
+//!   failure. Nothing of it or below it is asked for, and it takes no room of the budget. An effect that needs
+//!   the field reads that it failed, if the object was all that the field held.
+//! * An object that is no child of the field is a mistake, and no rule is asked about it. One that the same
+//!   effect was to file for another field and that is told no is no row. Then the object itself is handed over
+//!   in its place, which is one of no possible type.
+//! * Where the root is told no, `data` is null, the error has no path, and nothing runs.
+//!
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
 //! recorded at each of them. An object that no result refers to is not written.
 //!
@@ -108,6 +127,9 @@
 //!   paths going on from the value's. A null among such text is a failure that has its reason: at
 //!   a non-null place it is a violation without another error. Text that is not JSON is an error
 //!   before those that came with it.
+//! * Where a plan has rules about the objects that a field holds, or about anything of them or below them,
+//!   also if it is never asked for, they come as objects. Any text but `null` is an error there, whether it is
+//!   JSON or not.
 //!
 //! Mistakes of a kernel are errors at the value's place, and the message names the type declared
 //! there: for an item of a list, the type of the item. A pure kernel that yields nothing is told
@@ -119,16 +141,17 @@
 //! | Kind | Errors |
 //! |---|---|
 //! | `Failed` | a failure that a kernel gave and said nothing else of, and a field that fails because one it needs did |
+//! | `Denied` | whatever a rule says no with |
 //! | `Null` | a null where none may be |
 //! | `Unrepresentable` | an integer out of the range of an `Int`, a float that is not finite |
 //! | `Cut` | a field that the request did not get to, and a response that is too long |
 //! | `Mistake` | everything else: another kind or shape than declared, a string that an enum has not, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
 //!
 //! A kernel may say of a failure that it is of any kind, wherever it gives it: for a field, an item,
-//! a leaf, a key, or with text. A kernel that delivers a field of objects as text says of each error
+//! a leaf, a key, or with text. What a rule says of its own makes no difference. A kernel that delivers a field of objects as text says of each error
 //! inside what it would have been.
 //!
-//! Kept values. An error keeps the value it came from if the kernel that failed gave it one, and
+//! Kept values. An error keeps the value it came from if the kernel or the rule that failed gave it one, and
 //! it is that very value: at every path at which the error is recorded, at every row that was given
 //! the failure or asked for the key that has it, and wherever it was given. No error that is the
 //! engine's keeps one.
@@ -232,8 +255,8 @@
 //! Points. Work is charged for before it starts, and nothing else is:
 //!
 //! * the effect of a field on a frame: what the plan says that the field costs, for every parent in the
-//!   frame, also for those that fail for a field that is needed. A pure field costs nothing, nor does a
-//!   provided one, nor one whose arguments could not be made;
+//!   frame that no rule said no to, also for those that fail for a field that is needed. A pure field costs
+//!   nothing, nor does a provided one, nor one whose arguments could not be made;
 //! * the call of a loader: what a key costs, for every key of the call, each once if the loader is shared;
 //! * what a kernel, a task or a batcher charges by itself.
 //!
@@ -415,7 +438,7 @@ pub fn stored_size(model: &Model, node: &Node, field: usize, text: Option<usize>
             _ => 0,
         }
     }
-    let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+    let at = At::new(model, node, field);
     held(&mut walk, &at, 0, &outcome(model, node, field))
 }
 
@@ -433,8 +456,9 @@ pub fn need(model: &Model, node: &Node, field: usize, whole: bool) -> Need {
     let declared = &model.positions[node.position].fields[field];
     let outcome = outcome(model, node, field);
     let lists = declared.ty.depth() > 0;
+    let arrives = |child: &Node| declared.children.contains(&child.position) && model.barred(child).is_none();
     let objects = match &*outcome {
-        Outcome::Object(index) => !lists && declared.children.contains(&node.children[field][*index].node.position),
+        Outcome::Object(index) => !lists && arrives(&node.children[field][*index].node),
         Outcome::List(_) => lists,
         _ => false,
     };
@@ -455,9 +479,9 @@ pub fn is_unreported(model: &Model, node: &Node, field: usize) -> bool {
 }
 
 /// What `field` of `node` yields: what the data says under the field's argument, or an error if the effect that reports it
-/// cannot be started for its arguments or needs a field that failed.
+/// cannot be started for its arguments, is kept from the object by a rule or needs a field that failed.
 fn outcome<'m>(model: &'m Model, node: &'m Node, field: usize) -> Cow<'m, Outcome> {
-    if let Some(failing) = model.unmade(node.position, field) {
+    if let Some(failing) = model.unmade(node.position, field).or_else(|| model.denied(node, field)) {
         return Cow::Owned(Outcome::Error(failing));
     }
     let position = &model.positions[node.position];
@@ -521,6 +545,17 @@ fn changed(argument: i64, kind: Kind, held: &Outcome) -> Outcome {
 /// Whether an effect that needs `field` of `node` finds that it failed.
 fn fails(model: &Model, node: &Node, field: usize) -> bool {
     need(model, node, field, false) == Need::Failed
+}
+
+/// What is said of a second value.
+const SECOND: &str = "the resolver wrote more than one value";
+
+/// What is said of text where rules are to be asked.
+pub const UNASKED: &str = "the resolver delivered text, and there are rules about what is in it that would not be asked";
+
+/// What is said of an object of type `object` at the field `key`, which was not planned for it.
+fn unplanned(object: usize, key: &str) -> String {
+    format!("an object of type {object} is not a possible type of field `{key}`")
 }
 
 /// What an error says of the reason.
@@ -589,6 +624,22 @@ struct At<'m> {
     ty: &'m Type,
     positions: &'m [usize],
     objects: &'m [Obj],
+    /// Whether rules are asked about the objects or about what is below them.
+    guarded: bool,
+    node: &'m Node,
+}
+
+impl<'m> At<'m> {
+    fn new(model: &'m Model, node: &'m Node, field: usize) -> Self {
+        let declared = &model.positions[node.position].fields[field];
+        At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field], guarded: model.is_guarded(node.position, field), node }
+    }
+
+    /// The first object of another field of the same object, if a rule says no to it.
+    fn stray(&self, model: &Model, field: usize) -> Option<&'m Node> {
+        let first = &*self.node.children.get(field)?.first()?.node;
+        model.barred(first).map(|_| first)
+    }
 }
 
 impl<'m> Walk<'m> {
@@ -610,7 +661,7 @@ impl<'m> Walk<'m> {
     }
 
     fn response(mut self) -> Expected {
-        let data = self.object(&self.model.data.node);
+        let data = self.arrives(&self.model.data.node);
         if data.is_err() {
             // The text `null`, which has a length like any other.
             self.size = 4;
@@ -657,6 +708,14 @@ impl<'m> Walk<'m> {
         Ok(value)
     }
 
+    /// An object where it is at a position: itself, or what a rule says instead.
+    fn arrives(&mut self, node: &'m Node) -> Result<Value, Violation> {
+        match self.model.barred(node) {
+            Some(failing) => self.failed(&failing),
+            None => self.object(node),
+        }
+    }
+
     fn object(&mut self, node: &'m Node) -> Result<Value, Violation> {
         if self.size > self.bytes {
             return self.overflow();
@@ -692,7 +751,7 @@ impl<'m> Walk<'m> {
 
     fn field(&mut self, node: &'m Node, field: usize) -> Result<Value, Violation> {
         let declared = &self.model.positions[node.position].fields[field];
-        let at = At { key: &declared.key, ty: &declared.ty, positions: &declared.children, objects: &node.children[field] };
+        let at = At::new(self.model, node, field);
         let progress = self.progress;
         let start = self.size;
         if let Some(progress) = progress {
@@ -740,20 +799,13 @@ impl<'m> Walk<'m> {
         let produced = match outcome {
             Outcome::Null if nullable => return self.written(Value::Null),
             Outcome::Null => self.value_is_null(is_item),
-            Outcome::Error(failing) => {
-                self.record(failing.message.clone(), self.model.kind(failing), self.model.keeps(failing));
-                Err(Violation)
-            }
+            Outcome::Error(failing) => self.failed(failing),
             Outcome::List(items) if level < at.ty.depth() => self.list(at, level + 1, items),
             Outcome::List(_) => self.mistaken(instead("a list")),
             Outcome::Object(_) if level < at.ty.depth() => self.mistaken(instead("an object")),
             Outcome::Object(index) => {
                 let node = &at.objects[*index].node;
-                if at.positions.contains(&node.position) {
-                    self.object(node)
-                } else {
-                    self.mistaken(format!("an object of type {} is not a possible type of field `{}`", node.position, at.key))
-                }
+                if at.positions.contains(&node.position) { self.arrives(node) } else { self.mistaken(unplanned(node.position, at.key)) }
             }
             Outcome::Str(_) if !takes => self.mistaken(instead("a string")),
             Outcome::Int(_) if !takes => self.mistaken(instead("an integer")),
@@ -776,7 +828,7 @@ impl<'m> Walk<'m> {
             },
             Outcome::Bool(value) => self.written(Value::Bool(*value)),
             Outcome::Text(text) => {
-                let value = self.text(text, nullable, is_item);
+                let value = self.text(text, nullable, is_item, at.guarded);
                 let length = match &value {
                     Ok(Value::Null) => 4,
                     Ok(_) => text.json.trim_matches([' ', '\t', '\n', '\r']).len(),
@@ -785,26 +837,35 @@ impl<'m> Walk<'m> {
                 self.size = start + length;
                 return value;
             }
+            // The first of the two is text. Where it leaves a null, the kernel goes on to the other one.
+            Outcome::Mistake(Mistake::Two) if at.guarded => {
+                let refused = self.mistaken(UNASKED.to_owned());
+                if nullable { self.mistaken(SECOND.to_owned()) } else { refused }
+            }
             Outcome::Mistake(mistake) => self.mistaken(match mistake {
                 Mistake::List | Mistake::Objects => instead("a list"),
                 Mistake::Object if at.ty.kind == Kind::Whole && level == at.ty.depth() => {
                     format!("an object was returned for field `{}`, which was planned for none: it has no position for one", at.key)
                 }
                 Mistake::Object => instead("an object"),
+                // One that was not filed is handed over as it is.
+                Mistake::Elsewhere(field) if let Some(stray) = at.stray(self.model, *field) => unplanned(stray.position, at.key),
                 Mistake::Elsewhere(_) => format!("a row was returned for field `{}` that was filed for another field: it is at a position that this field has not", at.key),
                 Mistake::Unnamed => format!("the resolver did not say which type of object it returned for field `{}`", at.key),
                 Mistake::Nothing => "the resolver wrote no value".to_owned(),
-                Mistake::Two => "the resolver wrote more than one value".to_owned(),
+                Mistake::Two => SECOND.to_owned(),
                 Mistake::Unreported => format!("field `{}` was not resolved", at.key),
             }),
         };
         self.level(start, nullable, produced)
     }
 
-    fn text(&mut self, text: &Text, nullable: bool, is_item: bool) -> Result<Value, Violation> {
+    /// `guarded` says that rules are to be asked about what the text stands for.
+    fn text(&mut self, text: &Text, nullable: bool, is_item: bool, guarded: bool) -> Result<Value, Violation> {
         let json = text.json.trim_matches([' ', '\t', '\n', '\r']);
         let null = |null: Result<Value, Violation>| if nullable { Ok(Value::Null) } else { null };
         let value = match json::parse(json.as_bytes()) {
+            _ if guarded && json != "null" => null(self.mistaken(UNASKED.to_owned())),
             _ if text.via != Via::Json && json.is_empty() => null(self.mistaken("the resolver wrote no value".to_owned())),
             Ok(Value::Null) if nullable || !text.errors.is_empty() => null(Err(Violation)),
             Ok(Value::Null) => self.value_is_null(is_item),
@@ -836,6 +897,11 @@ impl<'m> Walk<'m> {
         }
         self.size += 1;
         Ok(Value::List(values))
+    }
+
+    fn failed(&mut self, failing: &Failing) -> Result<Value, Violation> {
+        self.record(failing.message.clone(), self.model.kind(failing), self.model.keeps(failing));
+        Err(Violation)
     }
 
     fn mistaken(&mut self, message: String) -> Result<Value, Violation> {

@@ -14,10 +14,10 @@ use crate::cover::{Point, hit, next_case, uncounted};
 use crate::json::{self, Difference, Value};
 use crate::ledger::Attention;
 use crate::limits::{Limits, Seen, accounts};
-use crate::model::{Argument, Model};
+use crate::model::{Field, Model};
 use crate::reference::{self, Expected};
 use crate::render::{Built, Handing, NOT_ANSWERED, Pending, Rendering};
-use crate::rig::{Blunder, Class, Fault, Kept, Manner, Run, Shared, Variables};
+use crate::rig::{Blunder, Class, Fault, Kept, Manner, Run, Shared, Variables, Viewer};
 use crate::shrink::shrink;
 use crate::typed::{self, LOST};
 
@@ -83,6 +83,8 @@ impl Case {
         for rendering in &mut renderings {
             rendering.refuse(&refusals);
         }
+        // And last which rules there are, and what they say.
+        model.read_rules(&mut choices);
         Case { model: Arc::new(model), renderings, cancel_after, blunder, miscounts, limits, attention, unwatched }
     }
 }
@@ -175,6 +177,10 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
             if case.model.all_refusing() != model.all_refusing() {
                 hit(Point::RefusedOnce);
             }
+            let (one, other) = (&case.model, model);
+            if one.catalog.iter().any(|node| one.barred(node) != other.barred(node)) {
+                hit(Point::RuleOtherViewer);
+            }
             let answer = run(model, rendering, &built, manner, None)?.expect("a request that is not dropped has a response");
             judge(expected, answer)?;
         }
@@ -186,19 +192,30 @@ pub fn check_case(case: &Case, mode: Mode) -> Result<(), Fault> {
             let answer = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
             judge(&reference::execute_with(&case.model, &overrides), answer)?;
         }
+        // Text in the place of objects that rules are to be asked about fails its field.
+        if index == 0 && rendering.may_smuggle(&case.model) {
+            let mut overrides = HashMap::new();
+            let manner = Manner { smuggles: true, ..manner };
+            let answer = run_in(&case.model, rendering, &built, manner, None, &mut false, &mut overrides)?.expect("the request is not dropped");
+            judge(&reference::execute_with(&case.model, &overrides), answer)?;
+        }
         let unmade = may_ask_unmade(&case.model).then_some(Blunder::Unmade);
-        for blunder in [case.blunder, unmade].into_iter().flatten().filter(|_| index == 0) {
+        let viewer = case.model.has_rules().then_some(Blunder::Viewer);
+        for blunder in [case.blunder, unmade, viewer].into_iter().flatten().filter(|_| index == 0) {
             run_blunder(&case.model, rendering, &built, Manner { blunder: Some(blunder), ..manner })?;
         }
     }
     Ok(())
 }
 
-/// Whether an effect may run that provides a field without arguments which the request does not want.
+/// Whether an effect may run that provides a field whose arguments cannot be made and which the request does not
+/// want.
 fn may_ask_unmade(model: &Model) -> bool {
     model.positions.iter().enumerate().any(|(index, position)| {
         let work = position.work(|when| when.holds(model.conditions));
-        (0..position.fields.len()).any(|field| position.leader(field) != field && !work.runs[field] && work.starts[position.leader(field)] && model.refusal(index, field).is_some())
+        (0..position.fields.len()).any(|field| {
+            position.leader(field) != field && !work.runs[field] && work.starts[position.leader(field)] && position.fields[field].takes_variable() && model.refusal(index, field).is_some()
+        })
     })
 }
 
@@ -404,6 +421,7 @@ fn run_blunder(model: &Arc<Model>, rendering: &Rendering, built: &Built, manner:
             hit(match blunder {
                 Blunder::Variables => Point::LackedVariables,
                 Blunder::Unmade => Point::UnmadeAsked,
+                Blunder::Viewer => Point::LackedViewer,
                 _ => Point::Blunder,
             });
             Ok(())
@@ -433,6 +451,12 @@ fn count(case: &Case, expected: &Expected) {
     }
     if expected.data == Value::Null {
         hit(Point::DataNull);
+    }
+    if model.barred(&model.data.node).is_some() {
+        hit(Point::RuleRoot);
+        if model.positions[model.root].fields.iter().all(|field| field.links.stand_alone()) {
+            hit(Point::RuleRootSerial);
+        }
     }
 }
 
@@ -617,11 +641,12 @@ fn run_in(
     let manner = Manner { patient: rendering.patient, refusals: rendering.refusals, ..manner };
     let run = Arc::new(Run::new(model, rendering.title(model), rendering.meddles, rendering.opaque(model), rendering.starts(), manner));
     let mut context = Context::new().with(Shared(run.clone()));
-    let takes = |argument: &Option<Argument>| matches!(argument, Some(Argument::Variable(_)));
-    let lacks =
-        manner.blunder == Some(Blunder::Variables) && model.positions.iter().flat_map(|position| &position.fields).any(|field| takes(&field.argument)) && run.makes(Blunder::Variables);
-    if !lacks {
+    let takes = model.positions.iter().flat_map(|position| &position.fields).any(Field::takes_variable);
+    if !(manner.blunder == Some(Blunder::Variables) && takes && run.makes(Blunder::Variables)) {
         context = context.with(Variables(model.variables));
+    }
+    if !(manner.blunder == Some(Blunder::Viewer) && run.makes(Blunder::Viewer)) {
+        context = context.with(Viewer(model.viewer));
     }
     if rendering.builder {
         context = typed::with_loaders(context, &run, rendering.loads, model.loads);

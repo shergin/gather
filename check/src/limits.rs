@@ -1,6 +1,6 @@
 //! Limits of requests: what a case says of them, and what the rig knows of a request that has some.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use manifold_engine::{Budget, Cut, ErrorKind, PathStep, Response};
@@ -137,6 +137,22 @@ pub enum Shape {
     List,
 }
 
+/// An object that is handed over to be a row, at a position that its field has.
+#[derive(Clone, Copy, Debug)]
+pub struct Lent {
+    pub id: usize,
+    pub position: usize,
+    /// Whether rules are asked about it, and whether one says no.
+    pub ruled: bool,
+    pub barred: bool,
+}
+
+impl Lent {
+    pub fn new(model: &Model, node: &Node) -> Lent {
+        Lent { id: node.id, position: node.position, ruled: !model.positions[node.position].rules.is_empty(), barred: model.barred(node).is_some() }
+    }
+}
+
 /// What became of a field, at the rows of one object.
 #[derive(Clone, Copy, Default)]
 struct Marks {
@@ -222,6 +238,9 @@ pub struct Meter {
     /// While the list is handed over that is the first thing refused: how many of its objects
     /// there is still room for. Only to note how it was refused.
     left: Option<usize>,
+    /// The objects that were handed over and that rules will be asked about before they are rows, each with
+    /// its position, in the order in which the engine comes to them.
+    pub expected: VecDeque<(usize, usize)>,
 }
 
 impl Meter {
@@ -343,13 +362,37 @@ impl Meter {
         }
     }
 
-    /// Something is handed over for `field` of `object`: `fresh` are its objects that are no rows
+    /// Rules will be asked about those of `lent` that some stand before: of each in its turn, up to the first
+    /// object that there is no room for, which ends the request. None is asked about once it is over. An
+    /// object that is told no takes no room.
+    pub fn expects(&mut self, lent: &[Lent]) {
+        if self.is_over() {
+            return;
+        }
+        let mut room = self.room;
+        for object in lent {
+            if object.ruled {
+                self.expected.push_back((object.position, object.id));
+            }
+            if object.barred {
+                continue;
+            }
+            if room == 0 {
+                break;
+            }
+            room -= 1;
+        }
+    }
+
+    /// Something is handed over for `field` of `object`: `lent` are its objects that are no rows
     /// yet, and `bytes` tells how much of it is encoded.
-    pub fn hands(&mut self, root: Option<usize>, (object, field): (usize, usize), shape: Shape, fresh: &[usize], bytes: impl FnOnce() -> usize) {
+    pub fn hands(&mut self, root: Option<usize>, (object, field): (usize, usize), shape: Shape, lent: &[Lent], bytes: impl FnOnce() -> usize) {
+        let fresh: Vec<usize> = lent.iter().filter(|object| !object.barred).map(|object| object.id).collect();
         let (count, full) = (fresh.len(), self.is_over());
         self.left = None;
+        self.expects(lent);
         if !self.on {
-            return self.takes(root, fresh);
+            return self.takes(root, &fresh);
         }
         // No list is stored once the request is over, not even an empty one. What holds no object is.
         let taken = match shape {
@@ -359,7 +402,7 @@ impl Meter {
         let marks = self.marks.entry((root, object, field)).or_default();
         if taken {
             marks.resolved += 1;
-            self.takes(root, fresh);
+            self.takes(root, &fresh);
             *self.stored.entry(root).or_default() += bytes();
             return;
         }
@@ -387,10 +430,13 @@ impl Meter {
     }
 
     /// `object` was given to be filed, and it was or not. Returns whether that is wrong.
-    pub fn files(&mut self, root: Option<usize>, object: usize, filed: bool) -> bool {
+    pub fn files(&mut self, root: Option<usize>, object: Lent, filed: bool) -> bool {
+        if object.barred {
+            return filed;
+        }
         let wrong = filed != self.fits(1);
         if filed {
-            self.takes(root, &[object]);
+            self.takes(root, &[object.id]);
         } else if self.on && !self.is_over() {
             hit(Point::ObjectsFile);
             self.ends(Cut::Objects, root);
@@ -584,13 +630,13 @@ impl Seen<'_> {
 }
 
 impl Run {
-    /// `count` objects of a list are about to be handed over, `at_once` or as an item. Notes which
-    /// of the two is refused, if it is the first that is.
-    pub fn passes(&self, count: usize, at_once: bool) {
+    /// `count` objects of a list are about to be taken. `point` says in which way, and is hit if this is the
+    /// first thing refused.
+    pub fn passes(&self, count: usize, point: Point) {
         self.with_meter(|meter, _| {
             let Some(left) = &mut meter.left else { return };
             if *left < count {
-                hit(if at_once { Point::ObjectsExtend } else { Point::ObjectsItem });
+                hit(point);
                 meter.left = None;
             } else {
                 *left -= count;
