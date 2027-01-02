@@ -260,35 +260,38 @@ fn check(cargo: &str, root: &Path, name: &str) -> Output {
     command.output().expect("`cargo` ran before")
 }
 
-#[test]
-fn what_does_not_fit_does_not_compile() {
+/// Checks programs that start with `before`, in a crate `name` of their own for which the
+/// library has `features`: the one that goes on with `right` compiles, and each of `wrong` does
+/// not, and says what it is to say.
+fn refuses(name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&str, &str, &[&str])]) {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     if !Command::new(&cargo).arg("--version").output().is_ok_and(|output| output.status.success()) {
         eprintln!("skipped: `{cargo}` does not run here, and this test has it check programs");
         return;
     }
     let library = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("does_not_compile");
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let programs = root.join("src/bin");
     // Programs of an earlier version of this test are not to be found by `cargo`.
     let _ = fs::remove_dir_all(&programs);
     fs::create_dir_all(&programs).unwrap();
-    let manifest = format!("[package]\nname = \"cases\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nmanifold = {{ path = {library:?} }}\n\n[workspace]\n");
+    let manifest =
+        format!("[package]\nname = \"cases\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nmanifold = {{ path = {library:?}, features = {features:?} }}\n\n[workspace]\n");
     fs::write(root.join("Cargo.toml"), manifest).unwrap();
     // The versions this test itself was built with, which are there without a network.
     if let Ok(lock) = fs::read(library.join("../../Cargo.lock")) {
         fs::write(root.join("Cargo.lock"), lock).unwrap();
     }
-    let write = |name: &str, lines: &str| fs::write(programs.join(format!("{name}.rs")), format!("{BEFORE}{lines}\n}}\n")).unwrap();
-    write("right", RIGHT);
-    for (name, lines, _) in WRONG {
+    let write = |name: &str, lines: &str| fs::write(programs.join(format!("{name}.rs")), format!("{before}{lines}\n}}\n")).unwrap();
+    write("right", right);
+    for (name, lines, _) in wrong {
         write(name, lines);
     }
 
     let output = check(&cargo, &root, "right");
     assert!(output.status.success(), "what is right does not compile:\n{}", String::from_utf8_lossy(&output.stderr));
     let mut problems = Vec::new();
-    for (name, lines, said) in WRONG {
+    for (name, lines, said) in wrong {
         let output = check(&cargo, &root, name);
         // Whether the compiler writes the path of a type depends on what else has its name.
         let errors = String::from_utf8_lossy(&output.stderr).replace("manifold::", "");
@@ -299,4 +302,91 @@ fn what_does_not_fit_does_not_compile() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+#[test]
+fn what_does_not_fit_does_not_compile() {
+    refuses("does_not_compile", &[], BEFORE, RIGHT, &WRONG);
+}
+
+/// What an entity of a subgraph is found or made as.
+#[cfg(feature = "federation")]
+mod federation {
+    /// A subgraph, which every case adds an entity to.
+    const BEFORE: &str = r#"
+#![allow(dead_code)]
+use std::sync::Arc;
+use manifold::federation::*;
+use manifold::*;
+
+#[derive(Object)] struct Query { ok: i32 }
+#[derive(Object)] struct User { id: Id }
+#[derive(Object)] struct Post { id: Id }
+#[derive(Interface)] #[graphql(fields = ["id"])] enum Node { User(User), Post(Arc<Post>) }
+#[derive(Union)] enum Found { User(User), Post(Arc<Post>) }
+struct Unknown { id: Id }
+
+struct By<T>(T);
+impl<T: Send + Sync + 'static> Loader for By<T> {
+    type Key = Id;
+    type Value = T;
+    async fn load(&self, ids: &[Id]) -> Vec<Loaded<T>> { ids.iter().map(|_| Loaded::Missing).collect() }
+}
+
+fn user(id: Id) -> User { User { id } }
+
+fn main() {
+    let mut b = Schema::builder();
+    let query = b.register::<Query>();
+    let subgraph = Subgraph::builder();
+"#;
+
+    const RIGHT: &str = r#"
+    let outside = 1;
+    let subgraph = subgraph.entity::<By<User>>("id", |user| user.read("id"));
+    let subgraph = subgraph.entity::<By<Arc<Post>>>("id", |post| { let id: Id = post.read("id")?; Ok(id) });
+    let subgraph = subgraph.entity::<By<Box<Post>>>("id", move |post| if outside == 1 { post.read("id") } else { Err("no".into()) });
+    let subgraph = subgraph.entity::<By<Node>>("id", |node| node.within("id")?.read("id"));
+    let subgraph = subgraph.extension("id", |given| Ok(user(given.read("id")?)));
+    let subgraph = subgraph.extension("id", |given| Ok(Arc::new(user(given.read("id")?))));
+    let subgraph = subgraph.extension("id", |given| Ok(Box::new(user(given.read("id")?))));
+    let subgraph = subgraph.extension("id", |given| Ok(Node::User(user(given.read("id")?))));
+    let _ = subgraph.build(b, query);"#;
+
+    /// What is said of anything else than one object.
+    const KINDS: &str = "one object is a row of an object type, `User` or `Arc<User>`, or a value of an enum that derives `Interface`";
+    const MISSING: &str = "no `Option` is needed: what a loader does not find is `Loaded::Missing`, and an `extension` makes an object of whatever the router sends";
+
+    const WRONG: [(&str, &str, &[&str]); 13] = [
+        ("a_list", r#"subgraph.entity::<By<Vec<User>>>("id", |user| user.read("id"));"#, &["`Vec<User>` is not one object of an entity", KINDS]),
+        ("an_option", r#"subgraph.entity::<By<Option<User>>>("id", |user| user.read("id"));"#, &["`Option<User>` is not one object of an entity", KINDS, MISSING]),
+        ("a_union", r#"subgraph.entity::<By<Found>>("id", |found| found.read("id"));"#, &["the trait bound `Found: InterfaceType` is not satisfied"]),
+        ("a_scalar", r#"subgraph.entity::<By<bool>>("id", |flag| flag.read("id"));"#, &["`bool` is not one object of an entity", KINDS]),
+        ("a_row_of_no_type", r#"subgraph.entity::<By<Unknown>>("id", |unknown| unknown.read("id"));"#, &["`Unknown` has no GraphQL type as the result of a field"]),
+        ("no_loader", r#"subgraph.entity::<User>("id", |user| user.read("id"));"#, &["the trait bound `User: Loader` is not satisfied"]),
+        (
+            "a_key_of_another_type",
+            r#"subgraph.entity::<By<User>>("id", |user| user.read::<i32>("id"));"#,
+            &["mismatched types", "expected `Result<Id, Failure>`, found `Result<i32, Failure>`"],
+        ),
+        ("a_list_made", r#"subgraph.extension("id", |given| Ok(vec![user(given.read("id")?)]));"#, &["`Vec<User>` is not one object of an entity", KINDS]),
+        ("an_option_made", r#"subgraph.extension("id", |given| Ok(Some(user(given.read("id")?))));"#, &["`Option<User>` is not one object of an entity", KINDS]),
+        ("a_union_made", r#"subgraph.extension("id", |given| Ok(Found::User(user(given.read("id")?))));"#, &["the trait bound `Found: InterfaceType` is not satisfied"]),
+        ("no_result_made", r#"subgraph.extension("id", |given| user(given.read("id").unwrap()));"#, &["mismatched types", "found `User`"]),
+        (
+            "a_representation_that_is_kept",
+            r#"let kept = std::cell::RefCell::new(Vec::new()); subgraph.extension("id", move |given| { kept.borrow_mut().push(given); Ok(user(given.read("id")?)) });"#,
+            &["cannot be shared between threads safely"],
+        ),
+        (
+            "a_query_type_that_is_no_object",
+            r#"let node = b.register_interface::<Node>(); let _ = subgraph.build(b, node);"#,
+            &["mismatched types", "expected `Type<Object<_>>`, found `Type<Member>`"],
+        ),
+    ];
+
+    #[test]
+    fn what_is_no_entity_does_not_compile() {
+        super::refuses("is_no_entity", &["federation"], BEFORE, RIGHT, &WRONG);
+    }
 }
