@@ -90,7 +90,8 @@ error at the field.
 A method that returns `Load<L>` is a load: it gives the key, and the field is resolved with what the
 loader finds, as by a method that returns a reference to it. So a loader of `User`s makes a field of
 type `User`, and one of `Vec<Post>`s a list, `[Post!]!`. Where the loader finds nothing, a list is
-empty and any other field is null, so a field that is not a list is nullable.
+empty and any other field is null, so a field that is not a list is nullable. A method that returns
+`Find<L>` says that there always is something: its field is non-null, `User!`.
 
 An `async` function that takes `Vec<&Self>` first is a batch: it is called once, with every object
 that waits. It returns a `Vec` with one result for each object, in order, or that `Vec` in a
@@ -466,9 +467,16 @@ variable or written in the document. If a value in the document has a variable i
 when the field runs, and one that is refused is an error of the field.
 
 **`InputObject`** is for a struct with named fields. Each field is of a type that implements
-`manifold::InputType`: a scalar, an enum, another input object, and an `Option`, a `Vec` or a `Box`
-of those. A field that is not an `Option` and has no default has to be given. A field of the
-struct's own type goes in a `Box`, as in `Option<Box<Filter>>`, or in a `Vec`.
+`manifold::InputType`: a scalar, an enum, another input object, and an `Option`, a `Maybe`, a `Vec`
+or a `Box` of those. A field that is neither an `Option` nor a `Maybe` and has no default has to be
+given. A field of the struct's own type goes in a `Box`, as in `Option<Box<Filter>>`, or in a `Vec`.
+
+**`Option` and `Maybe`** are the same in the schema: nullable. They differ in what the code is told.
+An `Option` is `None` for null and for what was left out, and is for a field where the two mean the
+same, as in `Filter`. A `Maybe` is `Null` for the one and `Omitted` for the other, and is for a
+field where they do not: in a mutation that changes a part of something, null takes a value away,
+and what is left out stays as it is. This goes for an argument too. What has a default is never
+`Omitted`.
 
 **`Arguments`** is for a struct with named fields too. Each field is an argument, of the types that
 a field of an input object may have. A resolver takes the struct as `Args<Search>`. The struct is
