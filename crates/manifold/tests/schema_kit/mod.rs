@@ -10,7 +10,7 @@ mod common;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[allow(unused_imports)]
-pub use common::{Pause, Task, UserById, block_on};
+pub use common::{Gate, Pause, Task, UserById, block_on};
 use manifold::*;
 
 /// The schema, which has to be right.
