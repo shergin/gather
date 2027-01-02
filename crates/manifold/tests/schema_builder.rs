@@ -868,7 +868,7 @@ fn a_resolver_reads_the_arguments_its_field_has() {
         args.iter().count() as i32
     }
     // A field for each form of resolver, given its arguments by `with`.
-    let errors = |with: fn(FieldBuilder<'_>)| {
+    let errors = |with: fn(FieldBuilder<'_, Query>)| {
         let (mut b, query, _) = with_users();
         let friend = b.object::<<UserById as Loader>::Value>("Friend");
         b.field(friend, "name", STRING.non_null(), |friend: &<UserById as Loader>::Value| friend.name.clone());
@@ -939,27 +939,30 @@ fn a_field_is_told_once_what_its_arguments_are() {
         }
     }
     let told = Some("field `x` was told already what its arguments are read as".to_owned());
-    type Add = fn(&mut SchemaBuilder, Type<Object<Query>>) -> FieldBuilder<'_>;
-    let add: [Add; 2] = [
-        |b, query| b.field(query, "x", INT, |_: &Query, _: Args<First>| 1),
-        |b, _| {
-            let node = b.interface("Node");
-            b.declare(node, "x", INT)
-        },
-    ];
-    for add in add {
-        let (mut b, query, _) = with_users();
-        assert_eq!(panic_of(|| _ = add(&mut b, query).args::<Empty>().args::<Empty>()), told);
-        let (mut b, query, _) = with_users();
-        assert_eq!(panic_of(|| _ = add(&mut b, query).args::<Empty>().args::<First>()), told);
-        let (mut b, query, _) = with_users();
-        assert_eq!(panic_of(|| _ = add(&mut b, query).args::<First>().argument("a", INT).args::<ArgumentSet>()), told);
-        // Once is right, and so is once for each of two fields.
-        let (mut b, query, _) = with_users();
-        add(&mut b, query).args::<First>();
-        b.field(query, "y", INT, |_: &Query, _: Args<First>| 1).args::<First>();
-        built(b);
+    // A field of an object type and one of an interface are built by builders of two types.
+    macro_rules! told_twice {
+        ($b:ident, $query:ident => $add:expr) => {
+            let (mut $b, $query, _) = with_users();
+            let _ = $query;
+            assert_eq!(panic_of(|| _ = $add.args::<Empty>().args::<Empty>()), told);
+            let (mut $b, $query, _) = with_users();
+            let _ = $query;
+            assert_eq!(panic_of(|| _ = $add.args::<Empty>().args::<First>()), told);
+            let (mut $b, $query, _) = with_users();
+            let _ = $query;
+            assert_eq!(panic_of(|| _ = $add.args::<First>().argument("a", INT).args::<ArgumentSet>()), told);
+            // Once is right, and so is once for each of two fields.
+            let (mut $b, $query, _) = with_users();
+            $add.args::<First>();
+            $b.field($query, "y", INT, |_: &Query, _: Args<First>| 1).args::<First>();
+            built($b);
+        };
     }
+    told_twice!(b, query => b.field(query, "x", INT, |_: &Query, _: Args<First>| 1));
+    told_twice!(b, query => {
+        let node = b.interface("Node");
+        b.declare(node, "x", INT)
+    });
 }
 
 /// An argument is described by its name, the one that was added last if two have it. One

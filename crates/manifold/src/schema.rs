@@ -1370,7 +1370,7 @@ impl SchemaBuilder {
     /// ```
     /// use manifold::{Args, Arguments, Context, Enum, Object, Request, Resource, Schema, resolvers};
     ///
-    /// let file = "
+    /// const LIBRARY: &str = "
     ///     directive @hasRole(role: Role!) on FIELD_DEFINITION | OBJECT
     ///     enum Role { READER LIBRARIAN }
     ///     type Query { books: Int!  loans: Int @hasRole(role: LIBRARIAN) }
@@ -1394,7 +1394,7 @@ impl SchemaBuilder {
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut b = Schema::builder();
-    /// b.files([("library.graphql", file)]);
+    /// b.files([("library.graphql", LIBRARY)]);
     /// b.directive("hasRole", has_role);
     /// b.register::<Query>();
     /// let service = b.build()?.serve().query(Query { books: 12, loans: 3 }).build()?;
