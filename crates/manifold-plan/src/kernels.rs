@@ -5,7 +5,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use manifold_engine::{
-    Context, EffectKernel, Enumeration, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType, Yield,
+    Context, EffectKernel, Enumeration, ErrorKind, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType,
+    Yield,
 };
 use manifold_schema::{FieldId, OperationType, Schema, TypeDefinition, TypeId, TypeKind};
 
@@ -88,6 +89,7 @@ impl KernelMap {
             readers: Vec::new(),
             own,
             said: Vec::new(),
+            missing: Vec::new(),
             rows: vec![None; types],
             typenames: vec![None; types],
             entries: None,
@@ -172,6 +174,8 @@ pub struct KernelMapBuilder {
     own: Vec<bool>,
     /// What each kernel said of itself, to be checked when every type has its rows.
     said: Vec<(FieldId, Says)>,
+    /// The fields that nothing resolves yet.
+    missing: Vec<FieldId>,
     rows: Vec<Option<RowType>>,
     typenames: Vec<Option<KernelId>>,
     /// The kernels that answer `__schema` and `__type`, once the query type has its rows.
@@ -358,6 +362,41 @@ impl KernelMapBuilder {
         self
     }
 
+    /// Says that nothing resolves `field`, a field of an object type, yet. It is in the schema,
+    /// and fails for whoever selects it, with an error that says so; a subscription to it is
+    /// refused. An object type whose every field is missing needs no rows, and a service needs no
+    /// object for operations that start at one. This is for a schema that is there before all of
+    /// its code is.
+    pub fn missing(&mut self, field: FieldId) -> &mut Self {
+        match self.own.get(field.index()) {
+            Some(true) => self.missing.push(field),
+            _ => self.errors.push(Error::new("something is said to be missing that is not a field of an object type of the schema")),
+        }
+        self
+    }
+
+    /// Gives every missing field a kernel that fails, and an object type that has no others rows
+    /// that there are none of.
+    fn fill(&mut self) {
+        let schema = self.schema.clone();
+        let missing = std::mem::take(&mut self.missing);
+        for ty in resolved(&schema) {
+            if self.rows[ty.id().index()].is_none() && ty.fields().iter().all(|field| missing.contains(&field.id())) {
+                self.give_rows(ty.id(), RowType::of::<Nobody>(), ty.name());
+            }
+        }
+        for field in missing {
+            let parent = schema.field(field).parent().id();
+            // A type with no rows, and with code for some of its fields, is told of by itself.
+            let Some(rows) = self.rows[parent.index()] else { continue };
+            let kernel = Missing { rows, name: self.name(field).into() };
+            self.pure(field, kernel.clone());
+            if schema.root(OperationType::Subscription).is_some_and(|root| root.id() == parent) {
+                self.source(field, Kernel::Pure(Box::new(kernel)));
+            }
+        }
+    }
+
     /// `Type.field`, for a message.
     fn name(&self, field: FieldId) -> String {
         let field = self.schema.field(field);
@@ -386,6 +425,7 @@ impl KernelMapBuilder {
     /// yields those of the type its field returns.
     pub fn build(mut self) -> Result<KernelMap, ErrorList> {
         let schema = self.schema.clone();
+        self.fill();
         for ty in resolved(&schema) {
             if self.rows[ty.id().index()].is_none() {
                 self.errors.push(Error::new(format!("type `{}` is given no rows", ty.name())));
@@ -435,7 +475,8 @@ impl KernelMapBuilder {
             }
             for object in objects_of(returns) {
                 match self.rows[object.id().index()] {
-                    Some(rows) if rows != yields => {
+                    // No object is of a type that nothing has rows of yet.
+                    Some(rows) if rows != yields && !is_nobody(rows) => {
                         let message = format!("the kernel of field `{name}` yields rows of type `{}`, and `{}` has rows of type `{}`", yields.name(), object.name(), rows.name());
                         self.errors.push(Error::new(message));
                     }
@@ -524,6 +565,32 @@ impl EffectKernel for Lowered<dyn EffectKernel> {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         self.0.start(frame, cx);
+    }
+}
+
+/// The rows of an object type that has no code yet: there are none, but for the object that an
+/// operation starts at.
+pub(crate) struct Nobody;
+
+pub(crate) fn is_nobody(rows: RowType) -> bool {
+    rows == RowType::of::<Nobody>()
+}
+
+/// Fails a field that nothing resolves yet.
+#[derive(Clone)]
+struct Missing {
+    rows: RowType,
+    /// `Type.field`.
+    name: Box<str>,
+}
+
+impl PureKernel for Missing {
+    fn row_type(&self) -> RowType {
+        self.rows
+    }
+
+    fn resolve<'a>(&self, _: Row<'a>, _: FieldCx<'a>, out: Yield<'_, 'a>) -> Flow {
+        out.fail(Failure::from(format!("nothing resolves `{}` yet", self.name)).of_kind(ErrorKind::Mistake))
     }
 }
 

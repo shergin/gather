@@ -17,7 +17,7 @@ use manifold_schema::{OperationType, Schema, Value};
 use manifold_syntax::Document;
 
 use crate::error::{Budget, Error, ErrorList};
-use crate::kernels::KernelMap;
+use crate::kernels::{KernelMap, Nobody, is_nobody};
 use crate::operation::OperationSet;
 use crate::plan::OperationPlan;
 use crate::subscription::EventSource;
@@ -439,12 +439,16 @@ impl ServiceBuilder {
 
     /// Checks that there is an object for every kind of operation the schema has, of the
     /// rows the kernel map has for it, and hands the service out.
-    pub fn build(self) -> Result<Service, ErrorList> {
+    pub fn build(mut self) -> Result<Service, ErrorList> {
         let schema = self.kernels.schema().clone();
         let mut errors = Vec::new();
         let kinds = [(OperationType::Query, "query"), (OperationType::Mutation, "mutation"), (OperationType::Subscription, "subscription")];
-        for (root, (operation, said)) in self.roots.iter().zip(kinds) {
-            match (schema.root(operation), root) {
+        for (root, (operation, said)) in self.roots.iter_mut().zip(kinds) {
+            // Nobody has an object of a type that has no code yet.
+            if schema.root(operation).and_then(|ty| self.kernels.rows(ty.id())).is_some_and(is_nobody) {
+                root.get_or_insert_with(|| Box::new(Nobody));
+            }
+            match (schema.root(operation), &*root) {
                 (Some(ty), Some(root)) => {
                     let (given, rows) = (Row::from(&**root).row_type(), self.kernels.rows(ty.id()));
                     if rows.is_some_and(|rows| rows != given) {
