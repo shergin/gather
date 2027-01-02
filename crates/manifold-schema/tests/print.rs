@@ -565,3 +565,243 @@ input One @oneOf {
 scalar Url @specifiedBy(url: "https://example.com")"#,
     );
 }
+
+// ---- A part of a schema -----------------------------------------------------------------
+
+/// A definition of every kind, each in a part of its own. What one refers to stays as it is
+/// written when the other is left out.
+const PARTS: &str = r#"directive @tag(name: String) repeatable on SCALAR | OBJECT | FIELD_DEFINITION
+
+directive @User on OBJECT
+
+type Query @tag(name: "User") {
+  user(filter: Filter = {name: "a"}, level: Level = LOW): User @tag
+  found: [Found]
+}
+
+"""Someone."""
+type User implements Node @User {
+  id: ID!
+  """What they are called."""
+  name(
+    """Whether in capitals."""
+    upper: Boolean
+  ): String @tag(name: "User.name")
+  names: [Date]
+}
+
+interface Node {
+  id: ID!
+}
+
+interface Named {
+  name: String
+}
+
+union Found = User
+
+enum Level {
+  LOW
+}
+
+input Filter {
+  name: String
+}
+
+scalar Date @tag(name: "Date")"#;
+
+/// `schema` without `coordinates` is `expected`.
+#[track_caller]
+fn leaves(schema: &Schema, coordinates: &[&str], expected: &str) {
+    assert_eq!(schema.without(coordinates).to_string(), expected, "without {coordinates:?}");
+}
+
+/// Nothing is left out unless it is named, of any schema.
+#[test]
+fn without_nothing() {
+    for text in [WHOLE, PARTS, "type Query { a: Int }", "schema { query: Q mutation: M } type Q { a: Int } type M { a: Int }"] {
+        let schema = read(text);
+        leaves(&schema, &[], &schema.to_string());
+    }
+    for seed in 0..50 {
+        let schema = read(&generate(seed).text);
+        leaves(&schema, &[], &schema.to_string());
+    }
+}
+
+/// A type of any kind by its name, and a directive by its name after an `@`. The rest is what it
+/// was, in its order.
+#[test]
+fn without_a_definition() {
+    let schema = read(PARTS);
+    writes(&schema, PARTS);
+    let but = |starts: &[&str]| PARTS.split("\n\n").filter(|part| !starts.iter().any(|start| part.contains(start))).collect::<Vec<_>>().join("\n\n");
+    for (coordinate, start) in [
+        ("@tag", "directive @tag"),
+        ("@User", "directive @User"),
+        ("User", "type User "),
+        ("Node", "interface Node "),
+        ("Named", "interface Named "),
+        ("Found", "union Found "),
+        ("Level", "enum Level "),
+        ("Filter", "input Filter "),
+        ("Date", "scalar Date "),
+    ] {
+        let expected = but(&[start]);
+        assert!(expected.len() < PARTS.len() - start.len());
+        leaves(&schema, &[coordinate], &expected);
+    }
+    leaves(&schema, &["Date", "@User", "Level", "Level"], &but(&["scalar Date", "directive @User", "enum Level"]));
+    let all = ["@tag", "@User", "Query", "User", "Node", "Named", "Found", "Level", "Filter", "Date"];
+    leaves(&schema, &all, "");
+    leaves(&schema, &all[1..], "directive @tag(name: String) repeatable on SCALAR | OBJECT | FIELD_DEFINITION");
+}
+
+/// A field by its type and its name, with its description, its arguments and its directives. A
+/// type is left out with the last of its fields.
+#[test]
+fn without_a_field() {
+    let schema = read(PARTS);
+    let name = "  \"\"\"What they are called.\"\"\"\n  name(\n    \"\"\"Whether in capitals.\"\"\"\n    upper: Boolean\n  ): String @tag(name: \"User.name\")\n";
+    assert!(PARTS.contains(name));
+    leaves(&schema, &["User.name"], &PARTS.replacen(name, "", 1));
+    leaves(&schema, &["Query.found", "User.names"], &PARTS.replace("  found: [Found]\n", "").replace("  names: [Date]\n", ""));
+
+    let named = "interface Named {\n  name: String\n}\n\n";
+    leaves(&schema, &["Named.name"], &PARTS.replacen(named, "", 1));
+    let user = PARTS.split("\n\n").filter(|part| !part.contains("type User ")).collect::<Vec<_>>().join("\n\n");
+    leaves(&schema, &["User.id", "User.name", "User.names"], &user);
+    let id = PARTS.replacen("@User {\n  id: ID!\n", "@User {\n", 1);
+    leaves(&schema, &["User.id"], &id);
+    leaves(&schema, &["User.id", "User.name"], &id.replacen(name, "", 1));
+}
+
+/// What names nothing leaves out nothing, and neither does what names another thing than a type,
+/// a field or a directive.
+#[test]
+fn without_what_is_not_there() {
+    let schema = read(PARTS);
+    let none = [
+        "",
+        "@",
+        ".",
+        "user",
+        "Use",
+        "Users",
+        "tag",
+        "Tag",
+        "@user",
+        "@Date",
+        "@tag.name",
+        "User.",
+        ".name",
+        "User.nam",
+        "User.Name",
+        "user.name",
+        "Node.name",
+        "User.name.upper",
+        "User.name(upper:)",
+        "Level.LOW",
+        "Filter.name",
+        "Found.User",
+        "@tag(name:)",
+        " User",
+        "Query ",
+    ];
+    for coordinate in none {
+        leaves(&schema, &[coordinate], PARTS);
+    }
+    leaves(&schema, &none, PARTS);
+}
+
+/// The same of random schemas: what is left out is the one definition, and nothing else moves.
+#[test]
+fn without_any_one_definition() {
+    for seed in 0..50 {
+        let schema = read(&generate(seed).text);
+        let whole = schema.to_string();
+        let roots: Vec<&str> =
+            [OperationType::Query, OperationType::Mutation, OperationType::Subscription].into_iter().filter_map(|operation| schema.root(operation)).map(|root| root.name()).collect();
+        let types = schema.types().iter().filter(|ty| !ty.is_built_in() && !roots.contains(&ty.name()) && !["Query", "Mutation", "Subscription"].contains(&ty.name()));
+        let directives = schema.directive_definitions().iter().filter(|directive| !directive.is_built_in());
+        let types = types.map(|ty| (ty.name().to_owned(), format!("{} {}", ty.kind().keyword(), ty.name())));
+        for (coordinate, start) in types.chain(directives.map(|directive| (format!("@{}", directive.name()), format!("directive @{}", directive.name())))) {
+            let rest = schema.without(&[&coordinate]).to_string();
+            let same = whole.bytes().zip(rest.bytes()).take_while(|(a, b)| a == b).count();
+            let out = whole.len() - rest.len();
+            // The part that is out may begin like the one after it.
+            let found = (0..=same).rev().any(|at| whole.is_char_boundary(at) && whole.is_char_boundary(at + out) && whole[at + out..] == rest[at..] && is_one(&whole[at..at + out], &start));
+            assert!(found, "without {coordinate}, seed {seed}:\n{rest}\nof:\n{whole}");
+        }
+    }
+
+    /// Whether `part` is one definition that starts with `start`, after its description, and the
+    /// empty line beside it.
+    fn is_one(part: &str, start: &str) -> bool {
+        let part = part.strip_prefix("\n\n").or_else(|| part.strip_suffix("\n\n"));
+        part.is_some_and(|part| {
+            let begins = |line: &str| line.strip_prefix(start).is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_'));
+            begins(part) || (part.starts_with('"') && part.lines().any(begins))
+        })
+    }
+}
+
+/// What is built in is written for its directives alone, and can be left out with them.
+#[test]
+fn without_what_is_built_in() {
+    let schema = read(
+        "directive @d on SCALAR | DIRECTIVE_DEFINITION | OBJECT extend scalar ID @d extend directive @include @d
+         extend type __Schema @d type Query { a: ID }",
+    );
+    let rest = "directive @d on SCALAR | OBJECT | DIRECTIVE_DEFINITION\n\ntype Query {\n  a: ID\n}";
+    leaves(&schema, &["ID", "@include", "__Schema"], rest);
+    leaves(&schema, &["Int", "@skip", "__Type", "Query.__typename"], &schema.to_string());
+}
+
+/// A root type that is left out is left out of the schema's definition too, and so is the
+/// definition if it says nothing more.
+#[test]
+fn without_a_root_type() {
+    let object = |name: &str| format!("type {name} {{\n  a: Int\n}}");
+    let (query, mutation) = (object("Query"), object("Mutation"));
+    let schema = read("type Query { a: Int } type Mutation { a: Int }");
+    leaves(&schema, &["Mutation"], &query);
+    leaves(&schema, &["Mutation.a"], &query);
+    leaves(&schema, &["Query"], &mutation);
+    leaves(&schema, &["Query.a"], &mutation);
+    leaves(&schema, &["Query.a", "Mutation"], "");
+
+    // The one that has a name of its own was all that the definition was for.
+    let schema = read("schema { query: Query mutation: Change } type Query { a: Int } type Change { a: Int }");
+    leaves(&schema, &["Change"], &query);
+    leaves(&schema, &["Change.a"], &query);
+
+    let schema = read("schema { query: Start mutation: Mutation } type Start { a: Int } type Mutation { a: Int }");
+    leaves(&schema, &["Mutation"], &format!("schema {{\n  query: Start\n}}\n\n{}", object("Start")));
+    leaves(&schema, &["Start"], &mutation);
+
+    // A type with a default name that is no root type is one while it is there.
+    let schema = read("schema { query: Query } type Query { a: Int } type Mutation { a: Int }");
+    leaves(&schema, &["Mutation"], &query);
+    leaves(&schema, &["Query.b"], &format!("schema {{\n  query: Query\n}}\n\n{query}\n\n{mutation}"));
+}
+
+/// What is applied to the schema stays when its query type goes, in an extension, which has no
+/// description.
+#[test]
+fn without_the_query_type_of_a_schema_that_says_more() {
+    let definition = "directive @d(a: Int) repeatable on SCHEMA";
+    let (query, mutation) = ("type Query {\n  a: Int\n}", "type Mutation {\n  a: Int\n}");
+    let schema = read(&format!("extend schema @d(a: 1) @d {definition} type Query {{ a: Int }}"));
+    leaves(&schema, &["@d"], &format!("schema @d(a: 1) @d {{\n  query: Query\n}}\n\n{query}"));
+    leaves(&schema, &["Query"], &format!("extend schema @d(a: 1) @d\n\n{definition}"));
+    leaves(&schema, &["@d", "Query.a"], "extend schema @d(a: 1) @d");
+
+    let schema = read(&format!("\"All.\" schema @d {{ query: Query mutation: Mutation }} {definition} {query} {mutation}"));
+    leaves(&schema, &["@d", "Query"], &format!("extend schema @d\n\n{mutation}"));
+    leaves(&schema, &["@d", "Mutation"], &format!("\"\"\"All.\"\"\"\nschema @d {{\n  query: Query\n}}\n\n{query}"));
+    leaves(&schema, &["@d", "Query", "Mutation"], "extend schema @d");
+
+    let schema = read(&format!("schema @d {{ query: Start }} {definition} type Start {{ a: Int }}"));
+    leaves(&schema, &["@d", "Start"], "extend schema @d");
+}

@@ -4,6 +4,8 @@
 //! The main check is that a schema built in code prints the same text as the schema read
 //! from that text.
 
+use std::sync::{Arc, Mutex};
+
 use manifold_schema::*;
 
 // ---------------------------------------------------------------------------------------
@@ -501,6 +503,99 @@ fn what_the_caller_refuses() {
     messages.sort();
     assert_eq!(messages, ["the first reason", "the first reason", "the second", "type `Empty` has no fields", "type `Query` is defined twice"]);
     assert!(errors.iter().all(|error| error.location().is_none()), "{errors}");
+}
+
+/// A check of the whole schema, as a layer above has it: it sees what was said before it and
+/// after, in code and in text, and what it returns are errors of the schema.
+#[test]
+fn what_a_check_refuses() {
+    refused("no `id`", |b| _ = b.verify(|schema| vec![format!("`{}` has no `id`", schema.query_type().name())]));
+
+    let mut b = Schema::builder();
+    b.verify(|schema| {
+        let objects = schema.types().iter().filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in());
+        objects.map(|ty| format!("`{}` has {} fields and {} directives", ty.name(), ty.fields().len(), ty.directives().len())).collect()
+    });
+    b.verify(|_| Vec::new()).verify(|_| vec!["a second check".to_owned(), "says two things".to_owned()]);
+    let query = b.define(TypeKind::Object, "Query").id();
+    b.ty(query).field("a", INT);
+    b.document(&"extend type Query @d { b: Int } directive @d on OBJECT type User { id: ID }".parse().unwrap());
+    let errors = b.build().unwrap_err();
+    let messages: Vec<&str> = errors.iter().map(|error| error.message()).collect();
+    assert_eq!(messages, ["`Query` has 2 fields and 1 directives", "`User` has 1 fields and 0 directives", "a second check", "says two things"]);
+    assert!(errors.iter().all(|error| error.location().is_none()), "{errors}");
+}
+
+/// A check that says nothing changes nothing. Each is called once, in the order they were given,
+/// and only with a schema in which nothing else is wrong.
+#[test]
+fn when_a_check_is_called() {
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let checked = |fields: usize| {
+        let mut b = Schema::builder();
+        for number in 1..=3 {
+            let called = called.clone();
+            b.verify(move |schema| {
+                called.lock().unwrap().push((number, schema.to_string()));
+                Vec::new()
+            });
+        }
+        let mut query = b.define(TypeKind::Object, "Query");
+        (0..fields).for_each(|_| _ = query.field("a", INT));
+        b.build()
+    };
+    let text = "type Query {\n  a: Int\n}";
+    assert_eq!(checked(1).unwrap().to_string(), text);
+    assert_eq!(std::mem::take(&mut *called.lock().unwrap()), [1, 2, 3].map(|number| (number, text.to_owned())));
+    // One field twice, and then none.
+    for fields in [2, 0] {
+        assert_eq!(checked(fields).unwrap_err().len(), 1);
+        assert!(called.lock().unwrap().is_empty());
+    }
+
+    let mut b = Schema::builder();
+    b.define(TypeKind::Object, "Query").field("a", INT);
+    b.verify(|_| panic!("it is called for a schema that the caller refused")).refuse("not on a Sunday");
+    assert_eq!(b.build().unwrap_err().len(), 1);
+}
+
+/// The directives that are named and not defined, in the order they were first named, each once:
+/// wherever they are applied, in code or in a text. What is built in is defined.
+#[test]
+fn directives_that_are_not_defined() {
+    fn names(b: &SchemaBuilder) -> Vec<&str> {
+        b.undefined_directives().collect()
+    }
+    let mut b = Schema::builder();
+    assert!(names(&b).is_empty());
+
+    let (z, a) = (b.directive_named("z"), b.directive_named("a"));
+    let mut query = b.define(TypeKind::Object, "Query");
+    query.apply(a);
+    let mut field = query.field("a", INT).deprecated("old");
+    field.apply(z);
+    field.argument("x", INT).apply(a);
+    assert_eq!(names(&b), ["z", "a"]);
+    b.document(
+        &"scalar Day @day @specifiedBy(url: \"u\") @a
+          enum Level @level { LOW @low } input Filter @input { x: Int @field } union Found @union = Query
+          interface Node @node { id(x: Int @argument): ID @output } extend schema @schema
+          directive @known(x: Int @inner) on OBJECT"
+            .parse()
+            .unwrap(),
+    );
+    let all = ["z", "a", "day", "level", "low", "input", "field", "union", "node", "argument", "output", "schema", "inner"];
+    let (mut found, mut expected) = (names(&b), all.to_vec());
+    assert_eq!(found[..2], ["z", "a"]);
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+
+    // One that is defined, in code or in a text, is none of them, whatever it was named before.
+    b.directive("z").location(DirectiveLocation::FieldDefinition);
+    b.document(&"directive @a on OBJECT directive @later on OBJECT".parse().unwrap());
+    assert!(!names(&b).contains(&"z") && !names(&b).contains(&"a") && !names(&b).contains(&"later"));
+    assert_eq!(names(&b).len(), all.len() - 2);
 }
 
 /// A name is defined once, and the names of what is built in are taken: in code that holds
