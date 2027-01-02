@@ -1295,9 +1295,9 @@ impl SchemaBuilder {
     ///
     /// It comes before the types that have a value of `T` in them, and after the
     /// [`files`](SchemaBuilder::files), if there are any. Other Rust types that are
-    /// [the same scalar](ScalarType::SPECIFIED_BY) have the name too, unless they are given one of
-    /// their own. To give another name after the scalar was used is an error of
-    /// [`build`](SchemaBuilder::build).
+    /// [the same scalar](ScalarType::SPECIFIED_BY) have the name too, the first if several were given,
+    /// unless they are given one of their own. Once a type has used the name that the scalar has by
+    /// itself, to give it another is an error of [`build`](SchemaBuilder::build).
     ///
     /// A Rust type has one name in a schema. For two scalars with values of one Rust type, one of
     /// them has a type of your own.

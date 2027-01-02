@@ -1,6 +1,6 @@
 //! JSON text, read as a value: what a request gives for its variables, and whatever else a
 //! client sends as JSON that is to be looked into ([`parse`]). And a value as JSON text
-//! ([`write`]).
+//! ([`write()`]).
 //!
 //! The text is lexed by `hifijson`, which this module drives a token at a time. A number is
 //! kept as its text, so that none is rounded before the type it is given for is known.
@@ -50,7 +50,8 @@ pub fn parse(text: &str) -> Result<Value, String> {
 }
 
 /// `value` as JSON text: for a scalar that takes a value of any shape, and is answered with it as
-/// it is (`Sink::json`). Written with `{}` a value is a literal of the schema's language, which
+/// it is. That is for `Sink::json_trusted`, since this is always JSON, and may nest deeper than what
+/// `Sink::json` checks. Written with `{}` a value is a literal of the schema's language, which
 /// is not JSON.
 ///
 /// ```
