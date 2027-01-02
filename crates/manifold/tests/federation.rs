@@ -532,6 +532,63 @@ fn a_type_with_the_name_of_a_root() {
     assert_eq!(wrong_with([Some("Start"), Some("Change"), Some("Feed")], &["query", "Mutations"]), nothing);
 }
 
+/// What is no object type is not taken for a root. It is only in the way of a root that has
+/// another name, which the graph gives this one: as `Query` always is.
+#[test]
+fn a_type_of_another_kind_with_the_name_of_a_root() {
+    struct Nothing;
+    type Define = fn(&mut SchemaBuilder, &str);
+    let kinds: [(&str, Define); 5] = [
+        ("enum", |b, name| _ = b.enumeration(name, ["A"])),
+        ("scalar", |b, name| _ = b.scalar(name)),
+        ("input", |b, name| {
+            let input = b.input_object(name);
+            b.input_field(input, "ok", INT, None);
+        }),
+        ("interface", |b, name| {
+            let (interface, object) = (b.interface(name), b.object::<Nothing>("Other"));
+            b.declare(interface, "ok", INT);
+            b.field(object, "ok", INT, |_: &Nothing| 1);
+            b.implement(object, interface);
+        }),
+        ("union", |b, name| {
+            let (union, object) = (b.union(name), b.object::<Nothing>("Other"));
+            b.field(object, "ok", INT, |_: &Nothing| 1);
+            b.member(union, object);
+        }),
+    ];
+    for (kind, define) in kinds {
+        // The roots of the schema, in the order of the operations, and the name of the type.
+        let wrong_with = |roots: [Option<&str>; 3], name: &str| {
+            let mut b = Schema::builder();
+            let [query, mutation, subscription] = roots.map(|name| name.map(|name| b.object::<Nothing>(name)));
+            let query = query.expect("every schema has one");
+            b.query(query).field(query, "ok", INT, |_: &Nothing| 1);
+            if let Some(mutation) = mutation {
+                b.mutation(mutation).field(mutation, "ok", INT, |_: &Nothing| 1);
+            }
+            if let Some(subscription) = subscription {
+                b.subscription(subscription).subscribe(subscription, "ok", INT, |_: &Nothing| EventStream::of([1]));
+            }
+            define(&mut b, name);
+            let built = Subgraph::builder().build(b, query);
+            if let Ok(subgraph) = &built {
+                assert!(subgraph.sdl().contains(&format!("\n{kind} {name} ")) || subgraph.sdl().ends_with(&format!("\n{kind} {name}")), "{}", subgraph.sdl());
+            }
+            said(built)
+        };
+        let of = |name: &str, operation: &str| [format!("type `{name}` is not where {operation} operations start, and a graph goes by the name: it has to have another")];
+        let nothing = Vec::<String>::new();
+        assert_eq!(wrong_with([Some("Start"), None, None], "Query"), of("Query", "query"), "{kind}");
+        assert_eq!(wrong_with([Some("Query"), None, None], "Mutation"), nothing, "{kind}");
+        assert_eq!(wrong_with([Some("Query"), None, Some("Subscription")], "Mutation"), nothing, "{kind}");
+        assert_eq!(wrong_with([Some("Query"), Some("Change"), None], "Mutation"), of("Mutation", "mutation"), "{kind}");
+        assert_eq!(wrong_with([Some("Query"), None, None], "Subscription"), nothing, "{kind}");
+        assert_eq!(wrong_with([Some("Query"), Some("Mutation"), None], "Subscription"), nothing, "{kind}");
+        assert_eq!(wrong_with([Some("Query"), None, Some("Feed")], "Subscription"), of("Subscription", "subscription"), "{kind}");
+    }
+}
+
 /// A query type with no field but the federation's is not in the graph, so nothing can be of it.
 #[test]
 fn a_query_type_with_nothing_of_its_own_that_something_refers_to() {
@@ -560,6 +617,41 @@ fn a_query_type_with_nothing_of_its_own_that_something_refers_to() {
         assert_eq!(wrong_with(name, true, Subgraph::builder().entity::<Posts>("id", id)), expected);
         // One field is enough, whatever it is of.
         assert_eq!(wrong_with(name, false, Subgraph::builder().entity::<Posts>("id", id)), Vec::<String>::new());
+    }
+}
+
+/// A union cannot have such a query type either. What is of it is said before the unions that have
+/// it.
+#[test]
+fn a_union_with_a_query_type_with_nothing_of_its_own() {
+    struct Nothing;
+    fn wrong_with(name: &str, is_member: bool, has_field: bool, is_empty: bool) -> Vec<String> {
+        let mut b = Schema::builder();
+        let (query, mutation) = (b.object::<Nothing>(name), b.object::<Nothing>("Mutation"));
+        let (shown, hidden, other) = (b.union("Shown"), b.union("Hidden"), b.object::<Nothing>("Other"));
+        b.query(query).mutation(mutation);
+        b.field(other, "ok", INT, |_: &Nothing| 1);
+        b.member(shown, other).member(hidden, other);
+        if is_member {
+            b.member(shown, query).member(hidden, query);
+        }
+        b.field(mutation, "ok", INT, |_: &Nothing| 1);
+        if has_field {
+            b.field(mutation, "query", query, |_: &Nothing| Some(Nothing));
+        }
+        if !is_empty {
+            b.field(query, "ok", INT, |_: &Nothing| 1);
+        }
+        said(Subgraph::builder().entity::<Posts>("id", id).build(b, query))
+    }
+    for name in ["Query", "Start"] {
+        let of = |refers: &str| format!("{refers} `{name}`, which has no field of its own, and is not in the graph then: it has to have one");
+        let unions = [of("union `Shown` has"), of("union `Hidden` has")];
+        assert_eq!(wrong_with(name, true, false, true), unions);
+        assert_eq!(wrong_with(name, true, true, true), [&[of("`Mutation.query` is of")], &unions[..]].concat());
+        let nothing = Vec::<String>::new();
+        assert_eq!(wrong_with(name, false, false, true), nothing);
+        assert_eq!(wrong_with(name, true, true, false), nothing);
     }
 }
 
@@ -742,6 +834,24 @@ fn the_version_of_a_label() {
         Subgraph::builder()
     });
     assert_eq!(added(&other), adds(0, &["@override"], None));
+
+    // Nor is a `label` of an `@override` that is the schema's own, whatever else that is given.
+    let own = |interface_key: bool| {
+        right(|b, query| {
+            let mut own = b.data().directive("override").location(DirectiveLocation::FieldDefinition);
+            own.argument("from", STRING.written());
+            own.argument("label", STRING.written());
+            b.field(query, "moved", INT, |_: &Query| 1).apply(labelled());
+            let entities = Subgraph::builder().entity::<Posts>("id", id).entity::<Users>("id", id);
+            if interface_key { entities.entity::<Nodes>("id", id) } else { entities }
+        })
+    };
+    for (interface_key, version) in [(false, 0), (true, 3)] {
+        let subgraph = own(interface_key);
+        assert_eq!(added(&subgraph), adds(version, &["@key"], Some("Post | User")));
+        assert!(subgraph.sdl().contains("\n\ndirective @override(from: String, label: String) on FIELD_DEFINITION\n"), "{}", subgraph.sdl());
+        assert!(subgraph.sdl().contains(r#"moved: Int @override(from: "users", label: "percent(5)")"#), "{}", subgraph.sdl());
+    }
 }
 
 /// A directive that the schema defines is its own: its definition stays in the text, it is not
