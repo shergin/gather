@@ -222,6 +222,9 @@ const KINDS: [(&str, &str, &str); 6] = [
     ("input object", "an input object", "input X { a: Int b: Int! }"),
 ];
 
+/// What is said after a scalar that the files do not have: its Rust type may be another crate's.
+const RENAMED: &str = ": if it has another name there, `register_scalar_as` gives it that";
+
 /// A type that the files do not have is a misfit, by itself and without a place. One that the
 /// code does not have is none, as long as nothing in the code leads to it: nobody can be given
 /// one.
@@ -230,7 +233,8 @@ fn types_that_one_of_the_two_has() {
     for (called, _, text) in KINDS {
         fits(text, text);
         fits(text, "");
-        misfit("", text, &format!("{called} `X` is in the code, and not in the schema"));
+        let renamed = if called == "scalar" { RENAMED } else { "" };
+        misfit("", text, &format!("{called} `X` is in the code, and not in the schema{renamed}"));
     }
     // To name a type in code is not to say that there is one.
     let files = contract("type T { a: Int }");
@@ -262,7 +266,7 @@ fn a_type_with_another_name() {
             "field `Query.user` is of type `User` in the schema, and of type `Usr` in the code, in schema.graphql at line 2, column 3",
             "argument `Query.user(d:)` is of type `Date` in the schema, and of type `Day` in the code, in schema.graphql at line 2, column 8",
             "type `Usr` is in the code, and not in the schema",
-            "scalar `Day` is in the code, and not in the schema",
+            &format!("scalar `Day` is in the code, and not in the schema{RENAMED}"),
         ],
     );
 }
