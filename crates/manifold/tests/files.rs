@@ -532,6 +532,50 @@ fn an_interface_has_the_fields_of_the_files() {
     fails(&service, "{ pets { name age } }", &[("nothing resolves `Cat.age` yet", 15, r#"["pets",1,"age"]"#)], r#"{"pets":[{"name":"Rex","age":3},{"name":"Tom","age":null}]}"#);
 }
 
+/// An interface of the files may implement another, which an enum has no word for: what matters is
+/// which object types there are of each.
+#[test]
+fn an_interface_that_implements_another() {
+    #[derive(Object)]
+    struct Query;
+    #[derive(Object)]
+    struct Star {
+        id: Id,
+        name: String,
+    }
+    #[derive(Interface)]
+    #[graphql(fields = ["id"])]
+    enum Node {
+        Star(Star),
+    }
+    #[derive(Interface)]
+    #[graphql(fields = ["id", "name"])]
+    enum Named {
+        Star(Star),
+    }
+    fn star() -> Star {
+        Star { id: "s".into(), name: "Vega".into() }
+    }
+    #[resolvers]
+    impl Query {
+        fn node(&self) -> Node {
+            Node::Star(star())
+        }
+        fn named(&self) -> Option<Named> {
+            Some(Named::Star(star()))
+        }
+    }
+    let mut b = from(
+        "type Query { node: Node! named: Named } interface Node { id: ID! } interface Named implements Node { id: ID! name: String } type Star implements Node & Named { id: ID! name: String }",
+    );
+    b.register::<Query>();
+    data(
+        &service(b, Query),
+        "{ node { id ... on Named { name } } named { id name ... on Node { __typename } } }",
+        r#"{"node":{"id":"s","name":"Vega"},"named":{"id":"s","name":"Vega","__typename":"Star"}}"#,
+    );
+}
+
 /// A scalar takes what the code says it takes: in a request, and where the files have a default.
 #[test]
 fn a_scalar_is_held_to_its_code() {
@@ -793,6 +837,26 @@ fn files_after_a_type() {
     );
     // Nothing of these is a type.
     assert_eq!(after(|b| _ = b.missing(["Query.b"]).introspection(false)), None);
+}
+
+/// The schema of the Rust types as data knows the types of the files too, before there is one of Rust:
+/// the argument of a directive may be of one.
+#[test]
+#[ignore = "a type that is named in `data` first has another number than in the files"]
+fn a_type_of_the_files_that_is_named_first() {
+    #[derive(Enum, Clone, Copy)]
+    enum Role {
+        Admin,
+    }
+    #[derive(Object)]
+    struct Query {
+        role: Role,
+    }
+    let mut b = from("type Query { role: Role } enum Role { ADMIN }");
+    let role = b.data().named("Role");
+    b.data().directive("for").location(DirectiveLocation::Object).argument("role", data::TypeRef::new(role));
+    b.register::<Query>();
+    data(&service(b, Query { role: Role::Admin }), "{ role }", r#"{"role":"ADMIN"}"#);
 }
 
 /// A schema of files that does not answer for itself, by the same word as any.

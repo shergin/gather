@@ -591,6 +591,28 @@ type Dog implements Pet @key(fields: "id") { id: ID! }"#;
     assert_eq!(wrong::<Ok>(text, none(&["Dog"], Subgraph::builder().extension("id", cat))), ["type `Pet` has the key `id`, and is no entity by it: it is to be one, or a `reference`"]);
 }
 
+/// An entity of a type that the files do not have is a type that only the code has, and is said to be
+/// that. The text that has the two fields of a router is nobody's to look into.
+#[test]
+#[ignore = "the error is that `Cat` is not defined, at a place in a text that nobody wrote"]
+fn an_entity_of_a_type_that_the_files_do_not_have() {
+    let only = "type `Cat` is in the code, and not in the schema";
+    assert_eq!(wrong::<Ok>("type Query { ok: Boolean }", |_| Subgraph::builder().extension("id", cat)), [only]);
+    let dog = r#"type Query { ok: Boolean } type Dog @key(fields: "id") { id: ID! }"#;
+    assert_eq!(wrong::<Ok>(dog, |_| Subgraph::builder().extension("id", cat).extension("id", self::dog)), [only]);
+}
+
+/// The files may define the scalar that a directive takes, and not every directive that takes it.
+#[test]
+#[ignore = "the scalar is defined twice"]
+fn a_scalar_of_the_federation_that_the_files_define() {
+    let text = r#"scalar federation__FieldSet
+directive @key(fields: federation__FieldSet!) repeatable on OBJECT
+type Query { ok: Boolean @requires(fields: "a") }
+type Cat @key(fields: "id") { id: ID! }"#;
+    right::<Ok>(text, |_| Subgraph::builder().extension("id", cat));
+}
+
 /// What does not fit is said of a subgraph as of any schema, with the name of the file, and the two
 /// fields that it adds are none of it.
 #[test]
