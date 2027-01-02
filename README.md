@@ -126,6 +126,8 @@ That is how every query runs, however deep it goes, and nobody had to remember t
   the Rick and Morty API, with the answers of the original.
 - [A federated subgraph](https://github.com/shergin/manifold/tree/HEAD/examples/subgraph) that takes
   over from an older service.
+- [The design](https://github.com/shergin/manifold/tree/HEAD/docs/principles): the rules it holds
+  to, and [what they made possible](https://github.com/shergin/manifold/tree/HEAD/docs/openings).
 - [The API documentation](https://docs.rs/manifold).
 
 ## License

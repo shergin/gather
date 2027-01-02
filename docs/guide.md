@@ -599,6 +599,11 @@ One rule decides when work starts: do everything that can be done now; then star
 everything that was waiting for company. Objects waiting to become a frame, and keys waiting for a
 loader, are released when the driver has nothing else to run. There are no timers.
 
+The [principles](https://github.com/shergin/manifold/tree/HEAD/docs/principles) say why it is built
+this way, one rule to a file, and the
+[openings](https://github.com/shergin/manifold/tree/HEAD/docs/openings) say what those rules made
+possible.
+
 ## Executors
 
 The request future runs on any executor and uses none itself. Loads written as data and batch
