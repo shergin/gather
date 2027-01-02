@@ -34,7 +34,8 @@ fn read(value: &Value) -> Result<Decimal, String> {
 
 /// A number with its point moved by `exponent`, if that is not further than it can be in one that fits.
 fn written_out(whole: &str, fraction: &str, exponent: i32) -> Option<String> {
-    let most = 2 * Decimal::MAX_SCALE;
+    // A decimal has 28 digits after its point at most, and one more before it.
+    let most = 2 * 28;
     let zeros = "0".repeat(Some(exponent.unsigned_abs()).filter(|moved| *moved <= most)? as usize);
     let (before, after) = if exponent < 0 { (format!("{zeros}{whole}"), fraction.to_owned()) } else { (whole.to_owned(), format!("{fraction}{zeros}")) };
     let digits = format!("{before}{after}");

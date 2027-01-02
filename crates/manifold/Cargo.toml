@@ -42,10 +42,10 @@ manifold-macros = { version = "=0.3.0", path = "../manifold-macros" }
 manifold-http = { version = "=0.3.0", path = "../manifold-http", optional = true }
 manifold-server = { version = "=0.3.0", path = "../manifold-server", optional = true }
 # Their types alone, without what else they can do: an application asks for that itself.
-chrono = { version = "0.4", default-features = false, optional = true }
+chrono = { version = "0.4.34", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, optional = true }
-rust_decimal = { version = "1", default-features = false, optional = true }
-time = { version = "0.3", default-features = false, optional = true }
+rust_decimal = { version = "1.25", default-features = false, optional = true }
+time = { version = "0.3.38", default-features = false, optional = true }
 url = { version = "2", default-features = false, optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 
