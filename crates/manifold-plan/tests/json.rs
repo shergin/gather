@@ -1,5 +1,5 @@
-//! `json::parse`: a text of JSON read as a value, for whoever has one that gives no variables.
-//! What the reader takes and what it says of the rest. What becomes of a value that is given for a
+//! `json::parse`: a text of JSON read as a value, for whoever has one that gives no variables, and
+//! `json::write`: a value as such a text. What the reader takes and what it says of the rest. What becomes of a value that is given for a
 //! variable is in `request_variables`, which reads with the same reader.
 
 mod common;
@@ -233,6 +233,105 @@ fn a_text_that_is_not_json() {
     }
 }
 
+// ---- A value as JSON ----------------------------------------------------------------------
+
+/// A value is one text, without whitespace, and the text is read as the value.
+#[test]
+fn values_that_are_written() {
+    for text in
+        ["null", "true", "false", "0", "-12", "1.5", r#""""#, r#""a b""#, "[]", "{}", "[[]]", "[{}]", r#"[null,true,1,1.5,"a"]"#, r#"{"a":1}"#, r#"{"b":[1,{"a":null}],"a":{"":{}},"b":2}"#]
+    {
+        assert_eq!(json::write(&parsed(text)), text);
+    }
+    assert_eq!(json::write(&parsed(" { \"a\" : [ 1 , 2 ] } ")), r#"{"a":[1,2]}"#);
+}
+
+/// A number is the digits that it has, more than any type of a machine, and the zeros at its end.
+#[test]
+fn numbers_keep_their_digits() {
+    for number in ["12345678901234567890123456789012345678901234567890", "-0.1234567890123456789012345678901234567890", "1.50", "0.0010", "1.55e1", "-1.5E-4000", "1e-7"] {
+        assert_eq!(json::write(&parsed(number)), number);
+        assert_eq!(json::write(&Value::List(vec![float(number), int(number)])), format!("[{number},{number}]"));
+    }
+    // Without a fraction it is an integer, and written out when it is read.
+    assert_eq!(json::write(&parsed("[1.0,1.5e3,0.00]")), "[1,1500,0]");
+    // A document has both kinds, and the value that it gives is as it is written there.
+    assert_eq!(json::write(&float("1.00")), "1.00");
+}
+
+/// Code can make a number of any text. One that is none in JSON would break what it stands in, and is a
+/// string.
+#[test]
+fn numbers_that_are_none() {
+    for (number, written) in [
+        ("", r#""""#),
+        ("NaN", r#""NaN""#),
+        ("-Infinity", r#""-Infinity""#),
+        ("+1", r#""+1""#),
+        ("01", r#""01""#),
+        (".5", r#"".5""#),
+        ("5.", r#""5.""#),
+        ("-", r#""-""#),
+        ("1e", r#""1e""#),
+        ("0x10", r#""0x10""#),
+        ("1,2", r#""1,2""#),
+        ("1]", r#""1]""#),
+        ("null", r#""null""#),
+        ("true", r#""true""#),
+        ("[1]", r#""[1]""#),
+        ("\"1\"", r#""\"1\"""#),
+        (" 1", r#"" 1""#),
+    ] {
+        assert_eq!([json::write(&int(number)), json::write(&float(number))], [written; 2], "{number:?}");
+    }
+}
+
+/// The name of an enum's value is a string, and is read back as one.
+#[test]
+fn names_of_enum_values() {
+    assert_eq!(json::write(&Value::enumeration("RED")), r#""RED""#);
+    let value = object(vec![("color", Value::List(vec![Value::enumeration("RED"), Value::Null, string("RED")]))]);
+    assert_eq!(json::write(&value), r#"{"color":["RED",null,"RED"]}"#);
+    assert_eq!(parsed(&json::write(&value)).get("color").unwrap().as_list().unwrap()[0], string("RED"));
+}
+
+/// Every character that JSON cannot have in a string is escaped, in a name as well, and the others are
+/// left as they are.
+#[test]
+fn strings_to_be_escaped() {
+    assert_eq!(json::write(&string("\"\\/\n\r\t\u{8}\u{c}\0\u{1f}\u{7f}é\u{2028}😀")).as_str(), "\"\\\"\\\\/\\n\\r\\t\\u0008\\u000c\\u0000\\u001f\u{7f}é\u{2028}😀\"");
+    assert_eq!(json::write(&object(vec![("a\"b\n", string("}")), ("", string("\\"))])), r#"{"a\"b\n":"}","":"\\"}"#);
+    for code in 0..0x250_u32 {
+        let text = format!("a{}b", char::from_u32(code).unwrap());
+        let value = object(vec![(&text, string(&text))]);
+        let written = json::write(&value);
+        assert!(manifold_engine::json::is_json(&written) && !written.contains(char::is_control) || (0x7f..0xa0).contains(&code), "{written:?}");
+        assert_eq!(parsed(&written), value);
+    }
+}
+
+/// A value with a variable in it is as deep as the document and the variable may be together, and is
+/// written whole. What is deeper, which only code makes, is null, however much deeper it is.
+#[test]
+fn how_deep_a_value_is_written() {
+    const MOST: usize = 2 * Value::MAX_DEPTH;
+    let lists = |depth: usize, inside: Value| (0..depth).fold(inside, |value, _| Value::List(vec![value]));
+    let objects = |depth: usize, inside: Value| (0..depth).fold(inside, |value, _| object(vec![("a", value)]));
+    let written = |depth: usize, inside: &str| [format!("{}{inside}{}", "[".repeat(depth), "]".repeat(depth)), format!("{}{inside}{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))];
+    for depth in [1, Value::MAX_DEPTH, Value::MAX_DEPTH + 1, MOST - 1, MOST] {
+        assert_eq!([json::write(&lists(depth, int("1"))), json::write(&objects(depth, int("1")))], written(depth, "1"), "{depth}");
+    }
+    for depth in [MOST + 1, MOST + 2, 100_000] {
+        let (lists, objects) = (lists(depth, int("1")), objects(depth, int("1")));
+        assert_eq!([json::write(&lists), json::write(&objects)], written(MOST, "null"), "{depth}");
+        // To drop a value goes as deep as it is.
+        std::mem::forget((lists, objects));
+    }
+    // Beside one that is too deep the others are there.
+    let beside = Value::List(vec![lists(MOST, int("1")), string("a")]);
+    assert_eq!(json::write(&beside), format!(r#"[{},"a"]"#, written(MOST - 1, "null")[0]));
+}
+
 // ---- At random --------------------------------------------------------------------------
 
 /// A value, and a text that says it with whatever there is to choose: whitespace, and escapes for
@@ -293,6 +392,9 @@ fn texts_at_random() {
         let mut random = Random::new(seed);
         let (value, text) = written(&mut random, 4);
         assert_eq!(parsed(&text), value, "{text}");
+        let rewritten = json::write(&value);
+        assert_eq!(parsed(&rewritten), value, "{rewritten}");
+        assert_eq!(json::write(&parsed(&rewritten)), rewritten);
 
         let mut characters: Vec<char> = text.chars().collect();
         for _ in 0..=random.below(2) {
