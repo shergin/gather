@@ -74,13 +74,17 @@ fn refused() -> Vec<Refused> {
         item(
             "an_unknown_option",
             "#[derive(Object)] struct Query { #[graphql(/*^*/skipped)] x: i32 }",
-            "`skipped` is not an option here: there is `name`, `description`, `directives`, `skip`, `deprecated`",
+            "`skipped` is not an option here: there is `name`, `description`, `directives`, `rule`, `skip`, `deprecated`",
         ),
-        item("an_unknown_option_of_a_type", "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }", "`skip` is not an option here: there is `name`, `description`, `directives`"),
+        item(
+            "an_unknown_option_of_a_type",
+            "#[derive(Object)] #[graphql(/*^*/skip)] struct Query { x: i32 }",
+            "`skip` is not an option here: there is `name`, `description`, `directives`, `rule`",
+        ),
         item(
             "the_option_that_a_block_needed",
             "#[derive(Object)] #[graphql(/*^*/resolvers)] struct Query { x: i32 }",
-            "`resolvers` is not an option here: there is `name`, `description`, `directives`",
+            "`resolvers` is not an option here: there is `name`, `description`, `directives`, `rule`",
         ),
         item("a_name_said_twice", "#[derive(Object)] struct Query { #[graphql(name = \"a\")] #[graphql(/*^*/name = \"b\")] x: i32 }", "`name` is said twice"),
         item("a_skip_with_a_value", "#[derive(Object)] struct Query { #[graphql(/*^*/skip = \"no\")] x: i32 }", "`skip` is given nothing: `#[graphql(skip)]`"),
@@ -148,7 +152,7 @@ fn refused() -> Vec<Refused> {
         block(
             "an_unknown_option_of_a_method",
             "#[graphql(/*^*/costs = 1)] fn a(&self) -> i32 { 1 }",
-            "`costs` is not an option here: there is `name`, `description`, `directives`, `skip`, `deprecated`, `cost`",
+            "`costs` is not an option here: there is `name`, `description`, `directives`, `rule`, `skip`, `deprecated`, `cost`",
         ),
         block("a_cost_without_a_value", "#[graphql(/*^*/cost)] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),
         block("a_cost_that_is_a_string", "#[graphql(/*^*/cost = \"1\")] async fn a(&self) -> i32 { 1 }", "`cost` is given a number: `cost = 1`"),

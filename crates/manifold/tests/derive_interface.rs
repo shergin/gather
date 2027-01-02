@@ -869,7 +869,7 @@ fn what_is_refused_says_why_and_where() {
         by_the_macro(
             "an_unknown_option",
             "#[derive(Interface)] #[graphql(/*^*/field = \"id\")] enum Node { User(User) }",
-            "`field` is not an option here: there is `name`, `description`, `directives`, `fields`",
+            "`field` is not an option here: there is `name`, `description`, `directives`, `rule`, `fields`",
         ),
         by_the_macro("no_fields", "#[derive(Interface)] enum /*^*/Node { User(User) }", NO_FIELDS),
         by_the_macro("a_name_and_no_fields", "#[derive(Interface)] #[graphql(name = \"N\")] enum /*^*/Node { User(User) }", NO_FIELDS),

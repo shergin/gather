@@ -1416,7 +1416,7 @@ const REFUSED: &[(&str, &str, &[&str])] = &[
     (
         "an_unknown_option",
         "#[graphql(/*^*/batch)] async fn a(all: Vec<&Self>) -> Vec<i32> { vec![] }",
-        &["`batch` is not an option here: there is `name`, `description`, `directives`, `skip`, `deprecated`, `cost`"],
+        &["`batch` is not an option here: there is `name`, `description`, `directives`, `rule`, `skip`, `deprecated`, `cost`"],
     ),
     (
         "a_name_of_a_context_value",
