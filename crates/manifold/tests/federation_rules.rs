@@ -411,6 +411,29 @@ fn directives_of_the_federation_in_the_code() {
     assert_eq!(build("type Query { ok: Boolean @authenticated }", true), open.map(|rules: String| rules.replacen("open", "@authenticated", 1)));
 }
 
+/// A rule here does not take the directive away from the router: the text that a graph is composed of is the
+/// same with it and without.
+#[test]
+#[ignore = "`SchemaBuilder::lower` defines every directive that has a rule, so that the federation's becomes one of the schema's own, and is not imported"]
+fn a_rule_for_a_directive_of_the_router_without_files() {
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Root {
+        #[graphql(directives = authenticated())]
+        ok: Option<bool>,
+    }
+    let text = |rule: bool| {
+        let mut b = Schema::builder();
+        let query = b.register::<Root>();
+        if rule {
+            b.directive("authenticated", staff);
+        }
+        Subgraph::builder().build(b, query).unwrap_or_else(|error| panic!("{error}")).sdl().to_owned()
+    };
+    assert!(text(false).contains(r#"import: ["@authenticated"]"#));
+    assert_eq!(text(true), text(false));
+}
+
 /// In a subgraph that Rust types make a directive of the router is the router's, and nothing is closed here.
 #[test]
 fn a_directive_of_the_router_without_files() {
