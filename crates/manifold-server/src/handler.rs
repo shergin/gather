@@ -9,7 +9,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, EXPECT, HeaderName, HeaderValue};
+use http::header::{ACCEPT, ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, EXPECT, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::{HeaderMap, Request, Response, StatusCode, Version};
 use hyper::ext::ReasonPhrase;
@@ -28,6 +28,10 @@ use crate::socket;
 /// and the rest are counted in one more that says how many there are. Points, objects and bytes
 /// have no bound. A list of which every item fails would otherwise answer with an error for
 /// each, and no client reads them all.
+///
+/// The router of a federated graph does: it gives each error to the object that it is of, and one
+/// that only counts others to every object that it asked for. What answers a router lists them
+/// all, with [`Budget::UNLIMITED`] or a bound of its own.
 pub const BUDGET: Budget = Budget { errors: 64, ..Budget::UNLIMITED };
 
 /// A GraphQL endpoint as an HTTP service: it takes an `http::Request` and gives the
@@ -43,7 +47,8 @@ pub const BUDGET: Budget = Budget { errors: 64, ..Budget::UNLIMITED };
 /// runtime:
 ///
 /// - It asks the [`Gate`] who sends a request, and runs the request with what the gate gives.
-/// - It reads the body, up to a bound.
+/// - It reads the body, up to a bound. One that is compressed it does not read, and answers with
+///   415, unless a layer around it did.
 /// - It holds a request to its time. One that takes longer is stopped, and answers with what
 ///   it has.
 /// - It writes a stream of events piece by piece, with a line to keep the connection alive
@@ -347,6 +352,12 @@ where
             return Some(refusal);
         }
     };
+    if is_coded(&head.headers) && !body.is_end_stream() {
+        pass_over(&head, body, false).await;
+        let mut refusal = plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, "the body of the request is compressed, and this server does not read such a body");
+        refusal.headers_mut().insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        return Some(refusal);
+    }
     let deadline = after(start, admission.time.unwrap_or(shared.time));
     let body = match within(deadline, collect(body.as_mut(), shared.body)).await {
         Some(Ok(body)) => body,
@@ -487,6 +498,13 @@ pub(crate) async fn pass_over<B: http_body::Body>(head: &Parts, mut body: Pin<&m
         }
     })
     .await;
+}
+
+/// Whether a body is coded, compressed most likely, and not as it is meant. A layer that decodes
+/// one takes the header away, so what the header says here nobody has undone.
+fn is_coded(headers: &HeaderMap) -> bool {
+    let codings = joined(headers, &CONTENT_ENCODING);
+    codings.is_some_and(|codings| codings.split(',').map(str::trim).any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")))
 }
 
 /// The values of a header that may come in several lines, as the one value that means the
