@@ -60,23 +60,25 @@
 //! the field and no recipe before it failed. If the request does not want it, they are made when the
 //! effect asks for them, and to ask where they cannot be made is a mistake that panics.
 //!
-//! Rules. A rule is a question with a yes or a no for an answer, about the request or about an object. What
-//! the first one says no with that does is the error, of kind `Denied`, and no other is asked after it.
+//! Rules. A rule is a question about the request or about an object, and its answer is yes, or no and why.
+//! Several are asked in order until one says no. That is an error of kind `Denied`, whatever the rule says of
+//! its kind.
 //!
-//! * Before a field, those about the request are asked first, once, and then the field's arguments are made.
-//!   A no is a reason like any other why it has none: all that is said above of a recipe that fails holds for
-//!   it, for its effect, for the fields that one provides, and for who needs them.
-//! * Those about the object that a field is of are asked after that, of each object by itself. The field fails
-//!   where one says no, whatever the object holds, and so do all fields that its effect provides, and whatever
-//!   becomes of the fields that it needs. No kernel is called with that object, and nothing is charged for it.
-//!   A provided field has no such rules of its own.
-//! * Before a position, all are asked about every object that arrives there, in order. An object that is told
-//!   no is not there: the error is at its place, at which there is a null or a violation, as for any other
-//!   failure. Nothing of it or below it is asked for, and it takes no room of the budget. An effect that needs
-//!   the field reads that it failed, if the object was all that the field held.
-//! * An object that is no child of the field is a mistake, and no rule is asked about it. One that the same
-//!   effect was to file for another field and that is told no is no row. Then the object itself is handed over
-//!   in its place, which is one of no possible type.
+//! * Of the rules before a field, those about the request are asked first, once in a scope, and then the
+//!   field's arguments are made. A no is one more reason why there are none: what is said above of a recipe
+//!   that fails holds for it, for the effect, for the fields that one provides, and for who needs them.
+//! * Those about the object that the field is of are asked after that, about each object by itself, and about
+//!   all objects of a frame before the kernel is called. Where one says no the field fails, whatever the object
+//!   holds and whatever became of what the field needs, and so do the fields that its effect provides. No
+//!   kernel is called with that object, and nothing is charged for it. Where no object is left, no kernel is
+//!   called at all. A provided field has no such rules of its own.
+//! * The rules before a position are asked about every object that arrives there. One that is told no is not
+//!   there: the error is in its place, which is null or violated as by any other failure. Nothing of it or
+//!   below it is resolved, and it takes no room of the budget. If the object was all that the field held, an
+//!   effect that needs the field reads that it failed.
+//! * An object that the field was not planned for is a mistake, and no rule is asked about it.
+//! * An object that is told no cannot be filed. A kernel that was to hand over its row hands over the object
+//!   itself then, and is told for it what it would be told for any other.
 //! * Where the root is told no, `data` is null, the error has no path, and nothing runs.
 //!
 //! Shared rows: an object is written at every path that leads to it, and the errors below it are
@@ -148,7 +150,7 @@
 //! | `Mistake` | everything else: another kind or shape than declared, a string that an enum has not, no value, two values, text that is not JSON, an object of no possible type or of none it says, a field that was not reported, a wrong number of results |
 //!
 //! A kernel may say of a failure that it is of any kind, wherever it gives it: for a field, an item,
-//! a leaf, a key, or with text. What a rule says of its own makes no difference. A kernel that delivers a field of objects as text says of each error
+//! a leaf, a key, or with text. A kernel that delivers a field of objects as text says of each error
 //! inside what it would have been.
 //!
 //! Kept values. An error keeps the value it came from if the kernel or the rule that failed gave it one, and
@@ -207,9 +209,10 @@
 //!   list after that. A stop, which counts from the next time the request looks, and it looks between any two
 //!   units of its work. More bytes encoded for stored values than the response may have. And a batcher that
 //!   holds on to what the points were not there for.
-//! * After that no object is taken, whatever room is left: one that is filed gets no row. No kernel is
-//!   called for a stored field, no future is polled, and what was in flight is dropped. A future
-//!   that is given to `once` then is dropped unpolled, and its callback does not run.
+//! * After that no object is taken, whatever room is left: one that is filed gets no row. No rule is asked
+//!   about such an object, nor before a stored field. No kernel is called for a stored field, no future is
+//!   polled, and what was in flight is dropped. A future that is given to `once` then is dropped unpolled, and
+//!   its callback does not run. What is computed while the response is written is asked about as ever.
 //! * Bytes. The response is refused, and `data` is null, if what is written is longer than the
 //!   budget where an object starts, after a root field of a serial operation, or at the end; or if
 //!   more than that was encoded for stored values. Where an object starts counts what a violation
