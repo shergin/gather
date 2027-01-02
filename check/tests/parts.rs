@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use common::*;
 use manifold_check::choices::{Choices, bytes_for, from_hex, join, split, to_hex};
 use manifold_check::json::{Difference, Value, difference, parse};
-use manifold_check::model::{Argument, Condition, ENUMS, Entry, Enum, Failing, Kind, Links, Mistake, Model, Outcome, Text, Via};
+use manifold_check::model::{About, Argument, Condition, ENUMS, Entry, Enum, Failing, Kind, Links, Mistake, Model, Obj, Outcome, Position, Rule, Text, Via};
 use manifold_check::reference::{self, Failed, execute, execute_with};
 use manifold_check::runner::{Case, check};
 use manifold_check::shrink::shrink;
@@ -644,6 +644,111 @@ fn errors_have_a_kind_and_keep_the_value_of_a_kernel() {
         let node = model.data.node.id;
         let expected = execute_with(&model, &HashMap::from([((node, 0), "miscounted".to_owned())]));
         assert_eq!(expected.errors, [reference::Failed { message: "miscounted".into(), path: vec![key("f0")], kind: Mistake, kept: None }], "{outcome:?}");
+    }
+}
+
+// ---- Rules ------------------------------------------------------------------------------
+
+/// Rule `number`, which says no to the objects or the viewers in `denies`.
+fn rule(number: usize, about: About, denies: &[usize]) -> Rule {
+    Rule { number, about, denies: denies.iter().fold(0, |bits, at| bits | 1 << at) }
+}
+
+/// The same object, with number `id`.
+fn numbered(mut object: Obj, id: usize) -> Obj {
+    std::sync::Arc::get_mut(&mut object.node).expect("the object was just made").id = id;
+    object
+}
+
+/// A model with rules, for viewer 0.
+fn ruled(positions: Vec<Position>, conditions: u64, data: Obj) -> Model {
+    let mut model = model(positions, conditions, data);
+    model.guard();
+    model
+}
+
+/// `{ f0 { f0 } }`, a list of objects 1, 2 and 3, of which the first rule says no to one and the second to two.
+/// The object is not there, and only the first no is told.
+#[test]
+fn an_object_that_a_rule_says_no_to_is_a_failure_in_its_place() {
+    let message = |rule, id| format!("rule {rule} says no to #{id}");
+    for (marks, data, errors) in [("??", r#"{"f0":[{"f0":1},null,null]}"#, &[(0, 2), (1, 3)][..]), ("?!", r#"{"f0":null}"#, &[(0, 2)])] {
+        let mut below = position(&[(ty(Kind::Int, "?"), None)]);
+        below.rules = vec![rule(0, About::Object, &[2]), rule(1, About::Object, &[2, 3])];
+        let children = [1, 2, 3].map(|id| numbered(object(1, vec![(Outcome::Int(id as i64), vec![])]), id));
+        let items = Outcome::List((0..3).map(Outcome::Object).collect());
+        let model = ruled(vec![position(&[(ty(Kind::Object, marks), Some(1))]), below], 0, object(0, vec![(items, children.into())]));
+        let errors: Vec<(String, Vec<PathStep>)> = errors.iter().map(|(rule, id)| (message(rule, id), vec![key("f0"), Index(id - 1)])).collect();
+        let errors: Vec<(&str, &[PathStep])> = errors.iter().map(|(message, path)| (&**message, &**path)).collect();
+        check_reference(&model, data, &errors);
+        assert!(execute(&model).errors.iter().all(|error| error.kind == ErrorKind::Denied));
+    }
+}
+
+/// There are no data, and the error has no path. Another viewer may be told yes.
+#[test]
+fn a_root_that_a_rule_says_no_to_leaves_nothing() {
+    let mut root = position(&[(ty(Kind::Int, "?"), None)]);
+    root.rules = vec![rule(0, About::Request, &[0]), rule(1, About::Object, &[0])];
+    let mut model = ruled(vec![root], 0, object(0, vec![(Outcome::Int(1), vec![])]));
+    // The value is kept, and the kind is the same whatever the rule says of it.
+    (model.kept, model.kinds) = (u32::MAX, u32::MAX);
+    let expected = execute(&model);
+    assert_eq!((expected.data, expected.size, expected.errors.len()), (Value::Null, 4, 1));
+    let error = &expected.errors[0];
+    assert_eq!((&*error.message, &*error.path, error.kind, error.kept.is_some()), ("rule 0 says no to the viewer", &[][..], ErrorKind::Denied, true));
+    let other = model.with_other_variables().expect("there are rules");
+    check_reference(&other, r#"{"f0":1}"#, &[]);
+}
+
+/// `{ f0 f1 f2 f3 }`: `f1` needs `f0` and provides `f2`, and `f3` needs `f1`. What stands before `f1` is asked in
+/// this order: about the request, then its recipe, then the rule of `f2`, then about the object, and then
+/// comes what it needs.
+#[test]
+fn the_rules_of_a_field_fail_all_that_its_effect_reports() {
+    for (viewer, variable, provided, keeps, message) in [
+        // It asks about object 7 for viewer 0, and about object 8 of eight for viewer 1, which is 0.
+        (0, 1, &[0][..], &[7][..], "rule 1 says no to the viewer"),
+        (1, 1, &[1], &[0], "no arguments from 1"),
+        (1, 2, &[1], &[0], "rule 2 says no to the viewer"),
+        (1, 2, &[], &[0], "rule 0 says no to #7"),
+        (1, 2, &[], &[], "`f1` could not be resolved because `f0` failed"),
+    ] {
+        let mut root = position(&[(ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None), (ty(Kind::Int, "?"), None)]);
+        root.fields[1].links = Links { needs: vec![0], provides: true, needed: true, ..Links::default() };
+        (root.fields[1].argument, root.fields[1].refuses) = (Some(Argument::Variable(0)), Some(1));
+        root.fields[1].rules = vec![rule(0, About::Object, keeps), rule(1, About::Request, &[0])];
+        root.fields[2].links.provided_by = Some(1);
+        root.fields[2].rules = vec![rule(2, About::Request, provided)];
+        root.fields[3].links.needs = vec![1];
+        let data = numbered(object(0, vec![(error("x"), vec![]), (Outcome::Int(1), vec![]), (Outcome::Int(2), vec![]), (Outcome::Int(3), vec![])]), 7);
+        let mut model = ruled(vec![root], 0, data);
+        (model.viewer, model.variables) = (viewer, [variable, 0, 0, 0]);
+        let provided = message.replace("`f1` could", "`f2` could");
+        let errors: [(&str, &[PathStep]); 4] = [("x", &[key("f0")]), (message, &[key("f1")]), (&provided, &[key("f2")]), ("`f3` could not be resolved because `f1` failed", &[key("f3")])];
+        check_reference(&model, r#"{"f0":null,"f1":null,"f2":null,"f3":null}"#, &errors);
+    }
+}
+
+/// Of a list of objects that have a field with a rule, and so have to come as objects.
+#[test]
+fn text_is_refused_where_rules_are_to_be_asked() {
+    let text = |json: &str, via| Outcome::Text(Text { json: json.into(), via, errors: vec![] });
+    let items = || vec![text(r#"{"f0":1}"#, Via::Json), text(" null ", Via::Json), text("", Via::Trusted), text("}", Via::Json), Outcome::Mistake(Mistake::Two)];
+    for guarded in [true, false] {
+        let mut below = position(&[(ty(Kind::Int, "?"), None)]);
+        if guarded {
+            below.fields[0].rules = vec![rule(0, About::Request, &[])];
+        }
+        let model = ruled(vec![position(&[(ty(Kind::Object, "??"), Some(1))]), below], 0, object(0, vec![(Outcome::List(items()), vec![])]));
+        let at = |message, index| (message, vec![key("f0"), Index(index)]);
+        let (no_value, not_json, second) = ("the resolver wrote no value", "the resolver delivered text that is not JSON", "the resolver wrote more than one value");
+        let errors = match guarded {
+            true => vec![at(reference::UNASKED, 0), at(reference::UNASKED, 2), at(reference::UNASKED, 3), at(reference::UNASKED, 4), at(second, 4)],
+            false => vec![at(no_value, 2), at(not_json, 3), at(second, 4)],
+        };
+        let errors: Vec<(&str, &[PathStep])> = errors.iter().map(|(message, path)| (*message, &**path)).collect();
+        check_reference(&model, if guarded { r#"{"f0":[null,null,null,null,null]}"# } else { r#"{"f0":[{"f0":1},null,null,null,null]}"# }, &errors);
     }
 }
 
