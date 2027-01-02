@@ -1,0 +1,4 @@
+# What the tool that the server was written with reads of these files. To a client it says nothing.
+
+directive @model(name: String!) on OBJECT | INPUT_OBJECT | ENUM | SCALAR | UNION | INTERFACE
+directive @method(name: String) on FIELD_DEFINITION | INPUT_FIELD_DEFINITION

@@ -1,0 +1,35 @@
+extend type Query {
+  """
+  The films that are on, a page at a time.
+  """
+  films(genre: Genre, order: [Order!]! = [TITLE], first: Int = 2): FilmPage!
+  node(id: ID!): Node
+}
+
+"What has an id."
+interface Node { id: ID! }
+
+"A film that is on, or was."
+type Film implements Node @model(name: "cinema.Film") {
+  id: ID!
+  title: String!
+  genre: Genre
+  released: Day!
+  director: Person @method(name: "Director")
+  length: Int @deprecated(reason: "Use `minutes`.")
+  minutes: Float
+}
+
+type FilmPage { items: [Film!]!, next: ID }
+
+enum Genre {
+  DRAMA
+  "And what was called so then."
+  SCIENCE_FICTION
+  MUSICAL @deprecated
+}
+
+enum Order { TITLE, NEWEST_FIRST }
+
+"A day, as `1977-05-25`."
+scalar Day @model(name: "time.Time")

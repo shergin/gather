@@ -1,0 +1,2 @@
+# What a search finds besides.
+extend union Found = Film | Booking

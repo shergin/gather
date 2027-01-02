@@ -1,0 +1,39 @@
+# Bookings, and what they add to a film. The film is in a later file.
+
+extend type Query {
+  bookings(first: Int! = 2): [Booking!]!
+}
+
+extend type Mutation {
+  book(booking: NewBooking!): Booking!
+}
+
+extend type Subscription {
+  "Each booking that is made from now on."
+  booked(film: ID): Booking! @method
+}
+
+extend type Film {
+  "How many seats are left."
+  seats(of: SeatFilter = { row: 2 }): Int! @method(name: "SeatsLeft")
+}
+
+type Booking implements Node @model(name: "cinema.Ticket") {
+  id: ID!
+  film: Film!
+  seat: Int!
+  made: Day!
+}
+
+input NewBooking {
+  film: ID!
+  seat: Int! = 1
+  made: Day! = "1977-05-25"
+}
+
+input SeatFilter @model(name: "cinema.Seats") {
+  row: Int!
+  place: Place! = STALLS
+}
+
+enum Place { STALLS, BALCONY }

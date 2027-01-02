@@ -1,0 +1,9 @@
+extend type Query { search(text: String!): [Found!]! }
+
+type Person implements Node {
+  id: ID!
+  name: String!
+  films: [Film!]! @method
+}
+
+union Found = Person
