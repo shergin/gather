@@ -72,3 +72,17 @@ async fn entities_are_found_by_their_representations() {
     let error = r#"{"message":"`Account` is no entity of this subgraph","locations":[{"line":1,"column":38}],"path":["_entities",3]}"#;
     assert_eq!(answer, (294, format!(r#"{{"errors":[{error}],"data":{{"_entities":[{}]}}}}"#, entities.join(","))));
 }
+
+/// However many fail, each has its error at its place, and no error is at none: a router would give that
+/// one to every entity, also to the one here that is there.
+#[tokio::test]
+async fn every_entity_that_fails_has_its_error() {
+    let products: Vec<String> = (0..100).map(|n| format!(r#"{{ "__typename": "Product", "id": "product-{n}" }}"#)).collect();
+    let document = "query ($representations: [_Any!]!) { _entities(representations: $representations) { ... on Product { acceptsReviews } } }";
+    let kettle = r#"{ "__typename": "Product", "id": "kettle", "discontinued": false }"#;
+    let (status, answer) = ask(start().await, &format!(r#"{{ "query": "{document}", "variables": {{ "representations": [{}, {kettle}] }} }}"#, products.join(", "))).await;
+    let error = |n| format!(r#"{{"message":"the router did not say whether it is discontinued","locations":[{{"line":1,"column":102}}],"path":["_entities",{n},"acceptsReviews"]}}"#);
+    let errors: Vec<String> = (0..100).map(error).collect();
+    assert_eq!(answer, format!(r#"{{"errors":[{}],"data":{{"_entities":[{}{{"acceptsReviews":true}}]}}}}"#, errors.join(","), "null,".repeat(100)));
+    assert_eq!(status, 294);
+}

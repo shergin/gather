@@ -10,8 +10,8 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use manifold::Context;
 use manifold::server::{Endpoint, Handler};
+use manifold::{Budget, Context};
 
 pub mod schema;
 pub mod store;
@@ -28,5 +28,7 @@ pub fn handler(store: Arc<Store>) -> Result<Handler<Context>, Box<dyn Error>> {
     if !lacking.is_empty() {
         return Err(lacking.join("\n").into());
     }
-    Ok(Handler::builder(Endpoint::new(service)).gate(context).build())
+    // All errors of an answer are listed, and not 64 of them as for other clients: the router gives each to
+    // the entity that it is of, and an entity that is null with no error is to it one that is not there.
+    Ok(Handler::builder(Endpoint::new(service)).gate(context).budget(Budget::UNLIMITED).build())
 }
