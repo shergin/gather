@@ -111,7 +111,7 @@ mod key;
 use std::sync::{Arc, OnceLock};
 
 use manifold_engine::{AnyRow, Failure, RowType};
-use manifold_schema::{self as data, OperationType, TypeId};
+use manifold_schema::{self as data, OperationType, TypeId, TypeKind};
 
 use crate::load::Loader;
 use crate::resolve::{Member, Object};
@@ -310,9 +310,9 @@ impl SubgraphBuilder {
     ///   [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
     /// - a `query` that is not where queries start;
-    /// - a type named `Query`, `Mutation` or `Subscription` that is not where those start, since a
-    ///   graph goes by the names;
-    /// - a query type with no field but the two that this adds, if another type has a field of
+    /// - a type named `Query`, `Mutation` or `Subscription` that a graph, which goes by the names,
+    ///   would take for where those start, or that is in the way of the one that is;
+    /// - a query type with no field but the two that this adds, if a field or a union refers to
     ///   it: there is no such type in the graph then;
     /// - a schema that defines a directive `@link` of its own, or where it has entities a `@key`.
     ///   Any other directive of the federation that a schema defines itself is its own.
@@ -339,13 +339,14 @@ impl SubgraphBuilder {
         let service = Arc::new(Service(OnceLock::new()));
         Self::fields(b, query, &set, &service);
 
-        // Two things need a later version than the directive has that says them.
-        let interface_key = set.entities.iter().any(|entity| entity.find.is_interface()).then_some(directive::INTERFACE_KEY);
-        let label = b.gives("override", "label").then_some(directive::LABEL);
-        let least = interface_key.max(label).unwrap_or(0);
+        let label = b.gives("override", "label");
         // From here on the schema has every directive that anything of it was given.
         b.lower();
-        let mut defined = directive::define(b.data(), !set.entities.is_empty(), least);
+        // Two things need a later version than the directive has that says them: a label, if the
+        // schema does not define an `@override` of its own, and a key on an interface.
+        let label = (label && b.data().undefined_directives().any(|name| name == "override")).then_some(directive::LABEL);
+        let interface_key = set.entities.iter().any(|entity| entity.find.is_interface()).then_some(directive::INTERFACE_KEY);
+        let mut defined = directive::define(b.data(), !set.entities.is_empty(), interface_key.max(label).unwrap_or(0));
         let root = b.data().name(query.id()).to_owned();
         defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
         defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));
@@ -409,21 +410,27 @@ impl Service {
 }
 
 /// What is wrong with the root types of `schema`, where a graph is composed of it. Composition
-/// finds them by their names, and has no query type of a subgraph that says nothing of its own
-/// there.
+/// finds them by their names, gives them those names if they have others, and has no query type
+/// of a subgraph that says nothing of its own there.
 fn wrong_roots(schema: &data::Schema) -> Vec<String> {
     let mut wrong = Vec::new();
     for (operation, name) in [(OperationType::Query, "Query"), (OperationType::Mutation, "Mutation"), (OperationType::Subscription, "Subscription")] {
-        if schema.type_named(name).is_some_and(|ty| schema.root(operation).is_none_or(|root| root.id() != ty.id())) {
+        let Some(ty) = schema.type_named(name) else { continue };
+        let root = schema.root(operation);
+        // An object type is taken for the root, and a type of any kind is in the way of one that
+        // has another name.
+        let mistaken = ty.kind() == TypeKind::Object || root.is_some();
+        if mistaken && root.is_none_or(|root| root.id() != ty.id()) {
             wrong.push(format!("type `{name}` is not where {operation} operations start, and a graph goes by the name: it has to have another"));
         }
     }
     let query = schema.query_type();
     if query.fields().iter().all(|field| ["_service", "_entities"].contains(&field.name())) {
-        for field in schema.types().iter().flat_map(|ty| ty.fields()).filter(|field| field.ty().named() == query.id()) {
-            let (ty, field, query) = (field.parent().name(), field.name(), query.name());
-            wrong.push(format!("`{ty}.{field}` is of `{query}`, which has no field of its own, and is not in the graph then: it has to have one"));
-        }
+        let fields = schema.types().iter().flat_map(|ty| ty.fields()).filter(|field| field.ty().named() == query.id());
+        let fields = fields.map(|field| format!("`{}.{}` is of", field.parent().name(), field.name()));
+        let unions = schema.types().iter().filter(|ty| ty.kind() == TypeKind::Union && ty.is_possible(query.id()));
+        let unions = unions.map(|ty| format!("union `{}` has", ty.name()));
+        wrong.extend(fields.chain(unions).map(|refers| format!("{refers} `{}`, which has no field of its own, and is not in the graph then: it has to have one", query.name())));
     }
     wrong
 }

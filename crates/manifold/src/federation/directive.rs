@@ -135,13 +135,15 @@ pub fn cache_tag(format: &str) -> Directive {
 }
 
 /// `@context(name: ..)`, on a type whose fields the fields below it may ask for under this name,
-/// with [`from_context`].
+/// with [`from_context`]. A name has no `_` in it.
 pub fn context(name: &str) -> Directive {
     Directive::new("context").argument("name", name)
 }
 
 /// `@fromContext(field: ..)`, on an argument that the router gives the value of a field above it:
-/// `from_context("$user { currency }")`. The argument is one that may be null.
+/// `from_context("$user { currency }")`. The argument is one that may be null. The type that has
+/// the field needs a key, and no way may lead to the field but through the context: both are
+/// looked at when the graph is composed.
 pub fn from_context(field: &str) -> Directive {
     Directive::new("fromContext").argument("field", field)
 }
