@@ -867,7 +867,7 @@ fn random_schemas() {
                 _ => None,
             };
             match &about {
-                Some(Ignored) => _ = *told.entry("ignored").or_default() += 1,
+                Some(Ignored) => *told.entry("ignored").or_default() += 1,
                 None => {
                     let clients = directive.locations().any(|location| {
                         !location.to_string().contains("DEFINITION") && ["QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"].contains(&&*location.to_string())

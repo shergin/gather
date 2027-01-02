@@ -980,10 +980,13 @@ fn ignored_and_missing_without_files() {
 
 // ---- Rules that do not go together --------------------------------------------------------------
 
+/// What is said of a schema that has these two types.
+type Say = fn(&mut SchemaBuilder, Type<Object<Reader>>, Type<Object<Loan>>);
+
 /// A directive has one rule for every type, or one for each.
 #[test]
 fn two_rules_for_one_directive() {
-    let build = |say: fn(&mut SchemaBuilder, Type<Object<Reader>>, Type<Object<Loan>>)| {
+    let build = |say: Say| {
         let mut b = from("directive @d on OBJECT type Query { reader: Reader } type Reader @d { id: ID! } type Loan @d { id: ID! }");
         b.missing(["Query.reader", "Reader.id", "Loan.id"]);
         let (reader, loan) = (b.object::<Reader>("Reader"), b.object::<Loan>("Loan"));
@@ -1023,7 +1026,7 @@ fn rules_that_take_other_arguments() {
     struct OneThatMayBeNull {
         n: Option<i32>,
     }
-    let build = |say: fn(&mut SchemaBuilder, Type<Object<Reader>>, Type<Object<Loan>>)| {
+    let build = |say: Say| {
         let mut b = Schema::builder();
         let (query, reader, loan) = (b.object::<()>("Query"), b.object::<Reader>("Reader"), b.object::<Loan>("Loan"));
         b.field(query, "a", INT, |_: &()| 1);

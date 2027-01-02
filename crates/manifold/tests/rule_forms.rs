@@ -198,6 +198,7 @@ fn every_kind_of_function() {
 
 /// Lifetimes of a rule's own are the compiler's to find, if it can be called with any.
 #[test]
+#[allow(clippy::needless_lifetimes)]
 fn rules_with_lifetimes() {
     fn same<'a>(reader: &'a Reader, viewer: &'a Viewer) -> bool {
         viewer.staff || viewer.id == reader.id
