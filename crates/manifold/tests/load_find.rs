@@ -405,10 +405,7 @@ fn nothing_found_is_null_further_up() {
     let missing = by_methods(&[Ask::Key(1), Ask::Key(0), Ask::Key(2)]);
     let context = || context(&Calls::default());
     let response = ask(&missing, &context(), "{ rows { row { id } int } }");
-    // The row is null once, and both of its fields had nothing. Which of them is told is the engine's.
-    assert_eq!(String::from_utf8(response.data.clone()).unwrap(), r#"{"rows":[{"row":{"id":1},"int":1},null,{"row":{"id":2},"int":2}]}"#);
-    assert!(!response.errors.is_empty() && problems(&response).iter().all(|(message, kind, path)| message == NO_NULL && *kind == ErrorKind::Null && path.starts_with(r#"["rows",1,"#)));
-
+    answers(&response, r#"{"rows":[{"row":{"id":1},"int":1},null,{"row":{"id":2},"int":2}]}"#, &[(NO_NULL, ErrorKind::Null, r#"["rows",1,"row"]"#)]);
     answers(&ask(&missing, &context(), "{ all { row { id } } }"), r#"{"all":null}"#, &[(NO_NULL, ErrorKind::Null, r#"["all",1,"row"]"#)]);
     // Of the fields of the same object, and of the query, the others are as they were.
     answers(

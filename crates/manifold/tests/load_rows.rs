@@ -6,7 +6,7 @@ mod kit;
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use kit::{Calls, check, text};
+use kit::{Calls, check};
 use manifold::Loaded::{Failed, Found, Missing};
 use manifold::*;
 
@@ -321,12 +321,10 @@ fn a_loader_that_is_shared() {
 fn a_loader_that_is_not_shared() {
     let (response, calls) = run(&[1, 2, 1], false, "ownUser { name } ownReviews { stars }");
     let message = twice().message().to_owned();
-    let errors = [at(&message, 2, "ownUser"), at(&message, 2, "ownReviews")];
     let one = r#"{"ownUser":{"name":"user 1"},"ownReviews":[{"stars":5},{"stars":1}]}"#;
-    // A list may not be null, and takes its entry with it. The user's error goes with it then.
-    let (data, found) = text(&response);
-    assert_eq!(data, format!(r#"{{"entries":[{one},{{"ownUser":{{"name":"user 2"}},"ownReviews":[{{"stars":3}}]}},null]}}"#));
-    assert!(errors.iter().any(|error| found.contains(error)) && found.iter().all(|error| errors.contains(error)), "{found:?}");
+    // A list may not be null, and takes its entry with it.
+    let expected = format!(r#"{{"entries":[{one},{{"ownUser":{{"name":"user 2"}},"ownReviews":[{{"stars":3}}]}},null]}}"#);
+    check(&response, &expected, &["ownUser", "ownReviews"].map(|name| at(&message, 2, name)).each_ref().map(String::as_str));
     assert!(response.errors.iter().all(|error| error.kind == ErrorKind::Mistake));
     assert_eq!(calls, [[1, 2, 1], [1, 2, 1]]);
 
