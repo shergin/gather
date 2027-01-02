@@ -585,6 +585,17 @@ fn a_directive_that_only_the_code_applies() {
     assert_eq!(written(&code.build_as(files, [""; 0]).unwrap_err()), ["field `Query.p` is in the code, and not in the schema", "type `T` is in the code, and not in the schema"]);
 }
 
+/// The fields that the code gives an interface are not held to those of the files. One that has a rule there is
+/// told of all the same: nothing would ask it.
+#[test]
+#[ignore = "`Fit::applied` passes over a field that the schema does not have, and nothing else tells of one of an interface"]
+fn a_directive_on_a_field_that_the_interface_has_not() {
+    let files = files("directive @has on FIELD_DEFINITION interface I { a: Int } type T implements I { a: Int b: Int } type Query { q: Int }");
+    let mut code = code(&files, "directive @has on FIELD_DEFINITION interface I { a: Int b: Int @has } type T implements I { a: Int b: Int } type Query { q: Int }");
+    say(&mut code, &[("has", Enforced)]);
+    assert!(code.build_as(files, [""; 0]).is_err());
+}
+
 /// Arguments are the same if they come to the same: in any order, written in any way, and where one leaves out
 /// what is the default.
 #[test]
