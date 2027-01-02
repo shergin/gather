@@ -274,6 +274,7 @@ fn fields() {
     misfit("type T { a: Int ‹b›(c: Int!): Int }", "type T { a: Int }", "field `T.b` is in the schema, and not in the code");
     misfit("type T { a: Int }", "type T { a: Int b(c: Nowhere!): Nowhere }", "field `T.b` is in the code, and not in the schema");
     misfit("type T { a: Int }", "type T { a: Int a: Int }", "field `T.a` is in the code twice");
+    misfits("type T { a: Int }", "type T { a: Int b: Int b: Int }", &[], &["field `T.b` is in the code, and not in the schema", "field `T.b` is in the code twice"]);
     misfit("extend type T { ‹b›: Int } type T { a: Int }", "type T { a: Int }", "field `T.b` is in the schema, and not in the code");
     misfits(
         "type T {\n  user: Int\n}",
@@ -622,8 +623,28 @@ fn types_that_implement_an_interface() {
         fits(file, &format!("{interfaces} type A implements J & I {{ x: Int y: Int }}"));
     }
     misfit(&file.replace("type A", "type ‹A›"), "interface I interface J type A implements J { x: Int y: Int }", "type `A` implements interface `I` in the schema, and not in the code");
+    // The code may name a type that is said to be missing in what the type is listed in.
+    fits_without("union U = A | B type A { a: Int } type B { a: Int }", "union U = A | B type A { a: Int }", &["B"]);
     // An interface that the code does not have has nothing that could be compared.
     fits("interface I { x: Int } type A implements I { x: Int }", "type A { x: Int }");
+}
+
+/// What lists an object type says when it is a type of another kind in the code: it is not among
+/// those of a union or an interface there.
+#[test]
+fn an_object_type_of_another_kind_leaves_its_lists() {
+    misfits(
+        "union U = X | Query\ninterface I { a: Int }\ntype X implements I { a: Int }",
+        "union U = Query interface I { a: Int } enum X { A }",
+        &[],
+        &[
+            "type `X` is in union `U` in the schema, and not in the code, in schema.graphql at line 3, column 6",
+            "type `X` implements interface `I` in the schema, and not in the code, in schema.graphql at line 3, column 6",
+            "`X` is an object type in the schema, and an enum in the code, in schema.graphql at line 3, column 6",
+        ],
+    );
+    // A union that is an interface is neither, and nothing is said of its members.
+    misfit("union ‹U› = Query", "interface U { a: Int }", "`U` is a union in the schema, and an interface in the code");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -752,9 +773,8 @@ fn what_cannot_be_missing() {
     let expected: Vec<String> = cases.iter().map(|(name, problem)| format!("`{name}` cannot be missing: {problem}")).collect();
     misfits(file, says, &names, &expected.iter().map(String::as_str).collect::<Vec<_>>());
     // What every schema has is none of this one's.
-    for name in ["Int", "__Type", "__Type.name"] {
-        let errors = hold(file, says, &["T.b", name]).unwrap_err();
-        assert!(errors.len() == 1 && errors[0].message().starts_with(&format!("`{name}` cannot be missing: ")), "{errors}");
+    for (name, ty) in [("Int", "Int"), ("__Type", "__Type"), ("__Type.name", "__Type")] {
+        misfit_without(file, says, &["T.b", name], &format!("`{name}` cannot be missing: the schema has no type `{ty}`"));
     }
 }
 
@@ -860,11 +880,14 @@ fn checks_of_what_is_no_scalar() {
     let mut says = code(&files, "type Query { f(s: Small): Int } scalar Small");
     at_most(&mut says, "Small", 4);
     assert_eq!(says.build_as(files, [""; 0]).unwrap_err().to_string(), "`Small` is an enum in the schema, and a scalar in the code, in schema.graphql at line 1, column 42");
-    // Nor one of a type that every schema has.
+    // Nor one of a type that every schema has: the files are right, and the code has two mistakes.
     let files = contract("type Query { f(s: Int = 5): Int }");
-    let mut says = code(&files, "type Query { f(s: Int): Int }");
+    let mut says = code(&files, "type Query { f(s: Int): Int g: Int }");
     at_most(&mut says, "Int", 4);
-    assert_eq!(says.build_as(files, [""; 0]).unwrap_err().to_string(), "type `Int` is built in, and cannot have a check of its values");
+    assert_eq!(
+        says.build_as(files, [""; 0]).unwrap_err().to_string(),
+        "type `Int` is built in, and cannot have a check of its values\nfield `Query.g` is in the code, and not in the schema"
+    );
 }
 
 /// What either builder was told to ask of the schema is asked of the one that is handed out, first
