@@ -121,7 +121,7 @@ pub(super) fn write_time(moment: Option<Moment>, sink: &mut Sink) -> Flow {
     let mut text = Text::new();
     match moment.and_then(|moment| moment.put(&mut text)) {
         Some(()) => sink.str(text.as_str()),
-        None => sink.error(unwritten("Time")),
+        None => sink.error(unwritten()),
     }
 }
 
@@ -129,11 +129,12 @@ pub(super) fn write_date(day: Day, sink: &mut Sink) -> Flow {
     let mut text = Text::new();
     match day.put(&mut text) {
         Some(()) => sink.str(text.as_str()),
-        None => sink.error(unwritten("Date")),
+        None => sink.error(unwritten()),
     }
 }
 
 #[cold]
-fn unwritten(name: &str) -> Failure {
-    Failure::from(format!("{name} cannot represent a year before 0 or after 9999")).of_kind(ErrorKind::Unrepresentable)
+fn unwritten() -> Failure {
+    // What the scalar is called is for the schema to say.
+    Failure::from("the scalar cannot represent a year before 0 or after 9999").of_kind(ErrorKind::Unrepresentable)
 }

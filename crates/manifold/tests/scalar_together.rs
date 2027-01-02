@@ -472,7 +472,6 @@ scalar Documented @specifiedBy(url: "https://example.com/Documented")"#,
 
 /// What an application checks the values of a scalar with stays, whatever other type has values of it.
 #[test]
-#[ignore = "a second Rust type takes the check away"]
 fn a_check_of_the_applications_own() {
     struct Query;
     let refused = |more: fn(&mut SchemaBuilder)| {

@@ -205,7 +205,7 @@ pub(crate) fn scalar(input: TokenStream) -> Result<TokenStream, Error> {
     let parts = [("__Leaf".to_owned(), TokenStream::from(TokenTree::Ident(name)))];
     // Said each time the type is asked for, and the same each time.
     let ty = match attributes.description() {
-        Some(description) => format!("{{ let __ty = ::manifold::scalar_type::<__Leaf>(__schema); __schema.describe(__ty, {description:?}); __ty }}"),
+        Some(description) => format!("::manifold::__private::documented::<__Leaf>(__schema, {description:?})"),
         None => "::manifold::scalar_type::<__Leaf>(__schema)".to_owned(),
     };
     let leaf = LEAF.replace("__TYPE", &ty).replace("__READ", "::manifold::read_scalar::<__Leaf>(__value)").replace("__WRITE", "::manifold::ScalarType::write(__leaf, __sink)");

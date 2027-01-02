@@ -154,7 +154,6 @@ fn introspection() {
 
 /// An error of a value is about the scalar by the name that the client knows.
 #[test]
-#[ignore = "the error has the name of the library"]
 fn errors_with_another_name() {
     let mut b = Schema::builder();
     b.register_scalar_as::<DateTime<Utc>>("Moment");
@@ -454,7 +453,6 @@ fn a_name_that_is_built_in() {
 
 /// Of a type with documentation there is that much to say, and no more, of a built-in name.
 #[test]
-#[ignore = "the description is refused as well"]
 fn a_type_with_documentation_and_a_built_in_name() {
     /// Cents of a price.
     #[derive(Scalar)]

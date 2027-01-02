@@ -97,7 +97,7 @@
 //! | `Duration` | `"P1DT2H30M"`, with days of 24 hours. Weeks are read too, and years and months are not | `std::time::Duration`, `chrono::TimeDelta`, which is also `chrono::Duration`, `jiff::SignedDuration`, `time::Duration` |
 //! | `UUID` | `"550e8400-e29b-41d4-a716-446655440000"` | `uuid::Uuid` |
 //! | `URL` | `"https://example.com/"` | `url::Url` |
-//! | `Decimal` | `"12.50"`. A number is read too, with all its digits | `rust_decimal::Decimal` |
+//! | `Decimal` | `"12.50"`. A number is read too | `rust_decimal::Decimal` |
 //!
 //! A scalar is the same one whichever type has its values, so a schema may have several of them. A
 //! time without an offset is none: a resolver says which moment it is, with `and_utc()`. A scalar

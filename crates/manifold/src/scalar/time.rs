@@ -6,11 +6,10 @@ use super::length;
 use super::moment::{self, Day, Moment};
 
 scalar!(OffsetDateTime, moment::TIME, |value| moment::read_time(value, time), |time: &OffsetDateTime, sink| {
-    let time = match time.offset().whole_seconds() % 60 {
-        0 => Some(*time),
-        // There is no such offset in the format: the same moment in UTC.
-        _ => time.checked_to_offset(UtcOffset::UTC),
-    };
+    // The crate has offsets of a day and more, and of seconds. There are none in the format: it is
+    // the same moment in UTC.
+    let seconds = time.offset().whole_seconds();
+    let time = if seconds % 60 == 0 && seconds.abs() < 24 * 60 * 60 { Some(*time) } else { time.checked_to_offset(UtcOffset::UTC) };
     moment::write_time(time.map(apart), sink)
 });
 

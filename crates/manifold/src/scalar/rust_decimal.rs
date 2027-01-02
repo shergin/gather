@@ -8,8 +8,7 @@ use super::Said;
 
 /// A string, since a client that reads a number of JSON as a float of 64 bits loses the digits that a
 /// decimal is there for. The text that is published for this name has a number.
-const DECIMAL: Said =
-    Said { name: "Decimal", specified_by: None, description: "A decimal number with all its digits, in a string: `\"12.50\"`. A number is taken for one, as it is written." };
+const DECIMAL: Said = Said { name: "Decimal", specified_by: None, description: "A decimal number with all its digits, in a string: `\"12.50\"`. A number is read too." };
 
 scalar!(Decimal, DECIMAL, read, write);
 

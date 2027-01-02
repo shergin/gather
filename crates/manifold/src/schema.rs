@@ -184,6 +184,8 @@ pub const BOOLEAN: Type<Leaf> = built_in(TypeId::BOOLEAN);
 /// The built-in scalar `ID`, nullable.
 pub const ID: Type<Leaf> = built_in(TypeId::ID);
 
+const BUILT_IN: [Type<Leaf>; 5] = [INT, FLOAT, STRING, BOOLEAN, ID];
+
 /// A Rust type that is the rows of one object type, and says so itself: the type's name, and
 /// its fields with what resolves them. A derive writes this for a struct; by hand it is a
 /// name and a list of [`SchemaBuilder::field`] calls.
@@ -916,8 +918,9 @@ pub struct SchemaBuilder {
     /// The Rust type that each type was registered as first, by the name of the type, and where
     /// it says that it is specified, if it is a scalar that says so.
     named: HashMap<Box<str>, (&'static str, Option<&'static str>)>,
-    /// What reads a value of each scalar that has Rust types, of which there may be several.
-    readers: HashMap<TypeId, Vec<Reader>>,
+    /// What reads a value of each scalar that has Rust types, of which there may be several, or
+    /// `None` if the scalar was given a check.
+    readers: HashMap<TypeId, Option<Vec<Reader>>>,
     /// The name of each scalar that says where it is specified, by its own name and that, and
     /// whether the name was given to it: several Rust types may be the one scalar.
     scalars: HashMap<(&'static str, &'static str), (Box<str>, bool)>,
@@ -1252,11 +1255,13 @@ impl SchemaBuilder {
     /// Gives the scalar `scalar` the code that says whether a value is one of its values,
     /// and what is wrong with one that is not. What a request gives for the scalar is then
     /// held to it before anything runs, and so is what the schema itself has for it as a
-    /// default. For a type that is not a scalar of the schema's own, this is an error of
-    /// the schema.
+    /// default. It takes the place of what the scalar's Rust types read, if it has any. For a type
+    /// that is not a scalar of the schema's own, this is an error of the schema.
     #[track_caller]
     pub fn check(&mut self, scalar: Type<Leaf>, check: impl Fn(&Value) -> Result<(), String> + Send + Sync + 'static) -> &mut Self {
         self.own(scalar.builder);
+        // From now on it is for this to say, also when another Rust type of the scalar is added.
+        self.readers.insert(scalar.id(), None);
         let _ = self.data.ty(scalar.id()).check(check);
         self
     }
@@ -1314,13 +1319,17 @@ impl SchemaBuilder {
         self.add_scalar::<T>(name)
     }
 
+    pub(crate) fn is_built_in(&self, scalar: Type<Leaf>) -> bool {
+        BUILT_IN.iter().any(|ty| ty.id() == scalar.id())
+    }
+
     /// The scalar of the Rust type `T`, which is added as `name` if the type has none yet.
     fn add_scalar<T: ScalarType>(&mut self, name: &str) -> Type<Leaf> {
         let (key, rust) = ((std::any::TypeId::of::<T>(), TypeKind::Scalar), std::any::type_name::<T>());
         if let Some(&id) = self.registered.get(&key) {
             return self.handle(id);
         }
-        if let Some(built_in) = [INT, FLOAT, STRING, BOOLEAN, ID].into_iter().find(|ty| self.data.name(ty.id()) == name) {
+        if let Some(built_in) = BUILT_IN.iter().find(|ty| self.data.name(ty.id()) == name) {
             self.data.refuse(format!("`{name}` is built in, and `{rust}` is no type of it: a field returns one that is, as an `Id` is for `ID`"));
             self.registered.insert(key, built_in.id());
             return self.handle(built_in.id());
@@ -1342,9 +1351,8 @@ impl SchemaBuilder {
                 draft.id()
             }
         };
-        if taken.is_none() {
-            // Whichever type comes first: what another one reads is not to be refused for it.
-            let readers = self.readers.entry(id).or_default();
+        // Whichever type comes first: what another one reads is not to be refused for it.
+        if let (None, Some(readers)) = (taken, self.readers.entry(id).or_insert_with(|| Some(Vec::new()))) {
             readers.push(|value| T::read(value).map(drop));
             let readers = readers.clone();
             let _ = self.data.ty(id).check(move |value| {

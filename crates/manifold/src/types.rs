@@ -579,6 +579,16 @@ pub mod __private {
         }
     }
 
+    /// The scalar that a derive is for, with the documentation of its type. One that is called as
+    /// what is built in has been refused, and there is no more to say of it.
+    pub fn documented<T: crate::ScalarType>(schema: &mut SchemaBuilder, documentation: &str) -> Type<crate::Leaf> {
+        let ty = super::scalar_type::<T>(schema);
+        if !schema.is_built_in(ty) {
+            schema.describe(ty, documentation);
+        }
+        ty
+    }
+
     /// The directives that a derive is given for a value of an enum or a field of an input
     /// object, which it adds to the schema as data.
     pub fn known(schema: &mut SchemaBuilder, directives: impl IntoIterator<Item = Directive>) -> Vec<Known> {

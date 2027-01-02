@@ -320,7 +320,6 @@ fn an_offset_with_seconds() {
 
 /// `time` has offsets of a day and more, up to 26 hours, which have no form either.
 #[test]
-#[ignore = "such an offset is written as it is, and no scalar reads it"]
 fn an_offset_of_a_day_and_more() {
     for offset in [24 * HOUR, 25 * HOUR + 3_540, -24 * HOUR, 60 - 26 * HOUR] {
         assert_eq!(text(at::<OffsetDateTime>(NOW, offset)), "2027-01-02T15:04:05Z", "{offset}");
