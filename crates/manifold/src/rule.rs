@@ -248,6 +248,12 @@ pub trait Ask<'a, Params: RuleParamList>: Send + Sync {
     fn ask(&self, kept: &'a Params::Kept, context: &'a Context) -> Self::Out;
 }
 
+/// A function that can be called with `Given`, a tuple, and what comes of it.
+pub trait Called<Given>: Send + Sync {
+    type Out;
+    fn called(&self, given: Given) -> Self::Out;
+}
+
 /// Calls `f` through an explicit `Fn` bound, where it has two: the compiler would not know which is
 /// meant.
 macro_rules! through {
@@ -296,21 +302,35 @@ macro_rules! shapes {
     )*};
 }
 
-/// The same without an object. The first bound names the function's own signature, in one list with
+/// The same without an object. The one `Fn` bound names the function's own signature, in one list with
 /// `RuleParam`. Through [`Takes`], as `AskOf` has it, the compiler does not see in time that a
-/// `&Reader` is no context value, and cannot choose between the two.
+/// `&Reader` is no context value, and cannot choose between the two. That it takes the parameters at the
+/// lifetime of a call goes through [`Called`]: two `Fn` bounds in one list, each with what it returns,
+/// are more than rustdoc 1.101 can write down.
 macro_rules! shapes_without {
     ($(($($X:ident $at:tt),+))*) => {$(
-        impl<'a, F, R, S, $($X,)+> Ask<'a, ($($X,)+)> for F
+        #[allow(non_snake_case)]
+        impl<F, R, $($X),+> Called<($($X,)+)> for F
         where
-            F: Fn($($X),+) -> S,
-            $($X: RuleParam,)+
-            F: Fn($($X::Item<'a>),+) -> R + Send + Sync,
+            F: Fn($($X),+) -> R + Send + Sync,
         {
             type Out = R;
 
-            fn ask(&self, kept: &'a <($($X,)+) as RuleParamList>::Kept, context: &'a Context) -> R {
-                through!(self; $($X::fetch(&kept.$at, context) => $X),+)
+            fn called(&self, ($($X,)+): ($($X,)+)) -> R {
+                self($($X),+)
+            }
+        }
+
+        impl<'a, F, R, $($X,)+> Ask<'a, ($($X,)+)> for F
+        where
+            F: Fn($($X),+) -> R,
+            $($X: RuleParam,)+
+            F: Called<($($X::Item<'a>,)+)>,
+        {
+            type Out = <F as Called<($($X::Item<'a>,)+)>>::Out;
+
+            fn ask(&self, kept: &'a <($($X,)+) as RuleParamList>::Kept, context: &'a Context) -> Self::Out {
+                self.called(($($X::fetch(&kept.$at, context),)+))
             }
         }
     )*};
