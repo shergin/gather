@@ -349,6 +349,17 @@ fn directives_for_documents() {
     fits("type Query { q: Int @deprecated }", &[]);
 }
 
+/// A rule is asked for what a schema applies, and never for what a document does. So one that only documents
+/// apply cannot have a rule, and there is nothing that could be closed until it has one.
+#[test]
+#[ignore = "`behind::check` looks at a directive for documents only if nothing at all is said of it"]
+fn directives_for_documents_that_are_enforced() {
+    let text = with_query("directive @d on FIELD");
+    for said in [Enforced, on(&["Query"]), Missing] {
+        assert_eq!(errors_of(&text, &[("d", said.clone())]).len(), 1, "{said:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Arguments
 // ---------------------------------------------------------------------------------------
