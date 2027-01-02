@@ -8,7 +8,7 @@
 //! Everything a derive writes for a type is a call of this builder.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -840,6 +840,11 @@ struct Declared {
 pub struct SchemaBuilder {
     number: u32,
     data: data::SchemaBuilder,
+    /// The schema that files say, if there are any: what is served, and what `data` is held to.
+    /// Then `data` has its types by the same numbers.
+    contract: Option<data::SchemaBuilder>,
+    /// What the files have and the code does not yet: an object type, or a field of one.
+    missing: Vec<String>,
     /// Gives the kernel map the rows of each object type.
     rows: Vec<Rows>,
     fields: Vec<Declared>,
@@ -873,6 +878,8 @@ impl SchemaBuilder {
         SchemaBuilder {
             number: BUILDERS.fetch_add(1, Relaxed),
             data: data::Schema::builder(),
+            contract: None,
+            missing: Vec::new(),
             rows: Vec::new(),
             fields: Vec::new(),
             registered: HashMap::new(),
@@ -893,9 +900,148 @@ impl SchemaBuilder {
         assert!(builder == 0 || builder == self.number, "this type belongs to another builder");
     }
 
+    /// Defines a type of the code. Each has the number that the files give it, if there are
+    /// files and they have it.
+    fn define(&mut self, kind: TypeKind, name: &str) -> data::TypeDraft<'_> {
+        if let Some(contract) = &self.contract {
+            let known = self.data.names().len();
+            contract.names().skip(known).for_each(|name| _ = self.data.named(name));
+        }
+        self.data.define(kind, name)
+    }
+
+    /// Takes the schema from files: each a name, which an error in it is to have, and its text in
+    /// the type system's language. In what order they come, and what is in which, says nothing.
+    ///
+    /// The schema that is built is then the one of the files, with their descriptions, defaults
+    /// and directives, and the Rust types are what stands behind it. They are added as they are
+    /// without files, and say nothing of the schema that the files do not: whatever does not fit
+    /// is an error of [`build`](SchemaBuilder::build), all of it together, each with its place in
+    /// the files:
+    ///
+    /// - a field, an argument, a value of an enum, or an object type of a union or an interface
+    ///   that only the one or only the other has, and a Rust type that the files do not have;
+    /// - a field that may be null where the files say that it is not. The other way round it fits:
+    ///   `String` for a nullable `String`;
+    /// - an argument, or a field of an input object, that does not take null where the files let
+    ///   it be null or left out. A nullable one is read by an `Option`, also if it has a default,
+    ///   since null can be given for it;
+    /// - a default that the files do not have. In Rust it need not be said again.
+    ///
+    /// Descriptions, deprecations and directives of the Rust types are not looked at, nor are the
+    /// fields that an interface has there.
+    ///
+    /// ```
+    /// use manifold::{Id, Object, Schema, resolvers};
+    ///
+    /// let user = r#"
+    ///     type Query { user(id: ID!): User }
+    ///     "Somebody who writes."
+    ///     type User { id: ID!  name: String }
+    /// "#;
+    /// let post = "
+    ///     extend type User { posts(first: Int! = 10): [Post!]! }
+    ///     type Post { title: String! }
+    /// ";
+    ///
+    /// #[derive(Object)]
+    /// struct Query;
+    ///
+    /// #[resolvers]
+    /// impl Query {
+    ///     fn user(&self, id: Id) -> Option<User> {
+    ///         (id.0 == "1").then(|| User { id, name: "Ada".into(), posts: vec![Post { title: "Notes".into() }] })
+    ///     }
+    /// }
+    ///
+    /// #[derive(Object)]
+    /// struct User { id: Id, name: String, #[graphql(skip)] posts: Vec<Post> }
+    ///
+    /// #[resolvers]
+    /// impl User {
+    ///     fn posts(&self, first: u32) -> &[Post] {
+    ///         &self.posts[..self.posts.len().min(first as usize)]
+    ///     }
+    /// }
+    ///
+    /// #[derive(Object)]
+    /// struct Post { title: String }
+    ///
+    /// let mut b = Schema::builder();
+    /// b.files([("user.graphql", user), ("post.graphql", post)]);
+    /// b.register::<Query>();
+    /// let schema = b.build()?;
+    /// assert_eq!(schema.definition().type_named("User").unwrap().description(), Some("Somebody who writes."));
+    /// # Ok::<(), manifold::SchemaError>(())
+    /// ```
+    ///
+    /// The files come first: the types that they have are known by them from then on. What is
+    /// returned is the schema of the files as data, as [`data`](SchemaBuilder::data) is the one of
+    /// the Rust types, for what else there is to say of it: to define a directive that they use, or
+    /// to let an extension of what nothing defines be its definition, as some tools do
+    /// ([`extensions_define`](data::SchemaBuilder::extensions_define)).
+    ///
+    /// # Panics
+    ///
+    /// If this builder has been given a type already.
+    #[track_caller]
+    pub fn files<N: AsRef<str>, T: AsRef<str>>(&mut self, files: impl IntoIterator<Item = (N, T)>) -> &mut data::SchemaBuilder {
+        let contract = self.contract.get_or_insert_with(data::Schema::builder);
+        // A type that the code has besides took a number that the next one of the files would have.
+        assert!(contract.names().len() >= self.data.names().len(), "the files of a schema come before the Rust types that stand behind it");
+        contract.files(files)
+    }
+
+    /// Says what the [`files`](SchemaBuilder::files) have and the Rust types do not yet: an object
+    /// type, by its name, or a field of one, `User.posts`. So a server can run before all of it is
+    /// written, with the whole schema for its clients to see. What is missing fails for who asks
+    /// for it, with an error that says so, and the rest is answered.
+    ///
+    /// An object type that is missing has no Rust type. The unions and the interfaces that it is
+    /// in go without it. Types that only missing fields lead to need not be named.
+    ///
+    /// This is a list of what is left to do, and is held to that: what is missing and not named is
+    /// an error of [`build`](SchemaBuilder::build), and so is what is named and is there.
+    ///
+    /// ```
+    /// use manifold::{Object, Request, Schema};
+    ///
+    /// #[derive(Object)]
+    /// struct Query { name: String }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut b = Schema::builder();
+    /// b.files([("schema.graphql", "type Query { name: String! search: [Found] } union Found = Book type Book { title: String }")]);
+    /// b.missing(["Query.search"]);
+    /// b.register::<Query>();
+    /// let service = b.build()?.serve().query(Query { name: "Ada".into() }).build()?;
+    ///
+    /// let reply = pollster(service.execute("{ name search { __typename } }", None, None, Request::default()));
+    /// assert_eq!(
+    ///     String::from_utf8(reply.to_json())?,
+    ///     r#"{"errors":[{"message":"nothing resolves `Query.search` yet","locations":[{"line":1,"column":8}],"path":["search"]}],"data":{"name":"Ada","search":null}}"#
+    /// );
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+    /// #     let mut future = std::pin::pin!(future);
+    /// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    /// #     loop {
+    /// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+    /// #             return value;
+    /// #         }
+    /// #     }
+    /// # }
+    /// ```
+    pub fn missing<N: Into<String>>(&mut self, names: impl IntoIterator<Item = N>) -> &mut Self {
+        self.missing.extend(names.into_iter().map(Into::into));
+        self
+    }
+
     /// An object type named `name`, whose objects are rows of the Rust type `P`.
     pub fn object<P: AnyRow>(&mut self, name: &str) -> Type<Object<P>> {
-        let id = self.data.define(TypeKind::Object, name).id();
+        let id = self.define(TypeKind::Object, name).id();
         self.rows.push(Box::new(move |map| _ = map.rows::<P>(id)));
         self.handle(id)
     }
@@ -934,14 +1080,14 @@ impl SchemaBuilder {
     /// An interface named `name`, whose object types have rows of Rust types of their own.
     /// A field of this type yields a row of any of them ([`Member`]).
     pub fn interface(&mut self, name: &str) -> Type<Member> {
-        let id = self.data.define(TypeKind::Interface, name).id();
+        let id = self.define(TypeKind::Interface, name).id();
         self.handle(id)
     }
 
     /// An interface named `name`, whose object types all have rows of the Rust type `C`,
     /// each row saying which of them it is ([`Typed`]).
     pub fn interface_of<C: Typed>(&mut self, name: &str) -> Type<OneOf<C>> {
-        let id = self.data.define(TypeKind::Interface, name).id();
+        let id = self.define(TypeKind::Interface, name).id();
         self.handle(id)
     }
 
@@ -949,7 +1095,7 @@ impl SchemaBuilder {
     /// are added with [`member`](SchemaBuilder::member). A field of this type yields a row
     /// of any of them ([`Member`]).
     pub fn union(&mut self, name: &str) -> Type<Member> {
-        let id = self.data.define(TypeKind::Union, name).id();
+        let id = self.define(TypeKind::Union, name).id();
         self.handle(id)
     }
 
@@ -993,7 +1139,7 @@ impl SchemaBuilder {
     /// saying which of them it is ([`Typed`]). They are added with
     /// [`member`](SchemaBuilder::member).
     pub fn union_of<C: Typed>(&mut self, name: &str) -> Type<OneOf<C>> {
-        let id = self.data.define(TypeKind::Union, name).id();
+        let id = self.define(TypeKind::Union, name).id();
         self.handle(id)
     }
 
@@ -1021,7 +1167,7 @@ impl SchemaBuilder {
     /// its code makes of it, and so is what a request gives for it, unless the scalar is
     /// given a check ([`check`](SchemaBuilder::check)).
     pub fn scalar(&mut self, name: &str) -> Type<Leaf> {
-        let id = self.data.define(TypeKind::Scalar, name).id();
+        let id = self.define(TypeKind::Scalar, name).id();
         self.handle(id)
     }
 
@@ -1046,7 +1192,7 @@ impl SchemaBuilder {
         }
         let id = match self.taken::<T>(T::NAME) {
             Some(id) => id,
-            None => self.data.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id(),
+            None => self.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id(),
         };
         self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Scalar), id);
         self.handle(id)
@@ -1063,7 +1209,7 @@ impl SchemaBuilder {
             self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Enum), id);
             return self.handle(id);
         }
-        let id = self.data.define(TypeKind::Enum, T::NAME).id();
+        let id = self.define(TypeKind::Enum, T::NAME).id();
         self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Enum), id);
         let this = self.handle(id);
         T::values(self, this);
@@ -1073,7 +1219,7 @@ impl SchemaBuilder {
     /// An enum named `name`, with `values`. A resolver returns the name of one of them as a
     /// string, and a name that the enum has not is an error of the field.
     pub fn enumeration<'v>(&mut self, name: &str, values: impl IntoIterator<Item = &'v str>) -> Type<Leaf> {
-        let mut draft = self.data.define(TypeKind::Enum, name);
+        let mut draft = self.define(TypeKind::Enum, name);
         for value in values {
             draft.value(value);
         }
@@ -1084,7 +1230,7 @@ impl SchemaBuilder {
     /// An input object named `name`. Its fields are added with
     /// [`input_field`](SchemaBuilder::input_field).
     pub fn input_object(&mut self, name: &str) -> Type<InputObject> {
-        let id = self.data.define(TypeKind::InputObject, name).id();
+        let id = self.define(TypeKind::InputObject, name).id();
         self.handle(id)
     }
 
@@ -1261,19 +1407,27 @@ impl SchemaBuilder {
     }
 
     /// The schema as data, while it is built: for what this builder has no word for, such
-    /// as directives of the schema's own.
+    /// as directives of the schema's own. With [`files`](SchemaBuilder::files) it is what the Rust
+    /// types say, and is held to the schema of the files, which `files` returns.
     pub fn data(&mut self) -> &mut data::SchemaBuilder {
         &mut self.data
     }
 
     /// Checks the schema and its code whole, and hands them out. Everything that is wrong
-    /// with the schema comes back together; if nothing is, everything that is wrong with the
+    /// with the schema comes back together, or with [`files`](SchemaBuilder::files) everything in
+    /// which the Rust types do not fit it; if nothing is, everything that is wrong with the
     /// code for it: an object type's field that is declared by an interface and has no
     /// resolver, rows of one type yielded where another type's are due, a resolver that
     /// takes its arguments as another type than its field has them.
     pub fn build(mut self) -> Result<Schema, SchemaError> {
         self.lower();
         self.finish()
+    }
+
+    /// The schema of the files, if there are any, and what of it is said to be missing.
+    #[cfg(feature = "federation")]
+    pub(crate) fn contract(&mut self) -> Option<(&mut data::SchemaBuilder, &[String])> {
+        Some((self.contract.as_mut()?, &self.missing))
     }
 
     /// Whether the directive named `directive` is applied to a field with something given for
@@ -1286,7 +1440,9 @@ impl SchemaBuilder {
     /// Gives the schema as data every field that was declared, with its arguments and its
     /// directives: the last thing it is told.
     pub(crate) fn lower(&mut self) {
-        for (interface, name, like) in std::mem::take(&mut self.alike) {
+        // The fields of an interface are for the schema alone, and that of files has its own.
+        let alike = std::mem::take(&mut self.alike);
+        for (interface, name, like) in alike.into_iter().filter(|_| self.contract.is_none()) {
             match self.fields.iter().find(|field| field.on == like && field.name == name) {
                 Some(field) => {
                     // What is said of the field goes with it, its deprecation too: an object
@@ -1336,14 +1492,34 @@ impl SchemaBuilder {
 
     /// Builds the schema, which has every field, and then its code.
     pub(crate) fn finish(self) -> Result<Schema, SchemaError> {
-        let schema = Arc::new(self.data.build().map_err(SchemaError::Schema)?);
+        let held = self.contract.is_some();
+        let schema = match self.contract {
+            Some(contract) => self.data.build_as(contract, self.missing),
+            None => {
+                let mut data = self.data;
+                if !self.missing.is_empty() {
+                    data.refuse("something is said to be missing, and there are no files that have it");
+                }
+                data.build()
+            }
+        };
+        let schema = Arc::new(schema.map_err(SchemaError::Schema)?);
         let mut map = KernelMap::builder(schema.clone());
         map.introspection(self.introspection);
         for rows in self.rows {
             rows(&mut map);
         }
+        if held {
+            // What the files have and the code has not was said to be missing, or is a type that
+            // nothing in the code leads to.
+            let has: HashSet<(TypeId, &str)> = self.fields.iter().map(|field| (field.on, &*field.name)).collect();
+            let objects = schema.types().into_iter().filter(|ty| ty.kind() == TypeKind::Object && !ty.is_built_in());
+            for field in objects.flat_map(|ty| ty.fields()).filter(|field| !has.contains(&(field.parent().id(), field.name()))) {
+                map.missing(field.id());
+            }
+        }
         for field in self.fields {
-            // The schema was built from these very fields.
+            // The schema was built from these very fields, or holds them to its own.
             let Some(id) = schema.type_definition(field.on).field(&field.name).map(|field| field.id()) else { continue };
             if let Some(kernel) = field.kernel {
                 map.kernel(id, kernel);
@@ -1496,7 +1672,8 @@ impl fmt::Debug for Schema {
 #[derive(Clone, Debug)]
 pub enum SchemaError {
     /// The schema is not one the specification allows: a type that is not defined, a field
-    /// given twice, an interface that is not implemented.
+    /// given twice, an interface that is not implemented. Or it is the schema of files, and the
+    /// Rust types do not fit it ([`SchemaBuilder::files`]).
     Schema(data::ErrorList),
     /// The schema is right and its code is not: a field without a resolver, rows of
     /// another type than a kernel reads.
