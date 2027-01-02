@@ -4,6 +4,7 @@
 //! | Module | What it is |
 //! |---|---|
 //! | [`schema`] | the types of the schema and their resolvers: what this example is about |
+//! | [`rules`] | who is asking, and who may read what |
 //! | [`loaders`] | the lookups by key that resolvers share |
 //! | [`date`] | a scalar of the schema's own |
 //! | [`store`] | the data, in memory |
@@ -12,5 +13,6 @@
 pub mod app;
 pub mod date;
 pub mod loaders;
+pub mod rules;
 pub mod schema;
 pub mod store;

@@ -3,13 +3,22 @@
 use std::fmt;
 use std::sync::Arc;
 
-use manifold::{Args, Arguments, Enum, EventStream, Failure, Id, InputObject, Interface, Load, Lookup, Maybe, Object, Resource, Union, resolvers};
+use manifold::{Args, Arguments, Enum, EventStream, Failure, Id, InputObject, Interface, Load, Lookup, Maybe, Object, SchemaBuilder, Union, resolvers};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::Shelf;
 use crate::date::Date;
-use crate::loaders::{AuthorById, BookById, BooksByAuthor, ReaderById, ReviewsByBook};
+use crate::loaders::{AuthorById, BookById, BooksByAuthor, LoansByReader, ReaderById, ReviewsByBook};
+use crate::rules::{Role, Viewer, borrower, for_role, has_role, librarian, own};
 use crate::store::Store;
+
+/// Gives `b` every type of the library, and the rule that its directive stands for.
+pub fn register(b: &mut SchemaBuilder) {
+    b.directive("hasRole", has_role);
+    b.register::<Query>();
+    b.register::<Mutation>();
+    b.register::<Subscription>();
+}
 
 // ---- Objects ----------------------------------------------------------------------------
 
@@ -80,21 +89,44 @@ impl Author {
 pub struct Reader {
     pub id: Id,
     pub name: String,
-    #[graphql(skip)]
-    pub email: String,
+    /// For the reader and for librarians only.
+    #[graphql(rule = own)]
+    pub email: Option<String>,
     #[graphql(skip)]
     pub librarian: bool,
 }
 
 #[resolvers]
 impl Reader {
-    /// For the reader and for librarians only.
-    fn email(&self, viewer: &Viewer) -> Result<Option<&str>, Problem> {
-        let asking = viewer.known()?;
-        if asking.id != self.id && !asking.librarian {
-            return Err(Problem::Forbidden("this is not for you to see"));
-        }
-        Ok(Some(&self.email))
+    /// What they have at home. For the reader and for librarians only.
+    // As a `Load` the field would be `[Loan!]!`, and a no would take the whole reader with it.
+    #[graphql(rule = own)]
+    async fn loans<'a>(&self, loans: Lookup<'a, LoansByReader>) -> Result<Option<&'a Vec<Arc<Loan>>>, Failure> {
+        loans.get(self.id.clone()).await
+    }
+}
+
+/// A book that a reader has at home. For the reader and for librarians only.
+#[derive(Object)]
+#[graphql(rule = borrower)]
+pub struct Loan {
+    pub id: Id,
+    /// The day it has to be back.
+    pub due: Date,
+    #[graphql(skip)]
+    pub book_id: Id,
+    #[graphql(skip)]
+    pub reader_id: Id,
+}
+
+#[resolvers]
+impl Loan {
+    fn book(&self, books: Lookup<BookById>) -> Load<BookById> {
+        books.load(self.book_id.clone())
+    }
+
+    fn reader(&self, readers: Lookup<ReaderById>) -> Load<ReaderById> {
+        readers.load(self.reader_id.clone())
     }
 }
 
@@ -134,6 +166,7 @@ pub enum Node {
     Author(Arc<Author>),
     Reader(Arc<Reader>),
     Review(Arc<Review>),
+    Loan(Arc<Loan>),
 }
 
 /// What a search finds.
@@ -224,7 +257,16 @@ impl Query {
     fn node(&self, id: Id, store: &Arc<Store>) -> Option<Node> {
         let tables = store.read();
         let book = tables.book(&id).cloned().map(Node::Book);
-        book.or_else(|| tables.author(&id).cloned().map(Node::Author)).or_else(|| tables.reader(&id).cloned().map(Node::Reader)).or_else(|| tables.review(&id).cloned().map(Node::Review))
+        book.or_else(|| tables.author(&id).cloned().map(Node::Author))
+            .or_else(|| tables.reader(&id).cloned().map(Node::Reader))
+            .or_else(|| tables.review(&id).cloned().map(Node::Review))
+            .or_else(|| tables.loan(&id).cloned().map(Node::Loan))
+    }
+
+    /// Every book that somebody has at home. For librarians only.
+    #[graphql(rule = librarian)]
+    fn loans(&self, store: &Arc<Store>) -> Option<Vec<Arc<Loan>>> {
+        Some(store.read().loans.clone())
     }
 
     /// Who is asking, if they said so.
@@ -299,6 +341,7 @@ fn rated(rating: i32) -> Result<i32, Problem> {
 #[resolvers]
 impl Mutation {
     /// Adds a review by the reader who is asking.
+    #[graphql(directives = for_role(Role::Reader))]
     fn add_review(&self, review: NewReview, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Problem> {
         let reader = viewer.known()?;
         let NewReview { book, rating, text, finished } = review;
@@ -310,6 +353,7 @@ impl Mutation {
     }
 
     /// Changes a part of a review, for the reader who wrote it.
+    #[graphql(directives = for_role(Role::Reader))]
     fn change_review(&self, id: Id, changes: ReviewChanges, store: &Arc<Store>, viewer: &Viewer) -> Result<Arc<Review>, Problem> {
         let reader = viewer.known()?;
         store.change_review(&id, |review| {
@@ -318,6 +362,18 @@ impl Mutation {
             }
             changes.made(review)
         })
+    }
+
+    /// Writes down that a reader takes a book home.
+    #[graphql(directives = for_role(Role::Librarian))]
+    fn lend(&self, book: Id, reader: Id, due: Date, store: &Arc<Store>) -> Result<Option<Arc<Loan>>, Problem> {
+        if store.read().book(&book).is_none() {
+            return Err(Problem::NotFound(book));
+        }
+        if store.read().reader(&reader).is_none() {
+            return Err(Problem::NotFound(reader));
+        }
+        Ok(Some(store.add_loan(|id| Loan { id, due, book_id: book, reader_id: reader })))
     }
 }
 
@@ -347,18 +403,7 @@ impl Subscription {
     }
 }
 
-// ---- Who is asking, and what may be wrong -----------------------------------------------
-
-/// The reader who sent the request, if it says who that is.
-pub struct Viewer(pub Option<Arc<Reader>>);
-
-impl Resource for Viewer {}
-
-impl Viewer {
-    fn known(&self) -> Result<&Reader, Problem> {
-        self.0.as_deref().ok_or(Problem::Unauthenticated)
-    }
-}
+// ---- What may be wrong ------------------------------------------------------------------
 
 /// Why a field fails. The message of the error is what it displays, and its code is read from the
 /// problem itself, which the error has.

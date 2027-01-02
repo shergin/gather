@@ -6,7 +6,7 @@ use manifold::http::HttpRequest;
 use manifold::server::Handler;
 use manifold::{Budget, Context, Cut, Reply, Request, Response};
 use manifold_example::app::{self, App};
-use manifold_example::schema::{Mutation, Problem, Query, Subscription};
+use manifold_example::schema::{self, Mutation, Problem, Query, Subscription};
 
 fn sample() -> Handler<App> {
     app::sample().unwrap().build()
@@ -119,8 +119,8 @@ fn a_request_lacks_nothing() {
     let service = library.endpoint().service();
     assert_eq!(service.lacking(&library.gate().context(None)), [""; 0]);
     let lacking = service.lacking(&Context::new());
-    assert_eq!(lacking.len(), 8, "{lacking:#?}");
-    assert!(lacking.contains(&"the context has no context value of type `manifold_example::schema::Viewer`".to_owned()), "{lacking:#?}");
+    assert_eq!(lacking.len(), 9, "{lacking:#?}");
+    assert!(lacking.contains(&"the context has no context value of type `manifold_example::rules::Viewer`".to_owned()), "{lacking:#?}");
     assert!(lacking.contains(&"the context has no loader `manifold_example::loaders::BookById`".to_owned()), "{lacking:#?}");
 }
 
@@ -154,9 +154,7 @@ async fn the_types_stand_behind_the_contract() {
     let text = include_str!("schema.graphql");
     let mut b = manifold::Schema::builder();
     b.files([("schema.graphql", text)]);
-    b.register::<Query>();
-    b.register::<Mutation>();
-    b.register::<Subscription>();
+    schema::register(&mut b);
     let schema = b.build().unwrap_or_else(|misfits| panic!("{misfits}"));
     assert_eq!(schema.definition().to_string(), text.trim_end());
     let held = schema.serve().query(Query).mutation(Mutation).subscription(Subscription).build().unwrap();
@@ -173,6 +171,8 @@ async fn the_types_stand_behind_the_contract() {
         r#"{ node(id: "reader-2") { id __typename ... on Reader { email } } other: node(id: "reader-1") { ... on Reader { name email } } none: node(id: "x") { id } me { name } }"#,
         r#"mutation { addReview(review: { book: "book-3", rating: 5 }) { id rating text finished book { title averageRating } reader { name } } }"#,
         r#"mutation { addReview(review: { book: "book-9", rating: 5 }) { id } }"#,
+        r#"mutation { lend(book: "book-1", reader: "reader-2", due: "2027-02-01") { id } }"#,
+        r#"{ loans { id } me { loans { id due } } node(id: "loan-2") { id } other: node(id: "reader-3") { ... on Reader { loans { id } } } }"#,
         "{ books { reviews { id rating } } }",
         r#"{ books(filter: { published: { from: "1850" } }) { id } }"#,
         "{ price }",

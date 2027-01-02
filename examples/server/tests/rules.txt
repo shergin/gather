@@ -1,0 +1,36 @@
+Query.books: open
+Query.search: open
+Query.node: open
+Query.loans: manifold_example::rules::librarian
+Query.me: open
+Book.id: open
+Book.title: open
+Book.genre: open
+Book.published: open
+Book.author: open
+Book.reviews: open
+Book.averageRating: open
+Book.copiesOnShelf: open
+Author.id: open
+Author.name: open
+Author.born: open
+Author.books: open
+Review.id: open
+Review.rating: open
+Review.text: open
+Review.finished: open
+Review.book: open
+Review.reader: open
+Reader.id: open
+Reader.name: open
+Reader.email: manifold_example::rules::own
+Reader.loans: manifold_example::rules::own
+Loan: manifold_example::rules::borrower
+Loan.id: manifold_example::rules::borrower
+Loan.due: manifold_example::rules::borrower
+Loan.book: manifold_example::rules::borrower
+Loan.reader: manifold_example::rules::borrower
+Mutation.addReview: @hasRole(role: READER)
+Mutation.changeReview: @hasRole(role: READER)
+Mutation.lend: @hasRole(role: LIBRARIAN)
+Subscription.reviewAdded: open

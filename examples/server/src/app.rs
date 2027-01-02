@@ -11,21 +11,20 @@ use manifold::server::http::{HeaderValue, Response, StatusCode, header};
 use manifold::server::{Admission, Body, Close, Endpoint, Gate, Handler, HandlerBuilder, plain};
 use manifold::{Budget, Context, ErrorKind, Id, Observer, Reply, Resource, Schema, Span, Value, Work, WorkKind};
 
-use crate::loaders::{AuthorById, BookById, BooksByAuthor, ReaderById, ReviewsByBook};
-use crate::schema::{Mutation, Problem, Query, Reader, Subscription, Viewer};
+use crate::loaders::{AuthorById, BookById, BooksByAuthor, LoansByReader, ReaderById, ReviewsByBook};
+use crate::rules::Viewer;
+use crate::schema::{self, Mutation, Problem, Query, Reader, Subscription};
 use crate::store::{Store, Tables};
 
 /// A handler for the library, with what one request may use. Fails if something is wrong with
-/// the schema, or if a request would lack something that one of its resolvers takes.
+/// the schema, or if a request would lack something that one of its resolvers or rules takes.
 pub fn library(store: Store, shelf: Shelf) -> Result<HandlerBuilder<App>, Box<dyn Error>> {
     let mut b = Schema::builder();
-    b.register::<Query>();
-    b.register::<Mutation>();
-    b.register::<Subscription>();
+    schema::register(&mut b);
     let service = b.build()?.serve().query(Query).mutation(Mutation).subscription(Subscription).build()?;
     let app = App::new(store, shelf);
     // Asked of the context that a request is given, with the viewer in it. A request that
-    // selects a field whose resolver takes what is not there would panic.
+    // selects a field whose resolver takes what is not there would panic, and so with a rule.
     let lacking = service.lacking(&app.context(None));
     if !lacking.is_empty() {
         return Err(lacking.join("\n").into());
@@ -59,6 +58,7 @@ impl App {
             .with(AuthorById(store.clone()))
             .with(BookById(store.clone()))
             .with(BooksByAuthor(store.clone()))
+            .with(LoansByReader(store.clone()))
             .with(ReaderById(store.clone()))
             .with(ReviewsByBook(store.clone()))
             .with(store.clone())

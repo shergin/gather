@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use manifold::{Id, Resource};
 use tokio::sync::broadcast;
 
-use crate::schema::{Author, Book, Genre, Problem, Reader, Review};
+use crate::schema::{Author, Book, Genre, Loan, Problem, Reader, Review};
 
 /// The store. Resolvers take it from the context and each loader holds it for itself, all of
 /// them as one `Arc<Store>`.
@@ -25,6 +25,7 @@ pub struct Tables {
     pub books: Vec<Arc<Book>>,
     pub readers: Vec<Arc<Reader>>,
     pub reviews: Vec<Arc<Review>>,
+    pub loans: Vec<Arc<Loan>>,
 }
 
 impl Store {
@@ -73,6 +74,14 @@ impl Store {
         Ok(review.clone())
     }
 
+    /// Keeps a loan, under an id that `loan` is told.
+    pub fn add_loan(&self, loan: impl FnOnce(Id) -> Loan) -> Arc<Loan> {
+        let mut tables = self.write();
+        let loan = Arc::new(loan(Id(format!("loan-{}", tables.loans.len() + 1))));
+        tables.loans.push(loan.clone());
+        loan
+    }
+
     /// The reviews that are added from now on. A listener that falls more than 64 behind
     /// misses the oldest of them.
     pub fn listen(&self) -> broadcast::Receiver<Arc<Review>> {
@@ -97,6 +106,10 @@ impl Tables {
         self.reviews.iter().find(|review| review.id == *id)
     }
 
+    pub fn loan(&self, id: &Id) -> Option<&Arc<Loan>> {
+        self.loans.iter().find(|loan| loan.id == *id)
+    }
+
     /// The books that the example has.
     pub fn sample() -> Tables {
         let author = |id: &str, name: &str, born: &str| Arc::new(Author { id: id.into(), name: name.into(), born: born.parse().expect("a day") });
@@ -106,11 +119,12 @@ impl Tables {
         };
         let reader = |id: &str, name: &str, librarian| {
             let email = format!("{}@library.example", name.to_lowercase());
-            Arc::new(Reader { id: id.into(), name: name.into(), email, librarian })
+            Arc::new(Reader { id: id.into(), name: name.into(), email: Some(email), librarian })
         };
         let review = |id: &str, rating, text: &str, book: &str, reader: &str| {
             Arc::new(Review { id: id.into(), rating, text: text.into(), finished: None, book_id: book.into(), reader_id: reader.into() })
         };
+        let loan = |id: &str, due: &str, book: &str, reader: &str| Arc::new(Loan { id: id.into(), due: due.parse().expect("a day"), book_id: book.into(), reader_id: reader.into() });
         Tables {
             authors: vec![author("author-1", "Mary Shelley", "1797-08-30"), author("author-2", "Jules Verne", "1828-02-08"), author("author-3", "Ada Lovelace", "1815-12-10")],
             books: vec![
@@ -125,6 +139,7 @@ impl Tables {
                 review("review-2", 4, "", "book-1", "reader-3"),
                 review("review-3", 3, "They missed.", "book-3", "reader-2"),
             ],
+            loans: vec![loan("loan-1", "2027-01-15", "book-2", "reader-2"), loan("loan-2", "2027-01-22", "book-2", "reader-3")],
         }
     }
 

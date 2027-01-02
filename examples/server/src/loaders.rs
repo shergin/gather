@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use manifold::{Id, Loaded, Loader};
 
-use crate::schema::{Author, Book, Reader, Review};
+use crate::schema::{Author, Book, Loan, Reader, Review};
 use crate::store::Store;
 
 pub struct AuthorById(pub Arc<Store>);
 pub struct BookById(pub Arc<Store>);
 pub struct BooksByAuthor(pub Arc<Store>);
+pub struct LoansByReader(pub Arc<Store>);
 pub struct ReaderById(pub Arc<Store>);
 pub struct ReviewsByBook(pub Arc<Store>);
 
@@ -44,6 +45,16 @@ impl Loader for BooksByAuthor {
     async fn load(&self, authors: &[Id]) -> Vec<Loaded<Vec<Arc<Book>>>> {
         let books = self.0.select(|tables| &tables.books, |book| authors.contains(&book.author_id));
         Loaded::all_by_key(authors, books, |book| book.author_id.clone())
+    }
+}
+
+impl Loader for LoansByReader {
+    type Key = Id;
+    type Value = Vec<Arc<Loan>>;
+
+    async fn load(&self, readers: &[Id]) -> Vec<Loaded<Vec<Arc<Loan>>>> {
+        let loans = self.0.select(|tables| &tables.loans, |loan| readers.contains(&loan.reader_id));
+        Loaded::all_by_key(readers, loans, |loan| loan.reader_id.clone())
     }
 }
 

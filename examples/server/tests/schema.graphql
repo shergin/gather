@@ -1,3 +1,11 @@
+directive @hasRole(role: Role!) on OBJECT | FIELD_DEFINITION | INTERFACE
+
+"""What somebody is to the library. A librarian is a reader too."""
+enum Role {
+  READER
+  LIBRARIAN
+}
+
 """Where queries start."""
 type Query {
   books(
@@ -10,6 +18,8 @@ type Query {
   """The books and the authors with this in their title or name."""
   search(text: String!): [Found!]!
   node(id: ID!): Node
+  """Every book that somebody has at home. For librarians only."""
+  loans: [Loan!]
   """Who is asking, if they said so."""
   me: Reader
 }
@@ -67,6 +77,17 @@ type Reader implements Node {
   name: String!
   """For the reader and for librarians only."""
   email: String
+  """What they have at home. For the reader and for librarians only."""
+  loans: [Loan!]
+}
+
+"""A book that a reader has at home. For the reader and for librarians only."""
+type Loan implements Node {
+  id: ID!
+  """The day it has to be back."""
+  due: Date!
+  book: Book
+  reader: Reader
 }
 
 """A book has to be right in everything that is given here."""
@@ -100,9 +121,11 @@ interface Node {
 """Where mutations start."""
 type Mutation {
   """Adds a review by the reader who is asking."""
-  addReview(review: NewReview!): Review!
+  addReview(review: NewReview!): Review! @hasRole(role: READER)
   """Changes a part of a review, for the reader who wrote it."""
-  changeReview(id: ID!, changes: ReviewChanges!): Review!
+  changeReview(id: ID!, changes: ReviewChanges!): Review! @hasRole(role: READER)
+  """Writes down that a reader takes a book home."""
+  lend(book: ID!, reader: ID!, due: Date!): Loan @hasRole(role: LIBRARIAN)
 }
 
 input NewReview {
