@@ -479,7 +479,8 @@ The time does not bound:
   work that holds its thread belongs on another one, with `tokio::task::spawn_blocking`.
 
 `HandlerBuilder::budget` is what the engine may use for one answer: points, objects, bytes and
-errors, as the section [Limits](https://github.com/shergin/manifold#limits) of Manifold's README has
+errors, as the section
+[Limits](https://github.com/shergin/manifold/blob/HEAD/docs/guide.md#limits) of Manifold's guide has
 them. Each operation of a WebSocket has the whole budget, and so has each event of a subscription.
 
 Unless you give one it is `BUDGET`, which bounds the errors and nothing else: an answer lists 64 of

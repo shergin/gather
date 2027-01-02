@@ -36,6 +36,8 @@ manifold-server = { version = "=0.2.2", path = "../manifold-server", optional = 
 
 [dev-dependencies]
 futures = "0.3"
+# What the server of the readme runs on.
+tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal"] }
 
 [lints]
 workspace = true

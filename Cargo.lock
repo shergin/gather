@@ -417,6 +417,7 @@ dependencies = [
  "manifold-plan",
  "manifold-schema",
  "manifold-server",
+ "tokio",
 ]
 
 [[package]]

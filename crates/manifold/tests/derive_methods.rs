@@ -1221,7 +1221,7 @@ fn blocks_of_one_form() {
     assert_eq!(bench.users.get(), [[1, 2]]);
 }
 
-/// The program of the `README` that has all four forms of a resolver, as methods.
+/// The program of the guide that has all four forms of a resolver, as methods.
 mod all_four_forms {
     use std::collections::HashMap;
 

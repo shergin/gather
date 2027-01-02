@@ -107,8 +107,13 @@
 // What a derive writes names this crate as `::manifold`, also where it is used in this crate.
 extern crate self as manifold;
 
-/// The readme's examples, so that they are compiled and run with the documentation tests.
+/// The guide's examples, so that they are compiled and run with the documentation tests.
 #[cfg(doctest)]
+#[doc = include_str!("../../../docs/guide.md")]
+struct Guide;
+
+/// The readme's example, which is a server.
+#[cfg(all(doctest, feature = "server"))]
 #[doc = include_str!("../../../README.md")]
 struct Readme;
 
