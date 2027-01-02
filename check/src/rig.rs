@@ -551,6 +551,8 @@ struct Calls {
     turns: Turns,
     /// The frame that was opened last, and how far the engine is seen to have got with it.
     opening: Option<Opening>,
+    /// The lull in which it was opened, unless that is over: then the next one is the first of another.
+    lull: Option<Lull>,
     /// The effects of objects that have no result and are right not to, by object and field: their kernel had
     /// not the points to go on, or what they waited for was not started.
     excused: HashSet<(usize, usize)>,
@@ -597,6 +599,22 @@ struct Opening {
     next: usize,
     /// Whether the request had run out of points before.
     closed: bool,
+    /// Whether it may have, and nobody saw it.
+    unsure: bool,
+}
+
+/// A time when nothing of the request could run, and it came to start what waited. Every effect that had what
+/// it needs by then had started, or was refused the points, of which nobody is told. The engine opens a frame
+/// then at every position where objects wait, one after the other, and looks at the effects that wait only
+/// when it is done with all of them. So what the first of these frames brings may be all that an effect needs,
+/// and the effect has still not had its turn when the others are opened.
+#[derive(Clone, Copy, Debug)]
+struct Lull {
+    /// When it began, if it is `exact`. Otherwise it was then or later.
+    since: usize,
+    exact: bool,
+    /// When its last frame was opened.
+    last: usize,
 }
 
 /// What the rig knows of the polls of the request, to tell when it goes around and when a future
@@ -1103,6 +1121,8 @@ impl Run {
     pub fn begins_poll(&self) {
         self.gets_past_the_frame();
         let mut calls = lock(&self.calls);
+        // A request does not return between the frames of a lull.
+        calls.lull = None;
         let turns = &mut calls.turns;
         turns.woken = std::mem::take(&mut turns.outside);
         turns.only_absorbed = std::mem::take(&mut turns.absorbed) && !turns.woken;
@@ -1182,9 +1202,10 @@ impl Run {
         }
     }
 
-    /// Something that waited starts, of all that does: `what` is the first that is seen.
-    pub fn starts_waiting(&self, what: &str, waited: usize) {
-        self.settles(waited);
+    /// Something that waited starts, of all that does: `what` is the first that is seen. The request came to
+    /// start it no earlier than at the time `before`.
+    pub fn starts_waiting(&self, what: &str, before: usize) {
+        self.settles(before);
         if self.threaded {
             return;
         }
@@ -1933,6 +1954,7 @@ impl Calls {
     fn forget(&mut self, model: &Model) {
         let root = model.data.node.id;
         self.writing = false;
+        self.lull = None;
         for id in (0..model.nodes).filter(|id| *id != root) {
             self.rows[id] = 0;
             self.ran[id * Model::MOST_FIELDS..][..Model::MOST_FIELDS].fill(0);
@@ -1960,6 +1982,22 @@ impl Calls {
             }
         }
         any
+    }
+
+    /// A frame is opened at a position whose objects have waited since `waited`, if that is known. Returns the
+    /// lull in which it is.
+    fn comes_to_a_frame(&mut self, waited: Option<usize>) -> Lull {
+        let now = self.clock;
+        let lull = match (self.lull, waited) {
+            // All objects that waited when a lull began have their frames in it, and these began to wait after
+            // that. So this is the first frame of another lull, and nothing has happened in that yet.
+            (Some(lull), Some(waited)) if waited > lull.last || lull.exact && waited > lull.since => Lull { since: now, exact: true, last: now },
+            // These waited then, and it is the same lull, or nobody knows. Whichever it is, it began after the
+            // objects did to wait.
+            (Some(lull), _) => Lull { since: lull.since.max(waited.unwrap_or(0)), exact: lull.exact && waited.is_some(), last: now },
+            (None, _) => Lull { since: now, exact: true, last: now },
+        };
+        *self.lull.insert(lull)
     }
 
     /// Every object that was taken is a row of some frame when a request ends by itself, and there is no other
@@ -2136,6 +2174,7 @@ impl Run {
         }
         self.settles(waited);
         let calls = &mut *lock(&self.calls);
+        calls.lull = None;
         let refused = !calls.meter.is_closed() && !calls.meter.covers(u64::from(cost(desk)) * size as u64);
         if refused {
             hit(Point::WorkRefused);
@@ -2285,9 +2324,11 @@ impl Run {
     /// request.
     fn goes_through(&self, calls: &mut Calls, to: Option<usize>) -> Wrong {
         let Some(opening) = calls.opening else { return Ok(()) };
-        let Opening { position, frame, rows, next, closed } = opening;
+        let Opening { position, frame, rows, next, closed, unsure } = opening;
         let fields = &self.model.positions[position].fields;
         let (alone, end) = (self.root_field(calls), to.unwrap_or(fields.len()));
+        // That the effect of `to` has its turn tells that no points were refused before.
+        let unsure = unsure && to.is_none();
         // If the request ran out of points since it was seen to get to a field, nobody knows if that was
         // before it got to the next.
         let sure = !calls.meter.is_closed();
@@ -2298,6 +2339,8 @@ impl Run {
                 let root = calls.arguments.root;
                 let (from, len) = calls.places[position].frames[frame];
                 let unmade = match (calls.meter.is_over(), calls.meter.is_closed()) {
+                    // An effect that waited may have been refused the points, and nobody was told.
+                    (_, false) if unsure => Unmade::Unknown,
                     (_, false) => Unmade::Reached,
                     _ if closed || sure => Unmade::Passed,
                     // A pure field after it may have ended the request since.
@@ -2317,12 +2360,12 @@ impl Run {
             if calls.meter.is_closed() {
                 continue;
             }
-            if calls.meter.covers(points) && self.refused_deferred(calls, 0).is_none() {
+            if calls.meter.covers(points) && !unsure {
                 wrong = Err(format!("field {field} of position {position} did not start on frame {frame}, and the request had the {points} points for it"));
             }
             self.closes(calls, if self.serial && position == self.model.root { Point::PointsRoot } else { Point::PointsStart });
         }
-        calls.opening = to.map(|to| Opening { next: next.max(to), ..opening });
+        calls.opening = to.map(|to| Opening { next: next.max(to), unsure, ..opening });
         wrong
     }
 
@@ -2359,11 +2402,10 @@ impl Run {
         self.starts_work(|| format!("field {field} of position {position} was started"));
     }
 
-    /// Whether an effect that needs others is left that the points do not cover, and was refused them if it
-    /// had what it needs before the time `before`. `Some(false)` if it may still wait for that, or if
-    /// nobody knows.
-    fn refused_deferred(&self, calls: &Calls, before: usize) -> Option<bool> {
-        let mut found = None;
+    /// The effects that need others, have not started, and cost more points than are left: the time since when
+    /// each has had what it needs, `usize::MAX` if it has not, and `None` if nobody knows.
+    fn left_deferred(&self, calls: &Calls) -> Vec<Option<usize>> {
+        let mut left = Vec::new();
         for (position, place) in calls.places.iter().enumerate().filter(|(_, place)| !place.frames.is_empty()) {
             for (field, planned) in self.model.positions[position].fields.iter().enumerate() {
                 if planned.links.needs.is_empty() || planned.cost == 0 || !self.work[position].starts[field] || self.starts[position][field] == Starts::Unseen {
@@ -2376,15 +2418,33 @@ impl Run {
                         continue;
                     }
                     let (from, len) = place.frames[frame];
-                    let there = |row: &usize| planned.links.needs.iter().all(|need| (1..before).contains(&calls.reported[row * Model::MOST_FIELDS + need]));
-                    if !self.opaque[position] && place.arrived[from..][..len].iter().all(there) {
-                        return Some(true);
-                    }
-                    found = Some(false);
+                    let reported = |row: &usize, need: &usize| match calls.reported[row * Model::MOST_FIELDS + need] {
+                        0 => usize::MAX,
+                        time => time,
+                    };
+                    let complete = || place.arrived[from..][..len].iter().flat_map(|row| planned.links.needs.iter().map(|need| reported(row, need))).max().unwrap_or(0);
+                    left.push((!self.opaque[position]).then(complete));
                 }
             }
         }
-        found
+        left
+    }
+
+    /// Whether an effect that needs others is left that the points do not cover, and was refused them if it
+    /// had what it needs before the time `before`. `Some(false)` if it may still wait for that, or if
+    /// nobody knows.
+    fn refused_deferred(&self, calls: &Calls, before: usize) -> Option<bool> {
+        let left = self.left_deferred(calls);
+        let refused = left.iter().flatten().any(|since| *since < before);
+        (!left.is_empty()).then_some(refused)
+    }
+
+    /// Whether an effect that needs others may have been refused the points before a frame is opened in `lull`,
+    /// and the request [settled](Self::settles) without a sign of it. One that had not what it needs when the
+    /// lull began was not refused: without that, effects have their turn only when no objects wait for a frame.
+    fn may_have_refused(&self, calls: &Calls, lull: Lull) -> bool {
+        let may_be = |since: Option<usize>| since.is_none_or(|since| !lull.exact && since > lull.since && since != usize::MAX);
+        self.left_deferred(calls).into_iter().any(may_be)
     }
 
     /// Whether the engine may have refused an effect its points, as far as is seen here.
@@ -2400,20 +2460,20 @@ impl Run {
         calls.opening.is_some_and(refused) || self.refused_deferred(calls, 0).is_some()
     }
 
-    /// The request has come to start what has waited since `waited` or longer. Before that it has gone through
-    /// the fields of every frame, and has started every effect that had what it needs by then. If one
+    /// The request has come to start what waits, no earlier than at the time `before`. Before that it has gone
+    /// through the fields of every frame, and has started every effect that had what it needs by then. If one
     /// did not start, it was refused the points.
-    fn settles(&self, waited: usize) {
+    fn settles(&self, before: usize) {
         self.gets_past_the_frame();
         let calls = &mut *lock(&self.calls);
         if calls.meter.is_closed() {
             return;
         }
-        let refused = match self.refused_deferred(calls, waited) {
+        let refused = match self.refused_deferred(calls, before) {
             None => false,
             Some(true) => true,
             // Another one that should have started tells that it was.
-            Some(false) => calls.overdue(&self.model, &self.work, &self.opaque, &self.refusing, waited).is_some(),
+            Some(false) => calls.overdue(&self.model, &self.work, &self.opaque, &self.refusing, before).is_some(),
         };
         if refused {
             self.closes(calls, Point::PointsDeferred);
@@ -2603,8 +2663,12 @@ impl Run {
             self.next_scope();
         }
         self.with_ledger(|ledger| ledger.is_outside(|| "a frame was opened".to_owned()));
-        let waited = lock(&self.calls).places[position].waiting_since.unwrap_or(0);
-        self.starts_waiting("a frame was opened", waited);
+        let lull = {
+            let calls = &mut *lock(&self.calls);
+            let waited = calls.places[position].waiting_since.filter(|_| !self.opaque[position]);
+            calls.comes_to_a_frame(waited)
+        };
+        self.starts_waiting("a frame was opened", lull.since + 1);
         self.goes_on("a frame was opened");
         let mut calls = lock(&self.calls);
         if position != self.model.root {
@@ -2615,6 +2679,7 @@ impl Run {
             drop(calls);
             return self.fault(Class::Limits, format!("the frames have {framed} objects, and the budget is {budget}"));
         }
+        let unsure = !calls.meter.is_closed() && self.may_have_refused(&calls, lull);
         let place = &mut calls.places[position];
         let arrived = place.arrived.len();
         let before = place.frames.last().map_or(0, |(from, len)| from + len);
@@ -2625,7 +2690,7 @@ impl Run {
         let since = place.waiting_since.take().filter(|_| !self.opaque[position]);
         let earlier = calls.places.iter().position(|other| other.waiting_since.is_some() && other.waiting_since < since);
         self.opens(&mut calls, position, rows);
-        calls.opening = Some(Opening { position, frame: calls.places[position].frames.len() - 1, rows, next: 0, closed: calls.meter.is_closed() });
+        calls.opening = Some(Opening { position, frame: calls.places[position].frames.len() - 1, rows, next: 0, closed: calls.meter.is_closed(), unsure });
         if calls.meter.is_closed() {
             hit(Point::ClosedFrame);
         }
@@ -2727,7 +2792,9 @@ impl Run {
 
     /// A batcher starts what it was asked for, the last time at `asked`.
     pub fn released(&self, asked: usize) {
-        let calls = lock(&self.calls);
+        let mut calls = lock(&self.calls);
+        // Batchers have their turn when no objects wait for a frame: in a lull without one.
+        calls.lull = None;
         let waiting = calls.places.iter().position(|place| place.waiting_since.is_some_and(|since| since < asked));
         let what =
             waiting.map(|position| format!("objects waited for a frame at position {position}")).or_else(|| calls.overtaken(&self.model, &self.work, &self.opaque, &self.refusing, asked));
