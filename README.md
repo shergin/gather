@@ -480,7 +480,8 @@ is a public API that exists, rewritten: its real data, the answers that it gives
 
 In a federated graph a router answers each request out of several servers, its subgraphs. With the
 feature `federation`, which is not on by default, `manifold::federation` makes a schema one of them.
-This one takes a field over from a subgraph that is written in something else:
+This one has the reviews of a shop, and takes a field of its products over from the subgraph
+`products`, which is written in something else:
 
 ```rust,ignore
 use std::collections::HashMap;
@@ -492,31 +493,36 @@ use manifold::{Context, Id, Loaded, Loader, Object, Request, Schema, resolvers};
 #[derive(Object)]
 struct Query { version: i32 }
 
-/// A product. The subgraph `products` has the rest of it.
+/// This subgraph has the reviews.
 #[derive(Object)]
-struct Product { id: Id, #[graphql(skip)] stars: Vec<i32> }
+struct Review { id: Id, stars: i32, product: Product }
+
+/// The subgraph `products` has the products, and this one adds to them.
+#[derive(Object)]
+struct Product { id: Id }
 
 #[resolvers]
 impl Product {
     /// The router asked `products` for this until now.
     #[graphql(directives = overrides("products"))]
-    fn rating(&self) -> f64 {
-        f64::from(self.stars.iter().sum::<i32>()) / self.stars.len() as f64
+    fn reviews_url(&self) -> String {
+        format!("https://shop.example/{}/reviews", self.id.0)
     }
 }
 
-struct ProductById { stars: HashMap<&'static str, Vec<i32>> }
+/// The stars of each review, and the product that it is of.
+struct ReviewById(HashMap<&'static str, (i32, &'static str)>);
 
-impl Loader for ProductById {
+impl Loader for ReviewById {
     type Key = Id;
-    type Value = Product;
+    type Value = Review;
 
-    async fn load(&self, ids: &[Id]) -> Vec<Loaded<Product>> {
-        let find = |id: &Id| match self.stars.get(id.0.as_str()) {
-            Some(stars) => Loaded::Found(Product { id: id.clone(), stars: stars.clone() }),
-            None => Loaded::Missing,
+    async fn load(&self, ids: &[Id]) -> Vec<Loaded<Review>> {
+        let find = |id: &Id| {
+            let &(stars, product) = self.0.get(id.0.as_str())?;
+            Some(Review { id: id.clone(), stars, product: Product { id: product.into() } })
         };
-        ids.iter().map(find).collect()
+        ids.iter().map(|id| find(id).map_or(Loaded::Missing, Loaded::Found)).collect()
     }
 }
 
@@ -524,38 +530,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Schema::builder();
     let query = b.register::<Query>();
     let subgraph = Subgraph::builder()
-        .entity::<ProductById>("id", |product| product.read("id"))
+        .entity::<ReviewById>("id", |review| review.read("id"))
+        .extension("id", |product| Ok(Product { id: product.read("id")? }))
         .build(b, query)?;
     // What the graph is composed from.
-    assert!(subgraph.sdl().contains(r#"rating: Float! @override(from: "products")"#));
+    assert!(subgraph.sdl().contains(r#"reviewsUrl: String! @override(from: "products")"#));
 
     // What a router sends.
     let service = subgraph.into_schema().serve().query(Query { version: 1 }).build()?;
     let document = "query ($representations: [_Any!]!) {
-        _entities(representations: $representations) { ... on Product { rating } }
+        _entities(representations: $representations) {
+            ... on Review { stars product { id } }
+            ... on Product { reviewsUrl }
+        }
     }";
     let variables = r#"{ "representations": [
         { "__typename": "Product", "id": "kettle" },
-        { "__typename": "Product", "id": "teapot" }
+        { "__typename": "Review", "id": "7" },
+        { "__typename": "Review", "id": "8" }
     ] }"#;
-    let products = ProductById { stars: HashMap::from([("kettle", vec![5, 2])]) };
-    let context = Context::new().with(products);
+    let context = Context::new().with(ReviewById(HashMap::from([("7", (5, "teapot"))])));
     let reply = block_on(service.execute(document, None, Some(variables), Request::new(&context)));
     assert_eq!(
         String::from_utf8(reply.to_json())?,
-        r#"{"data":{"_entities":[{"rating":3.5},null]}}"#
+        concat!(
+            r#"{"data":{"_entities":[{"reviewsUrl":"https://shop.example/kettle/reviews"},"#,
+            r#"{"stars":5,"product":{"id":"teapot"}},null]}}"#
+        )
     );
     Ok(())
 }
 ```
 
-An entity is a type that the router finds by a key, and here that is a [loader](#writing-resolvers)
-with a function that makes its key of what the router sends. However many entities are asked for by
-one key of their type, they are one call of the loader. `build` takes the schema's builder and the
-query type. It adds the fields `_service` and `_entities`, defines the directives of the federation
-that the schema uses, and links the first version 2 that has them. The directives are functions,
-such as `external`, `requires`, `shareable` and `reference`, which is a key of a type that is only
-referred to.
+The router finds an object of such a type by its key, in one of two ways:
+
+- **An `entity`** is what this server has. A [loader](#writing-resolvers) finds it, or says that it
+  is missing, and the function beside it makes the loader's key of what the router sends. However
+  many are asked for by one key of their type, they are one call of the loader.
+- **An `extension`** is what another subgraph has and this one adds fields to. The function makes
+  the object itself of what the router sends, and nothing is looked up for it. What its fields need
+  they load, as those of any object do.
+
+`build` takes the schema's builder and the query type. It adds the fields `_service` and
+`_entities`, defines the directives of the federation that the schema uses, and links the first
+version 2 that has them. The directives are functions, such as `external`, `requires` and
+`shareable`. A type that is only referred to, and that has no fields here but its key, has the
+directive `reference` and is neither of the two above.
 
 `Subgraph::sdl` is the text that a graph is composed from, and `_service` answers with the same.
 Anyone who can send the server a request can read it, and ask for any entity by its key, so such a
