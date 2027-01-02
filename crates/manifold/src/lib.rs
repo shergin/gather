@@ -142,7 +142,7 @@ pub use schema::{
 pub use subscribe::{EventStream, Opened, Opener};
 #[doc(hidden)]
 pub use types::__private;
-pub use types::{Id, InputType, OutputType, Resolvers, enum_type, input_object_type, interface_type, object_type, read_enum, read_input_object, read_scalar, scalar_type, union_type};
+pub use types::{Id, InputType, Maybe, OutputType, Resolvers, enum_type, input_object_type, interface_type, object_type, read_enum, read_input_object, read_scalar, scalar_type, union_type};
 
 /// The derives. From a struct: an object type, an input object, the arguments of a field.
 /// From an enum: an enum, a union, an interface. For a type that reads and writes itself:

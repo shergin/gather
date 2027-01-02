@@ -191,7 +191,7 @@ pub fn read_input_object<T: InputObjectType>(value: Option<&Value>) -> Result<&V
 /// A Rust type as the type of an argument that is read as it, and how it is read.
 ///
 /// A type that is not an `Option` is non-null. An `Option` is `None` for an argument that is
-/// null or not given.
+/// null or not given, and a [`Maybe`] tells the two apart.
 ///
 /// A request is checked against the GraphQL type before anything runs, and read as the Rust
 /// type when a field's arguments are. So a value that the GraphQL type takes and the Rust
@@ -252,6 +252,93 @@ impl<T: InputType> InputType for Option<T> {
         match value {
             None | Some(Value::Null) => Ok(None),
             given => T::read(given).map(Some),
+        }
+    }
+}
+
+/// An argument, or a field of an input object, that was left out, or is null, or has a value: for
+/// what an [`Option`] does not tell apart, as in a mutation that changes a part of something, where
+/// what is left out stays as it is and null takes it away.
+///
+/// It is nullable in the schema, as an `Option` is. Where there is a default, that is what is there
+/// when nothing is given, and nothing is ever [`Omitted`](Maybe::Omitted). Nor is an item of a list.
+///
+/// ```
+/// use manifold::{InputObject, Maybe, Object, Request, Schema, resolvers};
+///
+/// #[derive(InputObject, Clone)]
+/// struct Changes { nickname: Maybe<String> }
+///
+/// #[derive(Object)]
+/// struct Query { nickname: Option<String> }
+///
+/// #[resolvers]
+/// impl Query {
+///     /// The nickname as it would be after `changes`.
+///     fn changed(&self, changes: Changes) -> Option<String> {
+///         match changes.nickname {
+///             Maybe::Omitted => self.nickname.clone(),
+///             Maybe::Null => None,
+///             Maybe::Given(name) => Some(name),
+///         }
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let service = b.build()?.serve().query(Query { nickname: Some("Ada".into()) }).build()?;
+///
+/// let document = r#"{ a: changed(changes: {}) b: changed(changes: { nickname: null }) c: changed(changes: { nickname: "Countess" }) }"#;
+/// let reply = pollster(service.execute(document, None, None, Request::default()));
+/// assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"a":"Ada","b":null,"c":"Countess"}}"#);
+/// # Ok(())
+/// # }
+/// #
+/// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+/// #     let mut future = std::pin::pin!(future);
+/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// #     loop {
+/// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+/// #             return value;
+/// #         }
+/// #     }
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Maybe<T> {
+    /// It was not given, nor was a variable that stands for it.
+    #[default]
+    Omitted,
+    /// It is null.
+    Null,
+    Given(T),
+}
+
+/// What was given, if anything was: `None` for what was left out, and `Some(None)` for null. It is the
+/// form in which many a database library takes the change of a column.
+impl<T> From<Maybe<T>> for Option<Option<T>> {
+    fn from(maybe: Maybe<T>) -> Self {
+        match maybe {
+            Maybe::Omitted => None,
+            Maybe::Null => Some(None),
+            Maybe::Given(value) => Some(Some(value)),
+        }
+    }
+}
+
+impl<T: InputType> InputType for Maybe<T> {
+    type Kind = T::Kind;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<T::Kind> {
+        T::ty(schema).or_null()
+    }
+
+    fn read(value: Option<&Value>) -> Result<Self, String> {
+        match value {
+            None => Ok(Maybe::Omitted),
+            Some(Value::Null) => Ok(Maybe::Null),
+            given => T::read(given).map(Maybe::Given),
         }
     }
 }
