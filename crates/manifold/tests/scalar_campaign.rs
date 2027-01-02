@@ -296,7 +296,7 @@ fn moments_in_every_type() {
             }
             values.extend(value);
             if T::at(nanos, kept as i32 * 60).is_some() {
-                texts.push(time_text(nanos, kept).ok_or_else(|| "Time cannot represent a year before 0 or after 9999".to_owned()));
+                texts.push(time_text(nanos, kept).ok_or_else(|| "the scalar cannot represent a year before 0 or after 9999".to_owned()));
             }
         }
         assert!(values.len() > moments.len() * 9 / 10 && texts.iter().filter(|text| text.is_err()).count() > moments.len() / 100, "{name}");

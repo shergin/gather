@@ -9,8 +9,7 @@ use time::{OffsetDateTime, UtcDateTime, UtcOffset};
 
 const NO_TIME: &str = "it is not a time with its offset, such as `2027-01-02T15:04:05Z`";
 const NO_DATE: &str = "it is not a date, such as `2027-01-02`";
-const NO_YEAR_OF_A_TIME: &str = "Time cannot represent a year before 0 or after 9999";
-const NO_YEAR_OF_A_DATE: &str = "Date cannot represent a year before 0 or after 9999";
+const NO_YEAR: &str = "the scalar cannot represent a year before 0 or after 9999";
 
 const HOUR: i32 = 3_600;
 /// 2027-01-02T15:04:05Z.
@@ -110,7 +109,7 @@ fn times_that_not_every_type_has() {
     each!(no_year::<chrono::DateTime<Utc>>(after, last));
     fn no_year<T: Moment>(given: &str, nanos: i128) {
         assert_eq!(parts::<T>(given), Ok((nanos, 0)));
-        assert_eq!(written(vec![at::<T>(nanos, 0)]), [Err(NO_YEAR_OF_A_TIME.to_owned())]);
+        assert_eq!(written(vec![at::<T>(nanos, 0)]), [Err(NO_YEAR.to_owned())]);
     }
     // These would have such a value, and panic where somebody asks for it in UTC.
     each!(refuses::<jiff::Timestamp, OffsetDateTime, UtcDateTime>(NO_TIME, &[after, "9999-12-31T23:59:59.999999999-23:59"]));
@@ -252,7 +251,7 @@ fn something_else_in_each_place() {
 /// at the offset of the value, for it is that which would be written.
 #[test]
 fn years_that_cannot_be_written() {
-    let wrong = || Err(NO_YEAR_OF_A_TIME.to_owned());
+    let wrong = || Err(NO_YEAR.to_owned());
     let right = |text: &str| Ok(text.to_owned());
     let of = |moments: &[(i128, i32)]| written(moments.iter().map(|(nanos, offset)| at::<chrono::DateTime<FixedOffset>>(*nanos, *offset)).collect());
     let [first, end] = YEARS;
@@ -294,7 +293,7 @@ fn a_year_is_an_error_at_its_place() {
     b.register::<Query>();
     let query = Query { at: vec![Some(at(NOW, 0)), None, Some(at(YEARS[1], 0))], day: NaiveDate::from_ymd_opt(-1, 1, 1), x: 1 };
     let service = service(b, query);
-    fails(&service, "{ at day x }", &[(NO_YEAR_OF_A_TIME, 3, r#"["at",2]"#), (NO_YEAR_OF_A_DATE, 6, r#"["day"]"#)], r#"{"at":["2027-01-02T15:04:05Z",null,null],"day":null,"x":1}"#);
+    fails(&service, "{ at day x }", &[(NO_YEAR, 3, r#"["at",2]"#), (NO_YEAR, 6, r#"["day"]"#)], r#"{"at":["2027-01-02T15:04:05Z",null,null],"day":null,"x":1}"#);
     let Reply::Answered(response) = block_on(service.execute("{ at day }", None, None, Request::default())) else { panic!("the request is right") };
     assert_eq!(response.errors.iter().map(|error| error.kind).collect::<Vec<_>>(), [ErrorKind::Unrepresentable; 2]);
 }
@@ -405,13 +404,13 @@ fn dates() {
         ];
         refuses::<T>(NO_DATE, &texts);
         // The day before the first that has a text.
-        assert_eq!(written(vec![day(-1, 12, 31), day(-9999, 1, 1)]), vec![Err(NO_YEAR_OF_A_DATE.to_owned()); 2]);
+        assert_eq!(written(vec![day(-1, 12, 31), day(-9999, 1, 1)]), vec![Err(NO_YEAR.to_owned()); 2]);
     }
     each!(check::<NaiveDate, jiff::civil::Date, time::Date>());
     // Only this one has later years.
     let after = [NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap(), NaiveDate::MIN, NaiveDate::MAX];
-    assert_eq!(written(after.to_vec()), vec![Err(NO_YEAR_OF_A_DATE.to_owned()); 3]);
-    let ends = |text: &str| [Err(NO_YEAR_OF_A_DATE.to_owned()), Ok(text.to_owned())];
+    assert_eq!(written(after.to_vec()), vec![Err(NO_YEAR.to_owned()); 3]);
+    let ends = |text: &str| [Err(NO_YEAR.to_owned()), Ok(text.to_owned())];
     assert_eq!(written(vec![jiff::civil::Date::MIN, jiff::civil::Date::MAX]), ends("9999-12-31"));
     assert_eq!(written(vec![time::Date::MIN, time::Date::MAX]), ends("9999-12-31"));
 }

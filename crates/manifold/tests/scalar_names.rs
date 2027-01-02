@@ -128,7 +128,7 @@ fn introspection() {
         ("Duration", "TimeSpan", "A length of time, as ISO 8601 writes it, with days of 24 hours: `P1DT2H30M`, `PT0.5S`.", Some("https://scalars.graphql.org/chillicream/duration")),
         ("UUID", "Uuid", "A UUID, as RFC 9562 writes it: `550e8400-e29b-41d4-a716-446655440000`.", Some("https://scalars.graphql.org/chillicream/uuid")),
         ("URL", "Uri", "A URL, with its scheme: `https://example.com/`.", Some("https://url.spec.whatwg.org/")),
-        ("Decimal", "Money", r#"A decimal number with all its digits, in a string: `"12.50"`. A number is taken for one, as it is written."#, None),
+        ("Decimal", "Money", r#"A decimal number with all its digits, in a string: `"12.50"`. A number is read too."#, None),
     ];
     let mut b = Schema::builder();
     b.register::<Query>();
@@ -152,7 +152,7 @@ fn introspection() {
     }
 }
 
-/// An error of a value is about the scalar by the name that the client knows.
+/// An error of a value does not say the library's name of a scalar, which the client may not know.
 #[test]
 fn errors_with_another_name() {
     let mut b = Schema::builder();
