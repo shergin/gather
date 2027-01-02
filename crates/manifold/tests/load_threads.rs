@@ -219,14 +219,17 @@ fn a_batch_that_polls_its_gets_on_other_threads() {
 }
 
 /// Everything at once: gets polled on other threads, loader calls answered by other threads,
-/// rows of the same loader. A wake-up that is lost hangs the request.
+/// rows of the same loader, which takes all keys at once or two at most. A wake-up that is lost hangs
+/// the request.
 #[test]
 fn gets_on_other_threads_and_calls_answered_by_other_threads() {
-    struct Remote;
-    impl Loader for Remote {
+    struct Remote<const MOST: usize>;
+    impl<const MOST: usize> Loader for Remote<MOST> {
         type Key = i64;
         type Value = User;
+        const MOST: usize = MOST;
         async fn load(&self, keys: &[i64]) -> Vec<Loaded<User>> {
+            assert!((1..=MOST).contains(&keys.len()));
             let gate = Arc::<Gate>::default();
             let opened = gate.clone();
             let thread = std::thread::spawn(move || opened.open(1));
@@ -235,7 +238,7 @@ fn gets_on_other_threads_and_calls_answered_by_other_threads() {
             keys.iter().map(|&key| find_user(key)).collect()
         }
     }
-    async fn chain(row: &Row, users: Lookup<'_, Remote>) -> Result<i64, Failure> {
+    async fn chain<const MOST: usize>(row: &Row, users: Lookup<'_, Remote<MOST>>) -> Result<i64, Failure> {
         let mut sum = 0;
         for step in 0..3 {
             for user in at_once([0, 1].map(|n| users.get(row.id + step * 2 + n))).await {
@@ -245,18 +248,20 @@ fn gets_on_other_threads_and_calls_answered_by_other_threads() {
         }
         Ok(sum)
     }
-    in_time(|| {
+    fn run<const MOST: usize>() {
         let op = rows_plan(|b, row| {
             let user = b.position::<User>();
-            b.field(row, "sum", Ty::INT, chain);
-            b.field(row, "user", user.object(), |row: &Row, users: Lookup<Remote>| users.load(row.id + 3));
+            b.field(row, "sum", Ty::INT, chain::<MOST>);
+            b.field(row, "user", user.object(), |row: &Row, users: Lookup<Remote<MOST>>| users.load(row.id + 3));
             b.field(user, "hello", Ty::STRING, hello);
         });
         let expected: Vec<String> = (1..4).map(|id| format!(r#"{{"sum":{},"user":{{"hello":"hi {}"}}}}"#, id * 9 + 15, id + 3)).collect();
         for _ in 0..if cfg!(miri) { 2 } else { 100 } {
-            let data = Context::new().with(Remote).with(Ran::default());
+            let data = Context::new().with(Remote::<MOST>).with(Ran::default());
             let response = op.run_with(&rows(1..4, &Arc::default()), &data);
             check(&response, &format!(r#"{{"rows":[{}]}}"#, expected.join(",")), &[]);
         }
-    });
+    }
+    in_time(run::<{ usize::MAX }>);
+    in_time(run::<2>);
 }
