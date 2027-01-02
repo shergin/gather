@@ -6,7 +6,7 @@ use manifold::http::HttpRequest;
 use manifold::server::Handler;
 use manifold::{Budget, Context, Cut, Reply, Request, Response};
 use manifold_example::app::{self, App};
-use manifold_example::schema::Problem;
+use manifold_example::schema::{Mutation, Problem, Query, Subscription};
 
 fn sample() -> Handler<App> {
     app::sample().unwrap().build()
@@ -145,4 +145,47 @@ fn no_client_of_the_contract_is_broken() {
 fn the_contract_is_what_the_types_say() {
     let changes: Vec<String> = changes().iter().map(Change::to_string).collect();
     assert!(changes.is_empty(), "`schema.graphql` is not what the types say, and is to be written anew:\n{}", changes.join("\n"));
+}
+
+/// The same types behind the contract itself, which is then what is served. They fit it as they are,
+/// and every request is answered with the same bytes as by the schema that the types make.
+#[tokio::test]
+async fn the_types_stand_behind_the_contract() {
+    let text = include_str!("schema.graphql");
+    let mut b = manifold::Schema::builder();
+    b.files([("schema.graphql", text)]);
+    b.register::<Query>();
+    b.register::<Mutation>();
+    b.register::<Subscription>();
+    let schema = b.build().unwrap_or_else(|misfits| panic!("{misfits}"));
+    assert_eq!(schema.definition().to_string(), text.trim_end());
+    let held = schema.serve().query(Query).mutation(Mutation).subscription(Subscription).build().unwrap();
+
+    // Each has a library of its own, which a mutation changes.
+    let (one, other) = (sample(), sample());
+    let (made, contexts) = (one.endpoint().service(), [one.gate(), other.gate()].map(|app| app.context(app.store.read().reader(&"reader-2".into()).cloned())));
+    assert_eq!(held.lacking(&contexts[1]), [""; 0]);
+    for document in [
+        "{ books { author { name } } }",
+        "{ books(first: 2) { averageRating reviews { rating } copiesOnShelf } }",
+        r#"{ search(text: "l") { __typename ... on Author { name books { title author { name } } } ... on Book { genre published } } }"#,
+        r#"{ books(order: OLDEST_FIRST, filter: { title: "the", published: { to: "1850-01-01" } }) { id title } }"#,
+        r#"{ node(id: "reader-2") { id __typename ... on Reader { email } } other: node(id: "reader-1") { ... on Reader { name email } } none: node(id: "x") { id } me { name } }"#,
+        r#"mutation { addReview(review: { book: "book-3", rating: 5 }) { id rating text finished book { title averageRating } reader { name } } }"#,
+        r#"mutation { addReview(review: { book: "book-9", rating: 5 }) { id } }"#,
+        "{ books { reviews { id rating } } }",
+        r#"{ books(filter: { published: { from: "1850" } }) { id } }"#,
+        "{ price }",
+        r#"{ __schema { types { name description fields { name args { name defaultValue } } } } }"#,
+    ] {
+        let replies = [(made, &contexts[0]), (&held, &contexts[1])].map(async |(service, context)| service.execute(document, None, None, Request::new(context)).await.to_json());
+        let [made, held] = replies;
+        assert_eq!(String::from_utf8(held.await).unwrap(), String::from_utf8(made.await).unwrap(), "{document}");
+    }
+    assert_eq!(one.gate().store.lookups(), other.gate().store.lookups());
+
+    let mut events = held.subscribe(r#"subscription { reviewAdded(book: "book-2") { rating book { title } } }"#, None, None, Request::new(&contexts[1])).await.unwrap();
+    let add = r#"mutation { addReview(review: { book: "book-2", rating: 1 }) { id } }"#;
+    let _ = held.execute(add, None, None, Request::new(&contexts[1])).await;
+    assert_eq!(String::from_utf8(events.next().await.unwrap().to_json()).unwrap(), r#"{"data":{"reviewAdded":{"rating":1,"book":{"title":"The Last Man"}}}}"#);
 }
