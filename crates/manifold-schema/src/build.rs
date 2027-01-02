@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use manifold_syntax::{DirectiveLocation, OperationType, Span, TypeKind};
 
+use crate::behind::{self, Behind};
 use crate::builtin;
 use crate::error::{Error, ErrorList, Source, locate};
 use crate::schema::*;
@@ -94,6 +95,8 @@ pub(crate) struct DirectiveEntry {
     pub(crate) mentioned: Origin,
     /// Where it was first extended before anything defined it.
     pub(crate) extended: Option<Origin>,
+    /// Whether code enforces it, and where: on everything, or on certain types.
+    enforced: Option<Option<Vec<TypeId>>>,
 }
 
 /// Builds a [`Schema`]: made by [`Schema::builder`], and ended by [`build`].
@@ -145,6 +148,8 @@ pub struct SchemaBuilder {
     /// Whether an extension of a type that nothing defines is its definition.
     pub(crate) extensions_define: bool,
     pub(crate) errors: Vec<Error>,
+    /// The names of the directives that are said to do nothing.
+    pub(crate) ignored: Vec<String>,
     /// The texts that could not be read. What else is wrong may only follow from that.
     pub(crate) unread: Vec<Error>,
     /// What a layer above holds the schema to, once it is whole.
@@ -169,6 +174,7 @@ impl SchemaBuilder {
             schema_defined: false,
             extensions_define: false,
             errors: Vec::new(),
+            ignored: Vec::new(),
             unread: Vec::new(),
             checks: Vec::new(),
             sources: Vec::new(),
@@ -335,6 +341,7 @@ impl SchemaBuilder {
             meta: Meta::default(),
             mentioned: origin,
             extended: None,
+            enforced: None,
         });
         self.directive_names.insert(name.into(), id);
         id
@@ -379,6 +386,57 @@ impl SchemaBuilder {
         entry.defined = true;
         entry.meta.origin = origin;
         true
+    }
+
+    /// Says that code enforces `directive`: that there is a rule behind it, which has to say yes
+    /// before what it is applied to is read. With `on` it is for that object type and its fields, and
+    /// this is said again for each that there is a rule for. Without, it is for all of them.
+    ///
+    /// The schema is then held to it. A rule stands before an object type or a field of one, and before
+    /// an interface or a field of one for each object type that implements it. Applied anywhere else,
+    /// or to a type that no rule was said to be for, the directive is an error of the schema.
+    ///
+    /// ```
+    /// use manifold_schema::{DirectiveLocation, Schema};
+    ///
+    /// let mut b = Schema::builder();
+    /// b.document(&"type Query { user: User loan: Loan @own } type User { email: String @own } type Loan { id: ID }".parse().unwrap());
+    /// let own = b.directive("own").location(DirectiveLocation::FieldDefinition).id();
+    /// let user = b.named("User");
+    /// b.enforce(own, Some(user));
+    /// assert_eq!(b.build().unwrap_err()[0].message(), "directive `@own` is applied to field `Query.loan`, and the code has a rule for it about other types, and none about `Query`");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If this builder gave no such number.
+    pub fn enforce(&mut self, directive: DirectiveId, on: Option<TypeId>) -> &mut Self {
+        assert!(directive.index() < self.directives.len(), "the builder has no directive with this number");
+        let enforced = &mut self.directives[directive.index()].enforced;
+        match (on, enforced) {
+            (None, enforced) => *enforced = Some(None),
+            (Some(ty), Some(Some(types))) => types.push(ty),
+            (Some(ty), enforced @ None) => *enforced = Some(Some(vec![ty])),
+            // It is for every type already.
+            (Some(_), Some(None)) => {}
+        }
+        self
+    }
+
+    /// Says that the directive named `name` does nothing in the server that this is the code of: it is
+    /// for somebody else who reads the schema, or for nobody. This is for a schema that the code is
+    /// held to ([`build_as`](SchemaBuilder::build_as)), which has to define the directive, and where
+    /// each that is neither enforced nor ignored is an error. A name may come with its `@`.
+    pub fn ignore(&mut self, name: &str) -> &mut Self {
+        self.ignored.push(name.strip_prefix('@').unwrap_or(name).to_owned());
+        self
+    }
+
+    /// What code enforces, by the names of the directives.
+    pub(crate) fn enforced(&self) -> HashMap<Box<str>, Behind> {
+        let types = |types: &Vec<TypeId>| types.iter().map(|ty| self.types[ty.index()].name.clone()).collect();
+        let behind = |directive: &DirectiveEntry| directive.enforced.as_ref().map(|on| (directive.name.clone(), Behind::Code(on.as_ref().map(types))));
+        self.directives.iter().filter_map(behind).collect()
     }
 
     /// Says that operations of type `operation` start at the object type `ty`.
@@ -443,7 +501,13 @@ impl SchemaBuilder {
     /// it. If something is, every error comes back, not only the first.
     pub fn build(mut self) -> Result<Schema, ErrorList> {
         let checks = std::mem::take(&mut self.checks);
-        let Checked { schema, sources, .. } = self.checked()?;
+        let enforced = self.enforced();
+        let Checked { schema, origins, sources } = self.checked()?;
+        let mut errors = behind::check(&schema, &origins, &sources, &enforced, false);
+        if !errors.is_empty() {
+            locate(&mut errors, &sources);
+            return Err(ErrorList::new(errors));
+        }
         verified(schema, checks, &sources)
     }
 

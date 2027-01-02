@@ -1,9 +1,10 @@
 //! Whether the code of a server fits the schema that it is to serve.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use manifold_syntax::{OperationType, TypeKind};
 
+use crate::behind::{self, Behind};
 use crate::build::{Assembled, Assembler, Checked, Origin, Origins, SchemaBuilder, article, located, verified};
 use crate::change::{Levels, called};
 use crate::error::{Error, ErrorList, Source, locate};
@@ -28,14 +29,21 @@ impl SchemaBuilder {
     ///   not be: the code takes any number of its fields then, and is given one;
     /// - operations start where the schema says. The code says the same, or nothing.
     ///
-    /// What the code says for readers is not looked at, descriptions, deprecations and directives,
-    /// nor are the fields that it gives an interface. The code need not be a schema by itself.
+    /// What the code says for readers is not looked at, descriptions, deprecations and the directives
+    /// that it applies, nor are the fields that it gives an interface. The code need not be a schema by
+    /// itself.
     ///
-    /// `missing` names what the code does not have yet: an object type, `User`, or a field of one,
-    /// `User.posts`. A type that is missing may be missing in a union and an interface too. What is
-    /// named and is there, or is no such thing of the schema, does not fit either, so this says
-    /// exactly what is missing. Of a type that is missing and that nothing in the code leads to,
-    /// nothing has to be said.
+    /// A directive that the schema applies and that the specification does not define has to have a
+    /// rule in the code ([`enforce`](SchemaBuilder::enforce)), which takes the arguments that it has,
+    /// as the resolver of a field does. What one does that nobody enforces cannot be seen from outside,
+    /// so it is not passed over, unless the code says that it does nothing
+    /// ([`ignore`](SchemaBuilder::ignore)).
+    ///
+    /// `missing` names what the code does not have yet: an object type, `User`, a field of one,
+    /// `User.posts`, or the rule of a directive, `@hasRole`. A type that is missing may be missing in a
+    /// union and an interface too. What is named and is there, or is no such thing of the schema, does
+    /// not fit either, so this says exactly what is missing. Of a type that is missing and that nothing
+    /// in the code leads to, nothing has to be said.
     ///
     /// A type has the number that `contract` gives it. So that numbers which this builder gave are
     /// the schema's, it has to have given the same: it names the types of `contract` first, in
@@ -74,6 +82,9 @@ impl SchemaBuilder {
         checks.extend(self.take_checks());
         let Checked { schema, origins, sources } = contract.checked()?;
         self.read_whole()?;
+        let (behind, mut ignored) = (self.enforced(), std::mem::take(&mut self.ignored));
+        ignored.sort_unstable();
+        ignored.dedup();
         // Which root types the code says, in a definition of its schema or in an extension.
         let told = self.roots.map(|root| root.is_some());
         // What is wrong with the code by itself is about its own texts.
@@ -85,6 +96,7 @@ impl SchemaBuilder {
         fit.missing(&missing);
         fit.roots(told);
         fit.types();
+        fit.directives(behind, &ignored);
         if errors.is_empty() {
             fit.numbers();
         }
@@ -135,7 +147,7 @@ impl<'a> Fit<'a> {
 
     /// What is said to be missing has to be a part of the schema, and to be missing.
     fn missing(&mut self, names: &[String]) {
-        for name in names {
+        for name in names.iter().filter(|name| !name.starts_with('@')) {
             let (ty, field) = name.split_once('.').map_or((&**name, None), |(ty, field)| (ty, Some(field)));
             let object = self.schema.type_named(ty).filter(|ty| !ty.is_built_in());
             let problem = match (object, field) {
@@ -152,6 +164,38 @@ impl<'a> Fit<'a> {
             };
             self.wrong(None, format!("`{name}` cannot be missing: {problem}"));
         }
+    }
+
+    /// What is behind the directives of the schema: the rules that the code has, which are `behind`
+    /// some, and what is said of the others. The names come without the `@`.
+    fn directives(&mut self, mut behind: HashMap<Box<str>, Behind>, ignored: &[String]) {
+        let (schema, code) = (self.schema, self.code);
+        let mut enforced: Vec<Box<str>> = behind.keys().cloned().collect();
+        enforced.sort_unstable();
+        for name in &enforced {
+            let (Some(directive), Some(own)) = (schema.directive_named(name), code.directive_named(name)) else {
+                self.wrong(None, format!("directive `@{name}` has a rule in the code, and is not in the schema"));
+                continue;
+            };
+            self.inputs(directive.arguments(), own.arguments(), |argument| format!("argument `@{name}({argument}:)`"));
+        }
+        let mut missing: Vec<&str> = self.missing.iter().filter_map(|name| name.strip_prefix('@')).collect();
+        missing.sort_unstable();
+        let missing = missing.into_iter().map(|name| (name, "missing", Behind::Missing));
+        for (name, what, nothing) in missing.chain(ignored.iter().map(|name| (&**name, "ignored", Behind::Ignored))) {
+            let problem = match (schema.directive_named(name), behind.get(name)) {
+                (None, _) => "the schema does not define it",
+                (Some(directive), _) if directive.is_built_in() => "it is built in",
+                (_, Some(Behind::Code(_))) => "the code has a rule for it",
+                (_, Some(_)) => "it is said to be missing",
+                (Some(_), None) => {
+                    behind.insert(name.into(), nothing);
+                    continue;
+                }
+            };
+            self.wrong(None, format!("`@{name}` cannot be {what}: {problem}"));
+        }
+        self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, true));
     }
 
     /// Where operations start. `told` is of which the code says it, and does not leave it to the

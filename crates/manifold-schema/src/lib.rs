@@ -44,6 +44,7 @@
 //! | `print` | writing a schema in the language of a type system |
 //! | `change` | what is different between two schemas, and what it does to a client |
 //! | `fit` | whether the code of a server fits the schema that it is to serve |
+//! | `behind` | whether something is behind each directive that a schema applies |
 //! | `value` | constant values: defaults, and the arguments of applied directives |
 //! | `input` | the rules for input, once, for every form a value comes in |
 //! | `ty` | numbers for the things of a schema, and a type where it is referred to |
@@ -55,6 +56,7 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod behind;
 mod build;
 mod builtin;
 mod change;
