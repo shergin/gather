@@ -323,6 +323,11 @@ interface Pet @own { name: String } type Cat implements Pet { name: String } typ
 // Directives for documents
 // ---------------------------------------------------------------------------------------
 
+/// Whether documents apply a directive there, and not a schema.
+fn is_for_clients(location: DirectiveLocation) -> bool {
+    ["QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION", "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION"].contains(&&*location.to_string())
+}
+
 /// One that clients write in their documents is applied nowhere in the schema, and what they write it
 /// for is not done. It is an error where it is defined, unless it is said to do nothing.
 #[test]
@@ -334,9 +339,7 @@ fn directives_for_documents() {
         fits(&text.replace(['‹', '›'], ""), &[("d", Ignored)]);
     }
     // One that only a schema can apply, and does not, does nothing to anybody.
-    for location in DirectiveLocation::ALL.iter().filter(|location| {
-        !location.to_string().starts_with(['Q', 'M', 'V']) && !["SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"].contains(&&*location.to_string())
-    }) {
+    for location in DirectiveLocation::ALL.iter().filter(|location| !is_for_clients(**location)) {
         fits(&with_query(&format!("directive @d on {location}")), &[]);
     }
     // For both, and applied: it is told once, where that is.
@@ -859,7 +862,9 @@ fn random_schemas() {
             let name = directive.name();
             let places = places_of(&schema, name);
             let covered: Vec<&str> = objects.iter().copied().filter(|_| !random.once_in(3)).chain(["__Type"]).collect();
-            let about = match random.below(5) {
+            // What only documents apply can be ignored, and nothing else can be said of it.
+            let of_documents = directive.locations().all(is_for_clients);
+            let about = match if of_documents { 2 + 2 * random.below(2) } else { random.below(5) } {
                 0 => Some(Enforced),
                 1 => Some(on(&covered)),
                 2 => Some(Ignored),
@@ -869,12 +874,8 @@ fn random_schemas() {
             match &about {
                 Some(Ignored) => *told.entry("ignored").or_default() += 1,
                 None => {
-                    let clients = directive.locations().any(|location| {
-                        !location.to_string().contains("DEFINITION") && ["QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"].contains(&&*location.to_string())
-                            || ["FRAGMENT_DEFINITION", "VARIABLE_DEFINITION"].contains(&&*location.to_string())
-                    });
                     let more = match places.len() {
-                        0 if clients => {
+                        0 if directive.locations().any(is_for_clients) => {
                             expected.push(format!("directive `@{name}` is for documents to apply, and nothing is done for one that does: it is to be `ignored`"));
                             *told.entry("for documents").or_default() += 1;
                             continue;
