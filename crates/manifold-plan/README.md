@@ -150,9 +150,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 **A kernel map** is the code of a schema. For every object type it has the Rust type that its
 objects are rows of, and for every field of an object type the kernel that resolves it: a
 `PureKernel` or an `EffectKernel` of `manifold-engine`. `KernelMapBuilder::build` checks it whole,
-and says everything that is missing or does not fit. A field that is selected through an interface
-is resolved by the kernel of the object's own type. A kernel that yields objects for a field of an
-interface or a union says of which type each is, with `object_id`. `__typename` needs no kernel.
+and says everything that is missing or does not fit. A field that nothing resolves yet can be said
+to be missing (`KernelMapBuilder::missing`): it fails for whoever selects it. A field that is
+selected through an interface is resolved by the kernel of the object's own type. A kernel that
+yields objects for a field of an interface or a union says of which type each is, with `object_id`.
+`__typename` needs no kernel.
 
 **A plan** says what the engine is to do for one operation. It has a position for each object type
 that can appear at each place in the response, with the fields that are selected there, in the order

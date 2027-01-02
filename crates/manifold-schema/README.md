@@ -42,9 +42,10 @@ fn main() -> Result<(), ErrorList> {
 
 ## What it does
 
-- **Read.** A text of definitions and extensions becomes a `Schema`. Their order in the text does
-  not matter. `SchemaBuilder::document` takes several texts, each parsed as a `Document`, and code
-  and text can be mixed in one builder.
+- **Read.** A text of definitions and extensions becomes a `Schema`. `SchemaBuilder::files` takes
+  several texts, each with a name, which an error in it has. The order does not matter, in a text or
+  among them. An extension of what nothing defines is an error, or its definition if
+  `SchemaBuilder::extensions_define` says so. Code and text can be mixed in one builder.
 - **Check.** Every rule of the specification's type system section is checked before a schema is
   handed out, so a `Schema` that exists is valid. All errors come back together, and one about a
   text says where in it.
@@ -58,6 +59,11 @@ fn main() -> Result<(), ErrorList> {
   first schema: `Safe`, `Dangerous` if an operation may be answered with something new or mean
   something else, `Breaking` if one is refused. So a server that is to take the place of another
   has one test: the schema of its code breaks no client of the schema that was there.
+- **Hold code to a schema.** `code.build_as(contract, missing)` takes two builders: what a server's
+  code says of itself, and the schema that it is to serve. It returns the schema of `contract`, or
+  everything in which the code does not fit it. A field of the code may promise more than the schema
+  asks, and an argument may take more. What the code does not have yet is named in `missing`.
+  `manifold` serves a schema of files with this.
 
 Every schema has the five built-in scalars, the five built-in directives and the types of
 introspection.

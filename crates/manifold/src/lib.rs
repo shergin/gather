@@ -56,6 +56,9 @@
 //! ([`SchemaBuilder::field`]). [`resolve`] lists the forms a resolver takes, and [`param`]
 //! what it may take besides its parent.
 //!
+//! A schema may also be files in the schema language ([`SchemaBuilder::files`]). They are what is
+//! served then, and the Rust types are held to them.
+//!
 //! What serves a schema comes with a feature, and so does what makes it a part of a federated
 //! graph. None is on by default: this crate brings no runtime unless it is asked to.
 //!
