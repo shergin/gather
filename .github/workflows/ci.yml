@@ -37,6 +37,12 @@ jobs:
       - run: cargo check -p manifold --features http
       - run: cargo check -p manifold --features server
       - run: cargo check -p manifold --features federation
+      - run: cargo check -p manifold --features chrono
+      - run: cargo check -p manifold --features jiff
+      - run: cargo check -p manifold --features rust_decimal
+      - run: cargo check -p manifold --features time
+      - run: cargo check -p manifold --features url
+      - run: cargo check -p manifold --features uuid
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
