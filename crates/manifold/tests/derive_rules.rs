@@ -484,10 +484,15 @@ fn an_interface() {
         id: i32,
     }
     #[derive(Interface)]
-    #[graphql(fields = ["id"], rule = [known, up_to(-9, 1)], description = "What is kept.")]
+    #[graphql(fields = ["id"], rule = [known, up_to(-9, 1), Self::is_shown], description = "What is kept.")]
     enum Pet<'a> {
         Cat(Cat),
         Dog(&'a Dog),
+    }
+    impl Pet<'_> {
+        fn is_shown(viewer: &Viewer) -> bool {
+            viewer.id != -2
+        }
     }
     #[derive(Object)]
     struct Query {
@@ -506,7 +511,7 @@ fn an_interface() {
     denied(&service, NOBODY, "{ cat { id } pets { id } }", &[("not known", 3, r#"["cat"]"#), ("not known", 14, r#"["pets"]"#)], "null", &[]);
     denied(&service, Viewer { id: 2, staff: true }, "{ cat { id } }", &[("not allowed", 3, r#"["cat"]"#)], r#"{"cat":null}"#, &[]);
     let rules = rules_of::<Query>();
-    assert!(rules.contains("\nDog: known, {{closure}}, staff\n") && rules.contains("\nCat: known, {{closure}}\nCat.id: known, {{closure}}\n"), "{rules}");
+    assert!(rules.contains("\nDog: known, {{closure}}, is_shown, staff\n") && rules.contains("\nCat: known, {{closure}}, is_shown\nCat.id: known, {{closure}}, is_shown\n"), "{rules}");
 }
 
 // ---- Generic types ----------------------------------------------------------------------
@@ -603,7 +608,7 @@ fn a_generic_type() {
 #[test]
 fn rules_that_a_macro_passes_on() {
     macro_rules! object {
-        ($name:ident, $type_rule:path, $one:expr, [$($rule:expr),*], $($tokens:tt)*) => {
+        ($name:ident, $type_rule:path, $one:expr, $whole:expr, [$($rule:expr),*], $($tokens:tt)*) => {
             #[derive(Object)]
             #[graphql(rule = $type_rule)]
             struct $name {
@@ -613,6 +618,9 @@ fn rules_that_a_macro_passes_on() {
                 list: Option<i32>,
                 #[graphql(rule = $($tokens)*)]
                 tokens: Option<i32>,
+                // A list that is given as one expression is a list all the same.
+                #[graphql(rule = $whole)]
+                whole: Option<i32>,
             }
             #[resolvers]
             impl $name {
@@ -627,14 +635,14 @@ fn rules_that_a_macro_passes_on() {
             }
         };
     }
-    object!(Query, known, |viewer: &Viewer| viewer.staff, [staff, |_: &Query, viewer: &Viewer| viewer.staff], [known, staff]);
-    let query = || Query { one: Some(1), list: Some(1), tokens: Some(1) };
+    object!(Query, known, |viewer: &Viewer| viewer.staff, [known, staff], [staff, |_: &Query, viewer: &Viewer| viewer.staff], [known, staff]);
+    let query = || Query { one: Some(1), list: Some(1), tokens: Some(1), whole: Some(1) };
     assert_eq!(
         rules_of::<Query>(),
-        "Query: known\nQuery.one: known, {{closure}}\nQuery.list: known, staff, {{closure}}\nQuery.tokens: known, known, staff\nQuery.method: known, {{closure}}\nQuery.listed: known, staff, {{closure}}\n"
+        "Query: known\nQuery.one: known, {{closure}}\nQuery.list: known, staff, {{closure}}\nQuery.tokens: known, known, staff\nQuery.whole: known, known, staff\nQuery.method: known, {{closure}}\nQuery.listed: known, staff, {{closure}}\n"
     );
     let service = of(query());
-    for field in ["one", "list", "tokens", "method", "listed(by: 1)"] {
+    for field in ["one", "list", "tokens", "whole", "method", "listed(by: 1)"] {
         allowed(&service, STAFF, &format!("{{ x: {field} }}"), r#"{"x":1}"#, &[]);
         let response = answered(&service, &context(ADA).0, &format!("{{ x: {field} }}"));
         assert_eq!((response.data, response.errors[0].kind), (br#"{"x":null}"#.to_vec(), ErrorKind::Denied), "{field}");
