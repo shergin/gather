@@ -1,0 +1,11 @@
+extend type User @key(fields: "id") {
+  id: ID! @external
+  name: String @external
+  "What they are greeted with."
+  greeting: String @requires(fields: "name")
+  orders(first: Int! = 1): [Order!]!
+}
+
+extend type Query {
+  recent: [Order!]!
+}

@@ -9,6 +9,7 @@ mod schema_kit;
 
 use manifold::data;
 use manifold::*;
+#[allow(unused_imports)]
 pub use schema_kit::*;
 
 /// The schema of a cinema, as a server had it whose types and methods a tool wrote from it: each
@@ -22,6 +23,11 @@ pub const CINEMA: [(&str, &str); 6] = [
     ("person.graphql", include_str!("cinema/person.graphql")),
     ("search.graphql", include_str!("cinema/search.graphql")),
 ];
+
+/// A subgraph as the first version of the federation has it, in the same habits: with its directives,
+/// which no file defines or links.
+pub const SHOP: [(&str, &str); 3] =
+    [("notes.graphql", include_str!("shop/notes.graphql")), ("order.graphql", include_str!("shop/order.graphql")), ("user.graphql", include_str!("shop/user.graphql"))];
 
 /// A builder whose schema is `text`, in a file named `schema.graphql`.
 pub fn from(text: &str) -> SchemaBuilder {

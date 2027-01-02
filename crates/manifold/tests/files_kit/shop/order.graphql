@@ -1,0 +1,13 @@
+# The orders of a shop. The users are another server's, and are in a file of their own.
+
+extend type Query {
+  order(id: ID!): Order
+}
+
+"What somebody bought."
+type Order @key(fields: "id") @key(fields: "buyer { id } number") {
+  id: ID!
+  number: Int!
+  buyer: User! @provides(fields: "name")
+  total: Int
+}
