@@ -41,14 +41,32 @@ fn code(contract: &SchemaBuilder, says: &str) -> SchemaBuilder {
 
 /// Holds the code that says `says` to the file.
 fn hold(file: &str, says: &str, missing: &[&str]) -> Result<Schema, ErrorList> {
+    hold_ignoring(file, says, missing, &[])
+}
+
+/// The same for code that says that these directives of the file do nothing.
+fn hold_ignoring(file: &str, says: &str, missing: &[&str], ignored: &[&str]) -> Result<Schema, ErrorList> {
     let contract = contract(file);
-    code(&contract, says).build_as(contract, missing)
+    let mut code = code(&contract, says);
+    ignored.iter().for_each(|name| _ = code.ignore(name));
+    code.build_as(contract, missing)
 }
 
 /// The code fits, and what is handed out is the schema of the files.
 #[track_caller]
 fn fits_without(file: &str, says: &str, missing: &[&str]) {
-    let schema = hold(file, says, missing).unwrap_or_else(|errors| panic!("{says}\ndoes not fit\n{file}\n{errors}"));
+    is_served(file, says, hold(file, says, missing));
+}
+
+/// The same for code that says that these directives of the file do nothing.
+#[track_caller]
+fn fits_ignoring(file: &str, says: &str, ignored: &[&str]) {
+    is_served(file, says, hold_ignoring(file, says, &[], ignored));
+}
+
+#[track_caller]
+fn is_served(file: &str, says: &str, held: Result<Schema, ErrorList>) {
+    let schema = held.unwrap_or_else(|errors| panic!("{says}\ndoes not fit\n{file}\n{errors}"));
     assert_eq!(schema.to_string(), contract(file).build().unwrap().to_string());
 }
 
@@ -134,7 +152,7 @@ fn what_the_files_say_is_served() {
     ] {
         let says = if says == SAID { says.to_owned() } else { format!("{says} \"Mine.\" schema {{ query: Query mutation: Change }}") };
         let says = says.replace(r#"name: String! = "x""#, "name: String!");
-        let schema = hold(SAID, &says, &[]).unwrap_or_else(|errors| panic!("{errors}"));
+        let schema = hold_ignoring(SAID, &says, &[], &["mark", "mark2"]).unwrap_or_else(|errors| panic!("{errors}"));
         assert_eq!(schema.to_string(), plain.to_string());
         assert_eq!(plain.changes_to(&schema), []);
         for ty in plain.types() {
@@ -159,7 +177,7 @@ fn builders_of_every_kind() {
     files.define(TypeKind::Object, "T").field("t", TypeRef::new(TypeId::INT));
     let mut own = Schema::builder();
     files.names().for_each(|name| _ = own.named(name));
-    own.files([("code", "type Query { b: Int a(s: S): E }"), ("more", "scalar S type T { t: Int! } enum E { A }")]);
+    own.files([("code", "type Query { b: Int a(s: S): E }"), ("more", "scalar S type T { t: Int! } enum E { A }")]).ignore("d");
     let schema = own.build_as(files, [""; 0]).unwrap_or_else(|errors| panic!("{errors}"));
     assert_eq!(schema.query_type().fields().iter().map(|field| field.name()).collect::<Vec<_>>(), ["a", "b"]);
     assert_eq!(schema.type_named("T").unwrap().fields().len(), 1);
@@ -252,7 +270,7 @@ fn a_type_with_another_name() {
 /// What belongs to a type of the specification's own is not compared, and cannot be told anew.
 #[test]
 fn types_that_are_built_in() {
-    fits("extend scalar Int @d directive @d on SCALAR", "");
+    fits_ignoring("extend scalar Int @d directive @d on SCALAR", "", &["d"]);
     fits("", "extend scalar Int @d directive @d on SCALAR");
     for (says, message) in
         [("extend type __Type { a: Int }", "type `__Type` is built in, and takes nothing but directives"), ("type Int { a: Int }", "type `Int` is built in, and cannot be defined")]
@@ -964,7 +982,7 @@ fn code_that_is_no_schema() {
         "interface Node { __id: Int } directive @__d on FIELD type Query { node(p: P): Node a: Int } type User implements Node { id: ID! e: E } input P { x: Int! y: E } enum E { A B }",
     ] {
         assert!(says.parse::<Schema>().is_err(), "this is a schema by itself: {says}");
-        fits(file, says);
+        fits_ignoring(file, says, &["d"]);
     }
 }
 
