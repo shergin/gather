@@ -18,10 +18,29 @@ pub fn reference(fields: &str) -> Directive {
 /// this schema [`requires`] or [`provides`] it, or has it in its key.
 ///
 /// The field has to have the type that it has there. The router brings it only where something
-/// needs it, so an object here may be without one, and if its type is non-null the row cannot
-/// keep it as such. Then the row keeps an `Option` that is no field, and a method is the
-/// field: `fn weight(&self) -> Result<f64, &str> { self.weight.ok_or("it was not brought") }` is a
-/// `Float!`.
+/// needs it, so an object here may be without one. If the type is non-null, the struct keeps an
+/// `Option` that is no field, and a method is the field:
+///
+/// ```
+/// use manifold::federation::external;
+/// use manifold::{Id, Object, resolvers};
+///
+/// #[derive(Object)]
+/// struct Product {
+///     id: Id,
+///     #[graphql(skip)]
+///     weight: Option<f64>,
+/// }
+///
+/// #[resolvers]
+/// impl Product {
+///     /// A `Float!`.
+///     #[graphql(directives = external())]
+///     fn weight(&self) -> Result<f64, &'static str> {
+///         self.weight.ok_or("the router did not bring the weight")
+///     }
+/// }
+/// ```
 pub fn external() -> Directive {
     Directive::new("external")
 }

@@ -189,10 +189,10 @@ impl SubgraphBuilder {
     ///
     /// ```
     /// # use manifold::federation::Subgraph;
-    /// # use manifold::{Id, Loaded, Loader, Object, Schema, Value};
+    /// # use manifold::{Id, Loaded, Loader, Object, Schema};
     /// # #[derive(Object)] struct Query { products: i32 }
     /// # #[derive(Object)] struct Maker { id: Id }
-    /// # #[derive(Object)] struct Product { id: Id, sku: String, maker: Maker, price: Option<f64> }
+    /// # #[derive(Object)] struct Product { id: Id, sku: String, maker: Maker }
     /// # macro_rules! loader { ($name:ident, $key:ty) => {
     /// #     struct $name;
     /// #     impl Loader for $name {
@@ -201,7 +201,7 @@ impl SubgraphBuilder {
     /// #         async fn load(&self, keys: &[$key]) -> Vec<Loaded<Product>> { keys.iter().map(|_| Loaded::Missing).collect() }
     /// #     }
     /// # } }
-    /// # loader!(ProductById, Id); loader!(ProductBySku, (String, Id)); loader!(PricedProduct, Value);
+    /// # loader!(ProductById, Id); loader!(ProductBySku, (String, Id));
     /// # let mut b = Schema::builder();
     /// # let query = b.register::<Query>();
     /// # let subgraph =

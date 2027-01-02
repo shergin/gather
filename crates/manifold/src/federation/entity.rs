@@ -103,7 +103,7 @@ pub(super) fn is_representation(value: &Value) -> Result<(), String> {
 #[diagnostic::on_unimplemented(
     message = "`{V}` is not one object of an entity",
     note = "one object is a row of an object type, `User` or `Arc<User>`, or a value of an enum that derives `Interface`",
-    note = "what a loader does not find is `Loaded::Missing`, and no `Option` is needed for it"
+    note = "no `Option` is needed: what a loader does not find is `Loaded::Missing`, and an `extension` makes an object of whatever the router sends"
 )]
 pub trait EntityKind<V> {
     /// Whether the type is an interface, and each object one of its object types.
