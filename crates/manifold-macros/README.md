@@ -466,6 +466,15 @@ value that `read` refuses is refused before anything runs, with what `read` says
 variable or written in the document. If a value in the document has a variable inside, it is read
 when the field runs, and one that is refused is an error of the field.
 
+`ScalarType` has two more constants, which are `None` unless they are given. `SPECIFIED_BY` is the
+URL of the text that says how the scalar is written, and the schema has it as `@specifiedBy`.
+`DESCRIPTION` is the description, where the type has no documentation to take it from.
+
+The types of some common crates need no derive. They are scalars with a feature of `manifold`:
+times, dates and durations, UUIDs, URLs and decimals. The [section on scalars in the
+guide](https://github.com/shergin/manifold/blob/HEAD/docs/guide.md#scalars) lists them, and shows two
+more scalars of one's own.
+
 **`InputObject`** is for a struct with named fields. Each field is of a type that implements
 `manifold::InputType`: a scalar, an enum, another input object, and an `Option`, a `Maybe`, a `Vec`
 or a `Box` of those. A field that is neither an `Option` nor a `Maybe` and has no default has to be
@@ -730,7 +739,8 @@ value of an enum: `ByTitle` is `BY_TITLE`, `HttpError` and `HTTPError` are `HTTP
 is `RGB8`. An object type, an enum, a union, an interface and an input object have the name of their
 Rust type. That of an object type with type parameters [starts with theirs](#type-parameters). The
 option `name` gives another name, which is taken as it is written, but for a type parameter in
-braces. The name of a scalar is `ScalarType::NAME`.
+braces. The name of a scalar is `ScalarType::NAME`, unless the schema gives it another with
+`SchemaBuilder::register_scalar_as`.
 
 Documentation comments are descriptions in the schema: those of a type that is in the schema, of its
 fields or values, of methods, of parameters that are arguments, and of the fields of a struct of
