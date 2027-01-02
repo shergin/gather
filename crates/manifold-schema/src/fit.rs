@@ -71,8 +71,8 @@ impl SchemaBuilder {
         let Assembled { schema: code, origins: said, errors, .. } = Assembler::run(self);
 
         let missing: Vec<String> = missing.into_iter().map(|name| name.as_ref().to_owned()).collect();
-        let mut fit = Fit { schema: &schema, code: &code, origins: &origins, sources: &sources, missing: &missing, errors };
-        fit.missing();
+        let mut fit = Fit { schema: &schema, code: &code, origins: &origins, sources: &sources, missing: missing.iter().map(String::as_str).collect(), errors };
+        fit.missing(&missing);
         fit.roots(said.roots_said);
         fit.types();
         fit.numbers();
@@ -92,7 +92,7 @@ struct Fit<'a> {
     code: &'a Schema,
     origins: &'a Origins,
     sources: &'a [Source],
-    missing: &'a [String],
+    missing: HashSet<&'a str>,
     errors: Vec<Error>,
 }
 
@@ -117,12 +117,12 @@ impl<'a> Fit<'a> {
     }
 
     fn is_missing(&self, name: &str) -> bool {
-        self.missing.iter().any(|missing| missing == name)
+        self.missing.contains(name)
     }
 
     /// What is said to be missing has to be a part of the schema, and to be missing.
-    fn missing(&mut self) {
-        for name in self.missing {
+    fn missing(&mut self, names: &[String]) {
+        for name in names {
             let (ty, field) = name.split_once('.').map_or((&**name, None), |(ty, field)| (ty, Some(field)));
             let object = self.schema.type_named(ty).filter(|ty| !ty.is_built_in());
             let problem = match (object, field) {

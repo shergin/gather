@@ -141,7 +141,10 @@ const WRONG: [(&str, &str, &[&str]); 43] = [
     (
         "a_load_of_leaves_for_an_object",
         r#"b.field(query, "user", user, |_: &Query, names: Lookup<Names>| names.load(1));"#,
-        &["this does not resolve a field of `Query` declared as `Object<User>`", "a load, `fn(&Query, ..) -> Load<L>` or `-> Find<L>`, resolves a field that a function which returns `&L::Value` does"],
+        &[
+            "this does not resolve a field of `Query` declared as `Object<User>`",
+            "a load, `fn(&Query, ..) -> Load<L>` or `-> Find<L>`, resolves a field that a function which returns `&L::Value` does",
+        ],
     ),
     ("a_load_of_objects_for_a_leaf", r#"b.field(query, "user", STRING, |_: &Query, users: Lookup<Users>| users.load(1));"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
     (

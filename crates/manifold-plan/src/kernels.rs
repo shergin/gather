@@ -380,8 +380,10 @@ impl KernelMapBuilder {
     fn fill(&mut self) {
         let schema = self.schema.clone();
         let missing = std::mem::take(&mut self.missing);
+        let mut is_missing = vec![false; self.own.len()];
+        missing.iter().for_each(|field| is_missing[field.index()] = true);
         for ty in resolved(&schema) {
-            if self.rows[ty.id().index()].is_none() && ty.fields().iter().all(|field| missing.contains(&field.id())) {
+            if self.rows[ty.id().index()].is_none() && ty.fields().iter().all(|field| is_missing[field.id().index()]) {
                 self.give_rows(ty.id(), RowType::of::<Nobody>(), ty.name());
             }
         }
