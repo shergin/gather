@@ -23,7 +23,7 @@ one more than a request has.
 | `src/schema.rs` | the types of the schema and their resolvers: what the example is about |
 | `src/rules.rs` | who is asking, and who may read what: a loan is for the reader who has the book, and lending is for librarians |
 | `src/loaders.rs` | lookups by key, one call for all the objects that ask: for one row, and for all the rows that belong to a key. The store answers in an order of its own, and the loaders put that in the order of the keys |
-| `src/date.rs` | `Date`, a scalar of the schema's own |
+| `src/date.rs` | `Date`, a scalar of the schema's own. The date of a common crate [needs none of this](https://github.com/shergin/manifold/blob/HEAD/docs/guide.md#scalars) |
 | `src/app.rs` | the handler: who is let in, the context of a request, what it may use, the log with its times, and the codes of errors |
 | `src/store.rs` | the data, each row in an `Arc` that the answers share, and who is told of a new review |
 | `src/main.rs` | the address, and the server until Ctrl-C |
