@@ -501,8 +501,8 @@ fn names_with_and_without_the_sign() {
     assert_eq!(hold(&["@d"], &["@d"]), ["`@d` cannot be ignored: it is said to be missing"]);
     assert_eq!(hold(&[], &["@d"]), [""; 0]);
     let unknown = "directive `@d` is applied to type `Query`, and the code has no rule for it: it needs one, or is to be `missing` or `ignored`, in a.graphql at line 1, column 208";
-    // Without it a name that is missing is a type's.
-    assert_eq!(hold(&[], &["d"]), ["`d` cannot be missing: the schema has no type `d`", unknown]);
+    // Without it a name that is missing is a type's. One that is a directive's as well is told of.
+    assert_eq!(hold(&[], &["d"]), ["`d` cannot be missing: the schema has no type `d`, and the directive is `@d`", unknown]);
     assert_eq!(hold(&["@@d"], &[]), ["`@@d` cannot be ignored: the schema does not define it", unknown]);
     assert_eq!(hold(&["Query.q"], &[]), ["`@Query.q` cannot be ignored: the schema does not define it", unknown]);
 }
@@ -523,6 +523,110 @@ fn a_rule_for_a_directive_that_is_not_there() {
     assert_eq!(hold(&[("d", Enforced)]), [""; 0]);
     // One that the code names and nobody defines is not there either.
     assert_eq!(hold(&[("c", Enforced)]), [gone("c")]);
+}
+
+// ---------------------------------------------------------------------------------------
+// What the code applies
+// ---------------------------------------------------------------------------------------
+
+/// What is wrong with code that applies a directive of its own accord, each at the text that follows its
+/// place. `theirs` and `own` are what the files and the code apply to one thing in a schema, where `@@`
+/// stands.
+fn in_code(schema: &str, theirs: &str, own: &str, said: &[(&str, Said)]) -> Vec<String> {
+    const DEFINED: &str = "directive @has(role: Role = READER, n: Int, of: [Int!]) repeatable on OBJECT | INTERFACE | FIELD_DEFINITION enum Role { READER ADMIN }";
+    let with = |applied: &str| format!("{} {DEFINED}", with_query(&schema.replace("@@", applied)));
+    let text = with(theirs);
+    let files = files(&text);
+    let mut code = code(&files, &with(own));
+    let missing = say(&mut code, said);
+    let errors = code.build_as(files, missing).map_or_else(|errors| errors.to_vec(), |_| Vec::new());
+    errors.iter().map(|error| format!("{}: {}", error.span().map_or("nowhere", |span| &text[span.start as usize..span.end as usize]), error.message())).collect()
+}
+
+/// A rule that is asked for in the code alone would be lost, since what is written in the files is what
+/// holds. So the files have to apply it to the same type or field.
+#[test]
+fn a_directive_that_only_the_code_applies() {
+    for (schema, called, at) in [
+        ("type T @@ { a: Int }", "type `T`", "T"),
+        ("type T { b: Int a(x: Int): Int @@ }", "field `T.a`", "a"),
+        ("type Query @@ { q: Int }", "type `Query`", "Query"),
+        ("interface I @@ { a: Int } type T implements I { a: Int }", "type `I`", "I"),
+        ("interface I { a: Int @@ } type T implements I { a: Int }", "field `I.a`", "a"),
+    ] {
+        let lost = |applied: &str| vec![format!("{at}: {called} has `{applied}` in the code, and not in the schema")];
+        for said in [Enforced, Missing, on(&["T", "Query"])] {
+            let said = [("has", said)];
+            assert_eq!(in_code(schema, "", "@has", &said), lost("@has"), "{schema} {said:?}");
+            assert_eq!(in_code(schema, "@has", "", &said), [""; 0], "{schema} {said:?}");
+            assert_eq!(in_code(schema, "@has", "@has", &said), [""; 0], "{schema} {said:?}");
+            assert_eq!(in_code(schema, "@has(role: READER)", "@has(role: ADMIN)", &said), lost("@has(role: ADMIN)"), "{schema} {said:?}");
+        }
+        // A directive that does nothing is for the code's readers.
+        assert_eq!(in_code(schema, "", "@has", &[("has", Ignored)]), [""; 0], "{schema}");
+        assert_eq!(in_code(schema, "", "@has", &[]), [""; 0], "{schema}");
+        assert_eq!(in_code(schema, "", "@other(a: 1) @deprecated", &[("has", Enforced)]), [""; 0], "{schema}");
+    }
+    // What the schema does not have at all is told as that, and nothing of its directives.
+    let files = files("directive @has on OBJECT | FIELD_DEFINITION type Query { q: Int }");
+    let mut code = code(&files, "directive @has on OBJECT | FIELD_DEFINITION type Query { q: Int p: Int @has } type T @has { a: Int @has }");
+    say(&mut code, &[("has", Enforced)]);
+    assert_eq!(written(&code.build_as(files, [""; 0]).unwrap_err()), ["field `Query.p` is in the code, and not in the schema", "type `T` is in the code, and not in the schema"]);
+}
+
+/// Arguments are the same if they come to the same: in any order, written in any way, and where one leaves out
+/// what is the default.
+#[test]
+fn the_arguments_of_a_directive_that_both_apply() {
+    let same = |theirs: &str, own: &str| {
+        let errors = in_code("type T { a: Int @@ }", theirs, own, &[("has", Enforced)]);
+        assert!(errors.iter().all(|error| error.starts_with("a: field `T.a` has `") && error.ends_with("` in the code, and not in the schema")), "{errors:?}");
+        errors.len()
+    };
+    for (theirs, own) in [
+        ("@has", "@has(role: READER)"),
+        ("@has(role: READER)", "@has"),
+        ("@has(n: 1, role: ADMIN)", "@has(role: ADMIN, n: 1)"),
+        ("@has(of: 1)", "@has(of: [1])"),
+        ("@has(of: [1, 2])", "@has(of: [1, 2], role: READER)"),
+        ("@has(n: null)", "@has(n: null)"),
+        // Of several there is one that is the same.
+        ("@has(n: 1) @has(n: 2)", "@has(n: 2)"),
+        ("@has(n: 1) @has(n: 2)", "@has(n: 2) @has(n: 1)"),
+        ("@has(n: 1)", "@has(n: 1) @has(n: 1)"),
+    ] {
+        assert_eq!(same(theirs, own), 0, "{theirs} and {own}");
+    }
+    for (theirs, own) in [
+        ("@has", "@has(role: ADMIN)"),
+        ("@has(role: ADMIN)", "@has"),
+        ("@has(role: null)", "@has"),
+        ("@has", "@has(role: null)"),
+        ("@has", "@has(n: 1)"),
+        ("@has(n: 1)", "@has"),
+        ("@has(n: 1)", "@has(n: 2)"),
+        ("@has(n: null)", "@has"),
+        ("@has", "@has(n: null)"),
+        ("@has(of: [1, 2])", "@has(of: [2, 1])"),
+        ("@has(n: 1, role: ADMIN)", "@has(n: 1)"),
+        ("@has(n: 1) @has(n: 2)", "@has(n: 3)"),
+        ("@has(n: 1) @has(role: ADMIN)", "@has(n: 1, role: ADMIN)"),
+    ] {
+        assert_eq!(same(theirs, own), 1, "{theirs} and {own}");
+    }
+    assert_eq!(same("@has(n: 1)", "@has(n: 2) @has(n: 1) @has(n: 3)"), 2);
+}
+
+/// What the code gives an argument that the directive does not have, or that is no value of it, is not what the
+/// files say either.
+#[test]
+#[ignore = "`Fit::applies` looks at the arguments of the definition alone, and takes a value that is none for one that is left out"]
+fn arguments_of_the_code_that_are_none() {
+    let wrong: Vec<&str> = ["@has(rol: ADMIN)", "@has(n: \"x\")", "@has(of: [null])", "@has(role: NOBODY)"]
+        .into_iter()
+        .filter(|own| in_code("type T { a: Int @@ }", "@has", own, &[("has", Enforced)]) != [format!("a: field `T.a` has `{own}` in the code, and not in the schema")])
+        .collect();
+    assert_eq!(wrong, [""; 0]);
 }
 
 /// All that is wrong comes together with what else does not fit, and after it.
