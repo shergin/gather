@@ -623,6 +623,9 @@ impl<'a> Planner<'a> {
         let name = self.schema.type_definition(object).name();
         let rows = self.map.rows(object).ok_or_else(|| Error::new(format!("type `{name}` has no rows in the kernel map")).at(at))?;
         let pos = self.builder.position(object_id(object), rows);
+        if let Some(rules) = self.map.rules_of_type(object) {
+            self.builder.rules(pos, rules.clone());
+        }
         let mut levels = 1;
         // The field each group was made, with the combinations it is emitted under so far.
         let mut made: Vec<Option<(PlanField, Vec<u32>)>> = groups.iter().map(|_| None).collect();
@@ -742,6 +745,8 @@ impl<'a> Planner<'a> {
         if let Some(rows) = self.map.introspection().filter(|_| written.is_meta() || parent.is_built_in()) {
             field = field.artifact(rows.clone());
         }
+        // What the map has for introspection, and for a type that answers its name, has none.
+        field = field.rules(self.map.rules_of_field(definition.id()).iter().cloned());
         if under != 0 {
             field = field.when(when);
         }
@@ -771,12 +776,16 @@ impl<'a> Planner<'a> {
         let mut builder = PlanBuilder::new();
         builder.name(called(operation));
         let pos = builder.position(object_id(object), rows);
+        if let Some(rules) = self.map.rules_of_type(object) {
+            builder.rules(pos, rules.clone());
+        }
         let field = builder.field(self.map.kernels(), pos, key, Ty::SCALAR, source.kernel).name(format!("{}.{}", parent.name(), own.name()));
         let field = match (self.map.reader(own.id()), recipe.constant()) {
             (Some(reader), _) => reader.give(field, recipe),
             (None, Some(arguments)) => field.args(arguments),
             (None, None) => field.args_from(recipe),
         }
+        .rules(self.map.rules_of_field(own.id()).iter().cloned())
         .id();
         let location = Location::of(operation.set.source(), at.start);
         builder.place(field, When::ALWAYS, Place { line: location.line, column: location.column });

@@ -84,8 +84,8 @@ impl Service {
         &self.kernels
     }
 
-    /// What `context` lacks of the context values and loaders that the schema's resolvers
-    /// take, whichever fields a request selects: each as a sentence, and none if it has
+    /// What `context` lacks of the context values and loaders that the schema's resolvers and
+    /// rules take, whichever fields a request selects: each as a sentence, and none if it has
     /// them all. A request that selects a field whose resolver takes what its context has
     /// not panics before anything runs. This says so when a server starts, for the context
     /// that it means to give its requests.
@@ -93,7 +93,7 @@ impl Service {
     /// It goes by what the resolvers say they take. A value that one reads through its
     /// `FieldCx` instead is not known before the field runs, and is not listed here.
     pub fn lacking(&self, context: &manifold_engine::Context) -> Vec<String> {
-        self.kernels.kernels().lacking(context)
+        self.kernels.lacking(context)
     }
 
     /// Answers one request: the operation named `operation` of `document`, or its only one

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use manifold_engine::{
     Context, EffectKernel, Enumeration, ErrorKind, Failure, FieldCx, FieldRef, Flow, Frame, Kernel, KernelId, KernelSet, Manifest, ObjectId, PureKernel, Recipe, Requirement, Row, RowType,
-    Yield,
+    RuleKernel, Yield,
 };
 use manifold_schema::{FieldId, OperationType, Schema, TypeDefinition, TypeId, TypeKind};
 
@@ -58,6 +58,12 @@ pub struct KernelMap {
     rows: Box<[Option<RowType>]>,
     /// By the number of a type, for object types: the kernel that answers `__typename`.
     typenames: Box<[Option<KernelId>]>,
+    /// By the number of a type, for object types: what has to say yes before an object of the type
+    /// is there.
+    type_rules: Box<[Option<Arc<[RuleKernel]>>]>,
+    /// By the number of a field: what has to say yes before the field is read. Those of its own, and
+    /// then those of the object type that it returns which ask about the request.
+    field_rules: Box<[Vec<RuleKernel>]>,
     /// By the number of a field, for the fields of the subscription type: the kernel that
     /// opens a subscription to the field.
     sources: Box<[Option<Entry>]>,
@@ -92,6 +98,8 @@ impl KernelMap {
             missing: Vec::new(),
             rows: vec![None; types],
             typenames: vec![None; types],
+            type_rules: vec![Vec::new(); types],
+            field_rules: Vec::new(),
             entries: None,
             introspection: true,
             errors: Vec::new(),
@@ -114,6 +122,34 @@ impl KernelMap {
     /// The kernels, as the engine takes them when it executes a plan.
     pub fn kernels(&self) -> &KernelSet {
         &self.kernels
+    }
+
+    /// What `context` lacks of the values that the schema's kernels and rules need, whichever
+    /// fields a request selects: each as a sentence, and none if it has them all. What one of them
+    /// reads and does not say in its manifest is not known here.
+    pub fn lacking(&self, context: &Context) -> Vec<String> {
+        let mut lacking = self.kernels.lacking(context);
+        let of_types = self.type_rules.iter().flatten().flat_map(|rules| rules.iter());
+        for rule in of_types.chain(self.field_rules.iter().flatten()) {
+            let mut manifest = Manifest::default();
+            rule.describe(&mut manifest);
+            for one in manifest.lacking(context) {
+                if !lacking.contains(&one) {
+                    lacking.push(one);
+                }
+            }
+        }
+        lacking
+    }
+
+    /// What has to say yes before an object of type `object` is there, if anything does.
+    pub(crate) fn rules_of_type(&self, object: TypeId) -> Option<&Arc<[RuleKernel]>> {
+        self.type_rules.get(object.index())?.as_ref()
+    }
+
+    /// What has to say yes before `field` is read.
+    pub(crate) fn rules_of_field(&self, field: FieldId) -> &[RuleKernel] {
+        self.field_rules.get(field.index()).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn field(&self, field: FieldId) -> Option<Entry> {
@@ -178,6 +214,8 @@ pub struct KernelMapBuilder {
     missing: Vec<FieldId>,
     rows: Vec<Option<RowType>>,
     typenames: Vec<Option<KernelId>>,
+    type_rules: Vec<Vec<RuleKernel>>,
+    field_rules: Vec<Vec<RuleKernel>>,
     /// The kernels that answer `__schema` and `__type`, once the query type has its rows.
     entries: Option<[KernelId; 2]>,
     /// Whether the schema is to answer for itself.
@@ -362,6 +400,49 @@ impl KernelMapBuilder {
         self
     }
 
+    /// Says what has to say yes before an object of `object`, an object type, is there, besides what
+    /// was said before: `rule` is asked about each that a field returns, however it is reached, as
+    /// itself, in a list, or as one of an interface or a union, about each event of a subscription
+    /// that is one, and about the object that an operation starts at. Where it says no there is an
+    /// error and no object, not even its `__typename`.
+    ///
+    /// A rule that asks about the request is also asked before any field that is declared as the
+    /// type, so that nothing is looked up for a request that may see none of it.
+    ///
+    /// It is for object types only. One that is meant for an interface is said of each object type
+    /// that implements it.
+    pub fn type_rule(&mut self, object: TypeId, rule: RuleKernel) -> &mut Self {
+        let is_object = object.index() < self.rows.len() && {
+            let ty = self.schema.type_definition(object);
+            ty.kind() == TypeKind::Object && !ty.is_built_in()
+        };
+        match is_object {
+            true => self.type_rules[object.index()].push(rule),
+            false => self.errors.push(Error::new("a rule is given for something that is not an object type of the schema")),
+        }
+        self
+    }
+
+    /// Says what has to say yes before `field`, a field of an object type, is read, besides what was
+    /// said before. A rule that asks about the request is asked before anything is done for the
+    /// field. One that asks about the object is asked about each object that the field is of, and its
+    /// kernel is given those that are told yes, and charged for them alone.
+    ///
+    /// Rules are asked in the order they are given, those about the request first. For a field of the
+    /// subscription type they are asked when a subscription to it is opened, which is refused if one
+    /// says no, and again for each event.
+    pub fn field_rule(&mut self, field: FieldId, rule: RuleKernel) -> &mut Self {
+        if !self.own.get(field.index()).is_some_and(|own| *own) {
+            self.errors.push(Error::new("a rule is given for something that is not a field of an object type of the schema"));
+            return self;
+        }
+        if self.field_rules.len() <= field.index() {
+            self.field_rules.resize_with(field.index() + 1, Vec::new);
+        }
+        self.field_rules[field.index()].push(rule);
+        self
+    }
+
     /// Says that nothing resolves `field`, a field of an object type, yet. It is in the schema,
     /// and fails for whoever selects it, with an error that says so; a subscription to it is
     /// refused. An object type whose every field is missing needs no rows, and a service needs no
@@ -499,8 +580,21 @@ impl KernelMapBuilder {
                 }
             }
         }
+        self.hold_rules();
         if !self.errors.is_empty() {
             return Err(ErrorList::new(self.errors));
+        }
+        // A rule about the request that stands before a type is asked before each field that returns
+        // it, after the field's own.
+        for field in resolved(&schema).flat_map(|ty| ty.fields()) {
+            let of_type = self.type_rules[field.ty().named().index()].iter().filter(|rule| matches!(rule, RuleKernel::Request(_)));
+            let of_type: Vec<RuleKernel> = of_type.cloned().collect();
+            if !of_type.is_empty() {
+                if self.field_rules.len() <= field.id().index() {
+                    self.field_rules.resize_with(field.id().index() + 1, Vec::new);
+                }
+                self.field_rules[field.id().index()].extend(of_type);
+            }
         }
         // The query type has its rows, or the map would not be built.
         let introspection = self.entries.filter(|_| self.introspection).map(|entries| (entries, Arc::new(Introspection::new(schema.clone()))));
@@ -515,10 +609,34 @@ impl KernelMapBuilder {
             readers: self.readers.into(),
             rows: self.rows.into(),
             typenames: self.typenames.into(),
+            type_rules: self.type_rules.into_iter().map(|rules| (!rules.is_empty()).then(|| rules.into())).collect(),
+            field_rules: self.field_rules.into(),
             sources: self.sources.into(),
             enumerations: enumerations.into(),
             introspection,
         })
+    }
+}
+
+impl KernelMapBuilder {
+    /// Checks that each rule asks about rows of the type that it stands before, or whose field it
+    /// does.
+    fn hold_rules(&mut self) {
+        let schema = self.schema.clone();
+        let mut wrong = |what: String, object: TypeId, rule: &RuleKernel| {
+            let (Some(asked), Some(rows)) = (rule.row_type(), self.rows[object.index()]) else { return };
+            if asked != rows {
+                let message = format!("a rule of {what} asks about rows of type `{}`, and `{}` has rows of type `{}`", asked.name(), schema.type_definition(object).name(), rows.name());
+                self.errors.push(Error::new(message));
+            }
+        };
+        for ty in resolved(&schema) {
+            self.type_rules[ty.id().index()].iter().for_each(|rule| wrong(format!("type `{}`", ty.name()), ty.id(), rule));
+            for field in ty.fields() {
+                let rules = self.field_rules.get(field.id().index()).map_or(&[][..], Vec::as_slice);
+                rules.iter().for_each(|rule| wrong(format!("field `{}.{}`", ty.name(), field.name()), ty.id(), rule));
+            }
+        }
     }
 }
 
