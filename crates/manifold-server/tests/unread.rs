@@ -28,6 +28,7 @@ const LATE: &str = "the server could not say in time whether it takes this reque
 const NOWHERE: &str = "there is nothing at this path";
 const STRANGER: &str = "say who you are";
 const FAILED: &str = "the server failed to answer this request";
+const CODED: &str = "the body of the request is compressed, and this server does not read such a body";
 
 /// How much is read past at most.
 const MOST: usize = 16 << 20;
@@ -63,17 +64,19 @@ fn kit() -> (Kit, Route<Door>) {
 type Way = Option<(&'static str, &'static str)>;
 
 /// The ways to be answered before the body is read to its end, and the answers.
-const WAYS: [(Way, u16, &str); 5] = [
-    (Some(("x-refused", "/graphql")), 401, STRANGER),
-    (Some(("x-late", "/graphql")), 503, LATE),
-    (Some(("x-wrong", "/graphql")), 500, FAILED),
-    (Some(("x-other", "/other")), 404, NOWHERE),
+const WAYS: [(Way, u16, &str); 6] = [
+    (Some(("x-refused: yes", "/graphql")), 401, STRANGER),
+    (Some(("x-late: yes", "/graphql")), 503, LATE),
+    (Some(("x-wrong: yes", "/graphql")), 500, FAILED),
+    (Some(("x-other: yes", "/other")), 404, NOWHERE),
+    (Some(("content-encoding: gzip", "/graphql")), 415, CODED),
     (None, 413, LONG),
 ];
 
 fn led<B>(way: Way, mut request: Request<B>) -> Request<B> {
     if let Some((header, path)) = way {
-        request.headers_mut().insert(http::HeaderName::from_bytes(header.as_bytes()).unwrap(), "yes".parse().unwrap());
+        let (name, value) = header.split_once(": ").unwrap();
+        request.headers_mut().insert(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
         *request.uri_mut() = path.parse().unwrap();
     }
     request
@@ -181,7 +184,7 @@ async fn a_gate_that_panics_where_it_is_called() {
     let handler = Handler::builder(serve_kit::endpoint().0).gate(Hasty).build();
     let body = Script::new([Step::Data(mebibyte())]);
     let polled = body.polled();
-    Whole::of(soon(handler.handle(led(Some(("x-wrong", "/graphql")), posted(body)))).await).await.says(500, FAILED);
+    Whole::of(soon(handler.handle(led(Some(("x-wrong: yes", "/graphql")), posted(body)))).await).await.says(500, FAILED);
     assert_eq!(polled.load(SeqCst), 2);
 }
 
@@ -219,9 +222,9 @@ async fn response(stream: &mut TcpStream) -> (String, String) {
 }
 
 fn head((way, length): (Way, Option<usize>)) -> String {
-    let (header, path) = way.unwrap_or(("x-none", "/graphql"));
+    let (header, path) = way.unwrap_or(("x-none: yes", "/graphql"));
     let length = length.map_or("Transfer-Encoding: chunked".to_owned(), |length| format!("Content-Length: {length}"));
-    format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{header}: yes\r\n{length}\r\n")
+    format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{header}\r\n{length}\r\n")
 }
 
 /// A client that sends the whole of its body, a few megabytes, before it reads anything. Gives the
