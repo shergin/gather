@@ -340,6 +340,14 @@ impl SchemaBuilder {
         self.directives.iter().filter(|directive| !directive.defined).map(|directive| &*directive.name)
     }
 
+    /// The names of the types that the directive named `name`, without the `@`, is applied to so
+    /// far: for a layer that knows what it means.
+    pub fn types_with<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+        let directive = self.directive_names.get(name).copied();
+        let has = move |ty: &&TypeEntry| ty.meta.applied.iter().any(|applied| Some(applied.directive) == directive);
+        self.types.iter().filter(has).map(|ty| &*ty.name)
+    }
+
     /// Defines the directive named `name`, without the `@`. Its arguments and locations are
     /// added to the draft this returns.
     ///

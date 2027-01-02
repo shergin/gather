@@ -191,7 +191,8 @@ impl Subgraph {
     /// [`Schema::definition`] has them.
     ///
     /// A schema that is made of files ([`SchemaBuilder::files`]) has their texts here, one after
-    /// another, as they are.
+    /// another, as they are. What was said of it in code is not in them: a directive that was
+    /// defined there, say.
     ///
     /// An input object that is `@oneOf` brings the definition of that, without which a graph is
     /// not composed. The graph's own clients are not told of it all the same: to them it is an
@@ -428,15 +429,19 @@ impl SubgraphBuilder {
         // The schema of files has to have what this adds too, and before the code has it: a type
         // has its number from there.
         let files = Self::complete(b, query, &set);
-        Self::fields(b, query, &set, &service);
+        let objects = files.as_ref().map_or_else(|| set.objects(), |files| files.objects.clone());
+        Self::service(b, query, &service);
+        if !objects.is_empty() || files.as_ref().is_some_and(|files| files.has_entities) {
+            Self::entities(b, query, &set, objects);
+        }
 
         let label = b.gives("override", "label");
         // From here on the schema has every directive that anything of it was given.
         b.lower();
         let root = b.data().name(query.id()).to_owned();
-        if let Some((text, missing)) = files {
-            Self::hold(b, root, set.clone(), true, missing);
-            return Self::finish(schema.finish()?, text, &set, &service);
+        if let Some(files) = files {
+            Self::hold(b, root, set.clone(), true, files.missing);
+            return Self::finish(schema.finish()?, files.text, &set, &service);
         }
         // Two things need a later version than the directive has that says them: a label, if the
         // schema does not define an `@override` of its own, and a key on an interface.
@@ -473,7 +478,7 @@ impl SubgraphBuilder {
     fn finish(schema: Schema, mut text: String, set: &EntitySet, service: &Service) -> Result<Subgraph, SchemaError> {
         // The language has this one, and composition takes it only from a text that defines it.
         const ONE_OF: &str = "directive @oneOf";
-        if schema.definition().types().iter().any(|ty| ty.is_one_of()) && !text.contains(ONE_OF) {
+        if schema.definition().types().iter().any(|ty| ty.is_one_of()) && !text.lines().any(|line| line.trim_start().starts_with(ONE_OF)) {
             text += &format!("\n\n{ONE_OF} on INPUT_OBJECT");
         }
         let sdl: Arc<str> = text.into();
@@ -484,38 +489,44 @@ impl SubgraphBuilder {
 
     /// Adds to the schema of files, if there is one, what every subgraph has: the two fields that a
     /// router asks for, and the definitions of the directives of the federation that the files use.
-    /// Returns their text, and what of them is missing.
-    fn complete<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &EntitySet) -> Option<(String, Vec<String>)> {
+    fn complete<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &EntitySet) -> Option<Files> {
         let root = b.data().name(query.id()).to_owned();
-        let objects: Vec<String> = set.objects().into_iter().map(|object| b.data().name(object).to_owned()).collect();
+        let named: Vec<(TypeId, String)> = set.objects().into_iter().map(|object| (object, b.data().name(object).to_owned())).collect();
         let (contract, missing) = b.contract()?;
         let text = contract.texts().collect::<Vec<_>>().join("\n");
+        let missing = missing.to_vec();
+        // An entity that the files do not have at all is told of with what else does not fit them.
+        let (objects, mut names): (Vec<TypeId>, Vec<String>) = named.into_iter().filter(|(_, object)| contract.names().any(|name| name == object)).unzip();
+        // The router goes by the files, and may ask for one that is missing beside others that are
+        // there. It is in the union, or the whole request would be refused.
+        names.extend(contract.types_with("key").filter(|name| missing.iter().any(|missing| missing == name)).map(str::to_owned));
+
         let mut added = format!("type _Service {{ sdl: String! }} extend type {root} {{ _service: _Service! }}");
-        if !objects.is_empty() {
-            added += &format!(" union _Entity = {} scalar _Any extend type {root} {{ _entities({}: [_Any!]!): [_Entity]! }}", objects.join(" | "), Entities::ARGUMENT);
+        if !names.is_empty() {
+            added += &format!(" union _Entity = {} scalar _Any extend type {root} {{ _entities({}: [_Any!]!): [_Entity]! }}", names.join(" | "), Entities::ARGUMENT);
         }
-        // What an extension extends may be in another subgraph, and the query type always is.
-        // The code has the query type already, which no file may have: it is named before the rest.
+        // What an extension extends may be in another subgraph, and the query type always is. The
+        // code has that one already, which no file may have: it is named before the rest.
         contract.extensions_define(true).named(&root);
         // A name of the code that is none in the language is not in the files, which is said of it.
-        if let Ok(added) = added.parse() {
-            contract.document(&added);
+        if added.parse::<data::Document>().is_ok() {
+            contract.files([(directive::ADDED, added)]);
         }
         directive::define_in_files(contract);
-        Some((text, missing.to_vec()))
+        Some(Files { text, missing, objects, has_entities: !names.is_empty() })
     }
 
-    /// Adds the two fields that a router asks a subgraph for, with the types that they take.
-    fn fields<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &Arc<EntitySet>, service: &Arc<Service>) {
+    /// Adds the field that a router asks a subgraph for its text with.
+    fn service<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, service: &Arc<Service>) {
         let ty = b.object::<Service>("_Service");
         b.field(ty, "sdl", STRING.non_null(), Service::sdl);
         let service = service.clone();
         b.field(query, "_service", ty.non_null(), move |_: &P| service.clone());
+    }
 
-        let objects = set.objects();
-        if objects.is_empty() {
-            return;
-        }
+    /// Adds the field that a router asks a subgraph for entities with, which are of the types
+    /// `objects`.
+    fn entities<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &Arc<EntitySet>, objects: Vec<TypeId>) {
         let entity: Type<Member> = b.union("_Entity");
         for object in objects {
             let _ = b.data().ty(entity.id()).member(object);
@@ -525,6 +536,16 @@ impl SubgraphBuilder {
         let entities = Entities { set: set.clone(), query: RowType::of::<P>() };
         b.field(query, "_entities", entity.list().non_null(), entities).argument(Entities::ARGUMENT, any.non_null().list().non_null());
     }
+}
+
+/// What a subgraph that is made of files has of them.
+struct Files {
+    text: String,
+    missing: Vec<String>,
+    /// The object types among the entities of the code that the files have.
+    objects: Vec<TypeId>,
+    /// Whether there is anything that a router may ask for by a key, or will be.
+    has_entities: bool,
 }
 
 /// The one object of the type `_Service`. Its text can only be known when the schema is built,

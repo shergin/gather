@@ -21,7 +21,7 @@ use manifold_syntax::{Location, Span};
 
 use crate::arguments::{ArgumentRecipe, ArgumentSet, Source};
 use crate::error::{Budget, Error, locate, locate_places};
-use crate::kernels::{KernelMap, object_id, objects_of};
+use crate::kernels::{KernelMap, is_nobody, object_id, objects_of};
 use crate::operation::{Condition, FieldRecord, Input, Operation, OperationSet, SelectionRecord, VariableDefinition};
 use crate::subscription::{Event, EventSource, Opening};
 use crate::variables::VariableSet;
@@ -706,6 +706,11 @@ impl<'a> Planner<'a> {
             }
             self.strip(&mut sets, at)?;
             for object in objects_of(returns) {
+                // No object is of a type that has no code yet, beside others in a union or an
+                // interface: what the kernel says of its rows is said of those others.
+                if object.id() != returns.id() && self.map.rows(object.id()).is_some_and(is_nobody) {
+                    continue;
+                }
                 let (child, levels) = self.position(object.id(), sets.clone(), depth + 1 + lists, at)?;
                 children.push(child);
                 below = below.max(1 + lists + levels);

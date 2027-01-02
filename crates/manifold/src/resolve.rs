@@ -947,7 +947,7 @@ pub mod form {
     /// `async fn(Vec<&P>, ..) -> R`.
     pub struct Batch<How, Params>(PhantomData<fn() -> (How, Params)>);
     /// `fn(&P, ..) -> Load<L>`.
-    pub struct Loaded<L, How, Params, Out>(PhantomData<fn() -> L>, PhantomData<fn() -> (How, Params, Out)>);
+    pub struct Loaded<L, How, Params, Out>(PhantomData<fn() -> (L, How)>, PhantomData<fn() -> (Params, Out)>);
     /// An [`EffectKernel`](manifold_engine::EffectKernel) written by hand.
     pub struct Effect;
     /// A [`PureKernel`](manifold_engine::PureKernel) written by hand.

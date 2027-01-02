@@ -377,17 +377,23 @@ impl KernelMapBuilder {
 
     /// Gives every missing field a kernel that fails, and an object type that has no others rows
     /// that there are none of.
-    fn fill(&mut self) {
+    /// Returns which fields are missing, by their numbers.
+    fn fill(&mut self) -> Vec<bool> {
         let schema = self.schema.clone();
-        let missing = std::mem::take(&mut self.missing);
+        let mut missing = std::mem::take(&mut self.missing);
         let mut is_missing = vec![false; self.own.len()];
-        missing.iter().for_each(|field| is_missing[field.index()] = true);
+        missing.retain(|field| !std::mem::replace(&mut is_missing[field.index()], true));
         for ty in resolved(&schema) {
             if self.rows[ty.id().index()].is_none() && ty.fields().iter().all(|field| is_missing[field.id().index()]) {
-                self.give_rows(ty.id(), RowType::of::<Nobody>(), ty.name());
+                self.rows_of(ty.id(), RowType::of::<Nobody>());
             }
         }
         for field in missing {
+            if self.fields[field.index()].is_some() || self.sources[field.index()].is_some() {
+                let message = format!("field `{}` is said to be missing, and is given a kernel", self.name(field));
+                self.errors.push(Error::new(message));
+                continue;
+            }
             let parent = schema.field(field).parent().id();
             // A type with no rows, and with code for some of its fields, is told of by itself.
             let Some(rows) = self.rows[parent.index()] else { continue };
@@ -397,6 +403,7 @@ impl KernelMapBuilder {
                 self.source(field, Kernel::Pure(Box::new(kernel)));
             }
         }
+        is_missing
     }
 
     /// `Type.field`, for a message.
@@ -427,13 +434,13 @@ impl KernelMapBuilder {
     /// yields those of the type its field returns.
     pub fn build(mut self) -> Result<KernelMap, ErrorList> {
         let schema = self.schema.clone();
-        self.fill();
+        let is_missing = self.fill();
         for ty in resolved(&schema) {
             if self.rows[ty.id().index()].is_none() {
                 self.errors.push(Error::new(format!("type `{}` is given no rows", ty.name())));
             }
             for field in ty.fields() {
-                if self.fields[field.id().index()].is_none() {
+                if self.fields[field.id().index()].is_none() && !is_missing[field.id().index()] {
                     self.errors.push(Error::new(format!("field `{}.{}` is given no kernel", ty.name(), field.name())));
                 }
             }
@@ -441,7 +448,7 @@ impl KernelMapBuilder {
         // A subscription is opened by the kernel that its field has for that.
         if let Some(root) = schema.root(OperationType::Subscription) {
             for field in root.fields() {
-                if self.sources[field.id().index()].is_none() {
+                if self.sources[field.id().index()].is_none() && !is_missing[field.id().index()] {
                     let message = format!("field `{}.{}` is given no source: a field of the subscription type has a kernel that opens it", root.name(), field.name());
                     self.errors.push(Error::new(message));
                 }
@@ -477,8 +484,14 @@ impl KernelMapBuilder {
             }
             for object in objects_of(returns) {
                 match self.rows[object.id().index()] {
-                    // No object is of a type that nothing has rows of yet.
-                    Some(rows) if rows != yields && !is_nobody(rows) => {
+                    // No object is of a type that nothing has rows of yet, beside others in a union or an
+                    // interface.
+                    Some(rows) if is_nobody(rows) && object.id() != returns.id() => {}
+                    Some(rows) if is_nobody(rows) => {
+                        let message = format!("the kernel of field `{name}` yields rows of type `{}`, and every field of `{}` is missing", yields.name(), object.name());
+                        self.errors.push(Error::new(message));
+                    }
+                    Some(rows) if rows != yields => {
                         let message = format!("the kernel of field `{name}` yields rows of type `{}`, and `{}` has rows of type `{}`", yields.name(), object.name(), rows.name());
                         self.errors.push(Error::new(message));
                     }

@@ -445,8 +445,11 @@ impl ServiceBuilder {
         let kinds = [(OperationType::Query, "query"), (OperationType::Mutation, "mutation"), (OperationType::Subscription, "subscription")];
         for (root, (operation, said)) in self.roots.iter_mut().zip(kinds) {
             // Nobody has an object of a type that has no code yet.
-            if schema.root(operation).and_then(|ty| self.kernels.rows(ty.id())).is_some_and(is_nobody) {
-                root.get_or_insert_with(|| Box::new(Nobody));
+            if let Some(ty) = schema.root(operation).filter(|ty| self.kernels.rows(ty.id()).is_some_and(is_nobody)) {
+                if root.replace(Box::new(Nobody)).is_some() {
+                    errors.push(Error::new(format!("the service is given an object for a {said} to start at, and every field of `{}` is missing", ty.name())));
+                }
+                continue;
             }
             match (schema.root(operation), &*root) {
                 (Some(ty), Some(root)) => {

@@ -900,14 +900,9 @@ impl SchemaBuilder {
         assert!(builder == 0 || builder == self.number, "this type belongs to another builder");
     }
 
-    /// Defines a type of the code. Each has the number that the files give it, if there are
-    /// files and they have it.
+    /// Defines a type of the code.
     fn define(&mut self, kind: TypeKind, name: &str) -> data::TypeDraft<'_> {
-        if let Some(contract) = &self.contract {
-            let known = self.data.names().len();
-            contract.names().skip(known).for_each(|name| _ = self.data.named(name));
-        }
-        self.data.define(kind, name)
+        self.data().define(kind, name)
     }
 
     /// Takes the schema from files: each a name, which an error in it is to have, and its text in
@@ -1410,6 +1405,11 @@ impl SchemaBuilder {
     /// as directives of the schema's own. With [`files`](SchemaBuilder::files) it is what the Rust
     /// types say, and is held to the schema of the files, which `files` returns.
     pub fn data(&mut self) -> &mut data::SchemaBuilder {
+        // Whatever is named here may be a type of the files, and those have their numbers first.
+        if let Some(contract) = &self.contract {
+            let known = self.data.names().len();
+            contract.names().skip(known).for_each(|name| _ = self.data.named(name));
+        }
         &mut self.data
     }
 

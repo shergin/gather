@@ -199,6 +199,9 @@ const DEFINITIONS: [Definition; 18] = [
     ),
 ];
 
+/// What an error calls the text that is added to the files of a subgraph, as if it were one.
+pub(super) const ADDED: &str = "the definitions of a subgraph";
+
 /// What the first version of the federation has, and marks a type with that is another subgraph's.
 /// `extend type` says the same.
 const EXTENDS: &str = "directive @extends on OBJECT | INTERFACE\n";
@@ -228,19 +231,19 @@ pub(super) fn define_in_files(data: &mut data::SchemaBuilder) {
     if named.contains(&"extends") {
         text += EXTENDS;
     }
-    let mut scalars = Vec::new();
+    // Files that define one directive may have the scalar that another one takes.
+    let mut scalars: Vec<&str> = Vec::new();
+    let has = |scalar: &str| data.names().any(|name| name == scalar);
     for Definition { name, scalar, rest, .. } in DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)) {
         text += &match *name {
             "shareable" => format!("directive @{name} repeatable{rest}\n"),
             "tag" => format!("directive @{name}{rest} | SCHEMA\n"),
             _ => format!("directive @{name}{rest}\n"),
         };
-        scalars.extend(scalar.filter(|scalar| !scalars.contains(scalar)));
+        scalars.extend(scalar.filter(|scalar| !scalars.contains(scalar) && !has(scalar)));
     }
     scalars.iter().for_each(|scalar| text += &format!("scalar {scalar}\n"));
-    if !text.is_empty() {
-        data.document(&text.parse().expect("the definitions are a document"));
-    }
+    data.files([(ADDED, text)]);
 }
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation
