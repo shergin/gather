@@ -406,9 +406,25 @@ pub trait EnumType: Sized + 'static {
 /// #     }
 /// # }
 /// ```
+///
+/// The types of some common crates are scalars already, each with a feature
+/// ([the list](crate#scalars-of-other-crates)).
 pub trait ScalarType: Sized + 'static {
-    /// The name of the scalar in a schema.
+    /// The name of the scalar in a schema, unless the schema gives it another
+    /// ([`SchemaBuilder::register_scalar_as`]).
     const NAME: &'static str;
+
+    /// The URL of the text that says what the scalar's values are and how they are written. The
+    /// schema says it with `@specifiedBy`, and a client finds it by introspection.
+    ///
+    /// Two Rust types that have one name and one such URL are one scalar, and a schema may have
+    /// both. What one of the two reads is a value of it then, and where that is given to the other,
+    /// which does not read it, it is an error of the field.
+    const SPECIFIED_BY: Option<&'static str> = None;
+
+    /// The scalar's description. `derive(Scalar)` takes it from the documentation of the type,
+    /// which comes before this.
+    const DESCRIPTION: Option<&'static str> = None;
 
     /// Reads a value that was given for the scalar, or says what is wrong with it. The
     /// value is as it was given: a number, a string, a list or an object of the schema's
@@ -827,6 +843,9 @@ impl Given {
     }
 }
 
+/// What says whether a value is one that a Rust type reads, and what is wrong with it if not.
+type Reader = fn(&Value) -> Result<(), String>;
+
 /// What gives a kernel map the rows of one object type.
 type Rows = Box<dyn FnOnce(&mut KernelMapBuilder)>;
 
@@ -894,8 +913,11 @@ pub struct SchemaBuilder {
     /// registered as: an object type, an enum, a scalar or an input object. One Rust type
     /// may be an object type and an input object.
     registered: HashMap<(std::any::TypeId, TypeKind), TypeId>,
-    /// The Rust type that each type was registered as first, by the name of the type.
-    named: HashMap<&'static str, &'static str>,
+    /// The Rust type that each type was registered as first, by the name of the type, and where
+    /// it says that it is specified, if it is a scalar that says so.
+    named: HashMap<Box<str>, (&'static str, Option<&'static str>)>,
+    /// What reads a value of each scalar that has Rust types, of which there may be several.
+    readers: HashMap<TypeId, Vec<Reader>>,
     /// The union or the interface of each Rust type that was registered as one, by its name
     /// in the schema and its own name: such a type may borrow, and then has no identity to
     /// be known by. Two types that come to one name in the schema are two types of it, and
@@ -932,6 +954,7 @@ impl SchemaBuilder {
             fields: Vec::new(),
             registered: HashMap::new(),
             named: HashMap::new(),
+            readers: HashMap::new(),
             unions: HashMap::new(),
             alike: Vec::new(),
             introspection: true,
@@ -1100,9 +1123,9 @@ impl SchemaBuilder {
     /// The type named `name`, if another Rust type than `T` is that already. This is then said
     /// to be wrong, once, and nothing is to be added for `T`: it would be said of each value
     /// and field that the two have in common.
-    fn taken<T: ?Sized>(&mut self, name: &'static str) -> Option<TypeId> {
+    fn taken<T: ?Sized>(&mut self, name: &str) -> Option<TypeId> {
         let rust = std::any::type_name::<T>();
-        let other = *self.named.entry(name).or_insert(rust);
+        let (other, _) = *self.named.entry(name.into()).or_insert((rust, None));
         if other == rust {
             return None;
         }
@@ -1238,13 +1261,75 @@ impl SchemaBuilder {
     /// first time this is asked for a type, the scalar is added to the schema; after that,
     /// the same one is returned.
     pub fn register_scalar<T: ScalarType>(&mut self) -> Type<Leaf> {
-        if let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Scalar)) {
-            return self.handle(id);
+        match self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Scalar)) {
+            Some(&id) => self.handle(id),
+            None => self.add_scalar::<T>(T::NAME),
         }
-        let id = match self.taken::<T>(T::NAME) {
-            Some(id) => id,
-            None => self.define(TypeKind::Scalar, T::NAME).check(|value| T::read(value).map(drop)).id(),
+    }
+
+    /// The scalar that the values of the Rust type `T` are of, under another name than the type
+    /// has for it: for a type of another crate, whose name is neither its own nor the
+    /// application's to say.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use manifold::{Object, Schema};
+    ///
+    /// #[derive(Object)]
+    /// struct Query { uptime: Duration }
+    ///
+    /// let mut b = Schema::builder();
+    /// b.register_scalar_as::<Duration>("TimeSpan");
+    /// b.register::<Query>();
+    /// let schema = b.build()?;
+    /// assert!(schema.definition().to_string().contains("uptime: TimeSpan!"));
+    /// # Ok::<(), manifold::SchemaError>(())
+    /// ```
+    ///
+    /// It comes before the types that have a value of `T` in them. A Rust type has one name in a
+    /// schema, so after the first another one is an error of [`build`](SchemaBuilder::build). For
+    /// two scalars with values of one Rust type, one of them has a type of your own.
+    pub fn register_scalar_as<T: ScalarType>(&mut self, name: &str) -> Type<Leaf> {
+        let Some(&id) = self.registered.get(&(std::any::TypeId::of::<T>(), TypeKind::Scalar)) else {
+            return self.add_scalar::<T>(name);
         };
+        let known = self.data.name(id);
+        if known != name {
+            let message = format!("`{}` is the scalar `{known}` already, and cannot be `{name}` too: another name is given before the type is used", std::any::type_name::<T>());
+            self.data.refuse(message);
+        }
+        self.handle(id)
+    }
+
+    fn add_scalar<T: ScalarType>(&mut self, name: &str) -> Type<Leaf> {
+        let same = T::SPECIFIED_BY.is_some() && self.named.get(name).is_some_and(|(_, specified)| *specified == T::SPECIFIED_BY);
+        let taken = if same { None } else { self.taken::<T>(name) };
+        let id = match (taken, same) {
+            (Some(id), _) => id,
+            (None, true) => self.data.named(name),
+            (None, false) => {
+                self.named.insert(name.into(), (std::any::type_name::<T>(), T::SPECIFIED_BY));
+                let mut draft = self.define(TypeKind::Scalar, name);
+                if let Some(url) = T::SPECIFIED_BY {
+                    draft = draft.specified_by(url);
+                }
+                if let Some(description) = T::DESCRIPTION {
+                    draft = draft.description(description);
+                }
+                draft.id()
+            }
+        };
+        if taken.is_none() {
+            // Whichever type comes first: what another one reads is not to be refused for it.
+            let readers = self.readers.entry(id).or_default();
+            readers.push(|value| T::read(value).map(drop));
+            let readers = readers.clone();
+            let _ = self.data.ty(id).check(move |value| {
+                let refused = readers[0](value);
+                if refused.is_ok() || readers[1..].iter().any(|read| read(value).is_ok()) { Ok(()) } else { refused }
+            });
+        }
         self.registered.insert((std::any::TypeId::of::<T>(), TypeKind::Scalar), id);
         self.handle(id)
     }

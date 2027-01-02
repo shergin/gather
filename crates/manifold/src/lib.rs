@@ -68,6 +68,27 @@
 //! | `server` | `manifold::server` | a server on tokio and hyper; it turns `http` on |
 //! | `federation` | `manifold::federation` | a schema as a subgraph of a federated graph: entities, found by their keys |
 //!
+//! # Scalars of other crates
+//!
+//! The types of some common crates are scalars, in what a field returns and in what an argument is,
+//! each crate with the feature of its name. `std::time::Duration` needs none.
+//!
+//! | Scalar | Written as | Types |
+//! |---|---|---|
+//! | `Time` | `"2027-01-02T15:04:05.25Z"`, with an offset, `+01:00`, where the value has one | `chrono::DateTime<Utc>` and `DateTime<FixedOffset>`, `jiff::Timestamp`, `time::OffsetDateTime` and `UtcDateTime` |
+//! | `Date` | `"2027-01-02"` | `chrono::NaiveDate`, `jiff::civil::Date`, `time::Date` |
+//! | `Duration` | `"P1DT2H30M"`, with days of 24 hours. Weeks are read too, and years and months are not | `std::time::Duration`, `chrono::TimeDelta`, `jiff::SignedDuration`, `time::Duration` |
+//! | `UUID` | `"550e8400-e29b-41d4-a716-446655440000"` | `uuid::Uuid` |
+//! | `URL` | `"https://example.com/"` | `url::Url` |
+//! | `Decimal` | `"12.50"`. A number is read too, with all its digits | `rust_decimal::Decimal` |
+//!
+//! A scalar is the same one whichever type has its values, so a schema may have several of them. It
+//! gets another name with [`SchemaBuilder::register_scalar_as`]. Where a default is written for an
+//! argument, it is the text: `#[graphql(default = "PT30S")]`. For a type that is not here, or another way to
+//! write one that is, there is [`ScalarType`].
+//!
+//! # By hand
+//!
 //! Under a schema there is the plan of one operation, which can be put together by hand
 //! too, one field at a time, with [`OperationBuilder`], and run with
 //! [`Operation::execute`]:
@@ -129,6 +150,7 @@ mod output;
 pub mod param;
 pub mod resolve;
 pub mod rule;
+mod scalar;
 mod schema;
 pub mod subscribe;
 mod types;

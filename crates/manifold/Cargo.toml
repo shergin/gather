@@ -17,6 +17,14 @@ http = ["dep:manifold-http"]
 server = ["http", "dep:manifold-server"]
 # A schema as a subgraph of a federated graph: `manifold::federation`.
 federation = []
+# The types of these crates as scalars: times, dates and durations, UUIDs, URLs and decimals. A
+# major version of any of them is part of this crate's interface.
+chrono = ["dep:chrono"]
+jiff = ["dep:jiff"]
+rust_decimal = ["dep:rust_decimal"]
+time = ["dep:time"]
+url = ["dep:url"]
+uuid = ["dep:uuid"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -33,8 +41,18 @@ manifold-macros = { version = "=0.3.0", path = "../manifold-macros" }
 # have this one as a dev-dependency, which Cargo allows.
 manifold-http = { version = "=0.3.0", path = "../manifold-http", optional = true }
 manifold-server = { version = "=0.3.0", path = "../manifold-server", optional = true }
+# Their types alone, without what else they can do: an application asks for that itself.
+chrono = { version = "0.4", default-features = false, optional = true }
+jiff = { version = "1", default-features = false, optional = true }
+rust_decimal = { version = "1", default-features = false, optional = true }
+time = { version = "0.3", default-features = false, optional = true }
+url = { version = "2", default-features = false, optional = true }
+uuid = { version = "1", default-features = false, optional = true }
 
 [dev-dependencies]
+# This crate itself with the scalars of other crates, which its tests and the examples of its
+# documentation have.
+manifold = { path = ".", features = ["chrono", "jiff", "rust_decimal", "time", "url", "uuid"] }
 futures = "0.3"
 # What the server of the readme runs on.
 tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal"] }
