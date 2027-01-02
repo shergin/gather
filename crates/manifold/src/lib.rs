@@ -131,7 +131,7 @@ mod types;
 
 pub use build::{AnyTy, At, Declared, ListTy, ObjectTy, Operation, OperationBuilder, any_of};
 pub use directive::Directive;
-pub use load::{Get, Load, Loaded, Loader, Lookup};
+pub use load::{Find, Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
 pub use resolve::{Leaf, List, Member, Object, OneOf, Resolver, RowKind, Typed, Yielded, by_ref};

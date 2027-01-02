@@ -137,7 +137,7 @@ use std::sync::Arc;
 
 use manifold_engine::{self as engine, AnyRow, EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Kernel, Manifest, ObjectId, PureKernel, Row, RowType, Yield};
 
-use crate::load::{Load, LoadField, Loader};
+use crate::load::{Find, Load, LoadField, Loader};
 use crate::output::Output;
 use crate::param::{AsyncCall, BatchCall, Call, ParamList};
 use crate::schema::{InterfaceType, ObjectType, UnionType};
@@ -926,7 +926,7 @@ impl<K, How, R: Yielded<K, How>, E: Into<Failure>> Batched<K, how::Tried<how::Ro
     note = "a leaf takes `fn(&{P}) -> T` or `async fn(&{P}) -> T` with `T: Output`",
     note = "an object takes a function of `&{P}` that returns `&C` or `C`; a list takes one that returns `&[C]` or `Vec<C>`, or a `Vec` of items: `&C`, `Option` or `Result` of an item, or lists again; `Option` and `Result` of these are accepted; a batch `async fn(Vec<&{P}>)` returns a `Vec` of them",
     note = "a field of an interface or a union whose object types are different Rust types (`Member`) takes a row, `&C` or `C`, of a type that says it is an object type (`ObjectType`, which `derive(Object)` writes); a row of any other type is made the engine's object, `Object::from(&row)`; a Rust enum that derives `Union` or `Interface` is taken by value or by reference; for a list, a `Vec` of these",
-    note = "a load, `fn(&{P}, ..) -> Load<L>`, resolves a field that a function which returns `&L::Value` does",
+    note = "a load, `fn(&{P}, ..) -> Load<L>` or `-> Find<L>`, resolves a field that a function which returns `&L::Value` does",
     note = "an `async` resolver's future must be `Send`; a resolver takes at most four parameters after its parent; a batch takes its parents as `Vec<&{P}>`",
     note = "a closure needs its parameter types written out, and `by_ref(..)` if it returns a borrow of its argument; the module `resolve` lists every form"
 )]
@@ -947,7 +947,7 @@ pub mod form {
     /// `async fn(Vec<&P>, ..) -> R`.
     pub struct Batch<How, Params>(PhantomData<fn() -> (How, Params)>);
     /// `fn(&P, ..) -> Load<L>`.
-    pub struct Loaded<L, How, Params>(PhantomData<fn() -> L>, PhantomData<fn() -> (How, Params)>);
+    pub struct Loaded<L, How, Params, Out>(PhantomData<fn() -> L>, PhantomData<fn() -> (How, Params, Out)>);
     /// An [`EffectKernel`](manifold_engine::EffectKernel) written by hand.
     pub struct Effect;
     /// A [`PureKernel`](manifold_engine::PureKernel) written by hand.
@@ -1100,22 +1100,30 @@ where
 }
 
 /// A load written as data: a function of the parent and typed parameters, usually
-/// `Lookup<L>`, that returns `Load<L>`. The field is resolved as by a resolver that returns a
-/// reference to what the loader found.
-impl<P, K, L, How, Params, F> Resolver<P, K, form::Loaded<L, How, Params>> for F
-where
-    P: 'static,
-    K: Kind + 'static,
-    L: Loader,
-    How: 'static,
-    Params: ParamList + 'static,
-    F: for<'a> Call<'a, P, Params, Out = Load<L>> + 'static,
-    for<'a> &'a L::Value: Yielded<K, How>,
-{
-    fn kernel(self) -> Kernel {
-        Kernel::Effect(Box::new(LoadField::<P, K, L, How, Params, F>(self, PhantomData)))
-    }
+/// `Lookup<L>`, that returns `Load<L>`, or `Find<L>` for what is always there. The field is
+/// resolved as by a resolver that returns a reference to what the loader found.
+///
+/// The two are written out, and not said of whatever is one of them: the compiler then says of a
+/// function that returns neither that it is no resolver, and not what a load would have to be.
+macro_rules! loaded {
+    ($($out:ident),*) => {$(
+        impl<P, K, L, How, Params, F> Resolver<P, K, form::Loaded<L, How, Params, $out<L>>> for F
+        where
+            P: 'static,
+            K: Kind + 'static,
+            L: Loader,
+            How: 'static,
+            Params: ParamList + 'static,
+            F: for<'a> Call<'a, P, Params, Out = $out<L>> + 'static,
+            for<'a> &'a L::Value: Yielded<K, How>,
+        {
+            fn kernel(self) -> Kernel {
+                Kernel::Effect(Box::new(LoadField::<P, K, L, How, Params, $out<L>, F>(self, PhantomData)))
+            }
+        }
+    )*};
 }
+loaded!(Load, Find);
 
 /// A resolver that was lowered already is taken as it is, whatever the field is declared
 /// as: for code that lowers resolvers in one place and declares fields in another, as code

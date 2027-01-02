@@ -43,6 +43,110 @@ pub enum Loaded<V> {
     Failed(Failure),
 }
 
+/// What [`Loader::load`] returns has to be in the order of the keys, and a back end returns rows in
+/// an order of its own. These put them in it.
+///
+/// ```
+/// use manifold::{Loaded, Loader};
+///
+/// struct User { id: i64, name: String }
+/// struct Post { author: i64, title: String }
+///
+/// # struct Db;
+/// # impl Db {
+/// #     async fn users(&self, ids: &[i64]) -> Result<Vec<User>, String> { Ok(vec![]) }
+/// #     async fn posts(&self, authors: &[i64]) -> Result<Vec<Post>, String> { Ok(vec![]) }
+/// # }
+/// struct UserById(Db);
+///
+/// impl Loader for UserById {
+///     type Key = i64;
+///     type Value = User;
+///
+///     async fn load(&self, ids: &[i64]) -> Vec<Loaded<User>> {
+///         match self.0.users(ids).await {
+///             Ok(users) => Loaded::one_by_key(ids, users, |user| user.id),
+///             Err(error) => Loaded::fail_all(ids, error),
+///         }
+///     }
+/// }
+///
+/// struct PostsBy(Db);
+///
+/// impl Loader for PostsBy {
+///     type Key = i64;
+///     type Value = Vec<Post>;
+///
+///     async fn load(&self, authors: &[i64]) -> Vec<Loaded<Vec<Post>>> {
+///         match self.0.posts(authors).await {
+///             Ok(posts) => Loaded::all_by_key(authors, posts, |post| post.author),
+///             Err(error) => Loaded::fail_all(authors, error),
+///         }
+///     }
+/// }
+///
+/// let user = |id, name: &str| User { id, name: name.into() };
+/// let loaded = Loaded::one_by_key(&[1, 2, 3], [user(3, "Cyd"), user(1, "Ada")], |user| user.id);
+/// let names: Vec<Option<&str>> = loaded.iter().map(|user| if let Loaded::Found(user) = user { Some(&*user.name) } else { None }).collect();
+/// assert_eq!(names, [Some("Ada"), None, Some("Cyd")]);
+/// ```
+impl<V> Loaded<V> {
+    /// For each key the row of it among `rows`, which come in any order, each with the key that
+    /// `key` says it has. A key that has no row is [`Missing`](Loaded::Missing). Of two rows with
+    /// one key the first is taken, and a row with a key that was not asked for is dropped.
+    ///
+    /// A row is there for one key. So a key that is there a second time, as it may be for a loader
+    /// that is not [`SHARED`](Loader::SHARED), fails there.
+    pub fn one_by_key<K: Eq + Hash>(keys: &[K], rows: impl IntoIterator<Item = V>, key: impl Fn(&V) -> K) -> Vec<Loaded<V>> {
+        let (places, mut loaded) = places(keys, || Loaded::Missing);
+        for row in rows {
+            if let Some(place @ Loaded::Missing) = places.get(&key(&row)).map(|at| &mut loaded[*at]) {
+                *place = Loaded::Found(row);
+            }
+        }
+        loaded
+    }
+
+    /// The same failure for every key: the back end did not answer.
+    pub fn fail_all<K>(keys: &[K], error: impl Into<Failure>) -> Vec<Loaded<V>> {
+        let failure = error.into();
+        keys.iter().map(|_| Loaded::Failed(failure.clone())).collect()
+    }
+}
+
+impl<V> Loaded<Vec<V>> {
+    /// For each key all the rows of it among `rows`, in the order in which they come there, each
+    /// with the key that `key` says it has. A key that has no rows has an empty list. A row with a
+    /// key that was not asked for is dropped.
+    ///
+    /// A row is there for one key. So a key that is there a second time, as it may be for a loader
+    /// that is not [`SHARED`](Loader::SHARED), fails there.
+    pub fn all_by_key<K: Eq + Hash>(keys: &[K], rows: impl IntoIterator<Item = V>, key: impl Fn(&V) -> K) -> Vec<Loaded<Vec<V>>> {
+        let (places, mut loaded) = places(keys, || Loaded::Found(Vec::new()));
+        for row in rows {
+            if let Some(Loaded::Found(rows)) = places.get(&key(&row)).map(|at| &mut loaded[*at]) {
+                rows.push(row);
+            }
+        }
+        loaded
+    }
+}
+
+/// Where each key is among `keys`, and what each has before there are rows: `empty`, or a failure for
+/// one that was there before.
+fn places<K: Eq + Hash, V>(keys: &[K], empty: impl Fn() -> Loaded<V>) -> (HashMap<&K, usize>, Vec<Loaded<V>>) {
+    let mut places = HashMap::with_capacity(keys.len());
+    let loaded = keys.iter().enumerate().map(|(at, key)| match places.entry(key) {
+        hash_map::Entry::Vacant(place) => {
+            place.insert(at);
+            empty()
+        }
+        hash_map::Entry::Occupied(_) => Loaded::Failed(Failure::from("rows are found by key, and this key is there twice").of_kind(ErrorKind::Mistake)),
+    });
+    let loaded = loaded.collect();
+    (places, loaded)
+}
+
 /// A batched lookup by key. It lives in the request's context.
 ///
 /// A loader is found by its Rust type, so each lookup is a type of its own. A server that
@@ -66,10 +170,15 @@ pub trait Loader: Send + Sync + 'static {
     /// that many left is cut short, and the call is not made.
     const COST: u32 = 0;
 
-    /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order.
+    /// The most keys for one call, for a back end that takes no more at once. Keys that wait
+    /// beyond that go out in further calls, which do not wait for one another, each charged and
+    /// observed by itself. It is at least 1, or the loader does not compile.
+    const MOST: usize = usize::MAX;
+
+    /// Loads `keys`, which are distinct if `SHARED`. One result per key, in order:
+    /// [`Loaded::one_by_key`] and [`Loaded::all_by_key`] put rows in it.
     ///
-    /// Every key that waits is given in one call. A loader that must not ask its back end
-    /// for more than so many at once splits them itself.
+    /// Every key that waits is given in one call, unless there are more than `MOST`.
     fn load<'a>(&'a self, keys: &'a [Self::Key]) -> impl Future<Output = Vec<Loaded<Self::Value>>> + Send + 'a;
 }
 
@@ -167,6 +276,83 @@ pub trait Loader: Send + Sync + 'static {
 /// ```
 pub struct Load<L: Loader>(pub(crate) Asked<L::Key>);
 
+/// A [`Load`] of what is always there: a method that returns it resolves a non-null field,
+/// `author: User!`, where a `Load` resolves one that may be null. What the loader does not find all
+/// the same is then an error of the field, and the object that the field is of is null, or what is
+/// around that.
+///
+/// It is the field that promises this and not the loader, which other fields may ask for what need
+/// not be there. At a field that is a list there is no difference: it is non-null either way, and
+/// empty for a key with nothing under it.
+///
+/// ```
+/// use manifold::{Find, Load, Loaded, Loader, Lookup, Object, Schema, resolvers};
+///
+/// #[derive(Object)]
+/// struct User { name: String }
+///
+/// #[derive(Object)]
+/// struct Post { #[graphql(skip)] author: i64, #[graphql(skip)] editor: Option<i64> }
+///
+/// struct UserById;
+///
+/// impl Loader for UserById {
+///     type Key = i64;
+///     type Value = User;
+///
+///     async fn load(&self, ids: &[i64]) -> Vec<Loaded<User>> {
+///         ids.iter().map(|id| Loaded::Found(User { name: format!("user {id}") })).collect()
+///     }
+/// }
+///
+/// #[resolvers]
+/// impl Post {
+///     /// Every post has one.
+///     fn author(&self, users: Lookup<UserById>) -> Find<UserById> {
+///         users.find(self.author)
+///     }
+///
+///     fn editor(&self, users: Lookup<UserById>) -> Load<UserById> {
+///         self.editor.map_or(users.none(), |id| users.load(id))
+///     }
+/// }
+///
+/// # #[derive(Object)]
+/// # struct Query { posts: Vec<Post> }
+/// let mut b = Schema::builder();
+/// b.register::<Query>();
+/// let schema = b.build()?.definition().to_string();
+/// assert!(schema.contains("author: User!\n") && schema.contains("editor: User\n"));
+/// # Ok::<(), manifold::SchemaError>(())
+/// ```
+pub struct Find<L: Loader>(Load<L>);
+
+/// What [`Lookup::none`] and [`Lookup::fail`] give is a load, and one of these with `into()`.
+impl<L: Loader> From<Load<L>> for Find<L> {
+    fn from(load: Load<L>) -> Find<L> {
+        Find(load)
+    }
+}
+
+/// What a resolver returns for a field that is loaded by `L`: a [`Load`] or a [`Find`]. They differ in
+/// the type that the field has and in nothing that is done.
+pub trait Loads<L: Loader> {
+    #[doc(hidden)]
+    fn load(self) -> Load<L>;
+}
+
+impl<L: Loader> Loads<L> for Load<L> {
+    fn load(self) -> Load<L> {
+        self
+    }
+}
+
+impl<L: Loader> Loads<L> for Find<L> {
+    fn load(self) -> Load<L> {
+        self.0
+    }
+}
+
 /// What a load asks for.
 pub(crate) enum Asked<K> {
     Key(K),
@@ -201,6 +387,11 @@ impl<'a, L: Loader> Lookup<'a, L> {
     /// What is under this key.
     pub fn load(&self, key: L::Key) -> Load<L> {
         Load(Asked::Key(key))
+    }
+
+    /// What is under this key, where there always is something: for a field that is non-null.
+    pub fn find(&self, key: L::Key) -> Find<L> {
+        Find(self.load(key))
     }
 
     /// Nothing, and nothing is loaded: the field is null, and a field that is a list is empty.
@@ -532,7 +723,7 @@ impl<L: Loader> Queue<L> {
 impl<L: Loader> Batcher for Queue<L> {
     fn waiting(&self) -> usize {
         let state = self.lock();
-        state.entries.len() - state.open
+        (state.entries.len() - state.open).min(L::MOST)
     }
 
     /// The loader's name, which is what an application knows it by.
@@ -540,8 +731,9 @@ impl<L: Loader> Batcher for Queue<L> {
         type_name::<L>()
     }
 
-    /// Sends the waiting keys in one call.
+    /// Sends the waiting keys in one call, or as many as one may have.
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool {
+        const { assert!(L::MOST > 0, "a loader takes at least one key in a call: `MOST` is 0") };
         let (first, keys) = {
             let mut state = self.lock();
             let first = state.open;
@@ -550,13 +742,14 @@ impl<L: Loader> Batcher for Queue<L> {
             }
             // The keys are paid for before they are sent. Without the points they stay
             // where they are, and what waits for them is not resolved.
-            let cost = u64::from(L::COST) * (state.entries.len() - first) as u64;
+            let end = first + (state.entries.len() - first).min(L::MOST);
+            let cost = u64::from(L::COST) * (end - first) as u64;
             if cost != 0 && !scope.charge(cost) {
                 return false;
             }
-            state.open = state.entries.len();
-            state.entries[first..].fill(Entry::Sent);
-            (first, state.keys[first..].to_vec())
+            state.open = end;
+            state.entries[first..end].fill(Entry::Sent);
+            (first, state.keys[first..end].to_vec())
         };
         let loader: &'s L = scope.context();
         // The keys live in the future that sends them, for as long as the call takes.
@@ -652,7 +845,7 @@ impl<'a, L: Loader> Future for Get<'a, L> {
 // The kernel for a load written as data.
 // ---------------------------------------------------------------------------------------
 
-pub(crate) struct LoadField<P, K, L, How, Params, F>(pub(crate) F, pub(crate) Sig<P, (K, L, How, Params)>);
+pub(crate) struct LoadField<P, K, L, How, Params, Out, F>(pub(crate) F, pub(crate) Sig<P, (K, L, How, Params, Out)>);
 
 /// What a field of kind `K` is that was given a reference to `value`.
 fn lend<'a, V: 'static, K, How>(value: &'a V, out: Yield<'_, 'a>) -> Flow
@@ -662,14 +855,15 @@ where
     value.yielded(out)
 }
 
-impl<P, K, L, How, Params, F> EffectKernel for LoadField<P, K, L, How, Params, F>
+impl<P, K, L, How, Params, Out, F> EffectKernel for LoadField<P, K, L, How, Params, Out, F>
 where
     P: 'static,
     K: Kind + 'static,
     L: Loader,
     How: 'static,
     Params: ParamList + 'static,
-    F: for<'a> Call<'a, P, Params, Out = Load<L>> + 'static,
+    Out: Loads<L> + 'static,
+    F: for<'a> Call<'a, P, Params, Out = Out> + 'static,
     for<'a> &'a L::Value: Yielded<K, How>,
 {
     fn parent(&self) -> Option<RowType> {
@@ -687,7 +881,7 @@ where
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         // The keys are plain data gathered synchronously. No future exists per row.
-        let keys = (0..frame.len()).map(|row| self.0.call(frame.row(row).get::<P>(), cx).0).collect();
+        let keys = (0..frame.len()).map(|row| self.0.call(frame.row(row).get::<P>(), cx).load().0).collect();
         cx.batcher(Queue::<L>::new).load(frame, keys, lend::<L::Value, K, How>);
     }
 }

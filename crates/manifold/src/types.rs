@@ -10,7 +10,7 @@ use std::sync::Arc;
 use manifold_engine::{Flow, Sink};
 use manifold_schema::Value;
 
-use crate::load::{Load, Loader};
+use crate::load::{Find, Load, Loader};
 use crate::output::{Output, OutputRef};
 use crate::resolve::{Leaf, Member, Object};
 use crate::schema::InterfaceType;
@@ -119,6 +119,19 @@ where
     fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> {
         let found = L::Value::ty(schema);
         if found.written().depth() > 0 { found } else { found.or_null() }
+    }
+}
+
+/// The same of what is always there: the type as the loader's values have it, `User!` for a loader
+/// of `User`s.
+impl<L: Loader> OutputType for Find<L>
+where
+    L::Value: OutputType,
+{
+    type Kind = <L::Value as OutputType>::Kind;
+
+    fn ty(schema: &mut SchemaBuilder) -> Type<Self::Kind> {
+        L::Value::ty(schema)
     }
 }
 

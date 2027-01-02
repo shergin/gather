@@ -88,7 +88,7 @@ pub trait EffectKernel: Send + Sync {
 /// parameters, holds a queue for each and starts one call per queue.
 pub trait Batcher: Any + Send + Sync {
     /// How many things are waiting to be started, and 0 if nothing is: for a loader's queue,
-    /// keys. A [patient](crate::Request::patient) request asks, to know whether there is
+    /// keys. For a batcher that starts a part at a time, as many as the next part has. A [patient](crate::Request::patient) request asks, to know whether there is
     /// anything to let company arrive for. A request that is out of points asks, to know
     /// whether there is anything to refuse. And an observer is told
     /// ([`WorkKind::Batch`](crate::WorkKind::Batch)).
@@ -100,7 +100,8 @@ pub trait Batcher: Any + Send + Sync {
         type_name::<Self>()
     }
 
-    /// Starts what was waiting. Called when the request is quiescent. Returns whether
+    /// Starts what was waiting, or a part of it. Called when the request is quiescent, and so
+    /// again for what is left, as soon as what was started now waits itself. Returns whether
     /// anything was started.
     fn release<'s>(&self, scope: &mut Scope<'_, 's>) -> bool;
 
