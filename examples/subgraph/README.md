@@ -31,7 +31,7 @@ entity, so a server like this is for the router, and not for the clients of the 
 type Product @key(fields: "id") {
   id: ID!
   name: String!
-  discontinued: Boolean
+  discontinued: Boolean!
   rating: Float
   pictures: [Picture!]!
 }
@@ -44,20 +44,21 @@ type Picture @shareable {
 
 | In `src/schema.rs` | What it is there for |
 |---|---|
-| `Product`, an entity by `id` | `products` has it too. Here it gets `reviews`, `rating` and `acceptsReviews` |
-| `Review`, an entity by `id` and by `product { id } author { id }` | it is this server's own, and each of its two keys has a loader |
+| `entity::<ReviewById>` and `entity::<ReviewByAuthor>` | a review is this server's own. It has two keys, `id` and `product { id } author { id }`, and a loader for each |
+| `extension` for `Product` | `products` has the products, and this server adds `reviews`, `rating` and `acceptsReviews` to them. One is made of what the router sends, and nothing is looked up for it |
 | `reference("id")` on `Account` | the author of a review. The router asks another subgraph for more than the id |
-| `external()` on `discontinued` | `products` answers for it |
-| `requires("discontinued")` on `acceptsReviews` | the router brings that value with the product's id, and it goes to the resolver through the loader's key |
+| `external()` on `discontinued` | `products` answers for it, and it is here to be asked for |
+| `requires("discontinued")` on `acceptsReviews` | the router brings that value with the product's id, and the product keeps it for the resolver |
 | `shareable()` on `Picture` | `products` has the same type, for pictures of its own |
 | `overrides("products")` on `rating` | the router asks for it here from now on, while `products` may still have it |
 
 With a label a field is moved bit by bit: `overrides("products").argument("label", "percent(5)")`
 takes 5 percent of the requests for it, and `products` goes on to answer the others.
 
-An external field is to be of the type that it has in the subgraph that answers for it. If
-`products` had `discontinued: Boolean!`, composition would refuse `Boolean` here. The field would
-then be a method that returns a `Result<bool, _>`, and fails if the router did not bring the value.
+An external field is to be of the type that it has in the subgraph that answers for it, and
+composition refuses a nullable one where that is `Boolean!`. But the router brings the value only
+where something needs it. So a `Product` keeps an `Option<bool>`, which is not in the schema, and
+the field `discontinued` is a method that fails where there is none.
 
 ## What a router asks for
 
@@ -89,7 +90,7 @@ curl http://127.0.0.1:8080/graphql -H 'Content-Type: application/json' -d '{
 ```
 
 ```json
-{"data":{"_entities":[{"rating":3.5,"acceptsReviews":true},{"stars":4,"text":"It pours."},{"rating":4,"acceptsReviews":false},null,{"rating":null,"acceptsReviews":false}]}}
+{"data":{"_entities":[{"rating":3.5,"acceptsReviews":true},{"stars":4,"text":"It pours."},{"rating":4,"acceptsReviews":true},null,{"rating":null,"acceptsReviews":false}]}}
 ```
 
 The entities are in the order of the representations. There is no `review-9`, so that one is null. A
@@ -97,10 +98,9 @@ representation that is wrong is null too, and has an error at its place: one of 
 entity here, or one without the fields of a key.
 
 Each loader writes a line to standard error when it is called. These are the lines of that request.
-The three products are one call, and their reviews are another:
+The products themselves need none, and the reviews of all three are one call:
 
 ```text
-ProductById, keys: 3
 ReviewById, keys: 1
 ReviewByAuthor, keys: 1
 ReviewsByProduct, keys: 3

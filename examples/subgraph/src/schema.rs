@@ -5,20 +5,20 @@ use std::sync::Arc;
 use manifold::federation::{Subgraph, external, overrides, reference, requires, shareable};
 use manifold::{Failure, Id, Load, Lookup, Object, Schema, SchemaError, resolvers};
 
-use crate::store::{ProductById, ReviewByAuthor, ReviewById, ReviewsByProduct, Store};
+use crate::store::{ReviewByAuthor, ReviewById, ReviewsByProduct, Store};
 
-/// The schema with its entities, and its text. Each entity is found by a loader, and the function
-/// beside it makes the loader's key of what the router sends.
+/// The schema with its entities, and its text. What the router sends for an entity is its key. A
+/// review is found by it in the store, and a product, which the store has not, is made of it.
 pub fn subgraph() -> Result<Subgraph, SchemaError> {
     let mut b = Schema::builder();
     let query = b.register::<Query>();
     Subgraph::builder()
-        // `discontinued` is not in the key of the entity, and comes with it if the router was asked
-        // for `acceptsReviews`, which requires it.
-        .entity::<ProductById>("id", |product| Ok((product.read("id")?, product.read("discontinued")?)))
         .entity::<ReviewById>("id", |review| review.read("id"))
         // A second key of the same type: an account has one review of a product.
         .entity::<ReviewByAuthor>("product { id } author { id }", |review| Ok((review.within("product")?.read("id")?, review.within("author")?.read("id")?)))
+        // `discontinued` is not in the key. It is there if the router was asked for
+        // `acceptsReviews`, which requires it.
+        .extension("id", |product| Ok(Product { id: product.read("id")?, discontinued: product.read("discontinued")? }))
         .build(b, query)
 }
 
@@ -26,17 +26,20 @@ pub fn subgraph() -> Result<Subgraph, SchemaError> {
 #[derive(Object)]
 pub struct Product {
     pub id: Id,
-    /// Whether it is no longer sold.
-    // The subgraph `products` knows, and the router brings it from there.
-    #[graphql(directives = external())]
-    pub discontinued: Option<bool>,
-    /// Whether a moderator has closed its reviews.
+    /// What the router says of it, where it was asked for something that needs it.
     #[graphql(skip)]
-    pub closed: bool,
+    pub discontinued: Option<bool>,
 }
 
 #[resolvers]
 impl Product {
+    /// Whether it is no longer sold.
+    // `products` answers for this, and it is never null there, so it is not to be null here.
+    #[graphql(directives = external())]
+    fn discontinued(&self) -> Result<bool, &'static str> {
+        self.discontinued.ok_or("the router did not say whether it is discontinued")
+    }
+
     /// What customers say of it, the newest first.
     fn reviews(&self, reviews: Lookup<ReviewsByProduct>) -> Load<ReviewsByProduct> {
         reviews.load(self.id.clone())
@@ -53,11 +56,10 @@ impl Product {
         Ok((!reviews.is_empty()).then(|| f64::from(sum) / reviews.len() as f64))
     }
 
-    /// Whether a new review of it is taken: not if it is no longer sold, or a moderator has
-    /// closed its reviews.
+    /// Whether a new review of it is taken: not if it is no longer sold.
     #[graphql(directives = requires("discontinued"))]
-    fn accepts_reviews(&self) -> Option<bool> {
-        self.discontinued.map(|discontinued| !discontinued && !self.closed)
+    fn accepts_reviews(&self) -> Result<bool, &'static str> {
+        Ok(!self.discontinued()?)
     }
 }
 
@@ -76,8 +78,8 @@ pub struct Review {
 
 #[resolvers]
 impl Review {
-    fn product(&self, products: Lookup<ProductById>) -> Load<ProductById> {
-        products.load((self.product_id.clone(), None))
+    fn product(&self) -> Product {
+        Product { id: self.product_id.clone(), discontinued: None }
     }
 }
 

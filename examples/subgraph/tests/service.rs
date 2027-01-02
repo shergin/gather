@@ -21,24 +21,40 @@ async fn entities(subgraph: &Handler<Context>, of: &str, representations: &[&str
     String::from_utf8(reply.to_json()).unwrap()
 }
 
+/// Two hundred reviews, of which the store has three.
 #[tokio::test]
 async fn many_entities_are_one_call_of_a_loader() {
     let (store, subgraph) = sample();
-    let products: Vec<String> = (0..100).map(|n| format!(r#"{{ "__typename": "Product", "id": "{n}", "discontinued": {} }}"#, n % 2 == 0)).collect();
-    let answer = entities(&subgraph, "... on Product { acceptsReviews }", &products.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    let accepts = [r#"{"acceptsReviews":false},{"acceptsReviews":true}"#; 50].join(",");
-    assert_eq!(answer, format!(r#"{{"data":{{"_entities":[{accepts}]}}}}"#));
+    let reviews: Vec<String> = (1..=200).map(|n| format!(r#"{{ "__typename": "Review", "id": "review-{n}" }}"#)).collect();
+    let answer = entities(&subgraph, "... on Review { stars }", &reviews.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert_eq!(answer, format!(r#"{{"data":{{"_entities":[{{"stars":5}},{{"stars":4}},{{"stars":2}}{}]}}}}"#, ",null".repeat(197)));
     assert_eq!(store.queries(), 1);
 }
 
-/// The products are one call and the reviews of them all another, which two fields share.
+/// Nothing is looked up for a product itself, and two fields share the call for the reviews.
 #[tokio::test]
-async fn the_fields_of_many_entities_share_a_call() {
+async fn the_fields_of_many_products_share_a_call() {
     let (store, subgraph) = sample();
     let products = [r#"{ "__typename": "Product", "id": "kettle" }"#, r#"{ "__typename": "Product", "id": "teapot" }"#];
     let answer = entities(&subgraph, "... on Product { rating reviews { stars } }", &products).await;
     assert_eq!(answer, r#"{"data":{"_entities":[{"rating":3.5,"reviews":[{"stars":2},{"stars":5}]},{"rating":4,"reviews":[{"stars":4}]}]}}"#);
-    assert_eq!(store.queries(), 2);
+    assert_eq!(store.queries(), 1);
+}
+
+/// What a field requires comes with the product. A router always brings it, and without it that
+/// field is an error.
+#[tokio::test]
+async fn a_required_value_is_the_routers() {
+    let (store, subgraph) = sample();
+    let products = [
+        r#"{ "__typename": "Product", "id": "kettle", "discontinued": false }"#,
+        r#"{ "__typename": "Product", "id": "toaster", "discontinued": true }"#,
+        r#"{ "__typename": "Product", "id": "teapot" }"#,
+    ];
+    let answer = entities(&subgraph, "... on Product { acceptsReviews }", &products).await;
+    let error = r#"{"message":"the router did not say whether it is discontinued","locations":[{"line":1,"column":102}],"path":["_entities",2,"acceptsReviews"]}"#;
+    assert_eq!(answer, format!(r#"{{"errors":[{error}],"data":{{"_entities":[{{"acceptsReviews":true}},{{"acceptsReviews":false}},null]}}}}"#));
+    assert_eq!(store.queries(), 0);
 }
 
 /// A type with two keys has a loader for each.

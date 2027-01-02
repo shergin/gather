@@ -17,13 +17,12 @@ pub mod schema;
 pub mod store;
 
 use schema::Query;
-use store::{ProductById, ReviewByAuthor, ReviewById, ReviewsByProduct, Store};
+use store::{ReviewByAuthor, ReviewById, ReviewsByProduct, Store};
 
 /// A handler that answers from `store`. Fails if something is wrong with the schema, or if a
 /// request would lack something that one of its resolvers takes.
 pub fn handler(store: Arc<Store>) -> Result<Handler<Context>, Box<dyn Error>> {
-    let loaders = Context::new().with(ProductById(store.clone())).with(ReviewByAuthor(store.clone())).with(ReviewById(store.clone())).with(ReviewsByProduct(store.clone()));
-    let context = loaders.with(store);
+    let context = Context::new().with(ReviewByAuthor(store.clone())).with(ReviewById(store.clone())).with(ReviewsByProduct(store.clone())).with(store);
     let service = schema::subgraph()?.into_schema().serve().query(Query).build()?;
     let lacking = service.lacking(&context);
     if !lacking.is_empty() {

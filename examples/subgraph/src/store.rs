@@ -8,13 +8,11 @@ use std::time::Duration;
 use manifold::{Id, Loaded, Loader, Resource};
 use tokio::time::sleep;
 
-use crate::schema::{Account, Picture, Product, Review};
+use crate::schema::{Account, Picture, Review};
 
 pub struct Store {
     /// The oldest first.
     reviews: Vec<Arc<Review>>,
-    /// The products whose reviews a moderator has closed.
-    closed: Vec<Id>,
     queries: AtomicUsize,
 }
 
@@ -53,30 +51,16 @@ impl Store {
                 review("review-2", "teapot", "ada", 4, "It pours.", vec![]),
                 review("review-3", "kettle", "bob", 2, "It rusts.", vec![picture]),
             ],
-            closed: vec!["teapot".into()],
             queries: AtomicUsize::new(0),
         }
     }
 }
 
-/// Finds products by their id, each with what the router knows of it: whether it is discontinued.
-pub struct ProductById(pub Arc<Store>);
 /// Finds the review of a product, given first, by an account.
 pub struct ReviewByAuthor(pub Arc<Store>);
 pub struct ReviewById(pub Arc<Store>);
 /// Finds the reviews of a product, the newest first.
 pub struct ReviewsByProduct(pub Arc<Store>);
-
-impl Loader for ProductById {
-    type Key = (Id, Option<bool>);
-    type Value = Product;
-
-    /// There is a product for every id: which ones the shop has is for `products` to say.
-    async fn load(&self, keys: &[Self::Key]) -> Vec<Loaded<Product>> {
-        let product = |(id, discontinued): &Self::Key| Product { id: id.clone(), discontinued: *discontinued, closed: self.0.closed.contains(id) };
-        self.0.query("ProductById", keys, |key| Some(product(key))).await
-    }
-}
 
 impl Loader for ReviewByAuthor {
     type Key = (Id, Id);

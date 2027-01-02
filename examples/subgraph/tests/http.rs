@@ -62,7 +62,7 @@ async fn entities_are_found_by_their_representations() {
     let answer = ask(start().await, &format!(r#"{{ "query": "{document}", "variables": {{ "representations": {representations} }} }}"#)).await;
     let entities = [
         r#"{"stars":4,"product":{"id":"teapot"}}"#,
-        r#"{"rating":4,"acceptsReviews":false}"#,
+        r#"{"rating":4,"acceptsReviews":true}"#,
         "null",
         "null",
         r#"{"rating":3.5,"acceptsReviews":true}"#,
