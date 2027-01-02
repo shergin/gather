@@ -70,6 +70,9 @@ pub struct Outline {
     roots: [Option<String>; 3],
     types: Vec<Type>,
     directives: Vec<Directive>,
+    /// The directives that code can have a rule for: they are applied to object types, to interfaces and
+    /// to the fields of both, and to nothing else.
+    rules: Vec<Directive>,
 }
 
 const SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
@@ -149,7 +152,7 @@ impl fmt::Display for Outline {
             writeln!(f, "{}schema{}{}", self.said.before(), self.said.after(), braced(&roots))?;
         }
         writeln!(f, "directive @mark on {IN_SCHEMAS}\ndirective @note(text: String) repeatable on {IN_SCHEMAS}")?;
-        for directive in &self.directives {
+        for directive in self.directives.iter().chain(&self.rules) {
             let locations: Vec<&str> = directive.locations.iter().map(|location| location.as_str()).collect();
             let repeatable = if directive.repeatable { " repeatable" } else { "" };
             let Directive { name, arguments: given, said, .. } = directive;
@@ -384,8 +387,12 @@ impl Outline {
             let arguments = some(ARGUMENTS, 2, random).into_iter().map(|name| given(name, random_type(&gives, random))).collect();
             directives.push(Directive { name: name.to_owned(), arguments, repeatable: random.maybe(), locations, said: Said::default() });
         }
+        let rules = [("own", vec![]), ("role", vec![given("of", "String!".to_owned()), given("any", "[Int]".to_owned())])].map(|(name, arguments)| {
+            let locations = vec![DirectiveLocation::Object, DirectiveLocation::Interface, DirectiveLocation::FieldDefinition];
+            Directive { name: name.to_owned(), repeatable: !arguments.is_empty(), arguments, locations, said: Said::default() }
+        });
         let subscription = random.maybe().then(|| "Subscription".to_owned());
-        Outline { said: Said::default(), roots: [Some("Query".to_owned()), Some("Mutation".to_owned()), subscription], types, directives }
+        Outline { said: Said::default(), roots: [Some("Query".to_owned()), Some("Mutation".to_owned()), subscription], types, directives, rules: rules.into() }
     }
 
     /// The names of the types that a field can be of, or that can be given.
@@ -723,26 +730,31 @@ impl Outline {
 
     /// Changes a description, a deprecation or a directive that is applied, of anything.
     fn change_what_is_said(&mut self, random: &mut Random) {
-        let mut all: Vec<(&mut Said, bool)> = vec![(&mut self.said, false)];
+        // With whether it can be deprecated, and whether a rule can stand before it.
+        let mut all: Vec<(&mut Said, bool, bool)> = vec![(&mut self.said, false, false)];
         for ty in &mut self.types {
-            all.push((&mut ty.said, false));
+            let guarded = matches!(ty.kind, TypeKind::Object | TypeKind::Interface);
+            all.push((&mut ty.said, false, guarded));
             for field in &mut ty.fields {
-                all.push((&mut field.said, true));
-                all.extend(field.arguments.iter_mut().map(|argument| (&mut argument.said, true)));
+                all.push((&mut field.said, true, guarded));
+                all.extend(field.arguments.iter_mut().map(|argument| (&mut argument.said, true, false)));
             }
-            all.extend(ty.given.iter_mut().map(|field| (&mut field.said, true)));
-            all.extend(ty.values.iter_mut().map(|(_, said)| (said, true)));
+            all.extend(ty.given.iter_mut().map(|field| (&mut field.said, true, false)));
+            all.extend(ty.values.iter_mut().map(|(_, said)| (said, true, false)));
         }
         for directive in &mut self.directives {
-            all.push((&mut directive.said, true));
-            all.extend(directive.arguments.iter_mut().map(|argument| (&mut argument.said, true)));
+            all.push((&mut directive.said, true, false));
+            all.extend(directive.arguments.iter_mut().map(|argument| (&mut argument.said, true, false)));
         }
         let count = all.len();
         for _ in 0..8 {
-            let (said, deprecable) = &mut all[random.below(count)];
+            let (said, deprecable, guarded) = &mut all[random.below(count)];
             match random.below(3) {
                 0 => said.description = random.pick(&[None, Some("one"), Some("other")]),
                 1 if *deprecable => said.deprecated = random.pick(&[None, Some("old"), Some("bad"), Some("")]),
+                _ if *guarded && random.maybe() => {
+                    said.marks = random.pick(&[&["@own"][..], &["@role(of: \"a\")"], &["@own", "@mark"], &["@role(of: \"a\", any: 1)", "@own", "@role(of: \"b\")"]]).to_vec();
+                }
                 _ => said.marks = random.pick(&[&[][..], &["@mark"], &["@note(text: \"a\")"], &["@note", "@mark"]]).to_vec(),
             }
         }

@@ -2,7 +2,8 @@
 //! against what is known otherwise: random schemas in random files, with random code for them.
 //!
 //! - The code says what the schema says, but for edits of which each is known to leave code that
-//!   fits, or to leave so many misfits.
+//!   fits, or to leave so many misfits. So it is with the directives that the schema applies, of which
+//!   the code says that they do nothing, that it has a rule for them, or that the rule is missing.
 //! - Or it is the schema after random changes, and then it fits exactly if the differences between
 //!   the two ([`Schema::changes_to`]) are all of kinds that a client of the files cannot tell.
 //!
@@ -60,7 +61,7 @@ impl Drop for Case<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let Case { seed, edits, file, code } = self;
-            eprintln!("in the case of FIT_SEED={seed}, {edits}:\n{}\nand the code:\n{}\nwithout {:?}", file.outline, code.outline, code.missing);
+            eprintln!("in the case of FIT_SEED={seed}, {edits}:\n{}\nand the code:\n{}\nwithout {:?}, and with {:?}", file.outline, code.outline, code.missing, code.behind);
         }
     }
 }
@@ -83,6 +84,18 @@ fn hold(file: &File, code: &Code, random: &mut Random) -> Result<(), ErrorList> 
     let (contract, mut own) = (builder(), Schema::builder());
     contract.names().for_each(|name| _ = own.named(name));
     own.document(&parse(&code.outline.to_string()));
+    for (name, behind) in &code.behind {
+        let directive = own.directive_named(name);
+        match behind {
+            Behind::Ignored if random.maybe() => _ = own.ignore(name),
+            Behind::Ignored => _ = own.ignore(&format!("@{name}")),
+            Behind::Rule => _ = own.enforce(directive, None),
+            Behind::Rules(types) => types.iter().for_each(|ty| {
+                let ty = own.named(ty);
+                own.enforce(directive, Some(ty));
+            }),
+        }
+    }
     match own.build_as(contract, &code.missing) {
         Ok(schema) => {
             assert_eq!(file.schema.changes_to(&schema), [], "the schema is that of the files");
@@ -97,7 +110,9 @@ fn hold(file: &File, code: &Code, random: &mut Random) -> Result<(), ErrorList> 
                 let Some(span) = error.span() else { continue };
                 let text = &files[error.document().expect("it is in a text")];
                 let at = &text[span.start as usize..span.end as usize];
-                assert!(error.message().contains(at.split([' ', ':']).next_back().unwrap()), "it is at what it names: {error}, and that is {at}");
+                // A directive where it is applied is there with its arguments.
+                let named = if at.starts_with('@') { at.split('(').next() } else { at.split([' ', ':']).next_back() };
+                assert!(error.message().contains(named.unwrap()), "it is at what it names: {error}, and that is {at}");
                 assert_eq!(error.file(), Some(&*format!("{}.graphql", error.document().unwrap())));
             }
             Err(errors)
@@ -224,6 +239,25 @@ fn several_edits() {
     }
 }
 
+/// Of a type that the code does not have and that nothing in it leads to, nothing has to be said: neither
+/// that it is missing, nor that it has no rule.
+#[test]
+#[ignore = "the directives of a type that is out of reach are held against the code's rules unless the type is said to be missing"]
+fn a_type_out_of_reach_needs_no_rule() {
+    let directive = "directive @own on FIELD_DEFINITION";
+    let mut contract = Schema::builder();
+    contract.files([("files.graphql", format!("{directive} type Query {{ a: Int @own }} type Lost {{ b: Int @own }}"))]);
+    let mut code = Schema::builder();
+    contract.names().for_each(|name| _ = code.named(name));
+    code.document(&parse(&format!("{directive} type Query {{ a: Int }}")));
+    let (own, query) = (code.directive_named("own"), code.named("Query"));
+    code.enforce(own, Some(query));
+    let nothing: [&str; 0] = [];
+    if let Err(errors) = code.build_as(contract, nothing) {
+        panic!("{errors}");
+    }
+}
+
 // ---- Changes that are not ---------------------------------------------------------------
 
 /// Whether a difference between the schema and the code, which is a schema as well, is one that
@@ -276,7 +310,7 @@ fn case_of_changes(seed: u64, tally: &mut Tally) {
         // Most of the changes are misfits, so that often none is made that would be.
         let gentle = count > 1 && random.maybe();
         let (outline, schema) = file.outline.changed(count, &mut random, |schema| !gentle || file.schema.changes_to(schema).iter().all(|change| may_be(change, &file, schema)));
-        let code = Code { outline, missing: Vec::new() };
+        let code = Code { outline, ..Code::of(&file) };
         let _case = Case { seed, edits: format!("{count} changes"), file: &file, code: &code };
         let changes = file.schema.changes_to(&schema);
         let misfits: Vec<&Change> = changes.iter().filter(|change| !may_be(change, &file, &schema)).collect();

@@ -12,11 +12,25 @@ pub struct File {
     pub schema: Schema,
 }
 
-/// What a server's code says of itself, and what it says to be missing.
+/// What a server's code says of itself, what it says to be missing, and what it says of the directives
+/// of the schema.
 #[derive(Clone)]
 pub struct Code {
     pub outline: Outline,
     pub missing: Vec<String>,
+    /// By the names of the directives. One that is missing is there by its name, `@own`.
+    pub behind: Vec<(String, Behind)>,
+}
+
+/// What code says to be behind a directive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// Nothing, and that is known.
+    Ignored,
+    /// A rule, for whatever it is applied to.
+    Rule,
+    /// Rules for these object types, and for no others.
+    Rules(Vec<String>),
 }
 
 /// In how many things the code does not fit after an edit.
@@ -31,7 +45,7 @@ pub enum Misfits {
 type Edit = fn(&mut Code, &File, &mut Random) -> Option<Misfits>;
 
 /// The kinds of edit after which the code fits as it did before.
-pub const FITTING: [(&str, Edit); 13] = [
+pub const FITTING: [(&str, Edit); 16] = [
     ("a field is null less often", Code::null_less_often),
     ("an input takes null more often", Code::takes_null_more_often),
     ("a default is not said", Code::default_not_said),
@@ -45,10 +59,13 @@ pub const FITTING: [(&str, Edit); 13] = [
     ("a field is missing, and is named", Code::field_missing),
     ("an object type is missing, and is named", Code::type_missing),
     ("a type is not there, and nothing leads to it", Code::type_out_of_reach),
+    ("a directive has a rule", Code::rule),
+    ("a directive has rules for the types that it is applied to", Code::rules_for_types),
+    ("the rule of a directive is missing, and is named", Code::rule_missing),
 ];
 
 /// The kinds of edit after which the code does not fit, whatever it was before.
-pub const MISFITTING: [(&str, Edit); 32] = [
+pub const MISFITTING: [(&str, Edit); 38] = [
     ("a field is null more often", Code::null_more_often),
     ("an input takes null less often", Code::takes_null_less_often),
     ("a field is of another type", Code::field_of_another_type),
@@ -81,6 +98,12 @@ pub const MISFITTING: [(&str, Edit); 32] = [
     ("operations start elsewhere", |code, file, random| code.other_root(file, true, random)),
     ("operations start that the schema has not", |code, file, random| code.other_root(file, false, random)),
     ("something that is not missing is named", Code::named_and_not_missing),
+    ("nothing is said of a directive", Code::nothing_said_of_a_directive),
+    ("a directive has rules, and none for a type that it is applied to", Code::no_rule_for_a_type),
+    ("a directive has a rule, and is applied where none can stand", Code::rule_where_none_can_stand),
+    ("two things are said of a directive", Code::two_things_said_of_a_directive),
+    ("something is said of a directive that the schema has not", Code::said_of_no_directive),
+    ("the rule of a directive takes other arguments", Code::rule_with_other_arguments),
 ];
 
 /// What becomes of a thing that has a name.
@@ -202,9 +225,11 @@ fn otherwise(schema: &Schema, ty: TypeRef, value: &Value, random: &mut Random) -
 }
 
 impl Code {
-    /// The code that says what the schema says.
+    /// The code that says what the schema says, and that its directives do nothing.
     pub fn of(file: &File) -> Code {
-        Code { outline: file.outline.clone(), missing: Vec::new() }
+        let names = file.outline.directives.iter().chain(&file.outline.rules).map(|directive| directive.name.clone());
+        let behind = names.chain(["mark", "note"].map(str::to_owned)).map(|name| (name, Behind::Ignored)).collect();
+        Code { outline: file.outline.clone(), missing: Vec::new(), behind }
     }
 
     fn types(&mut self) -> &mut Vec<Type> {
@@ -304,7 +329,7 @@ impl Code {
             input.default = input.default.take().or(theirs.default);
         }
         let mut served = code.outline;
-        served.directives = theirs.directives.clone();
+        (served.directives, served.rules) = (theirs.directives.clone(), theirs.rules.clone());
         for (root, theirs) in served.roots.iter_mut().zip(&theirs.roots) {
             *root = root.take().or_else(|| theirs.clone());
         }
@@ -444,11 +469,14 @@ impl Code {
         FITS
     }
 
+    /// Those that have a rule are defined as the schema has them.
     fn other_directives(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
         match random.maybe() {
             true => self.outline.directives.clear(),
             false => self.outline.change_directive(&file.schema, random),
         }
+        let behind = &self.behind;
+        self.outline.rules.retain(|rule| behind.iter().any(|(name, behind)| *name == rule.name && *behind != Behind::Ignored));
         FITS
     }
 
@@ -497,6 +525,39 @@ impl Code {
         let all = (0..self.outline.types.len()).filter(|at| !self.leads_to(file, &self.outline.types[*at].name)).collect::<Vec<_>>();
         let at = *one_of(&all, random)?;
         self.take_out(at);
+        FITS
+    }
+
+    /// Says that this is behind the directive named `name`, and nothing else, and defines it as the schema
+    /// does.
+    fn stands(&mut self, file: &File, name: &str, behind: Option<Behind>) {
+        self.behind.retain(|(known, _)| known != name);
+        self.missing.retain(|missing| missing.strip_prefix('@') != Some(name));
+        self.behind.extend(behind.map(|behind| (name.to_owned(), behind)));
+        self.outline.rules.retain(|rule| rule.name != name);
+        self.outline.rules.extend(file.outline.rules.iter().find(|rule| rule.name == name).cloned());
+    }
+
+    fn rule(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        self.stands(file, random.pick(&["own", "role"]), Some(Behind::Rule));
+        FITS
+    }
+
+    /// Some of the types need not have one.
+    fn rules_for_types(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let name = random.pick(&["own", "role"]);
+        let mut types: Vec<String> = file.outline.applied(name).into_iter().flatten().flatten().collect();
+        types.push(one_of(&file.outline.objects(), random)?.clone());
+        random.shuffle(&mut types);
+        self.stands(file, name, Some(Behind::Rules(types)));
+        FITS
+    }
+
+    fn rule_missing(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        // One that is applied to nothing, or that only clients apply, can be missing too.
+        let name = random.pick(&["own", "own", "role", "role", "tag", "label"]);
+        self.stands(file, name, None);
+        self.missing.push(format!("@{name}"));
         FITS
     }
 
@@ -682,9 +743,108 @@ impl Code {
         self.missing.push(missing);
         ONE
     }
+
+    /// It is told once, wherever it is applied and however often.
+    fn nothing_said_of_a_directive(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let clients = file.outline.directives.iter().filter(|directive| directive.locations.iter().any(|location| is_in_operations(*location)));
+        let clients = clients.map(|directive| directive.name.as_str());
+        let applied = ["mark", "note", "own", "role"].into_iter().filter(|name| !file.outline.applied(name).is_empty());
+        let name = one_of(&clients.chain(applied).collect::<Vec<_>>(), random)?.to_string();
+        self.stands(file, &name, None);
+        ONE
+    }
+
+    /// It is told wherever it is applied to the type, or to an interface that it implements.
+    fn no_rule_for_a_type(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let name = random.pick(&["own", "role"]);
+        let applied = file.outline.applied(name);
+        let needed: Vec<String> = applied.iter().flatten().flatten().filter(|ty| !self.is_missing(ty)).cloned().collect();
+        let without = one_of(&needed, random)?;
+        let others: Vec<String> = file.outline.objects().into_iter().filter(|other| other != without).collect();
+        self.stands(file, name, Some(Behind::Rules(others)));
+        Some(Misfits::Exactly(applied.iter().flatten().filter(|types| types.contains(without)).count()))
+    }
+
+    /// Whether the rule is there or is missing. It is told wherever that is.
+    fn rule_where_none_can_stand(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let name = random.pick(&["mark", "note"]);
+        let count = file.outline.applied(name).iter().filter(|types| types.is_none()).count();
+        match random.maybe() {
+            true => self.stands(file, name, Some(Behind::Rule)),
+            false => {
+                self.stands(file, name, None);
+                self.missing.push(format!("@{name}"));
+            }
+        }
+        (count > 0).then_some(Misfits::Exactly(count))
+    }
+
+    fn two_things_said_of_a_directive(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let name = random.pick(&["own", "role"]);
+        let (rule, ignored, missing) = random.pick(&[(true, true, false), (true, false, true), (false, true, true)]);
+        self.stands(file, name, rule.then_some(Behind::Rule));
+        self.behind.extend(ignored.then(|| (name.to_owned(), Behind::Ignored)));
+        self.missing.extend(missing.then(|| format!("@{name}")));
+        ONE
+    }
+
+    /// It has none of this name, or it is one that the specification defines.
+    fn said_of_no_directive(&mut self, _: &File, random: &mut Random) -> Option<Misfits> {
+        match (random.pick(&["nothing", "deprecated", "skip"]), random.below(3)) {
+            (name, 0) => self.missing.push(format!("@{name}")),
+            (name, 1) => self.behind.push((name.to_owned(), Behind::Ignored)),
+            _ => self.behind.push(("nothing".to_owned(), Behind::Rule)),
+        }
+        ONE
+    }
+
+    fn rule_with_other_arguments(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        self.stands(file, "role", Some(Behind::Rule));
+        let arguments = &mut self.outline.rules.last_mut().expect("it has the directive").arguments;
+        if random.once_in(3) {
+            arguments[1].ty = random.pick(&["[Int]!", "[Int!]", "Int", "[String]"]).to_owned();
+            return ONE;
+        }
+        let change = random.pick(&[Change::Gone, Change::New, Change::Renamed, Change::Twice]);
+        change.make(arguments, |given| &mut given.name, |_| true, random)
+    }
 }
 
 impl Outline {
+    fn objects(&self) -> Vec<String> {
+        self.types.iter().filter(|ty| ty.kind == TypeKind::Object).map(|ty| ty.name.clone()).collect()
+    }
+
+    /// The places that the directive named `name` is applied to, as often as it is: for each the object
+    /// types that a rule would have to be for, and `None` for one that no rule can stand before.
+    fn applied(&self, name: &str) -> Vec<Option<Vec<String>>> {
+        let mut all = Vec::new();
+        let mut add = |said: &Said, types: Option<&Vec<String>>| {
+            let count = said.marks.iter().filter(|mark| mark[1..].split('(').next() == Some(name)).count();
+            all.extend(std::iter::repeat_n(types.cloned(), count));
+        };
+        add(&self.said, None);
+        for ty in &self.types {
+            let types = match ty.kind {
+                TypeKind::Object => Some(vec![ty.name.clone()]),
+                TypeKind::Interface => Some(self.types.iter().filter(|object| object.kind == TypeKind::Object && object.of.contains(&ty.name)).map(|object| object.name.clone()).collect()),
+                _ => None,
+            };
+            add(&ty.said, types.as_ref());
+            for field in &ty.fields {
+                add(&field.said, types.as_ref());
+                field.arguments.iter().for_each(|argument| add(&argument.said, None));
+            }
+            ty.given.iter().for_each(|field| add(&field.said, None));
+            ty.values.iter().for_each(|(_, said)| add(said, None));
+        }
+        for directive in self.directives.iter().chain(&self.rules) {
+            add(&directive.said, None);
+            directive.arguments.iter().for_each(|argument| add(&argument.said, None));
+        }
+        all
+    }
+
     /// The text of the outline as several files, which are to be read in this order: each thing in
     /// any of them, and some types in parts.
     pub fn files(&self, random: &mut Random) -> Vec<String> {
