@@ -102,19 +102,34 @@ impl<'a> Printer<'a, '_, '_> {
             None => schema.type_named(name).is_none_or(|ty| !self.has_type(ty)),
         });
         let roots: Vec<(OperationType, &str)> = DEFAULT_NAMES.iter().filter_map(|&(operation, _)| Some((operation, root_name(operation)?))).collect();
+        // A definition of a schema has a query type. Without it, this adds to a schema that is
+        // defined elsewhere, or nowhere: an extension, which names the root types that are not
+        // found by their names, and has no place for a description.
+        if roots.first().is_none_or(|(operation, _)| *operation != OperationType::Query) {
+            let roots = if by_default { &[][..] } else { &roots[..] };
+            if roots.is_empty() && schema.directives().is_empty() {
+                return Ok(());
+            }
+            self.gap()?;
+            self.out.write_str("extend schema")?;
+            self.directives(schema.directives())?;
+            return self.roots(roots);
+        }
         if by_default && schema.description().is_none() && schema.directives().is_empty() {
             return Ok(());
         }
         self.gap()?;
-        // A definition of a schema has a query type. Without it, this adds to a schema that is
-        // defined elsewhere, or nowhere.
-        if by_default && roots.first().is_none_or(|(operation, _)| *operation != OperationType::Query) {
-            self.out.write_str("extend schema")?;
-            return self.directives(schema.directives());
-        }
         self.description(schema.description(), "")?;
         self.out.write_str("schema")?;
         self.directives(schema.directives())?;
+        self.roots(&roots)
+    }
+
+    /// The root types between braces, if there are any.
+    fn roots(&mut self, roots: &[(OperationType, &str)]) -> fmt::Result {
+        if roots.is_empty() {
+            return Ok(());
+        }
         self.out.write_str(" {")?;
         for (operation, name) in roots {
             write!(self.out, "\n{STEP}{operation}: {name}")?;
@@ -249,7 +264,8 @@ impl Schema {
     /// is, so the text may not read back as a schema by itself.
     ///
     /// A type whose every field is left out is left out too. Where that is the query type, what is
-    /// applied to the schema is written as an extension of it.
+    /// said of the schema itself is written as an extension of it, since a definition has to
+    /// name a query type.
     ///
     /// ```
     /// use manifold_schema::Schema;
