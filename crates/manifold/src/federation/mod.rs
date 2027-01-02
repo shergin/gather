@@ -305,7 +305,9 @@ impl SubgraphBuilder {
     /// - a type with a `@key` by which it is neither an entity, nor an extension, nor a
     ///   [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
-    /// - a `query` that is not where queries start.
+    /// - a `query` that is not where queries start;
+    /// - a schema that defines a directive `@link` or `@key` of its own. Any other directive of the
+    ///   federation that a schema defines itself is its own.
     pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {
         let b = &mut schema;
         let mut entities = Vec::with_capacity(self.entities.len());
@@ -329,7 +331,7 @@ impl SubgraphBuilder {
         // From here on the schema has every directive that anything of it was given.
         b.lower();
         let interface_key = set.entities.iter().any(|entity| entity.find.is_interface());
-        let mut defined = directive::define(b.data(), interface_key);
+        let mut defined = directive::define(b.data(), !set.entities.is_empty(), interface_key);
         let root = b.data().name(query.id()).to_owned();
         defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
         defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));

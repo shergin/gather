@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 
 use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Scope, Yield};
 use manifold_plan::ArgumentSet;
-use manifold_schema::{self as data, Json, TypeId, TypeRef, Value};
+use manifold_schema::{self as data, Json, TypeId, TypeKind, TypeRef, Value};
 
 use super::key::Key;
 use crate::load::{Get, Loader, Lookup};
@@ -65,7 +65,8 @@ impl<'a> Representation<'a> {
     }
 
     /// All of it, as it came: an object with the fields and `__typename`. It can be compared, as
-    /// any [`Value`] can, so a copy of it can be the key of a loader.
+    /// any [`Value`] can, so a copy of it can be the key of a loader. (The order of the fields
+    /// counts then. A router keeps to one.)
     pub fn value(&self) -> &'a Value {
         self.value
     }
@@ -218,6 +219,11 @@ impl EntitySet {
                 let resolvable = applied.argument("resolvable").and_then(Value::as_bool) != Some(false);
                 if keys.contains(&key) {
                     wrong.push(format!("type `{}` has the key `{text}` twice", ty.name()));
+                } else if !resolvable && ty.kind() == TypeKind::Interface {
+                    wrong.push(format!(
+                        "`{}` is an interface, and a `reference` is an object type: to refer to an interface of another subgraph, it has the directive `interface_object` too",
+                        ty.name()
+                    ));
                 } else if resolvable && !self.finds(ty.id(), &key) {
                     wrong.push(format!("type `{}` has the key `{text}`, and is no entity by it: it is to be one, or a `reference`", ty.name()));
                 }

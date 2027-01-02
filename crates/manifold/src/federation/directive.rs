@@ -6,7 +6,9 @@ use manifold_schema::{self as data, Value};
 use crate::directive::Directive;
 
 /// `@key(fields: .., resolvable: false)`, on an object type that this subgraph only refers to:
-/// the router knows such an object by `fields`, and asks another subgraph for the rest of it. A
+/// the router knows such an object by `fields`, and asks another subgraph for the rest of it.
+/// Where that is an interface there, it is an object type here all the same, which is an
+/// [`interface_object`] too. A
 /// type that this subgraph answers for by its key is an
 /// [`entity`](crate::federation::SubgraphBuilder::entity) or an
 /// [`extension`](crate::federation::SubgraphBuilder::extension) instead.
@@ -202,13 +204,27 @@ const INTERFACE_KEY: u32 = 3;
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation
 /// that it uses, and links the first version that has them all. A directive that the schema
-/// defines itself is its own, whatever its name. Returns the schema coordinates of what it
+/// defines itself is its own, whatever its name, but for the two that a subgraph is made with:
+/// `@link`, and where it has `entities`, `@key`. Returns the schema coordinates of what it
 /// defined.
-pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) -> Vec<String> {
+pub(super) fn define(data: &mut data::SchemaBuilder, entities: bool, interface_key: bool) -> Vec<String> {
+    let link = data.directive_named("link");
     let named: Vec<&str> = data.undefined_directives().collect();
     let used: Vec<&Definition> = DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)).collect();
-    let mut text = LINK.to_owned();
-    let mut defined: Vec<String> = ["@link", "link__Import", "link__Purpose"].map(str::to_owned).into();
+    let own: Vec<&str> = ["link"].into_iter().chain(entities.then_some("key")).filter(|name| !named.contains(name)).collect();
+    for name in &own {
+        data.refuse(format!("the schema defines a directive `@{name}` of its own, and a subgraph needs the federation's"));
+    }
+    // The rest is defined all the same, so that what is wrong is said once.
+    let mut text = String::new();
+    let mut defined = Vec::new();
+    if !own.contains(&"link") {
+        text += LINK;
+        defined.extend(["@link", "link__Import", "link__Purpose"].map(str::to_owned));
+        let version = used.iter().map(|definition| definition.since).chain(interface_key.then_some(INTERFACE_KEY)).max().unwrap_or(0);
+        let imports: Vec<Value> = used.iter().map(|definition| Value::from(format!("@{}", definition.name))).collect();
+        data.apply(link).argument("url", format!("https://specs.apollo.dev/federation/v2.{version}")).argument("import", imports);
+    }
     for (at, Definition { name, scalar, rest, .. }) in used.iter().enumerate() {
         text += &format!("directive @{name}{rest}\n");
         defined.push(format!("@{name}"));
@@ -218,11 +234,9 @@ pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) -> Vec
             defined.push(scalar.to_owned());
         }
     }
-    data.document(&text.parse().expect("the definitions are a document"));
-
-    let version = used.iter().map(|definition| definition.since).chain(interface_key.then_some(INTERFACE_KEY)).max().unwrap_or(0);
-    let imports: Vec<Value> = used.iter().map(|definition| Value::from(format!("@{}", definition.name))).collect();
-    let link = data.directive_named("link");
-    data.apply(link).argument("url", format!("https://specs.apollo.dev/federation/v2.{version}")).argument("import", imports);
+    // A document has something in it.
+    if !text.is_empty() {
+        data.document(&text.parse().expect("the definitions are a document"));
+    }
     defined
 }
