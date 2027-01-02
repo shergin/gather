@@ -758,7 +758,7 @@ its [files](#starting-from-schema-files) have a `DateTime` and a `Uuid`, `regist
 the Rust types those names:
 
 ```rust
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use manifold::{Object, Schema};
 use uuid::Uuid;
 
@@ -766,14 +766,18 @@ const BLOG: &str = "
 scalar DateTime
 scalar Uuid
 type Query { latest: Post! }
-type Post { id: Uuid!  published: DateTime! }
+type Post { id: Uuid!  published: DateTime!  edited: DateTime }
 ";
 
 #[derive(Object)]
 struct Query { latest: Post }
 
 #[derive(Object)]
-struct Post { id: Uuid, published: DateTime<Utc> }
+struct Post {
+    id: Uuid,
+    published: DateTime<Utc>,
+    edited: Option<DateTime<FixedOffset>>,
+}
 
 fn main() -> Result<(), manifold::SchemaError> {
     let mut b = Schema::builder();
@@ -786,13 +790,14 @@ fn main() -> Result<(), manifold::SchemaError> {
 }
 ```
 
-It comes after the files, and before the first type that has such a value. Each Rust type is told its
-name: a `DateTime<FixedOffset>` in the same schema is a `Time` until it is told too. Only the name is
-another. The values are written as the table has them. A schema without files is told in the same way.
+It comes after the files, and before the first type that has such a value. The name is the scalar's,
+so the other Rust types of it have the name too, as the `DateTime<FixedOffset>` has here. One that is
+given a name of its own is a scalar of its own. Only the name is another: the values are written as
+the table has them. In a schema without files it is the same.
 
-A Rust type has one name in a schema. If the files have a `DateTime` and a `Timestamp`, one of them
-is [a type of your own](#a-scalar-of-your-own) around a `DateTime<Utc>`, which reads with
-`ScalarType::read(value).map(Timestamp)` and writes with `ScalarType::write(&self.0, sink)`.
+A Rust type has one name in a schema. If the files have a `DateTime` and a `Timestamp`, and both are
+a `DateTime<Utc>`, one of them is [a type of your own](#a-scalar-of-your-own) around it, which reads
+with `ScalarType::read(value).map(Timestamp)` and writes with `ScalarType::write(&self.0, sink)`.
 
 `ID` is built in, and is no name for another type. If a row has a `Uuid` and the files have
 `id: ID!`, a method makes the one from the other: `fn id(&self) -> Id { Id(self.id.to_string()) }`.
@@ -805,6 +810,7 @@ have, an integer of 64 bits and a value of any shape:
 
 ```rust
 use futures::executor::block_on;
+use manifold::plan::json;
 use manifold::{Flow, Object, Request, Scalar, ScalarType, Schema, Sink, Value, resolvers};
 
 const COUNTER: &str = "
@@ -843,27 +849,7 @@ impl ScalarType for Any {
     }
 
     fn write(&self, sink: &mut Sink) -> Flow {
-        sink.json(&json(&self.0))
-    }
-}
-
-/// `value` as JSON. Written with `{}` it is a literal of the schema's language.
-fn json(value: &Value) -> String {
-    match value {
-        Value::Enum(name) => format!("\"{name}\""),
-        Value::List(items) => {
-            let items: Vec<String> = items.iter().map(json).collect();
-            format!("[{}]", items.join(","))
-        }
-        Value::Object(fields) => {
-            let field = |(name, value): &(Box<str>, Value)| {
-                format!("{}:{}", Value::String(name.clone()), json(value))
-            };
-            let fields: Vec<String> = fields.iter().map(field).collect();
-            format!("{{{}}}", fields.join(","))
-        }
-        // The rest is the same in both.
-        plain => plain.to_string(),
+        sink.json(&json::write(&self.0))
     }
 }
 
@@ -904,9 +890,9 @@ This one is written as a number. A client that reads the numbers of JSON as floa
 does, loses digits beyond 2^53: the number above is one less there. For such clients write it as a
 string, `sink.str(&self.0.to_string())`. It is read from either.
 
-**Any value** is read as the `Value` that it is, and written as JSON, which `Sink::json` checks. A
-`Map` is the same with a `read` that refuses what is no `Value::Object`. For a `serde_json::Value`,
-`read` is `serde_json::from_str(&json(value))`, and `write` is `sink.json(&self.0.to_string())`.
+**Any value** is read as the `Value` that it is, and written as JSON. A `Map` is the same with a
+`read` that refuses what is no `Value::Object`. A type around a `serde_json::Value` reads with
+`serde_json::from_str(&json::write(value))`, and writes with `sink.json(&self.0.to_string())`.
 
 The [README of
 `manifold-macros`](https://github.com/shergin/manifold/blob/HEAD/crates/manifold-macros/README.md#enums-scalars-input-objects-and-arguments)
