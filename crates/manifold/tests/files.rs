@@ -231,6 +231,8 @@ impl Subscription {
 fn cinema() -> SchemaBuilder {
     let mut b = Schema::builder();
     b.files(CINEMA).extensions_define(true);
+    // What the tool reads is nothing to this server.
+    b.ignored(["model", "method"]);
     b.register::<Subscription>();
     b.register::<Person>();
     b.register::<Mutation>();
@@ -315,6 +317,7 @@ fn a_subscription_of_the_files() {
 fn a_type_has_the_number_of_the_files() {
     let mut b = Schema::builder();
     b.files(CINEMA).extensions_define(true);
+    b.ignored(["model", "method"]);
     let order = b.register_enum::<Order>().id();
     let booking = b.register::<Booking>().id();
     let found = b.register_union::<Found>().id();
@@ -384,7 +387,7 @@ type Query {
   old: Int!
 }"#;
     let mut b = from(text);
-    b.register::<Query>();
+    b.ignored(["unit"]).register::<Query>();
     let schema = built(b);
     assert_eq!(schema.definition().to_string(), text);
     let service = serve(schema.serve().query(Query { old: 1, name: "ada".into() }));
@@ -775,7 +778,7 @@ fn more_than_the_files_say() {
     let (extra, int) = (files.define(TypeKind::Object, "Extra").id(), files.named("Int"));
     files.define(TypeKind::Object, "Late").field("n", data::TypeRef::new(int).non_null());
     // `Extra` has no Rust type, and is found by its number all the same.
-    b.missing(["Extra"]);
+    b.missing(["Extra"]).ignored(["owner"]);
     let late = b.register::<Late>().id();
     b.register::<Query>();
     let schema = built(b);
