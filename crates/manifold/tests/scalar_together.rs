@@ -24,8 +24,13 @@ const NO_TIME: &str = "it is not a time with its offset, such as `2027-01-02T15:
 /// counts a list. The two types are registered in this order.
 #[track_caller]
 fn pair<A: scalar_kit::Scalar, B: scalar_kit::Scalar>() -> Service {
+    pair_in::<A, B>(Schema::builder())
+}
+
+/// The same in a schema that has something already.
+#[track_caller]
+fn pair_in<A: scalar_kit::Scalar, B: scalar_kit::Scalar>(mut b: SchemaBuilder) -> Service {
     struct Query;
-    let mut b = Schema::builder();
     let query = b.object::<Query>("Query");
     let (first, second) = (b.register_scalar::<A>(), b.register_scalar::<B>());
     assert_eq!(first.id(), second.id(), "{} and {}", type_name::<A>(), type_name::<B>());
@@ -470,6 +475,11 @@ scalar Documented @specifiedBy(url: "https://example.com/Documented")"#,
     derive_kit::check(Query { plain: Plain, documented: Documented }, "{ plain documented }", r#"{"plain":"Plain","documented":"Documented"}"#);
 }
 
+/// A check of an application: a time is given in UTC.
+fn in_utc(value: &Value) -> Result<(), String> {
+    if value.as_str().is_some_and(|text| text.ends_with('Z')) { Ok(()) } else { Err("it is not in UTC".to_owned()) }
+}
+
 /// What an application checks the values of a scalar with stays, whatever other type has values of it.
 #[test]
 fn a_check_of_the_applications_own() {
@@ -478,7 +488,7 @@ fn a_check_of_the_applications_own() {
         let mut b = Schema::builder();
         let (query, time) = (b.object::<Query>("Query"), b.register_scalar::<DateTime<Utc>>());
         b.field(query, "at", time, |_: &Query, Args(One(value)): Args<One<DateTime<Utc>>>| *value).args::<One<DateTime<Utc>>>();
-        b.check(time, |value| if value.as_str().is_some_and(|text| text.ends_with('Z')) { Ok(()) } else { Err("it is not in UTC".to_owned()) });
+        b.check(time, in_utc);
         more(&mut b);
         scalar_kit::ask(&scalar_kit::service(b, Query), r#"{ at(value: "2027-01-02T15:04:05+01:00") }"#)
     };
@@ -486,4 +496,50 @@ fn a_check_of_the_applications_own() {
     assert!(alone.contains("it is not in UTC") && !alone.contains("\"data\""), "{alone}");
     assert_eq!(refused(|b| _ = b.register_scalar::<DateTime<Utc>>()), alone);
     assert_eq!(refused(|b| _ = b.register_scalar::<Timestamp>()), alone);
+}
+
+/// Holds the scalar, which is called `name`, to `in_utc` and to nothing else before a field is asked.
+#[track_caller]
+fn held_to_the_check(b: SchemaBuilder, name: &str) {
+    let service = pair_in::<DateTime<Utc>, Timestamp>(b);
+    for field in ["a", "b"] {
+        let ask = |text: &str| {
+            let literal = scalar_kit::ask(&service, &format!(r#"{{ {field}(value: "{text}") }}"#));
+            let variable = scalar_kit::ask_with(&service, &format!("query($v: {name}!) {{ {field}(value: $v) }}"), Some(&format!(r#"{{"v":"{text}"}}"#)), Request::default());
+            [literal, variable]
+        };
+        let good = "2027-01-02T15:04:05Z";
+        assert_eq!(ask(good), [(); 2].map(|()| format!(r#"{{"data":{{"{field}":"{good}"}}}}"#)));
+        // Both types read this one, and the check has the say.
+        for refused in ask("2027-01-02T15:04:05+01:00") {
+            assert!(refused.contains(&format!("`{name}!`: it is not in UTC")) && !refused.contains("\"data\""), "{refused}");
+        }
+        // Neither reads this one, which the check lets through: it is an error of the field.
+        for failed in ask("soonZ") {
+            assert!(failed.contains(NO_TIME) && failed.ends_with(&format!(r#""data":{{"{field}":null}}}}"#)), "{failed}");
+        }
+    }
+}
+
+/// A check that is given when two types are there takes the place of what both read.
+#[test]
+fn a_check_after_two_types() {
+    let mut b = Schema::builder();
+    let (time, other) = (b.register_scalar::<DateTime<Utc>>(), b.register_scalar::<Timestamp>());
+    assert_eq!(time.id(), other.id());
+    b.check(time, in_utc);
+    held_to_the_check(b, "Time");
+}
+
+/// A type that joins a scalar with another name is held to the check of that scalar, whether the type
+/// is given the name too or has it from the first.
+#[test]
+fn a_check_of_a_scalar_with_another_name() {
+    for join in [SchemaBuilder::register_scalar::<Timestamp>, |b: &mut SchemaBuilder| b.register_scalar_as::<Timestamp>("Moment")] {
+        let mut b = Schema::builder();
+        let moment = b.register_scalar_as::<DateTime<Utc>>("Moment");
+        b.check(moment, in_utc);
+        assert_eq!(join(&mut b).id(), moment.id());
+        held_to_the_check(b, "Moment");
+    }
 }
