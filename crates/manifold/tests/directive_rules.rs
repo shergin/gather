@@ -751,6 +751,43 @@ type Cat implements Node {cat} {{ id: Int }}"
     assert_eq!(built(b).rules().open().count(), 3, "nobody has said that it is a rule");
 }
 
+/// A rule in code is no directive, and need not be in the files. It holds there as anywhere: on a type, on an
+/// interface, and on a field of either.
+#[test]
+fn rules_of_code_behind_files() {
+    let build = |of_interface: &str, say: fn(&mut SchemaBuilder, Type<Member>, Type<Object<i32>>)| {
+        let mut b = from(&format!("type Query {{ cat: Cat }} interface Node {{ id: Int {of_interface} }} type Cat implements Node {{ id: Int secret: Int }}"));
+        let (query, node, cat) = (b.object::<()>("Query"), b.interface("Node"), b.object::<i32>("Cat"));
+        b.implement(cat, node).field(query, "cat", cat, |_: &()| Some(1));
+        b.field(cat, "id", INT, |_: &i32| 1);
+        say(&mut b, node, cat);
+        b
+    };
+    let rules = |b: SchemaBuilder| b.build().map(|schema| schema.rules().iter().filter(|(_, rules)| !rules.is_empty()).map(|(what, _)| what.to_owned()).collect::<Vec<_>>().join(" "));
+    assert_eq!(rules(build("", |b, _, cat| _ = b.field(cat, "secret", INT, |_: &i32| 1).rule(staff))).unwrap(), "Cat.secret");
+    assert_eq!(rules(build("", |b, _, cat| _ = b.rule(cat, staff).field(cat, "secret", INT, |_: &i32| 1))).unwrap(), "Cat Cat.id Cat.secret");
+    assert_eq!(rules(build("", |b, node, cat| _ = b.rule(node, staff).field(cat, "secret", INT, |_: &i32| 1))).unwrap(), "Cat Cat.id Cat.secret");
+    let of_field = |b: &mut SchemaBuilder, node, cat| {
+        b.field(cat, "secret", INT, |_: &i32| 1);
+        b.declare(node, "secret", INT).rule(staff);
+    };
+    assert_eq!(rules(build("secret: Int", of_field)).unwrap(), "Cat.secret");
+}
+
+/// The fields that code gives an interface need not be those of the files. A rule of one that the files do not
+/// have would stand before nothing, and that is told.
+#[test]
+#[ignore = "`SchemaBuilder::finish` passes over a field that the schema does not have, with its rules"]
+fn a_rule_of_a_field_that_the_interface_has_not() {
+    let mut b = from("type Query { cat: Cat } interface Node { id: Int } type Cat implements Node { id: Int secret: Int }");
+    let (query, node, cat) = (b.object::<()>("Query"), b.interface("Node"), b.object::<i32>("Cat"));
+    b.implement(cat, node).field(query, "cat", cat, |_: &()| Some(1));
+    b.field(cat, "id", INT, |_: &i32| 1);
+    b.field(cat, "secret", INT, |_: &i32| 1);
+    b.declare(node, "secret", INT).rule(staff);
+    assert!(b.build().is_err());
+}
+
 // ---- Without files ----------------------------------------------------------------------------
 
 fn of_role(role: Role) -> Directive {
