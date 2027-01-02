@@ -64,13 +64,18 @@ fn main() -> Result<(), ErrorList> {
   everything in which the code does not fit it. A field of the code may promise more than the schema
   asks, and an argument may take more. What the code does not have yet is named in `missing`.
   `manifold` serves a schema of files with this.
+- **Hold directives to what is behind them.** `SchemaBuilder::enforce` says that code has a rule for
+  a directive, and then it can be applied to object types, interfaces and their fields, and nowhere
+  else. A schema that code is held to can apply no directive that nothing is said of: each is
+  enforced, ignored (`SchemaBuilder::ignore`), or named in `missing` with its `@`. Otherwise a
+  permission that is written in a schema could have nothing behind it.
 
 Every schema has the five built-in scalars, the five built-in directives and the types of
 introspection.
 
 ## What it does not do
 
-- It does not execute anything.
+- It does not execute anything. What enforces a directive is code somewhere else.
 - It does not validate operations against the schema.
 - It has no resolvers, for introspection or for anything else. The meta-fields `__typename`,
   `__schema` and `__type` are fields of the schema that no type lists: `TypeDefinition::selects`

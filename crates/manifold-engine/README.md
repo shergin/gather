@@ -25,6 +25,30 @@ to make extensions of, or to log: `Error::source` gives it back. A `String` and 
 a message and nothing else. One failure that is given to many rows is one value, which their errors
 share.
 
+## What has to say yes
+
+A plan can say who may read something. A rule is asked before that is read, and says yes, or no and
+why. There are two kinds, each a trait, and `RuleKernel` is either of them:
+
+| | Asks about | At a field it is asked |
+|---|---|---|
+| `RequestRule` | the request, by its `Context` | once, before the arguments of the field are made |
+| `ObjectRule` | one row | about each row of the frame |
+
+`FieldRef::rules` gives a field its rules. A no of the first kind fails the field for every row. A
+no of the second fails it for that row, and an effect is started with the others. What a kernel is
+not called for is not charged for either.
+
+`PlanBuilder::rules` gives a position its rules, and both kinds are asked there about each object
+that comes to it, in whichever way: from a field, in a list, as one of the types of an abstract
+field, shared by several rows, or as the object that the plan starts at. An object that is told no
+is not there. Where it would have been is an error, and nothing below it runs.
+
+Every error that a rule fails with is of kind `Denied`, and has what the rule failed with as its
+`source`. A rule does not wait, and cannot ask a batcher. A field that has rules anywhere below it
+does not take JSON text in the place of its objects, since the rules would not be asked about what
+is in the text.
+
 ## One result for many rows
 
 What a batcher found for several rows need not be stored for each. It reports it for the first, as
@@ -82,7 +106,8 @@ that work.
 - An effect has ended when everything that it spawned has. One that only gives a batcher its rows
   has ended long before these have results.
 - Pure fields are computed inside the operation, and are not work of their own. Neither is an effect
-  that does not start, because its arguments fail or because the request has not the points for it.
+  that does not start, because its arguments fail, because a rule says no to all of its rows, or
+  because the request has not the points for it.
 - `Observer::frame` is told of each frame as it is opened, with its position and its rows.
 
 `Batcher::waiting` says how many things wait to be started, such as the keys of a loader, and 0 if

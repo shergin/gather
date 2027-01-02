@@ -156,6 +156,12 @@ selected through an interface is resolved by the kernel of the object's own type
 yields objects for a field of an interface or a union says of which type each is, with `object_id`.
 `__typename` needs no kernel.
 
+**Rules** say who may read something, and are `RuleKernel`s of `manifold-engine`.
+`KernelMapBuilder::field_rule` gives one to a field of an object type, and
+`KernelMapBuilder::type_rule` to an object type: it is asked about each object of the type, in
+whichever way one is reached. One of a type that asks about the request is asked before each field
+that is declared as the type too. A plan has the rules in it, and never what they said.
+
 **A plan** says what the engine is to do for one operation. It has a position for each object type
 that can appear at each place in the response, with the fields that are selected there, in the order
 of the response: fragments are gone into, and selections of one field are merged. The same
@@ -300,7 +306,7 @@ use manifold_engine::ErrorKind;
 use manifold_plan::{Reply, Value};
 
 /// What a kernel fails with. What it displays is the message of the error.
-struct Denied {
+struct Problem {
     code: &'static str,
 }
 
@@ -309,7 +315,8 @@ fn respond(reply: &Reply, milliseconds: u32) -> Vec<u8> {
     let code = |error: &manifold_engine::Error| {
         let code = match error.kind {
             ErrorKind::Cut => "CUT_SHORT",
-            _ => error.source::<Denied>()?.code,
+            ErrorKind::Denied => "FORBIDDEN",
+            _ => error.source::<Problem>()?.code,
         };
         Some([("code", code)].into())
     };

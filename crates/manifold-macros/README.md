@@ -698,6 +698,31 @@ An interface has the fields of its object types without the directives that the 
 takes any type of the schema. For what is added by hand there are `FieldBuilder::apply`,
 `FieldBuilder::apply_to_argument` and `ArgumentList::apply`.
 
+## Rules
+
+The option `rule` says who may read something: `#[graphql(rule = own)]` on the struct is for every
+object of the type, on a field of it or on a method for that field. It is given a function that says
+yes or no, or a list of them, `rule = [signed_in, own]`, which all have to say yes. They are asked
+before the field is read, or before the object is there.
+
+**The function** takes references to context values, up to four, as in `fn(&Viewer) -> bool`. Before
+those it may take a reference to the object that it is asked about: `fn(&User, &Viewer) -> bool`. It
+returns a `bool`, a `Result<(), E>` or a `Result<bool, E>`, and is not `async`. One that does not
+fit does not compile, and the compiler says so where the option names it. It may be a function of
+the type's own, `rule = Self::own`.
+
+**A field with a rule** is null, with an error, for who may not read it. So it is best of a type
+that may be null: a member of the struct that is an `Option`.
+
+**An interface** takes the option too, with functions of context values alone. They hold for each of
+its object types, also where an object is returned as itself. A union does not take it: a rule
+stands before its object types, or before the fields that return it.
+
+A rule that a directive stands for is not given with this option. The directive is applied with
+`directives`, and `SchemaBuilder::directive` says what it stands for. The [section on rules in the
+guide](https://github.com/shergin/manifold/blob/HEAD/docs/guide.md#rules) has examples, and says
+what a rule does and does not do.
+
 ## Names and descriptions
 
 A field and an argument are named as GraphQL writes names: `created_at` is `createdAt`. So is a
@@ -727,6 +752,7 @@ For `Object` and `#[resolvers]`:
 | struct | `name = ".."` | the name of the object type; `{T}` in it is the name of the type parameter `T` |
 | struct, field, method, parameter | `description = ".."` | the description, in place of the documentation; empty for none |
 | struct, field, method, parameter | `directives = [..]` | [directives](#directives) of the schema's own on the type, the field or the argument |
+| struct, field, method | `rule = ..` | [who may read](#rules) an object of the type, or the field: a function, or a list of them |
 | field | `name = ".."` | the name of the field |
 | field | `skip` | the field is not in the schema |
 | field | `deprecated = ".."` | the field is deprecated, for this reason; `deprecated` alone gives "No longer supported" |
@@ -753,6 +779,7 @@ For the other derives:
 | `Union` | enum | `name = ".."` | the name of the union |
 | `Interface` | enum | `name = ".."` | the name of the interface |
 | `Interface` | enum | `fields = ["id", ".."]` | the names of the interface's fields; has to be given |
+| `Interface` | enum | `rule = ..` | [who may read](#rules) an object of the interface: a function of context values, or a list of them |
 | `InputObject` | struct | `name = ".."` | the name of the input object |
 | `InputObject`, `Arguments` | field | `name = ".."` | the name of the field or of the argument |
 | `InputObject`, `Arguments` | field | `default = ..` | the value that stands where a request gives none: a literal, or an expression that `manifold::Value` is made from |
