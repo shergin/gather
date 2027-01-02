@@ -573,6 +573,184 @@ fn a_directive_about_the_object_of_an_interface() {
     );
 }
 
+/// One directive with the same arguments on every type that a field can return is asked before the field, and
+/// nothing is looked up. If one of them has none, or has it with other arguments, that one may be read, so
+/// that the field is resolved and the others are kept back. What is missing does not count: there is none.
+#[test]
+fn a_directive_on_every_member_of_a_union() {
+    #[derive(Object, Clone)]
+    struct Cat {
+        id: i32,
+    }
+    #[derive(Object, Clone)]
+    struct Dog {
+        id: i32,
+    }
+    #[derive(Union, Clone)]
+    enum Pet {
+        Cat(Cat),
+        Dog(Dog),
+    }
+    struct PetById(Ran);
+    impl Loader for PetById {
+        type Key = i32;
+        type Value = Pet;
+        async fn load(&self, ids: &[i32]) -> Vec<Loaded<Pet>> {
+            self.0.add(format!("load {ids:?}"));
+            ids.iter().map(|id| Loaded::Found(if id % 2 == 0 { Pet::Dog(Dog { id: *id }) } else { Pet::Cat(Cat { id: *id }) })).collect()
+        }
+    }
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Root;
+    #[resolvers]
+    impl Root {
+        fn pet(&self, id: i32, pets: Lookup<PetById>) -> Load<PetById> {
+            pets.load(id)
+        }
+        fn pets(&self, ran: &Ran) -> Vec<Option<Pet>> {
+            ran.add("pets");
+            vec![Some(Pet::Cat(Cat { id: 1 })), Some(Pet::Dog(Dog { id: 2 }))]
+        }
+    }
+    #[derive(Object)]
+    #[graphql(name = "Subscription")]
+    struct Events;
+    #[resolvers]
+    impl Events {
+        fn came(&self, ran: &Ran) -> EventStream<Option<Pet>> {
+            ran.add("opened");
+            EventStream::of([Some(Pet::Dog(Dog { id: 2 })), Some(Pet::Cat(Cat { id: 1 }))])
+        }
+    }
+    let service = |cat: &str, dog: &str, fox: &str| {
+        let mut b = from(&format!(
+            "directive @hasRole(role: Role!, n: Int) on OBJECT enum Role {{ READER LIBRARIAN ADMIN }} type Query {{ pet(id: Int!): Pet pets: [Pet] }} type Subscription {{ came: Pet }}
+            union Pet = Cat | Dog {fox} type Cat {cat} {{ id: Int }} type Dog {dog} {{ id: Int }}"
+        ));
+        b.register::<Root>();
+        b.register::<Events>();
+        #[derive(Arguments)]
+        #[allow(dead_code)]
+        struct Asked {
+            role: Role,
+            n: Option<i32>,
+        }
+        b.directive("hasRole", |Args(asked): Args<Asked>, viewer: &Viewer| if role_of(viewer) >= asked.role { Ok(()) } else { Err(format!("for a {:?}", asked.role)) });
+        if fox.contains("Fox") {
+            b.missing(["Fox"]);
+        }
+        serve(built(b).serve().query(Root).subscription(Events))
+    };
+    let ask = |service: &Service, viewer: Viewer, document: &str| {
+        let (context, ran) = context(viewer);
+        let response = answered(service, &context.with(PetById(ran.clone())), document);
+        let errors: Vec<String> = response.errors.iter().map(|error| format!("{}: {}", error.path_json(), error.message)).collect();
+        (String::from_utf8(response.data).unwrap(), errors.join(", "), ran.take().join(", "))
+    };
+    let said = |data: &str, errors: &str, ran: &str| (data.to_owned(), errors.to_owned(), ran.to_owned());
+    let (librarian, pet, pets) = ("@hasRole(role: LIBRARIAN)", "{ pet(id: 1) { __typename } }", "{ pets { __typename } }");
+    let opened = |service: &Service| {
+        let (context, ran) = context(BO);
+        let replies = block_on(service.subscribe("subscription { came { __typename } }", None, None, Request::new(&context)));
+        (replies.map(|mut replies| std::iter::from_fn(|| block_on(replies.next())).map(|reply| String::from_utf8(reply.to_json()).unwrap()).collect::<Vec<_>>()).map_err(drop), ran.take())
+    };
+
+    for (fox, types) in [("", ""), ("| Fox", "type Fox { id: Int }")] {
+        let every = service(librarian, librarian, &format!("{fox} {types}"));
+        assert_eq!(ask(&every, BO, pet), said(r#"{"pet":null}"#, r#"["pet"]: for a Librarian"#, ""));
+        assert_eq!(ask(&every, BO, pets), said(r#"{"pets":null}"#, r#"["pets"]: for a Librarian"#, ""));
+        assert_eq!(ask(&every, ADA, pet), said(r#"{"pet":{"__typename":"Cat"}}"#, "", "load [1]"));
+        assert_eq!(opened(&every), (Err(()), vec![]));
+    }
+    // One of them lacks it.
+    for (cat, dog) in [(librarian, ""), (librarian, "@hasRole(role: READER)")] {
+        let one = service(cat, dog, "");
+        assert_eq!(ask(&one, BO, pet), said(r#"{"pet":null}"#, r#"["pet"]: for a Librarian"#, "load [1]"));
+        assert_eq!(ask(&one, BO, pets), said(r#"{"pets":[null,{"__typename":"Dog"}]}"#, r#"["pets",0]: for a Librarian"#, "pets"));
+        let (replies, ran) = opened(&one);
+        assert_eq!((replies.unwrap()[0].as_str(), ran), (r#"{"data":{"came":{"__typename":"Dog"}}}"#, vec!["opened".to_owned()]));
+    }
+    let other = service("", librarian, "");
+    assert_eq!(ask(&other, BO, pets), said(r#"{"pets":[{"__typename":"Cat"},null]}"#, r#"["pets",1]: for a Librarian"#, "pets"));
+    // Two that say the same in other words are two rules: nothing is let through for that.
+    let in_words = service("@hasRole(role: LIBRARIAN, n: 1)", "@hasRole(n: 1, role: LIBRARIAN)", "");
+    assert_eq!(ask(&in_words, BO, pets), said(r#"{"pets":[null,null]}"#, r#"["pets",0]: for a Librarian, ["pets",1]: for a Librarian"#, "pets"));
+}
+
+// ---- What Rust types apply --------------------------------------------------------------------
+
+/// Where there are files, what they apply is what holds. A directive with a rule that only a Rust type applies
+/// would stand before nothing, and is an error with the place of what it is on.
+#[test]
+fn directives_that_only_rust_types_apply() {
+    #[derive(Object, Clone)]
+    #[graphql(directives = of_role(Role::Admin))]
+    struct Cat {
+        id: i32,
+    }
+    #[derive(Interface)]
+    #[graphql(directives = [of_role(Role::Librarian), Directive::new("remark")], fields = ["id"])]
+    enum Node {
+        Cat(Cat),
+    }
+    #[derive(Object)]
+    #[graphql(name = "Query")]
+    struct Root {
+        #[graphql(directives = [Directive::new("remark"), of_role(Role::Admin), Directive::new("nowhere")])]
+        secret: Option<i32>,
+        #[graphql(skip)]
+        cat: Cat,
+    }
+    #[resolvers]
+    impl Root {
+        #[graphql(directives = of_role(Role::Reader))]
+        fn node(&self) -> Option<Node> {
+            Some(Node::Cat(self.cat.clone()))
+        }
+    }
+    let build = |cat: &str, node: &str, secret: &str, of_node: &str, missing: bool| {
+        let mut b = from(&format!(
+            "directive @hasRole(role: Role! = READER) on OBJECT | INTERFACE | FIELD_DEFINITION directive @remark on FIELD_DEFINITION enum Role {{ READER LIBRARIAN ADMIN }}
+type Query {{ secret: Int {secret}
+  node: Node {of_node} }}
+interface Node {node} {{ id: Int }}
+type Cat implements Node {cat} {{ id: Int }}"
+        ));
+        b.register::<Root>();
+        b.ignored(["remark"]);
+        if missing {
+            b.missing(["@hasRole"])
+        } else {
+            b.directive("hasRole", has_role)
+        };
+        b
+    };
+    let (admin, librarian) = ("@hasRole(role: ADMIN)", "@hasRole(role: LIBRARIAN)");
+    for missing in [false, true] {
+        assert_eq!(
+            errors_in_order(build("", "", "", "", missing)),
+            [
+                "field `Query.secret` has `@hasRole(role: ADMIN)` in the code, and not in the schema, in schema.graphql at line 2, column 14",
+                "field `Query.node` has `@hasRole(role: READER)` in the code, and not in the schema, in schema.graphql at line 3, column 3",
+                "type `Node` has `@hasRole(role: LIBRARIAN)` in the code, and not in the schema, in schema.graphql at line 4, column 11",
+                "type `Cat` has `@hasRole(role: ADMIN)` in the code, and not in the schema, in schema.graphql at line 5, column 6",
+            ]
+        );
+        // The same in the files, where the default need not be said.
+        built(build(admin, librarian, admin, "@hasRole", missing));
+        assert_eq!(
+            errors_in_order(build(librarian, librarian, admin, "@hasRole", missing)),
+            ["type `Cat` has `@hasRole(role: ADMIN)` in the code, and not in the schema, in schema.graphql at line 5, column 6"]
+        );
+    }
+    let mut b = from(
+        "directive @hasRole(role: Role!) on OBJECT enum Role { READER LIBRARIAN ADMIN } type Query { secret: Int node: Node } interface Node { id: Int } type Cat implements Node { id: Int }",
+    );
+    b.register::<Root>();
+    assert_eq!(built(b).rules().open().count(), 3, "nobody has said that it is a rule");
+}
+
 // ---- Without files ----------------------------------------------------------------------------
 
 fn of_role(role: Role) -> Directive {
