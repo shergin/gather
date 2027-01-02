@@ -331,7 +331,7 @@ fn a_type_has_the_number_of_the_files() {
     }
 }
 
-/// The example of a reader: introspection tells what the files say, and not what the code does.
+/// Introspection tells what the files say, and not what the code does.
 #[test]
 fn introspection_tells_of_the_files() {
     data(
