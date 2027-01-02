@@ -362,10 +362,8 @@ trait Numbered {
 }
 
 /// A rule is any expression that is a function: a path, one with parameters, a call, a closure, a method of
-/// the type under its name or as `Self`. A closure with a comma in it stands in parentheses, which are not
-/// needed once it is out of the attribute.
+/// the type under its name or as `Self`. A comma between the bars of a closure is the closure's.
 #[test]
-#[allow(unused_parens)]
 fn every_kind_of_expression() {
     #[derive(Object)]
     struct Query {
@@ -377,9 +375,11 @@ fn every_kind_of_expression() {
         call: Option<i32>,
         #[graphql(rule = |viewer: &Viewer| viewer.id == 0)]
         closure: Option<i32>,
-        #[graphql(rule = (|query: &Query, viewer: &Viewer| query.id == viewer.id), name = "closureOfTwo")]
+        #[graphql(rule = |query: &Query, viewer: &Viewer| query.id == viewer.id, name = "closureOfTwo")]
         closure_of_two: Option<i32>,
-        #[graphql(rule = [(|query: &Query, viewer: &Viewer| query.id == viewer.id), permissions::staff,])]
+        #[graphql(name = "closureThatMoves", rule = move |query: &Query, viewer: &Viewer| query.id == viewer.id)]
+        closure_that_moves: Option<i32>,
+        #[graphql(rule = [|query: &Query, viewer: &Viewer| query.id == viewer.id, move |viewer: &Viewer| viewer.id == 0 || viewer.staff, permissions::staff,])]
         closure_in_a_list: Option<i32>,
         #[graphql(rule = Self::is_own)]
         own: Option<i32>,
@@ -425,6 +425,7 @@ fn every_kind_of_expression() {
         call: one,
         closure: one,
         closure_of_two: one,
+        closure_that_moves: one,
         closure_in_a_list: one,
         own: one,
         own_by_name: one,
@@ -435,13 +436,37 @@ fn every_kind_of_expression() {
     };
     let service = of(root);
     let query = service.schema().query_type();
-    assert_eq!(query.fields().len(), 13);
+    assert_eq!(query.fields().len(), 14);
     for field in query.fields() {
         let argument = if field.arguments().is_empty() { "" } else { "(by: 1)" };
         let document = format!("{{ x: {}{argument} }}", field.name());
         allowed(&service, STAFF, &document, r#"{"x":1}"#, &[]);
         denied(&service, ADA, &document, &[("not allowed", 3, r#"["x"]"#)], r#"{"x":null}"#, &[]);
     }
+}
+
+/// A bar that is an "or" divides nothing, and hides no comma: what follows is another option.
+#[test]
+fn bars_that_are_of_no_closure() {
+    const ONE: i32 = 1;
+    const TWO: i32 = 2;
+    #[derive(Object)]
+    struct Query;
+    #[resolvers]
+    impl Query {
+        #[graphql(rule = |viewer: &Viewer| viewer.staff | (viewer.id == 1), name = "sum", cost = 3)]
+        async fn a(
+            &self,
+            #[graphql(default = ONE | TWO, name = "b")] x: i32,
+            #[graphql(default = false || true, name = "c")] y: bool,
+            #[graphql(default = (|| 7)(), name = "d")] z: i32,
+        ) -> String {
+            format!("{x} {y} {z}")
+        }
+    }
+    let service = of(Query);
+    assert_eq!(service.schema().to_string(), "type Query {\n  sum(b: Int! = 3, c: Boolean! = true, d: Int! = 7): String!\n}");
+    allowed(&service, ADA, "{ sum }", r#"{"sum":"3 true 7"}"#, &[]);
 }
 
 // ---- Interfaces -------------------------------------------------------------------------

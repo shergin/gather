@@ -586,6 +586,107 @@ fn refused_directives() -> Vec<Refused> {
     ]
 }
 
+/// What the option `rule` refuses, wherever it is written, and what the compiler says of an expression that is
+/// no rule there.
+fn refused_rules() -> Vec<Refused> {
+    const NO_RULE: &str = "`rule` is given a function that says whether a request may read this, or a list of them: `rule = own`, `rule = [signed_in, own]`";
+    const TWICE: &str = "`rule` is said twice";
+    const ABOUT_QUERY: &str = "this is not a rule about a `Query`";
+    let own = |name, source: &str, says| {
+        item(
+            name,
+            &format!(
+                "struct Viewer {{ id: i32 }} impl Resource for Viewer {{}}\nfn own(post: &Post, viewer: &Viewer) -> bool {{ true }}\nfn staff(viewer: &Viewer) -> bool {{ true }}\nasync fn later(viewer: &Viewer) -> bool {{ true }}\nfn of<T: Clone>(row: &T, viewer: &Viewer) -> bool {{ true }}\n{source}"
+            ),
+            says,
+        )
+    };
+    let field = |name, rule: &str, says| by_the_compiler(own(name, &format!("#[derive(Object)] struct Query {{ #[graphql(rule = {rule})] x: Option<i32> }}"), says));
+    let of_block = |name, body: &str, says| own(name, &format!("{QUERY}#[resolvers] impl Query {{ {body} }}"), says);
+    let built = |name, call: &str, says| by_the_compiler(own(name, &format!("fn build(b: &mut SchemaBuilder, post: Type<manifold::Object<Post>>, found: Type<Member>) {{ {call}; }}"), says));
+    vec![
+        // Nothing, in every place that takes one.
+        own("no_rule_of_a_type", "#[derive(Object)] #[graphql(/*^*/rule)] struct Query { x: i32 }", NO_RULE),
+        own("no_rule_of_a_field", "#[derive(Object)] struct Query { #[graphql(/*^*/rule, deprecated)] x: i32 }", NO_RULE),
+        own("no_rule_of_an_interface", "#[derive(Interface)] #[graphql(fields = [\"title\"], /*^*/rule)] enum Node { Post(Post) }", NO_RULE),
+        of_block("no_rule_of_a_method", "#[graphql(/*^*/rule)] fn a(&self) -> i32 { 1 }", NO_RULE),
+        own("an_empty_list_of_rules", "#[derive(Object)] struct Query { #[graphql(/*^*/rule = [])] x: i32 }", NO_RULE),
+        own("an_empty_list_of_rules_of_a_type", "#[derive(Object)] #[graphql(/*^*/rule = [])] struct Query { x: i32 }", NO_RULE),
+        own("a_list_of_rules_with_a_hole", "#[derive(Object)] struct Query { #[graphql(/*^*/rule = [staff, , staff])] x: i32 }", NO_RULE),
+        own("a_rule_that_is_left_out", "#[derive(Object)] struct Query { #[graphql(/*^*/rule = )] x: i32 }", "`rule` is given nothing after its `=`"),
+        own("a_rule_in_parentheses", "#[derive(Object)] struct Query { #[graphql(rule/*^*/(staff))] x: i32 }", "a comma is expected between options"),
+        own("rules_without_a_list", "#[derive(Object)] struct Query { #[graphql(rule = staff, /*^*/own)] x: i32 }", "`own` is not an option here"),
+        // Two, and one where nothing of the schema is.
+        own("a_rule_said_twice", "#[derive(Object)] struct Query { #[graphql(rule = staff)] #[graphql(/*^*/rule = staff)] x: i32 }", TWICE),
+        own("a_rule_of_a_type_said_twice", "#[derive(Object)] #[graphql(rule = staff, /*^*/rule = staff)] struct Query { x: i32 }", TWICE),
+        own(
+            "a_rule_of_a_skipped_field",
+            "#[derive(Object)] struct Query { x: i32, #[graphql(skip, /*^*/rule = staff)] y: i32 }",
+            "`rule` is said of a field of the schema, and a field that is skipped is none",
+        ),
+        of_block("a_rule_of_a_skipped_method", "#[graphql(/*^*/rule = staff, skip)] fn a(&self) -> i32 { 1 }", "`rule` is said of a field, and a method that is skipped is none"),
+        of_block("a_rule_of_a_function", "#[graphql(/*^*/rule = staff)] fn a() -> i32 { 1 }", "`rule` is said of a field, and a function that does not take `&self` is none"),
+        of_block("a_rule_of_a_constant", "#[graphql(/*^*/rule = staff)] const A: i32 = 1;", "`rule` is said of a method, and this is none"),
+        of_block(
+            "a_rule_of_an_argument",
+            "fn a(&self, #[graphql(/*^*/rule = staff)] n: i32) -> i32 { 1 }",
+            "`rule` is not an option here: there is `name`, `description`, `directives`, `default`",
+        ),
+        own(
+            "a_rule_of_a_block",
+            &format!("{QUERY}#[resolvers] #[graphql(/*^*/rule = staff)] impl Query {{ fn a(&self) -> i32 {{ 1 }} }}"),
+            "`graphql` says nothing of a block: what a method is to the schema is said on the method",
+        ),
+        own("a_rule_of_a_union", "#[derive(Union)] #[graphql(/*^*/rule = staff)] enum Found { Post(Post) }", "`rule` is not an option here: there is `name`, `description`, `directives`"),
+        own("a_rule_of_an_enum", "#[derive(Enum)] #[graphql(/*^*/rule = staff)] enum Color { Red }", "`rule` is not an option here: there is `name`, `description`, `directives`"),
+        own(
+            "a_rule_of_an_input",
+            "#[derive(InputObject)] #[graphql(/*^*/rule = staff)] struct Filter { x: i32 }",
+            "`rule` is not an option here: there is `name`, `description`, `directives`",
+        ),
+        // What is no rule there.
+        field("a_rule_about_another_type", "/*^*/own", ABOUT_QUERY),
+        field("a_rule_about_another_type_in_a_list", "[staff, /*^*/own]", ABOUT_QUERY),
+        field("a_rule_that_is_async", "/*^*/later", ABOUT_QUERY),
+        field("a_rule_that_returns_a_number", "/*^*/|viewer: &Viewer| 1", ABOUT_QUERY),
+        field("a_rule_that_returns_nothing", "/*^*/|viewer: &Viewer| ()", ABOUT_QUERY),
+        field("a_rule_that_takes_nothing", "/*^*/|| true", ABOUT_QUERY),
+        field("a_rule_that_takes_a_number", "/*^*/|query: &Query, n: i32| true", "a rule does not take `i32`"),
+        field("a_rule_that_takes_no_context_value", "/*^*/|hour: &std::time::Duration| true", ABOUT_QUERY),
+        field("a_rule_that_takes_its_object_last", "/*^*/|viewer: &Viewer, query: &Query| true", ABOUT_QUERY),
+        field("a_rule_that_takes_a_viewer_by_value", "/*^*/|viewer: Viewer| true", ABOUT_QUERY),
+        field("a_rule_that_takes_too_much", "/*^*/|a: &Viewer, b: &Viewer, c: &Viewer, d: &Viewer, e: &Viewer| true", ABOUT_QUERY),
+        field("a_rule_that_is_no_function", "/*^*/true", ABOUT_QUERY),
+        field("a_rule_that_is_called", "/*^*/staff(todo!())", ABOUT_QUERY),
+        field("a_rule_without_types", "|/*^*/viewer| true", "type annotations needed"),
+        field("a_rule_that_is_a_batch", "/*^*/|all: Vec<&Query>, viewer: &Viewer| true", ABOUT_QUERY),
+        field("a_rule_that_is_not_there", "/*^*/nobody", "cannot find value `nobody` in this scope"),
+        by_the_compiler(own(
+            "a_rule_about_one_type_of_an_interface",
+            "#[derive(Interface)] #[graphql(fields = [\"title\"], rule = /*^*/own)] enum Node { Post(Post) }",
+            "this is not a rule about a `()`",
+        )),
+        // Given to a builder.
+        built("a_directive_about_an_object", "b.directive(\"own\", /*^*/own)", "this is not a rule about a `()`"),
+        built("a_directive_about_another_object", "b.directive_on(post, \"own\", /*^*/|query: &String| true)", "this is not a rule about a `Post`"),
+        built("a_rule_for_a_list", "b.rule(/*^*/post.list(), staff)", "no rule stands before a type of this kind"),
+        built("a_rule_for_a_leaf", "b.rule(/*^*/INT, staff)", "no rule stands before a type of this kind"),
+        built("a_directive_on_an_interface", "b.directive_on(/*^*/found, \"own\", staff)", "mismatched types"),
+        // A type that is the object and a context value.
+        by_the_compiler(own(
+            "a_rule_of_a_type_that_asks_about_itself",
+            "#[derive(/*^*/Object)] struct User { id: i32, #[graphql(rule = same)] x: Option<i32> } impl Resource for User {}\nfn same(user: &User, me: &User) -> bool { user.id == me.id }",
+            "type annotations needed",
+        )),
+        by_the_compiler(own(
+            "a_rule_of_a_type_that_is_a_context_value",
+            "#[derive(/*^*/Object)] struct User { id: i32, #[graphql(rule = same)] x: Option<i32> } impl Resource for User {}\nfn same(user: &User, me: &Viewer) -> bool { user.id == me.id }",
+            "type annotations needed",
+        )),
+        field("a_generic_rule_without_its_type", "/*^*/of", "type annotations needed"),
+    ]
+}
+
 /// What makes `$name` a scalar, for a type that derives it.
 const SCALAR: &str = "macro_rules! scalar { ($name:ident $value:expr) => { impl ScalarType for $name {
     const NAME: &'static str = \"Own\"; fn read(_: &Value) -> Result<Self, String> { Ok($value) } fn write(&self, sink: &mut Sink) -> Flow { sink.int(1) }
@@ -940,6 +1041,48 @@ fn rest(found: Found<'_>, node: Node<'_>) { Schema::builder().register::<Page<Po
     ]
 }
 
+/// What the programs with rules share.
+const RULES: &str = "struct Viewer { id: i32 } impl Resource for Viewer {}
+fn staff(viewer: &Viewer) -> Result<(), &'static str> { Ok(()) }
+fn own(post: &Post, viewer: &Viewer) -> bool { true }
+";
+
+/// Rules everywhere, with no warning of anything.
+fn accepted_rules() -> Vec<(&'static str, String)> {
+    vec![
+        denied(
+            "rules_everywhere",
+            &format!(
+                "{RULES}#[derive(Object)] #[graphql(rule = staff)] struct Page<T: ObjectType> {{ #[graphql(rule = staff)] of: T, #[graphql(rule = [staff, Self::is_open])] x: i32 }}
+impl<T: ObjectType> Page<T> {{ fn is_open(&self) -> bool {{ self.x > 0 }} }}
+#[resolvers] impl<T: ObjectType> Page<T> {{
+    #[graphql(rule = Self::is_open)] fn a(&self, n: i32) -> i32 {{ 1 }}
+    #[graphql(rule = [staff, Page::<T>::is_open,])] async fn b(all: Vec<&Self>, args: Args<'_, ArgumentSet>) -> Vec<i32> {{ vec![1; all.len()] }}
+    #[deprecated] #[graphql(rule = |page: &Page<T>, viewer: &Viewer| page.x == viewer.id)] fn c(&self) -> i32 {{ 1 }}
+}}
+#[derive(Interface)] #[graphql(rule = [staff, |viewer: &Viewer| viewer.id > 0], fields = [\"title\"])] enum Node<'a> {{ Post(&'a Post) }}
+fn rest(node: Node<'_>) {{ Schema::builder().register::<Page<Post>>(); }}"
+            ),
+        ),
+        // Whatever the compiler would say of it elsewhere.
+        denied(
+            "a_deprecated_rule",
+            &format!(
+                "{RULES}#[deprecated] fn old(viewer: &Viewer) -> bool {{ true }}\n#[allow(deprecated)] mod of {{ use super::*; #[derive(Object)] pub struct Query {{ #[graphql(rule = old)] x: i32 }} }}\nfn rest(query: of::Query) {{}}"
+            ),
+        ),
+        (
+            "rules_for_a_builder",
+            format!(
+                "{RULES}fn build(b: &mut SchemaBuilder, post: Type<manifold::Object<Post>>, node: Type<Member>) {{
+    b.rule(post, own).rule(post, staff).rule(node, staff).directive(\"a\", staff).directive_on(post, \"b\", own).directive_on(post, \"c\", staff);
+}}
+fn of<P, Form>(field: FieldBuilder<'_, P>, rule: impl Rule<P, Form>) {{ field.rule(rule); }}"
+            ),
+        ),
+    ]
+}
+
 /// Types with parameters that are Rust, and cannot be tried in a file with other tests.
 fn accepted_parameters() -> Vec<(&'static str, String)> {
     let item = |name, source: &str| (name, source.to_owned());
@@ -1148,6 +1291,37 @@ fn a_block_that_no_type_has_is_an_error() {
 #[test]
 fn directives_that_do_not_compile_say_why_and_where() {
     check_refused("refused_directives", refused_directives());
+}
+
+#[test]
+fn rules_that_do_not_compile_say_why_and_where() {
+    check_refused("refused_rules", refused_rules());
+}
+
+#[test]
+fn rules_that_are_rust_compile() {
+    check_accepted("accepted_rules", accepted_rules());
+}
+
+/// The comma in what a closure says that it returns is not one between options.
+#[test]
+#[ignore = "`Cursor::up_to_comma` reads the parameters of a closure as one thing, and not what it returns"]
+fn a_closure_that_says_what_it_returns_compiles() {
+    check_accepted(
+        "accepted_closures",
+        vec![
+            denied(
+                "a_rule_that_returns_a_result",
+                &format!("{RULES}#[derive(Object)] pub struct Query {{ #[graphql(rule = |viewer: &Viewer| -> Result<(), String> {{ Ok(()) }})] pub x: i32 }}"),
+            ),
+            denied(
+                "a_list_of_rules_that_return_results",
+                &format!(
+                    "{RULES}#[derive(Object)] pub struct Query {{ #[graphql(rule = [|query: &Query, viewer: &Viewer| -> Result<bool, String> {{ Ok(true) }}, staff], name = \"y\")] pub x: i32 }}"
+                ),
+            ),
+        ],
+    );
 }
 
 #[test]
