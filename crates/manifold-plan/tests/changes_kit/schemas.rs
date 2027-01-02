@@ -1,12 +1,18 @@
 //! Random schemas and random changes of them, both as outlines: what a text of a schema says,
 //! kept so that a part of it can be changed. An outline need not be a schema, and a change that
-//! leaves none is not made.
+//! leaves none is not made. What is done to one on purpose, as code that is held to it, is in
+//! `code`.
+
+mod code;
 
 use std::fmt;
 
 use manifold_schema::{DirectiveLocation, Schema, TypeId, TypeKind, TypeRef};
 
 use crate::common::Random;
+
+#[allow(unused_imports)]
+pub use code::*;
 
 /// What can be said of anything, and does nothing to an operation.
 #[derive(Clone, Default)]
@@ -100,6 +106,11 @@ fn arguments(given: &[Given]) -> String {
     }
 }
 
+/// What a type has, in braces, which are left out if it has nothing.
+fn braced(parts: &[String]) -> String {
+    if parts.is_empty() { String::new() } else { format!(" {{ {} }}", parts.join(" ")) }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{} {}", self.said.before(), self.kind.keyword(), self.name)?;
@@ -112,18 +123,19 @@ impl fmt::Display for Type {
                 Some(url) => writeln!(f, " @specifiedBy(url: {url:?})"),
                 None => writeln!(f),
             },
+            TypeKind::Union if self.of.is_empty() => writeln!(f),
             TypeKind::Union => writeln!(f, " = {}", self.of.join(" | ")),
             TypeKind::Enum => {
                 let values: Vec<String> = self.values.iter().map(|(name, said)| format!("{}{name}{}", said.before(), said.after())).collect();
-                writeln!(f, " {{ {} }}", values.join(" "))
+                writeln!(f, "{}", braced(&values))
             }
             TypeKind::InputObject => {
                 let given: Vec<String> = self.given.iter().map(Given::to_string).collect();
-                writeln!(f, "{} {{ {} }}", if self.one_of { " @oneOf" } else { "" }, given.join(" "))
+                writeln!(f, "{}{}", if self.one_of { " @oneOf" } else { "" }, braced(&given))
             }
             TypeKind::Object | TypeKind::Interface => {
                 let one = |field: &Field| format!("{}{}{}: {}{}", field.said.before(), field.name, arguments(&field.arguments), field.ty, field.said.after());
-                writeln!(f, " {{ {} }}", self.fields.iter().map(one).collect::<Vec<_>>().join(" "))
+                writeln!(f, "{}", braced(&self.fields.iter().map(one).collect::<Vec<_>>()))
             }
         }
     }
@@ -131,13 +143,12 @@ impl fmt::Display for Type {
 
 impl fmt::Display for Outline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}schema{} {{", self.said.before(), self.said.after())?;
-        for (operation, root) in ["query", "mutation", "subscription"].into_iter().zip(&self.roots) {
-            if let Some(root) = root {
-                write!(f, " {operation}: {root}")?;
-            }
+        let roots = ["query", "mutation", "subscription"].into_iter().zip(&self.roots);
+        let roots: Vec<String> = roots.filter_map(|(operation, root)| Some(format!("{operation}: {}", root.as_ref()?))).collect();
+        if !roots.is_empty() {
+            writeln!(f, "{}schema{}{}", self.said.before(), self.said.after(), braced(&roots))?;
         }
-        writeln!(f, " }}\ndirective @mark on {IN_SCHEMAS}\ndirective @note(text: String) repeatable on {IN_SCHEMAS}")?;
+        writeln!(f, "directive @mark on {IN_SCHEMAS}\ndirective @note(text: String) repeatable on {IN_SCHEMAS}")?;
         for directive in &self.directives {
             let locations: Vec<&str> = directive.locations.iter().map(|location| location.as_str()).collect();
             let repeatable = if directive.repeatable { " repeatable" } else { "" };
