@@ -817,6 +817,7 @@ impl PlanBuilder {
         for pos in 0..positions.len() {
             look_below(positions, pos, &mut below, 0);
         }
+        let guarded: Vec<bool> = below.iter().map(|below| matches!(below, Below::Known { guarded: true, .. })).collect();
         let below: Vec<bool> = below.iter().map(|below| matches!(below, Below::Known { stored: true, .. })).collect();
         let mut seen: Vec<u64> = Vec::new();
         for pos in 0..positions.len() {
@@ -828,6 +829,9 @@ impl PlanBuilder {
                     FieldKind::Effect(_) | FieldKind::Provided => true,
                     FieldKind::Pure(_) => field.children.iter().any(|child| below[child.index()]),
                 };
+                if field.ty.is_object() && field.children.iter().any(|child| guarded[child.index()]) {
+                    field.ty = field.ty.guarded();
+                }
                 field.plain = matches!(field.kind, FieldKind::Pure(_)) && !field.stored && field.asks_of.is_empty();
                 if let FieldKind::Pure(_) = field.kind {
                     field.start = if field.stored { field.run } else { When::NEVER };
@@ -931,10 +935,12 @@ enum Below {
     /// Being looked at: to meet it again below itself is a cycle.
     Looking,
     /// Whether anything at or below the position is stored, and how many levels of objects
-    /// and lists there are from one of its objects down, the object included.
+    /// and lists there are from one of its objects down, the object included. And whether a
+    /// rule is asked about one of its objects or about anything below them.
     Known {
         stored: bool,
         levels: usize,
+        guarded: bool,
     },
 }
 
@@ -945,7 +951,7 @@ enum Below {
 fn look_below(positions: &[Position], pos: usize, memo: &mut [Below], depth: usize) -> (bool, usize) {
     let too_deep = |levels: usize| assert!(depth + levels <= Plan::MAX_DEPTH, "objects and lists nest more than {} deep, which is as deep as a plan goes", Plan::MAX_DEPTH);
     match memo[pos] {
-        Below::Known { stored, levels } => {
+        Below::Known { stored, levels, .. } => {
             too_deep(levels);
             return (stored, levels);
         }
@@ -953,8 +959,9 @@ fn look_below(positions: &[Position], pos: usize, memo: &mut [Below], depth: usi
         Below::Unknown => too_deep(1),
     }
     memo[pos] = Below::Looking;
-    let (mut stored, mut levels) = (false, 1);
+    let (mut stored, mut levels, mut guarded) = (false, 1, positions[pos].rules.is_some());
     for field in &positions[pos].fields {
+        guarded |= !field.asks.is_empty() || !field.asks_of.is_empty();
         // The object, then the lists the field's values are in: of leaves, or of objects.
         let lists = usize::from(field.ty.depth());
         levels = levels.max(1 + lists);
@@ -965,6 +972,7 @@ fn look_below(positions: &[Position], pos: usize, memo: &mut [Below], depth: usi
             let (stored, deep) = look_below(positions, child.index(), memo, depth + 1 + lists);
             below |= stored;
             levels = levels.max(1 + lists + deep);
+            guarded |= matches!(memo[child.index()], Below::Known { guarded: true, .. });
         }
         stored |= match field.kind {
             FieldKind::Effect(_) => field.start != When::NEVER,
@@ -972,7 +980,7 @@ fn look_below(positions: &[Position], pos: usize, memo: &mut [Below], depth: usi
             FieldKind::Pure(_) => below,
         };
     }
-    memo[pos] = Below::Known { stored, levels };
+    memo[pos] = Below::Known { stored, levels, guarded };
     (stored, levels)
 }
 

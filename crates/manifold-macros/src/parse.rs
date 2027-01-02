@@ -459,6 +459,34 @@ impl Attributes {
         Ok(Some(name))
     }
 
+    /// The rules that the option `rule` gives, one or a list of them, each an expression that is put into
+    /// `parts` under one of the names that are returned. They are of different types, so what is written as
+    /// a list is none to the compiler.
+    pub(crate) fn rules(&self, of: &str, row: &TokenStream, parts: &mut Vec<(String, TokenStream)>) -> Result<Vec<String>, Error> {
+        let Some(option) = self.option("rule") else { return Ok(Vec::new()) };
+        let wrong = || Error::new(option.name.span(), "`rule` is given a function that says whether a request may read this, or a list of them: `rule = own`, `rule = [signed_in, own]`");
+        let value: Vec<TokenTree> = peel(option.value.clone().ok_or_else(wrong)?.into_iter().collect()).into_iter().collect();
+        let rules = match &value[..] {
+            [TokenTree::Group(list)] if list.delimiter() == Delimiter::Bracket => {
+                let (mut list, mut rules) = (Cursor::new(list.stream(), list.span()), Vec::new());
+                while !list.is_empty() {
+                    rules.push(list.expression());
+                }
+                rules
+            }
+            _ => vec![value],
+        };
+        if rules.is_empty() || rules.iter().any(Vec::is_empty) {
+            return Err(wrong());
+        }
+        let mut names = Vec::new();
+        for (at, rule) in rules.into_iter().enumerate() {
+            names.push(format!("__Rule{of}_{at}"));
+            parts.push((format!("__Rule{of}_{at}"), without_self(closed(rule, true).into_iter().collect(), row)));
+        }
+        Ok(names)
+    }
+
     /// The number that the option `name` is given, if it is given one.
     pub(crate) fn number(&self, name: &str) -> Result<Option<u32>, Error> {
         let Some(option) = self.option(name) else { return Ok(None) };

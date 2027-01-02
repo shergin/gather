@@ -364,7 +364,7 @@ impl Sink {
 
     /// The declared type of the value being written.
     pub fn ty(&self) -> Ty {
-        self.cur.ty
+        self.cur.ty.declared()
     }
 
     /// Whether a leaf of one of `kinds` may be written here: the declared type is such a
@@ -514,6 +514,10 @@ impl Sink {
         }
         if self.out.len() != self.mark {
             return self.raise(ErrorKind::Mistake, "the resolver wrote more than one value");
+        }
+        // The objects in it come to no position, where the rules would be asked about them.
+        if self.cur.ty.is_guarded() {
+            return self.raise(ErrorKind::Mistake, "the resolver delivered text, and there are rules about what is in it that would not be asked");
         }
         if trusted && json.is_empty() {
             return self.raise(ErrorKind::Mistake, "the resolver wrote no value");

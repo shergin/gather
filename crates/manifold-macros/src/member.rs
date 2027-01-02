@@ -65,7 +65,7 @@ fn derive(input: TokenStream, interface: bool) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(if interface { &["name", "description", "directives", "fields"] } else { &["name", "description", "directives"] })?;
+    attributes.only(if interface { &["name", "description", "directives", "rule", "fields"] } else { &["name", "description", "directives"] })?;
     item.visibility();
     let no_enum = format!("`{derive}` is derived for an `enum` whose values each hold a row of one object type: `enum Found<'a> {{ User(&'a User), Post(&'a Post) }}`");
     if !item.eat_ident("enum") {
@@ -90,6 +90,9 @@ fn derive(input: TokenStream, interface: bool) -> Result<TokenStream, Error> {
     }
     if let Some(directives) = attributes.directives("", &TokenStream::from(TokenTree::Ident(name.clone())), &mut parts)? {
         members.push_str(&format!("__schema.apply(__this, {directives});\n"));
+    }
+    for rule in attributes.rules("", &TokenStream::from(TokenTree::Ident(name.clone())), &mut parts)? {
+        members.push_str(&format!("__schema.rule(__this, {rule});\n"));
     }
     let mut variants = Cursor::new(body.stream(), body.span());
     let mut number = 0;

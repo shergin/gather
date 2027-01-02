@@ -128,6 +128,7 @@ mod load;
 mod output;
 pub mod param;
 pub mod resolve;
+pub mod rule;
 mod schema;
 pub mod subscribe;
 mod types;
@@ -138,9 +139,10 @@ pub use load::{Find, Get, Load, Loaded, Loader, Lookup};
 pub use output::{Json, Output, OutputRef};
 pub use param::{Args, Param, Resource};
 pub use resolve::{Leaf, List, Member, Object, OneOf, Resolver, RowKind, Typed, Yielded, by_ref};
+pub use rule::{Rule, RuleList};
 pub use schema::{
-    ArgumentList, Arguments, BOOLEAN, Declares, EnumType, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, InputObjectType, InterfaceType, Kinded, ObjectType, STRING, ScalarType,
-    Schema, SchemaBuilder, SchemaError, Type, UnionType,
+    ArgumentList, Arguments, BOOLEAN, Declares, EnumType, FLOAT, FieldBuilder, ID, INT, InputKind, InputObject, InputObjectType, InterfaceType, Kinded, ObjectType, Ruled, STRING,
+    ScalarType, Schema, SchemaBuilder, SchemaError, Type, UnionType,
 };
 pub use subscribe::{EventStream, Opened, Opener};
 #[doc(hidden)]

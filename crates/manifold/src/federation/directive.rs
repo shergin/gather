@@ -219,10 +219,18 @@ pub(super) const INTERFACE_KEY: u32 = 3;
 /// The version 2 that has the argument `label` of `@override` first.
 pub(super) const LABEL: u32 = 7;
 
+/// The directives of the federation that say who may read something, which a router enforces and not a
+/// subgraph. Files that define one of these names themselves have one of their own.
+const OF_THE_ROUTER: [&str; 3] = ["authenticated", "policy", "requiresScopes"];
+
 /// Gives the schema of files the definitions of the directives of the federation that they use and do
 /// not define. What version they are written for is theirs to say, with a `@link` or without one, so
-/// each is as the newest has it.
-pub(super) fn define_in_files(data: &mut data::SchemaBuilder) {
+/// each is as the newest has it. Returns the names of all that are the federation's there, and that
+/// nothing here has to enforce.
+pub(super) fn define_in_files(data: &mut data::SchemaBuilder) -> Vec<String> {
+    let undefined: Vec<&str> = data.undefined_directives().collect();
+    let known = DEFINITIONS.iter().map(|definition| definition.name).chain(["extends", "link"]);
+    let known: Vec<&str> = known.filter(|name| data.directive_names().any(|named| named == *name) && (undefined.contains(name) || !OF_THE_ROUTER.contains(name))).collect();
     let named: Vec<&str> = data.undefined_directives().collect();
     let mut text = String::new();
     if named.contains(&"link") {
@@ -244,6 +252,7 @@ pub(super) fn define_in_files(data: &mut data::SchemaBuilder) {
     }
     scalars.iter().for_each(|scalar| text += &format!("scalar {scalar}\n"));
     data.files([(ADDED, text)]);
+    known.into_iter().map(str::to_owned).collect()
 }
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation

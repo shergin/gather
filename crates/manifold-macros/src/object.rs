@@ -9,7 +9,7 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     let mut item = Cursor::new(peel(input), Span::call_site());
     let mut attributes = item.attributes();
     attributes.check()?;
-    attributes.only(&["name", "description", "directives"])?;
+    attributes.only(&["name", "description", "directives", "rule"])?;
     item.visibility();
     let no_struct = "`Object` is derived for a struct with named fields, or with nothing in it";
     if !item.eat_ident("struct") {
@@ -36,12 +36,15 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
     if let Some(directives) = attributes.directives("", &row, &mut parts)? {
         fields.push_str(&format!("__schema.apply(__this, {directives});\n"));
     }
+    for rule in attributes.rules("", &row, &mut parts)? {
+        fields.push_str(&format!("__schema.rule(__this, {rule});\n"));
+    }
     let mut members = Cursor::new(body.stream(), body.span());
     let mut number = 0;
     while !members.is_empty() {
         let mut attributes = members.attributes();
         attributes.check()?;
-        attributes.only(&["name", "description", "directives", "skip", "deprecated"])?;
+        attributes.only(&["name", "description", "directives", "rule", "skip", "deprecated"])?;
         members.visibility();
         let member = members.ident("the name of a field")?;
         if !members.eat_punct(':') {
@@ -68,6 +71,9 @@ pub(crate) fn derive(input: TokenStream) -> Result<TokenStream, Error> {
         }
         if let Some(directives) = attributes.directives(&number.to_string(), &row, &mut parts)? {
             said.push_str(&format!(".apply({directives})"));
+        }
+        for rule in attributes.rules(&number.to_string(), &row, &mut parts)? {
+            said.push_str(&format!(".rule({rule})"));
         }
         fields.push_str(&format!(
             "{{

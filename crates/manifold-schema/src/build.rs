@@ -6,7 +6,7 @@
 //! and a text that is not of a type system. [`SchemaBuilder::build`] lays what was taken out
 //! in the schema's tables and checks all of it together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use manifold_syntax::{DirectiveLocation, OperationType, Span, TypeKind};
@@ -230,6 +230,11 @@ impl SchemaBuilder {
     /// numbers: the types that every schema has, and then those of this one.
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
         self.types.iter().map(|ty| &*ty.name)
+    }
+
+    /// The name of every directive that was named so far, without the `@`, defined or not.
+    pub fn directive_names(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.directives.iter().map(|directive| &*directive.name)
     }
 
     /// The name of the type with number `id`.
@@ -503,7 +508,7 @@ impl SchemaBuilder {
         let checks = std::mem::take(&mut self.checks);
         let enforced = self.enforced();
         let Checked { schema, origins, sources } = self.checked()?;
-        let mut errors = behind::check(&schema, &origins, &sources, &enforced, false);
+        let mut errors = behind::check(&schema, &origins, &sources, &enforced, &HashSet::new(), false);
         if !errors.is_empty() {
             locate(&mut errors, &sources);
             return Err(ErrorList::new(errors));

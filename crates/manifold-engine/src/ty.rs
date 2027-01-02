@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// Bits 0 to 7 say which levels are non-null, bits 8 to 15 are the kind, one bit each, and
 /// bits 16 to 18 are the number of list wrappers. So "a leaf of one of these kinds" is one
 /// mask: no wrapper, and no bit of another kind. Bits 19 to 31 say which of its plan's
-/// enumerations an enum is of.
+/// enumerations an enum is of. For an object the first of them says whether its plan asks rules
+/// about it, or about anything below it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ty(u32);
 
@@ -26,6 +27,8 @@ const LEVELS: u32 = 0xff;
 const DEPTH: u32 = 16;
 const DEPTHS: u32 = 0x7 << DEPTH;
 const WHICH: u32 = 19;
+/// For an object, where an enum says which it is of.
+const GUARDED: u32 = 1 << WHICH;
 /// What a type keeps under its list wrappers: its kind, and which enumeration it is of.
 const NAMED: u32 = KINDS | !0 << WHICH;
 
@@ -123,6 +126,24 @@ impl Ty {
     #[inline]
     pub fn depth(self) -> u8 {
         ((self.0 & DEPTHS) >> DEPTH) as u8
+    }
+
+    /// The same type, of objects that rules are asked about, or about what is below them.
+    pub(crate) fn guarded(self) -> Ty {
+        debug_assert!(self.is_object());
+        Ty(self.0 | GUARDED)
+    }
+
+    /// The type as the field was declared, whatever its plan has made of it since.
+    #[inline]
+    pub(crate) fn declared(self) -> Ty {
+        if self.is_guarded() { Ty(self.0 & !GUARDED) } else { self }
+    }
+
+    /// Whether a plan asks rules about the objects, or about what is below them.
+    #[inline]
+    pub(crate) fn is_guarded(self) -> bool {
+        self.0 & (OBJECT | GUARDED) == OBJECT | GUARDED
     }
 
     /// Whether the named type is an object.

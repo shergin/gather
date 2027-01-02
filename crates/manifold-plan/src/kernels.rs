@@ -246,6 +246,14 @@ impl KernelMapBuilder {
         &self.schema
     }
 
+    /// Refuses the map for a reason that only the caller sees: something that puts one together and found
+    /// what it was given to be wrong. [`build`](KernelMapBuilder::build) then returns `message` among its
+    /// errors.
+    pub fn refuse(&mut self, message: impl Into<String>) -> &mut Self {
+        self.errors.push(Error::new(message));
+        self
+    }
+
     /// Says that the objects of object type `object` are rows of Rust type `R`: what the
     /// kernels of its fields read, and what a kernel yields for a field of that type.
     pub fn rows<R: Any>(&mut self, object: TypeId) -> &mut Self {

@@ -513,7 +513,8 @@ impl SubgraphBuilder {
         if added.parse::<data::Document>().is_ok() {
             contract.files([(directive::ADDED, added)]);
         }
-        directive::define_in_files(contract);
+        let known = directive::define_in_files(contract);
+        b.ignore_others(known);
         Some(Files { text, missing, objects, has_entities: !names.is_empty() })
     }
 

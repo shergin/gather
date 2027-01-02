@@ -374,7 +374,7 @@ impl<'r> FieldCx<'r> {
 
     /// The declared type of the field.
     pub fn ty(&self) -> Ty {
-        self.field.ty
+        self.field.ty.declared()
     }
 
     /// Whether `when` holds for this request. A kernel that delivers a whole subtree itself

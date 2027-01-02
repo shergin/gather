@@ -41,6 +41,10 @@ mod resolvers;
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
 /// - `#[graphql(directives = [..])]` on the struct or on a field applies directives of the schema's own, each a
 ///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
+/// - `#[graphql(rule = ..)]` on the struct or on a field says who may read it: a function that says yes or
+///   no, or a list of them that all have to say yes (`manifold::rule`). On the struct it is asked about each
+///   object, wherever one is returned. A field that somebody may not read is null for them, so it is best of
+///   a type that may be null.
 ///
 /// If an `impl` block of the type is marked `#[resolvers]`, its methods are fields of the
 /// type too, after the struct's own. Nothing on the struct has to say so.
@@ -132,6 +136,9 @@ pub fn union(input: TokenStream) -> TokenStream {
 ///   `#[graphql(description = "..")]` says another, or says none with `""`.
 /// - `#[graphql(directives = [..])]` on the enum applies directives of the schema's own, each a
 ///   `manifold::Directive`: `directives = [Directive::new("key").argument("fields", "id")]`.
+/// - `#[graphql(rule = ..)]` on the enum says who may read an object of the interface: a function of context
+///   values that says yes or no, or a list of them (`manifold::rule`). It holds for each of the object types,
+///   also where one is returned as itself.
 #[proc_macro_derive(Interface, attributes(graphql))]
 pub fn interface(input: TokenStream) -> TokenStream {
     member::interface(input).unwrap_or_else(parse::Error::into_tokens)

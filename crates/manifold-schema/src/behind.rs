@@ -82,9 +82,9 @@ fn is_for_clients(location: DirectiveLocation) -> bool {
 }
 
 /// What is wrong with the places that `schema` applies its directives in, for what is `behind` them, by
-/// their names. If `all` is said, one that is in no such list is wrong by itself: told once, where it
-/// is applied first.
-pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source], behind: &HashMap<Box<str>, Behind>, all: bool) -> Vec<Error> {
+/// their names. An object type that is `gone` has no code at all, and needs none for these. If `all` is
+/// said, a directive that nothing is said of is wrong by itself: told once, where it is applied first.
+pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source], behind: &HashMap<Box<str>, Behind>, gone: &HashSet<&str>, all: bool) -> Vec<Error> {
     let mut errors = Vec::new();
     // The directives that nothing is behind: where each is first, and in how many places it is.
     let mut unknown: Vec<(DirectiveDefinition<'_>, Origin, String, usize)> = Vec::new();
@@ -121,7 +121,8 @@ pub(crate) fn check(schema: &Schema, origins: &Origins, sources: &[Source], behi
             TypeKind::Union => return wrong("which is a union: a rule stands before the fields that return it, or before its object types".to_owned()),
             _ => return wrong("which no rule can stand before: it can be ignored, and then does nothing anywhere".to_owned()),
         };
-        let lacking: Vec<String> = objects.iter().map(|object| object.name()).filter(|name| on.is_some_and(|on| !on.contains(*name))).map(|name| format!("`{name}`")).collect();
+        let lacking: Vec<String> =
+            objects.iter().map(|object| object.name()).filter(|name| !gone.contains(name) && on.is_some_and(|on| !on.contains(*name))).map(|name| format!("`{name}`")).collect();
         if !lacking.is_empty() {
             wrong(format!("and the code has a rule for it about other types, and none about {}", lacking.join(", ")));
         }

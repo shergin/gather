@@ -195,7 +195,7 @@ impl<'a> Fit<'a> {
             };
             self.wrong(None, format!("`@{name}` cannot be {what}: {problem}"));
         }
-        self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, true));
+        self.errors.extend(behind::check(schema, self.origins, self.sources, &behind, &self.missing, true));
     }
 
     /// Where operations start. `told` is of which the code says it, and does not leave it to the

@@ -292,7 +292,7 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     let before = errors.len();
     errors.append(&mut method.attributes.wrong);
     let not_known = |attributes: &Attributes, known| attributes.only(known).err();
-    errors.extend(not_known(&method.attributes, &["name", "description", "directives", "skip", "deprecated", "cost"]));
+    errors.extend(not_known(&method.attributes, &["name", "description", "directives", "rule", "skip", "deprecated", "cost"]));
     errors.extend(method.attributes.text("description").err());
     // A method that takes arguments by name is called from a function written for it, with
     // every parameter it has: one that is there under a condition would not fit. Nor can
@@ -521,6 +521,9 @@ fn field(method: &mut Method, number: usize, row: &TokenStream, parts: &mut Vec<
     }
     if let Some(directives) = attributes.directives(&number.to_string(), row, parts)? {
         said.push_str(&format!(".apply({directives})"));
+    }
+    for rule in attributes.rules(&number.to_string(), row, parts)? {
+        said.push_str(&format!(".rule({rule})"));
     }
     if let Some(cost) = attributes.number("cost")? {
         said.push_str(&format!(".cost({cost})"));

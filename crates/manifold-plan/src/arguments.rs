@@ -43,6 +43,15 @@ impl ArgumentSet {
     }
 }
 
+/// A set of what is given for arguments by their names, for whoever reads the arguments of something else
+/// than a field: of a directive where it is applied.
+impl FromIterator<(Box<str>, Value)> for ArgumentSet {
+    fn from_iter<I: IntoIterator<Item = (Box<str>, Value)>>(arguments: I) -> Self {
+        let (names, values): (Vec<Box<str>>, Vec<Option<Arc<Value>>>) = arguments.into_iter().map(|(name, value)| (name, Some(Arc::new(value)))).unzip();
+        ArgumentSet { names: names.into(), values: values.into() }
+    }
+}
+
 /// Where one argument's value comes from.
 #[derive(Clone)]
 pub(crate) enum Source {

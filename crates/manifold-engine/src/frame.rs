@@ -167,6 +167,10 @@ impl From<RowId> for Object<'_> {
 /// The text is checked for being one well-formed JSON value. That it has the declared
 /// shape, with the keys, the order and the nullability the selection asks for, is the
 /// kernel's to ensure.
+///
+/// Where the plan has rules about the objects that would be in the text, or about anything below
+/// them, a text is a mistake of the kernel: nobody would ask them
+/// ([`PlanBuilder::rules`](crate::PlanBuilder::rules)).
 pub struct Raw<'t> {
     text: &'t str,
     trusted: bool,

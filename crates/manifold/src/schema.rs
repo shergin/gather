@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use manifold_engine::{self as engine, AnyRow, Flow, Kernel, Yield};
 use manifold_plan::{ArgumentSet, KernelMap, KernelMapBuilder, OperationType, ServiceBuilder, object_id};
-use manifold_schema::{self as data, TypeId, TypeKind, TypeRef, Value};
+use manifold_schema::{self as data, DirectiveLocation, TypeId, TypeKind, TypeRef, Value};
 
 use crate::directive::{Directive, Known};
 use crate::resolve::{Leaf, List, Member, Object, OneOf, Resolver, Typed};
+use crate::rule::{self, DirectiveRule, Rule, RuleList, RuleRecipe, Standing};
 use crate::types::OutputType;
 
 /// The kind of an input object, as a type that a value is given for: an argument, or a
@@ -73,6 +74,30 @@ pub trait Declares {}
 impl<C> Declares for OneOf<C> {}
 
 impl Declares for Member {}
+
+/// A kind of type that a rule can be asked about: an object type, or an interface for the object types that
+/// implement it.
+#[diagnostic::on_unimplemented(
+    message = "no rule stands before a type of this kind",
+    note = "a rule is for an object type or an interface, as the builder returned it, and not for a list of one"
+)]
+pub trait Ruled {
+    /// What the objects are rows of, if they are all rows of one Rust type, and `()` otherwise: there is no
+    /// object then that one rule could ask about.
+    type Rows;
+}
+
+impl<P> Ruled for Object<P> {
+    type Rows = P;
+}
+
+impl<C> Ruled for OneOf<C> {
+    type Rows = C;
+}
+
+impl Ruled for Member {
+    type Rows = ();
+}
 
 /// A type of a schema that is being built, as something refers to it: a named type under
 /// list and non-null wrappers, with the kind of field it makes (`K`), which carries the Rust
@@ -787,6 +812,21 @@ struct Given {
     directives: Vec<Directive>,
 }
 
+impl Given {
+    /// Gives the argument that `draft` is what was said of it.
+    fn put(&self, mut draft: data::InputValueDraft<'_>, directives: Vec<Known>) {
+        for known in directives {
+            known.give(draft.apply(known.id()));
+        }
+        if let Some(default) = &self.default {
+            draft = draft.default_value(default.clone());
+        }
+        if let Some(description) = &self.description {
+            let _ = draft.description(description);
+        }
+    }
+}
+
 /// What gives a kernel map the rows of one object type.
 type Rows = Box<dyn FnOnce(&mut KernelMapBuilder)>;
 
@@ -810,6 +850,8 @@ struct Declared {
     /// Tells the kernel map what the kernel reads its arguments as, if not by name.
     reads: Option<Reads>,
     cost: u32,
+    /// What has to say yes before the field is read.
+    rules: Vec<Standing>,
 }
 
 /// Builds a schema and its code together: types with the Rust types of their rows, and
@@ -864,6 +906,12 @@ pub struct SchemaBuilder {
     /// object type has all its fields.
     alike: Vec<(TypeId, Box<str>, TypeId)>,
     introspection: bool,
+    /// The rules of types, and those that directives stand for. Each field has its own.
+    rules: rule::Given,
+    /// The directives that are to be defined for their rules, each with the arguments that those take.
+    enforced: Vec<(Box<str>, Vec<Given>)>,
+    /// The directives of the files that do nothing here.
+    ignored: Vec<String>,
 }
 
 impl Default for SchemaBuilder {
@@ -887,6 +935,9 @@ impl SchemaBuilder {
             unions: HashMap::new(),
             alike: Vec::new(),
             introspection: true,
+            rules: rule::Given::default(),
+            enforced: Vec::new(),
+            ignored: Vec::new(),
         }
     }
 
@@ -921,7 +972,9 @@ impl SchemaBuilder {
     /// - an argument, or a field of an input object, that does not take null where the files let
     ///   it be null or left out. A nullable one is read by an `Option`, also if it has a default,
     ///   since null can be given for it;
-    /// - a default that the files do not have. In Rust it need not be said again.
+    /// - a default that the files do not have. In Rust it need not be said again;
+    /// - a directive that the files apply and that has no rule ([`directive`](SchemaBuilder::directive)), unless
+    ///   it is said to be [`ignored`](SchemaBuilder::ignored).
     ///
     /// Descriptions, deprecations and directives of the Rust types are not looked at, nor are the
     /// fields that an interface has there.
@@ -994,6 +1047,9 @@ impl SchemaBuilder {
     ///
     /// An object type that is missing has no Rust type. The unions and the interfaces that it is
     /// in go without it. Types that only missing fields lead to need not be named.
+    ///
+    /// A directive whose [rule](SchemaBuilder::directive) is missing is named with its `@`, `@hasRole`. What the
+    /// files apply it to is then kept from everybody, until it has one.
     ///
     /// This is a list of what is left to do, and is held to that: what is missing and not named is
     /// an error of [`build`](SchemaBuilder::build), and so is what is named and is there.
@@ -1279,6 +1335,155 @@ impl SchemaBuilder {
         self
     }
 
+    /// Says what has to say yes before an object of the type `on` is there, besides what was said before: a
+    /// function of the object and of context values, or of context values alone ([`crate::rule`]).
+    ///
+    /// The rule is asked about each object of the type, however one is reached: as itself, in a list, as one of
+    /// an interface or a union, from a load, as an event of a subscription, as an entity of a federated graph,
+    /// or as the object that an operation starts at. Where it says no there is an error of kind
+    /// [`ErrorKind::Denied`](crate::ErrorKind) and no object, not even its `__typename`. One that asks about
+    /// the request is asked before each field that is declared as the type too, and then nothing is looked up.
+    ///
+    /// Given for an interface it holds for each object type that implements it. A union has no rules: they
+    /// stand before the fields that return it, or before its object types.
+    #[track_caller]
+    pub fn rule<K: Ruled, Form>(&mut self, on: Type<K>, rule: impl Rule<K::Rows, Form>) -> &mut Self {
+        self.own(on.builder);
+        match rule.recipe().standing() {
+            Ok(rule) => self.rules.types.push((on.id(), rule)),
+            Err(wrong) => _ = self.data.refuse(wrong),
+        }
+        self
+    }
+
+    /// Says what the directive named `name` means, without the `@`: `rule` has to say yes before whatever
+    /// the schema applies it to is read. The rule asks about the request, and takes the arguments that the
+    /// directive is applied with as one value ([`Args`](crate::Args)) whose type says what they are
+    /// ([`Arguments`]).
+    ///
+    /// The directive can then be applied to an object type and to a field of one, and to an interface and a
+    /// field of one, where it holds for each object type that implements the interface. In the schema of
+    /// [`files`](SchemaBuilder::files), which defines the directive itself, it has to have those arguments.
+    /// In one that Rust types make, this defines it, and a derive applies it
+    /// (`#[graphql(directives = [..])]`).
+    ///
+    /// ```
+    /// use manifold::{Args, Arguments, Context, Enum, Object, Request, Resource, Schema, resolvers};
+    ///
+    /// let file = "
+    ///     directive @hasRole(role: Role!) on FIELD_DEFINITION | OBJECT
+    ///     enum Role { READER LIBRARIAN }
+    ///     type Query { books: Int!  loans: Int @hasRole(role: LIBRARIAN) }
+    /// ";
+    ///
+    /// #[derive(Enum, Clone, Copy, PartialEq, PartialOrd)]
+    /// enum Role { Reader, Librarian }
+    ///
+    /// struct Viewer { role: Role }
+    /// impl Resource for Viewer {}
+    ///
+    /// #[derive(Arguments)]
+    /// struct HasRole { role: Role }
+    ///
+    /// fn has_role(Args(asked): Args<HasRole>, viewer: &Viewer) -> bool {
+    ///     viewer.role >= asked.role
+    /// }
+    ///
+    /// #[derive(Object)]
+    /// struct Query { books: i32, loans: i32 }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut b = Schema::builder();
+    /// b.files([("library.graphql", file)]);
+    /// b.directive("hasRole", has_role);
+    /// b.register::<Query>();
+    /// let service = b.build()?.serve().query(Query { books: 12, loans: 3 }).build()?;
+    ///
+    /// let context = Context::new().with(Viewer { role: Role::Reader });
+    /// let reply = pollster(service.execute("{ books loans }", None, None, Request::new(&context)));
+    /// assert_eq!(
+    ///     String::from_utf8(reply.to_json())?,
+    ///     r#"{"errors":[{"message":"not allowed","locations":[{"line":1,"column":9}],"path":["loans"]}],"data":{"books":12,"loans":null}}"#
+    /// );
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn pollster<F: std::future::Future>(future: F) -> F::Output {
+    /// #     let mut future = std::pin::pin!(future);
+    /// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    /// #     loop {
+    /// #         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+    /// #             return value;
+    /// #         }
+    /// #     }
+    /// # }
+    /// ```
+    ///
+    /// A directive that only says something, and does nothing, is defined through
+    /// [`data`](SchemaBuilder::data) and not with this. In files it is [`ignored`](SchemaBuilder::ignored).
+    pub fn directive<Form>(&mut self, name: &str, rule: impl Rule<(), Form>) -> &mut Self {
+        self.enforce(name, None, rule.recipe());
+        self
+    }
+
+    /// Says what the directive named `name` means where it is applied to the object type `on` or to a field
+    /// of it, for a directive that asks about the object: `rule` takes a reference to it first. Applied to the
+    /// type it asks about the object itself, and applied to a field about the object that has the field.
+    ///
+    /// This is said for each type that the schema applies the directive to. One that it is applied to and that
+    /// there is no rule for is an error of the schema.
+    #[track_caller]
+    pub fn directive_on<P, Form>(&mut self, on: Type<Object<P>>, name: &str, rule: impl Rule<P, Form>) -> &mut Self {
+        self.own(on.builder);
+        self.enforce(name, Some(on.id()), rule.recipe());
+        self
+    }
+
+    fn enforce(&mut self, name: &str, on: Option<TypeId>, recipe: RuleRecipe) {
+        let name = name.strip_prefix('@').unwrap_or(name);
+        if recipe.arguments > 1 {
+            self.data.refuse(format!("rule `{}` of `@{name}` takes the arguments of its directive more than once", recipe.name));
+            return;
+        }
+        let mut list = ArgumentList::default();
+        (recipe.declare)(self, &mut list);
+        for argument in &list.arguments {
+            self.own(argument.builder);
+        }
+        match self.enforced.iter().find(|(known, _)| **known == *name) {
+            None => self.enforced.push((name.into(), list.arguments)),
+            Some((_, known)) => {
+                let twice = self.rules.directives.iter().any(|rule| *rule.name == *name && (rule.on == on || rule.on.is_none() || on.is_none()));
+                if twice {
+                    self.data.refuse(format!("directive `@{name}` is given two rules for one type: it has one for all of them, or one for each"));
+                    return;
+                }
+                let same = known.len() == list.arguments.len() && known.iter().zip(&list.arguments).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.default == b.default);
+                if !same {
+                    self.data.refuse(format!("the rules of directive `@{name}` take different arguments"));
+                    return;
+                }
+            }
+        }
+        self.rules.directives.push(DirectiveRule { name: name.into(), on, recipe });
+    }
+
+    /// Says which directives of the [`files`](SchemaBuilder::files) do nothing here: those that are for
+    /// somebody else who reads the schema, a tool or a client, and those that were for the server that the
+    /// files were written for. The names may come with their `@`.
+    ///
+    /// A directive that the files apply, and that has no rule ([`directive`](SchemaBuilder::directive)), has to
+    /// be named here or be [`missing`](SchemaBuilder::missing). Otherwise a permission that is written in the
+    /// files could be lost, and nothing would tell. What a directive of a client would do is not done either.
+    ///
+    /// The list is exact: what the files do not define, or what has a rule, is an error of
+    /// [`build`](SchemaBuilder::build). In a [subgraph](crate::federation) the directives of the federation
+    /// need not be named.
+    pub fn ignored<N: AsRef<str>>(&mut self, names: impl IntoIterator<Item = N>) -> &mut Self {
+        self.ignored.extend(names.into_iter().map(|name| name.as_ref().to_owned()));
+        self
+    }
+
     /// Adds a field to the object type `on`, of type `ty`, answered by `resolver`.
     ///
     /// The resolver is taken as it is written: a function of the parent that is pure or
@@ -1289,7 +1494,7 @@ impl SchemaBuilder {
     ///
     /// What is returned adds to the field: its arguments, what it is, what it costs.
     #[track_caller]
-    pub fn field<P, K, Form>(&mut self, on: Type<Object<P>>, name: &str, ty: Type<K>, resolver: impl Resolver<P, K, Form>) -> FieldBuilder<'_> {
+    pub fn field<P, K, Form>(&mut self, on: Type<Object<P>>, name: &str, ty: Type<K>, resolver: impl Resolver<P, K, Form>) -> FieldBuilder<'_, P> {
         self.declared(on.builder, on.id(), name, ty, Some(resolver.kernel()))
     }
 
@@ -1303,7 +1508,7 @@ impl SchemaBuilder {
     /// A resolver that returns a stream of events that do not resolve a field of the kind
     /// of `ty` does not compile.
     #[track_caller]
-    pub fn subscribe<P, K, Form>(&mut self, on: Type<Object<P>>, name: &str, ty: Type<K>, open: impl crate::subscribe::Opener<P, K, Form>) -> FieldBuilder<'_> {
+    pub fn subscribe<P, K, Form>(&mut self, on: Type<Object<P>>, name: &str, ty: Type<K>, open: impl crate::subscribe::Opener<P, K, Form>) -> FieldBuilder<'_, P> {
         let (opens, resolves) = open.kernels();
         let field = self.declared(on.builder, on.id(), name, ty, Some(resolves));
         field.schema.fields[field.field].source = Some(opens);
@@ -1313,7 +1518,7 @@ impl SchemaBuilder {
     /// Adds a field to the interface `on`, of type `ty`. Nothing answers it there: each
     /// object type that implements the interface has the field too, with a resolver.
     #[track_caller]
-    pub fn declare<I: Declares, K>(&mut self, on: Type<I>, name: &str, ty: Type<K>) -> FieldBuilder<'_> {
+    pub fn declare<I: Declares + Ruled, K>(&mut self, on: Type<I>, name: &str, ty: Type<K>) -> FieldBuilder<'_, I::Rows> {
         self.declared(on.builder, on.id(), name, ty, None)
     }
 
@@ -1341,7 +1546,7 @@ impl SchemaBuilder {
     }
 
     #[track_caller]
-    fn declared<K>(&mut self, builder: u32, on: TypeId, name: &str, ty: Type<K>, kernel: Option<Kernel>) -> FieldBuilder<'_> {
+    fn declared<P, K>(&mut self, builder: u32, on: TypeId, name: &str, ty: Type<K>, kernel: Option<Kernel>) -> FieldBuilder<'_, P> {
         self.own(builder);
         self.own(ty.builder);
         self.fields.push(Declared {
@@ -1356,9 +1561,10 @@ impl SchemaBuilder {
             source: None,
             reads: None,
             cost: 0,
+            rules: Vec::new(),
         });
         let field = self.fields.len() - 1;
-        FieldBuilder { schema: self, field }
+        FieldBuilder { schema: self, field, rows: PhantomData }
     }
 
     /// Says that queries start at the object type `root`. Without this they start at the
@@ -1430,6 +1636,15 @@ impl SchemaBuilder {
         Some((self.contract.as_mut()?, &self.missing))
     }
 
+    /// Says that the directives `names` of the files are somebody else's to enforce, but for those that are
+    /// given a rule here all the same, or are said to be missing.
+    #[cfg(feature = "federation")]
+    pub(crate) fn ignore_others(&mut self, names: Vec<String>) {
+        let said = |name: &String| self.enforced.iter().any(|(known, _)| **known == **name) || self.missing.iter().any(|missing| missing.strip_prefix('@') == Some(name));
+        let others: Vec<String> = names.into_iter().filter(|name| !said(name)).collect();
+        self.ignored.extend(others);
+    }
+
     /// Whether the directive named `directive` is applied to a field with something given for
     /// `argument`. It is asked before the fields are lowered.
     #[cfg(feature = "federation")]
@@ -1452,13 +1667,37 @@ impl SchemaBuilder {
                     for argument in &mut arguments {
                         argument.directives.clear();
                     }
-                    self.fields.push(Declared { on: interface, name, ty, description, deprecation, directives: Vec::new(), arguments, kernel: None, source: None, reads: None, cost: 0 });
+                    self.fields.push(Declared {
+                        on: interface,
+                        name,
+                        ty,
+                        description,
+                        deprecation,
+                        directives: Vec::new(),
+                        arguments,
+                        kernel: None,
+                        source: None,
+                        reads: None,
+                        cost: 0,
+                        rules: Vec::new(),
+                    });
                 }
                 None => {
                     let message =
                         format!("interface `{}` has field `{name}` as `{}` has it, and `{}` has no such field", self.data.name(interface), self.data.name(like), self.data.name(like));
                     self.data.refuse(message);
                 }
+            }
+        }
+        for (name, arguments) in std::mem::take(&mut self.enforced) {
+            let of_arguments: Vec<_> = arguments.iter().map(|argument| Known::all(&mut self.data, argument.directives.iter().cloned())).collect();
+            let mut draft = self.data().directive(&name).location(DirectiveLocation::Object).location(DirectiveLocation::Interface).location(DirectiveLocation::FieldDefinition);
+            for (argument, directives) in arguments.iter().zip(of_arguments) {
+                argument.put(draft.argument(&argument.name, argument.ty), directives);
+            }
+            let directive = draft.id();
+            for rule in self.rules.directives.iter().filter(|rule| rule.name == name) {
+                self.data.enforce(directive, rule.on);
             }
         }
         for field in &mut self.fields {
@@ -1470,16 +1709,7 @@ impl SchemaBuilder {
                 known.give(draft.apply(known.id()));
             }
             for (argument, directives) in field.arguments.iter().zip(of_arguments) {
-                let mut given = draft.argument(&argument.name, argument.ty);
-                for known in directives {
-                    known.give(given.apply(known.id()));
-                }
-                if let Some(default) = &argument.default {
-                    given = given.default_value(default.clone());
-                }
-                if let Some(description) = &argument.description {
-                    let _ = given.description(description);
-                }
+                argument.put(draft.argument(&argument.name, argument.ty), directives);
             }
             if let Some(description) = &field.description {
                 draft = draft.description(description);
@@ -1491,14 +1721,19 @@ impl SchemaBuilder {
     }
 
     /// Builds the schema, which has every field, and then its code.
-    pub(crate) fn finish(self) -> Result<Schema, SchemaError> {
+    pub(crate) fn finish(mut self) -> Result<Schema, SchemaError> {
         let held = self.contract.is_some();
+        let mut rules = self.rules;
+        rules.missing = self.missing.iter().filter_map(|name| name.strip_prefix('@')).map(Box::from).collect();
         let schema = match self.contract {
-            Some(contract) => self.data.build_as(contract, self.missing),
+            Some(contract) => {
+                self.ignored.iter().for_each(|name| _ = self.data.ignore(name));
+                self.data.build_as(contract, self.missing)
+            }
             None => {
                 let mut data = self.data;
-                if !self.missing.is_empty() {
-                    data.refuse("something is said to be missing, and there are no files that have it");
+                for (_, what) in [(&self.missing, "missing"), (&self.ignored, "ignored")].into_iter().filter(|(names, _)| !names.is_empty()) {
+                    data.refuse(format!("something is said to be {what}, and there are no files that have it"));
                 }
                 data.build()
             }
@@ -1521,6 +1756,9 @@ impl SchemaBuilder {
         for field in self.fields {
             // The schema was built from these very fields, or holds them to its own.
             let Some(id) = schema.type_definition(field.on).field(&field.name).map(|field| field.id()) else { continue };
+            if !field.rules.is_empty() {
+                rules.fields.entry((field.on, field.name)).or_default().extend(field.rules);
+            }
             if let Some(kernel) = field.kernel {
                 map.kernel(id, kernel);
                 if let Some(reads) = field.reads {
@@ -1535,17 +1773,20 @@ impl SchemaBuilder {
                 map.cost(id, field.cost);
             }
         }
-        Ok(Schema { kernels: map.build().map_err(SchemaError::Code)? })
+        let rules = rules.give(&mut map, &schema);
+        Ok(Schema { kernels: map.build().map_err(SchemaError::Code)?, rules })
     }
 }
 
-/// A field that was just added, for the rest of what is said of it.
-pub struct FieldBuilder<'b> {
+/// A field that was just added, for the rest of what is said of it. `P` is what its objects are rows of,
+/// or `()` for a field of an interface whose object types have rows of their own.
+pub struct FieldBuilder<'b, P = ()> {
     schema: &'b mut SchemaBuilder,
     field: usize,
+    rows: PhantomData<fn() -> P>,
 }
 
-impl FieldBuilder<'_> {
+impl<P> FieldBuilder<'_, P> {
     fn declared(&mut self) -> &mut Declared {
         &mut self.schema.fields[self.field]
     }
@@ -1619,6 +1860,23 @@ impl FieldBuilder<'_> {
         self
     }
 
+    /// Says what has to say yes before the field is read, besides what was said before: a function of the
+    /// object and of context values, or of context values alone ([`crate::rule`]). A field of an interface
+    /// has no object that is known here, and a rule of one holds for that field of each object type that
+    /// implements the interface.
+    ///
+    /// Where a rule says no the field is an error of kind [`ErrorKind::Denied`](crate::ErrorKind). Its
+    /// resolver is not called for the object, or for none of them if the rule asks about the request, and
+    /// is not charged for. All rules of a field have to say yes, and those of its type, which are asked
+    /// first ([`SchemaBuilder::rule`]).
+    pub fn rule<Form>(mut self, rule: impl Rule<P, Form>) -> Self {
+        match rule.recipe().standing() {
+            Ok(rule) => self.declared().rules.push(rule),
+            Err(wrong) => _ = self.schema.data.refuse(wrong),
+        }
+        self
+    }
+
     /// Says what the field costs, in the points of a request's budget, for every object it
     /// is resolved for. For a field whose resolver is an effect: one that is `async`, or a
     /// load. A cost on any other field is refused when the schema is built.
@@ -1632,6 +1890,7 @@ impl FieldBuilder<'_> {
 /// field of every object type the kernel that a resolver was lowered to.
 pub struct Schema {
     kernels: KernelMap,
+    rules: RuleList,
 }
 
 impl Schema {
@@ -1643,6 +1902,12 @@ impl Schema {
     /// language: `schema.definition().to_string()`.
     pub fn definition(&self) -> &Arc<data::Schema> {
         self.kernels.schema()
+    }
+
+    /// Who may read what: the rules that stand before each type and each field, and the fields that are open.
+    /// A test that holds it to a text finds the field that somebody forgot.
+    pub fn rules(&self) -> &RuleList {
+        &self.rules
     }
 
     /// The code: a kernel for each field, as what plans operations has it.

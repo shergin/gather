@@ -49,14 +49,7 @@ impl<'a> Printer<'a, '_, '_> {
     /// Each directive after a space.
     fn directives(&mut self, directives: List<'a, Directive<'a>>) -> fmt::Result {
         for directive in directives {
-            write!(self.out, " @{}", directive.name())?;
-            for (number, argument) in directive.arguments().iter().enumerate() {
-                let before = if number == 0 { "(" } else { ", " };
-                write!(self.out, "{before}{}: {}", argument.name(), argument.value())?;
-            }
-            if !directive.arguments().is_empty() {
-                self.out.write_char(')')?;
-            }
+            write!(self.out, " {directive}")?;
         }
         Ok(())
     }
@@ -251,6 +244,21 @@ impl fmt::Display for Text<'_> {
 ///
 /// What is built in is left out, but for the directives a schema applies to it, which are
 /// written as an extension. The text reads back as a schema that says the same.
+/// The directive as it is applied, with the arguments that are written: `@hasRole(role: ADMIN)`.
+impl fmt::Display for Directive<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}", self.name())?;
+        for (number, argument) in self.arguments().iter().enumerate() {
+            let before = if number == 0 { "(" } else { ", " };
+            write!(f, "{before}{}: {}", argument.name(), argument.value())?;
+        }
+        if !self.arguments().is_empty() {
+            f.write_char(')')?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for Schema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Text { schema: self, without: &[] }.fmt(f)
