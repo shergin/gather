@@ -79,6 +79,7 @@ points! {
     // What came of them.
     Violated = "result: a null that a violation left",
     KindFailed = "result: an error of a kernel that failed",
+    KindDenied = "result: an error of a rule",
     KindNull = "result: an error for a null",
     KindUnrepresentable = "result: an error for a leaf out of range",
     KindMistake = "result: an error for a mistake",

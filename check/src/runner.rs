@@ -497,6 +497,7 @@ fn compare(expected: &Expected, response: &Response) -> Result<(), Fault> {
         }
         hit(match found.kind {
             ErrorKind::Failed => Point::KindFailed,
+            ErrorKind::Denied => Point::KindDenied,
             ErrorKind::Null => Point::KindNull,
             ErrorKind::Unrepresentable => Point::KindUnrepresentable,
             ErrorKind::Mistake => Point::KindMistake,
