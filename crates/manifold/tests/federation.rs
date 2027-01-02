@@ -413,6 +413,26 @@ type Post @key(fields: "id") {{
     }
 }
 
+/// What is left then is no definition of a schema, which has to have a query type: a mutation
+/// type of another name is said in the extension, and nothing is said of a type that only has the
+/// name of one.
+#[test]
+fn a_query_type_with_nothing_of_its_own_beside_other_names() {
+    struct Nothing;
+    let link = r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: [])"#;
+    for (name, is_root, roots) in [("Change", true, " {\n  mutation: Change\n}"), ("Mutation", false, ""), ("Subscription", false, ""), ("Change", false, "")] {
+        let mut b = Schema::builder();
+        let (query, other) = (b.object::<Nothing>("Query"), b.object::<Nothing>(name));
+        b.field(other, "ok", INT, |_: &Nothing| 1);
+        b.query(query);
+        if is_root {
+            b.mutation(other);
+        }
+        let subgraph = Subgraph::builder().build(b, query).unwrap();
+        assert_eq!(subgraph.sdl(), format!("{link}{roots}\n\ntype {name} {{\n  ok: Int\n}}"));
+    }
+}
+
 /// The fields of a subgraph are on the type where queries start, whatever its name, and a type
 /// named `Query` beside it is one like any other.
 #[test]
@@ -581,6 +601,71 @@ type Query @tag(label: "a") @cacheTag @shareable {
         Subgraph::builder()
     };
     assert_eq!(wrong(unknown), ["directive `@shared` is applied to type `Query`, and is not defined"]);
+}
+
+/// The two that a subgraph is made with are not free: `@link`, and where there is an entity,
+/// `@key`. That is all that is said, whatever else of the federation the schema uses.
+#[test]
+fn a_link_or_a_key_of_the_schemas_own() {
+    fn define(b: &mut SchemaBuilder, name: &str) {
+        b.data().directive(name).repeatable().location(DirectiveLocation::Object).argument("fields", STRING.written());
+    }
+    let of = |name: &str| format!("the schema defines a directive `@{name}` of its own, and a subgraph needs the federation's");
+    let entities = || Subgraph::builder().entity::<Posts>("id", id);
+
+    let alone = |b: &mut SchemaBuilder, _| {
+        define(b, "link");
+        Subgraph::builder()
+    };
+    assert_eq!(wrong(alone), [of("link")]);
+    let with_others = |b: &mut SchemaBuilder, query| {
+        define(b, "link");
+        b.apply(query, [shareable(), requires_scopes(vec![vec!["a"]]), Directive::new("link").argument("fields", "ok")]);
+        entities()
+    };
+    assert_eq!(wrong(with_others), [of("link")]);
+    let both = |b: &mut SchemaBuilder, query| {
+        define(b, "key");
+        define(b, "link");
+        b.apply(query, shareable());
+        entities()
+    };
+    assert_eq!(wrong(both), [of("link"), of("key")]);
+
+    let key = |b: &mut SchemaBuilder, query| {
+        define(b, "key");
+        b.apply(query, shareable());
+        entities()
+    };
+    assert_eq!(wrong(key), [of("key")]);
+    let extension = |b: &mut SchemaBuilder, _| {
+        define(b, "key");
+        Subgraph::builder().extension("name", |lead| Ok(Lead { name: lead.read("name")? }))
+    };
+    assert_eq!(wrong(extension), [of("key")]);
+}
+
+/// Where nothing is found by a key, `@key` is as free as any other name.
+#[test]
+fn a_key_of_the_schemas_own_without_entities() {
+    let subgraph = right(|b, query| {
+        b.data().directive("key").location(DirectiveLocation::Object).argument("name", STRING.written());
+        b.apply(query, [Directive::new("key").argument("name", "a"), shareable()]);
+        Subgraph::builder()
+    });
+    assert_eq!(added(&subgraph), adds(0, &["@shareable"], None));
+    assert_eq!(
+        subgraph.sdl(),
+        r#"schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@shareable"]) {
+  query: Query
+}
+
+directive @key(name: String) on OBJECT
+
+type Query @key(name: "a") @shareable {
+  ok: Int!
+}"#
+    );
 }
 
 /// A link of the schema's own, and `@composeDirective` for what it links, are said of the schema
@@ -914,6 +999,41 @@ fn a_key_that_no_entity_answers_for() {
         Subgraph::builder().entity::<Posts>("id", id).entity::<Users>("id", id)
     };
     assert_eq!(wrong(interface), [of("Node", "id")]);
+}
+
+/// What a subgraph refers to is an object type, and an interface is none. One of another subgraph
+/// is an object type here, which says what it is there.
+#[test]
+fn a_reference_to_an_interface() {
+    let interface = "`Node` is an interface, and a `reference` is an object type: to refer to an interface of another subgraph, it has the directive `interface_object` too";
+    let referred = |key: &'static str, subgraph: fn() -> SubgraphBuilder| {
+        move |b: &mut SchemaBuilder, _: Type<Object<Query>>| {
+            let node = b.register_interface::<Node>();
+            b.apply(node, reference(key));
+            subgraph()
+        }
+    };
+    let objects = || Subgraph::builder().entity::<Posts>("id", id).entity::<Users>("id", id);
+    assert_eq!(wrong(referred("id", Subgraph::builder)), [interface]);
+    assert_eq!(wrong(referred("id", objects)), [interface]);
+    // A key that is wrong in itself is said to be that.
+    assert_eq!(wrong(referred("name", objects)), ["key `name` of `Node`: `Node` has no field `name`"]);
+    assert_eq!(
+        wrong(referred("id", || Subgraph::builder().entity::<Posts>("id", id).entity::<Users>("id", id).entity::<Nodes>("id", id))),
+        [interface, "type `Node` has the key `id` twice"]
+    );
+
+    #[derive(Object)]
+    #[graphql(name = "Media", directives = [reference("id"), interface_object()])]
+    struct Media {
+        id: Id,
+    }
+    let subgraph = right(|b, _| {
+        b.register::<Media>();
+        Subgraph::builder().entity::<Posts>("id", id)
+    });
+    assert_eq!(added(&subgraph), adds(3, &["@interfaceObject", "@key"], Some("Post")));
+    assert!(subgraph.sdl().contains("type Media @key(fields: \"id\", resolvable: false) @interfaceObject {\n  id: ID!\n}"), "{}", subgraph.sdl());
 }
 
 #[test]
