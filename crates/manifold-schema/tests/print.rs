@@ -805,3 +805,26 @@ fn without_the_query_type_of_a_schema_that_says_more() {
     let schema = read(&format!("schema @d {{ query: Start }} {definition} type Start {{ a: Int }}"));
     leaves(&schema, &["@d", "Start"], "extend schema @d");
 }
+
+/// An extension names the root types that are not found by their names. There is none where it
+/// would have nothing to say: not for a description, nor for a type with a default name that is
+/// no root type, which no extension can tell.
+#[test]
+fn without_the_query_type_of_a_schema_with_names_of_its_own() {
+    let (change, mutation) = ("type Change {\n  a: Int\n}", "type Mutation {\n  a: Int\n}");
+    let definition = "directive @d on SCHEMA type Query { a: Int }";
+    let schema = read(&format!("\"All.\" schema @d {{ query: Query mutation: Change }} {definition} {change}"));
+    leaves(&schema, &["@d", "Query"], &format!("extend schema @d {{\n  mutation: Change\n}}\n\n{change}"));
+    leaves(&schema, &["@d", "Query", "Change"], "extend schema @d");
+    let schema = read(&format!("schema {{ query: Query mutation: Mutation subscription: Change }} {definition} {change} {mutation}"));
+    let roots = "extend schema {\n  mutation: Mutation\n  subscription: Change\n}";
+    leaves(&schema, &["@d", "Query.a"], &format!("{roots}\n\n{change}\n\n{mutation}"));
+
+    let schema = read(&format!("schema @d {{ query: Query }} {definition} {mutation}"));
+    leaves(&schema, &["@d", "Query"], &format!("extend schema @d\n\n{mutation}"));
+    let schema = read(&format!("schema {{ query: Query }} {definition} {mutation}"));
+    leaves(&schema, &["@d", "Query"], mutation);
+    let schema = read("\"All.\" schema { query: Query } type Query { a: Int } scalar A");
+    leaves(&schema, &["Query"], "scalar A");
+    leaves(&schema, &["A"], "\"\"\"All.\"\"\"\nschema {\n  query: Query\n}\n\ntype Query {\n  a: Int\n}");
+}
