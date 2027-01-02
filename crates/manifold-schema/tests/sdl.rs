@@ -542,6 +542,8 @@ fn an_early_extension_of_another_kind() {
 fn one_of_in_an_extension() {
     refused("type Query { a: Int } input I { a: Int } extend input I ‹@oneOf›", "`@oneOf`");
     refused("type Query { a: Int } input I { a: Int } extend input I ‹@oneOf› { b: Int }", "`I`");
+    // It is not applied, so that nothing else is wrong with a field that has to be given.
+    refused("type Query { a: Int } input I { a: Int! } extend input I @d ‹@oneOf› directive @d on INPUT_OBJECT", "`I`");
 }
 
 /// A text that is not a document gives its syntax error as the one error, where it is.
