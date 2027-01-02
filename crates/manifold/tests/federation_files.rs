@@ -293,6 +293,15 @@ fn a_query_type_of_another_name() {
         wrong::<Ok>("schema { query: Root } type Root { ok: Boolean }", |_| Subgraph::builder()),
         ["queries start at `Root`, which is not in the code, in schema.graphql at line 1, column 29", "field `Query.ok` is in the code, and not in the schema"]
     );
+    // The code has both, and answers a router at the one that is not where queries start.
+    let both = "schema { query: Root } type Root { ok: Boolean } type Query { ok: Boolean }";
+    assert_eq!(
+        wrong::<Ok>(both, |b| {
+            b.register::<Root>();
+            Subgraph::builder()
+        }),
+        ["queries start at `Root`, and a subgraph answers at `Query`"]
+    );
 }
 
 /// The older way to say `extend type`, for tools that take no extension of what is not there.
@@ -530,12 +539,21 @@ fn keys_without_entities_and_entities_without_keys() {
     right::<Ok>(&with(r#"@key(fields: " name,id ")"#), by("id name"));
 }
 
+/// An interface that has a key and no object type is no entity, whatever is missing elsewhere or not.
+#[test]
+fn an_interface_with_a_key_and_no_types() {
+    let text = r#"type Query { ok: Boolean } interface Pet @key(fields: "id") { id: ID! }"#;
+    assert_eq!(wrong::<Ok>(text, |_| Subgraph::builder()), ["type `Pet` has the key `id`, and is no entity by it: it is to be one, or a `reference`"]);
+}
+
 /// What is wrong with a key of the files by itself, and with one of the code.
 #[test]
 fn keys_that_are_wrong() {
     let with = |keys: &str| format!("type Query {{ ok: Boolean }} type Cat {keys} {{ id: ID! }}");
     let extension = |key: &'static str| move |_: &mut SchemaBuilder| Subgraph::builder().extension(key, cat);
     assert_eq!(wrong::<Ok>(&with(r#"@key(fields: "id") @key(fields: "name")"#), extension("id")), ["key `name` of `Cat`: `Cat` has no field `name`"]);
+    // The code has that key too, and it is said once what is wrong with it.
+    assert_eq!(wrong::<Ok>(&with(r#"@key(fields: "name")"#), extension("name")), ["key `name` of `Cat`: `Cat` has no field `name`"]);
     assert_eq!(wrong::<Ok>(&with(r#"@key(fields: "id") @key(fields: "id {")"#), extension("id")), ["key `id {` of `Cat`: a `{` is not closed"]);
     assert_eq!(wrong::<Ok>(&with(r#"@key(fields: "id") @key(fields: "id")"#), extension("id")), ["type `Cat` has the key `id` twice"]);
     assert_eq!(wrong::<Ok>(&with(r#"@key(fields: "id")"#), extension("id }")), ["key `id }` of `Cat`: a `}` ends what no `{` began"]);
