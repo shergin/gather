@@ -321,7 +321,7 @@ failed. `tests/rules.rs` asks for loans as a reader who has the book, as one who
 librarian and as nobody, and holds the schema to `tests/rules.txt`.
 
 `tests/service.rs` also compares the contract in `tests/schema.graphql` with the schema that the
-types make (`Schema::changes_to`). One test fails if the types break a client of the contract, and prints the
-changes that do. A server that takes the place of another needs that test, with the schema of the
-other server as the contract. A second test fails if anything is different at all, down to a
-description, so that the contract does not go stale.
+types make (`Schema::changes_to`). One test fails if the types break a client of the contract, and
+prints the changes that do. A server that takes the place of another needs that test, with the
+schema of the other server as the contract. A second test fails if anything is different at all,
+down to a description, so that the contract does not go stale.
