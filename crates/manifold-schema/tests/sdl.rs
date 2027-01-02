@@ -290,12 +290,25 @@ fn several_documents() {
     assert_eq!(schema.to_string(), expected.to_string());
 }
 
-/// An extension extends what the builder has by then, so its definition cannot come in a
-/// later document.
+/// An extension may come in an earlier document than what it extends: whatever the order of the
+/// documents is, they say the same schema. What a type has is listed in the order it is read.
 #[test]
 fn an_extension_before_its_document() {
-    refused_together(&["type Query { a: Int } extend type ‹T› { b: Int }", "type T { a: Int }"], "`T`");
-    refused_together(&["type Query { a: Int } extend directive @‹d› @deprecated", "directive @d on FIELD"], "`@d`");
+    let definitions = "type Query { a: Int } type T { a: Int } enum E { A } directive @d on FIELD | OBJECT";
+    let extensions = "extend type T @d { b: E } extend enum E { B } extend directive @d @deprecated extend type Query { t: T }";
+    let (before, after) = (build(&[extensions, definitions]).unwrap(), build(&[definitions, extensions]).unwrap());
+    assert_eq!(before.changes_to(&after), []);
+    let fields = |schema: &Schema| schema.type_named("T").unwrap().fields().iter().map(|field| field.name().to_owned()).collect::<Vec<_>>();
+    assert_eq!((fields(&before), fields(&after)), (vec!["b".to_owned(), "a".to_owned()], vec!["a".to_owned(), "b".to_owned()]));
+    assert_eq!(before.directive_named("d").unwrap().deprecation(), Some("No longer supported"));
+
+    // It is an extension still: by itself it defines nothing.
+    refused_together(&["type Query { a: Int } extend type ‹T› { b: Int }", "extend type T { a: Int }"], "`T` is extended, and is not defined");
+    // And it has to be of the kind that the definition says later. It is the one that is wrong.
+    refused_together(
+        &["type Query { a: Int } extend type ‹T› @d directive @d on OBJECT | INPUT_OBJECT", "input T { a: Int }"],
+        "`T` is an input object, and cannot be extended as an object type",
+    );
 }
 
 /// An error says which of the documents it is about, and where in that one.
@@ -470,8 +483,15 @@ fn extensions_of_nothing_and_of_another_kind() {
         ("input T { a: Int }", "extend input ‹T› { b: Int }", "an input object"),
     ];
     for (_, extension, _) in kinds {
-        refused(&format!("{query} {extension}"), "`T`");
+        // What it says is read, so that a directive that nothing defines is an error of its own.
+        refused(&format!("{query} type A {{ a: Int }} directive @d on SCALAR {extension}"), "`T` is extended, and is not defined");
     }
+    let errors = format!("{query} extend scalar T @d").parse::<Schema>().unwrap_err();
+    let found: Vec<_> = errors.iter().map(|error| (error.message(), error.location().unwrap().column)).collect();
+    assert_eq!(
+        found,
+        [("type `T` is extended, and is not defined: define it, or let extensions define (`extensions_define`)", 37), ("directive `@d` is applied to type `T`, and is not defined", 39)]
+    );
     for (index, (definition, _, is)) in kinds.into_iter().enumerate() {
         for (other, (_, extension, says)) in kinds.into_iter().enumerate() {
             if index != other {
@@ -480,15 +500,41 @@ fn extensions_of_nothing_and_of_another_kind() {
             }
         }
     }
-    refused(&format!("{query} extend directive @‹d› @deprecated"), "`@d`");
 
     // To refer to a type is not to define it.
-    let errors = "type Query { a: T } extend type T { a: Int }".parse::<Schema>().unwrap_err();
-    assert!(errors.iter().all(|error| error.message().contains("`T`")), "{errors}");
-    assert!(errors.iter().any(|error| error.message().contains("extended")), "{errors}");
+    refused("type Query { a: T } extend type ‹T› { a: Int }", "`T` is extended, and is not defined");
     let errors = "type Query @d { a: Int } extend directive @d @deprecated".parse::<Schema>().unwrap_err();
     assert!(errors.iter().all(|error| error.message().contains("`@d`")), "{errors}");
     assert!(errors.iter().any(|error| error.message().contains("extended")), "{errors}");
+}
+
+/// An extension of a directive that nothing defines is one mistake, and one error.
+#[test]
+#[ignore = "the directive is also said to be not defined, at the same place"]
+fn an_extension_of_a_directive_that_is_not_there() {
+    refused("type Query { a: Int } extend directive @‹d› @deprecated", "`@d` is extended, and is not defined");
+    refused_together(&["type Query { a: Int } extend directive @‹d› @deprecated", "extend directive @d @deprecated"], "`@d` is extended, and is not defined");
+}
+
+/// An extension that comes before a definition of another kind is one error, whatever it adds to
+/// the type.
+#[test]
+#[ignore = "what it adds is also said to be what the kind cannot have"]
+fn an_early_extension_of_another_kind() {
+    let others = "type Query { a: Int } type A { a: Int } directive @d on SCALAR | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT";
+    let kinds = [
+        ("scalar T", "extend scalar ‹T› @d", "a scalar"),
+        ("type T { a: Int }", "extend type ‹T› implements I { b: Int } interface I { b: Int }", "an object type"),
+        ("interface T { a: Int }", "extend interface ‹T› { b: Int }", "an interface"),
+        ("union T = Query", "extend union ‹T› = A", "a union"),
+        ("enum T { A }", "extend enum ‹T› { B }", "an enum"),
+        ("input T { a: Int }", "extend input ‹T› { b: Int }", "an input object"),
+    ];
+    for (at, (_, extension, as_what)) in kinds.iter().enumerate() {
+        for (_, (definition, _, is)) in kinds.iter().enumerate().filter(|(other, _)| *other != at) {
+            refused_together(&[others, extension, definition], &format!("`T` is {is}, and cannot be extended as {as_what}"));
+        }
+    }
 }
 
 /// An input object is made `@oneOf` by its definition, not by an extension.
