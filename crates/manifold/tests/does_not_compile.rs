@@ -89,6 +89,8 @@ const RIGHT: &str = r#"
     b.field(query, "name", STRING, |_: &Query, names: Lookup<Names>| names.load(1));
     b.field(query, "users", user.list(), |_: &Query, users: Lookup<Users>| users.load(1));
     b.field(query, "post", post, |_: &Query, posts: Lookup<Posts>| posts.load(1));
+    b.field(query, "nameOfOne", STRING.non_null(), |_: &Query, names: Lookup<Names>| names.find(1));
+    b.field(query, "usersOfOne", user.list(), |query: &Query, users: Lookup<Users>| if query.users.is_empty() { users.none().into() } else { users.find(1) });
     #[derive(Object)] struct Page { id: i32 }
     #[resolvers] impl Page {
         async fn name(&self, n: i32, count: &Count) -> i32 { let now = { *count.0.lock().unwrap() }; later().await; now + n }
@@ -107,8 +109,11 @@ const HELD: [&str; 4] = [
     "await occurs here, with `held` maybe used later",
 ];
 
+/// What a load is, as every error of a field of `Query` says it.
+const A_LOAD: &str = "a load, `fn(&Query, ..) -> Load<L>` or `-> Find<L>`, resolves a field that a function which returns `&L::Value` does";
+
 /// A name, the lines that are wrong, and what the error has to say.
-const WRONG: [(&str, &str, &[&str]); 43] = [
+const WRONG: [(&str, &str, &[&str]); 51] = [
     ("rows_of_another_type", r#"b.field(post, "id", ID, |user: &User| user.id);"#, &["this does not resolve a field of `Post` declared as `Leaf`"]),
     ("a_leaf_for_an_object", r#"b.field(query, "user", user, |query: &Query| query.user.id);"#, &["this does not resolve a field of `Query` declared as `Object<User>`"]),
     ("an_object_for_a_leaf", r#"b.field(query, "user", INT, one);"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
@@ -141,10 +146,7 @@ const WRONG: [(&str, &str, &[&str]); 43] = [
     (
         "a_load_of_leaves_for_an_object",
         r#"b.field(query, "user", user, |_: &Query, names: Lookup<Names>| names.load(1));"#,
-        &[
-            "this does not resolve a field of `Query` declared as `Object<User>`",
-            "a load, `fn(&Query, ..) -> Load<L>` or `-> Find<L>`, resolves a field that a function which returns `&L::Value` does",
-        ],
+        &["this does not resolve a field of `Query` declared as `Object<User>`", A_LOAD],
     ),
     ("a_load_of_objects_for_a_leaf", r#"b.field(query, "user", STRING, |_: &Query, users: Lookup<Users>| users.load(1));"#, &["this does not resolve a field of `Query` declared as `Leaf`"]),
     (
@@ -156,6 +158,54 @@ const WRONG: [(&str, &str, &[&str]); 43] = [
         "a_load_of_rows_that_do_not_say_what_they_are",
         r#"b.field(query, "node", node, |_: &Query, posts: Lookup<Posts>| posts.load(1));"#,
         &["this does not resolve a field of `Query` declared as `Member`", "`Object::from(&row)`"],
+    ),
+    (
+        "a_find_of_leaves_for_an_object",
+        r#"b.field(query, "user", user, |_: &Query, names: Lookup<Names>| names.find(1));"#,
+        &["this does not resolve a field of `Query` declared as `Object<User>`", A_LOAD],
+    ),
+    (
+        "a_find_of_objects_for_a_leaf",
+        r#"b.field(query, "user", STRING, |_: &Query, users: Lookup<Users>| users.find(1));"#,
+        &["this does not resolve a field of `Query` declared as `Leaf`", A_LOAD],
+    ),
+    (
+        "a_find_of_no_type",
+        r#"struct Opaque; struct Opaques; impl Loader for Opaques { type Key = i32; type Value = Opaque; async fn load(&self, _: &[i32]) -> Vec<Loaded<Opaque>> { vec![] } }
+#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, all: Lookup<Opaques>) -> Find<Opaques> { all.find(self.id) } }"#,
+        &["`Opaque` has no GraphQL type as the result of a field", "Find<Opaques>` to implement `OutputType`"],
+    ),
+    // One is made the other where it says less, and the compiler knows how.
+    (
+        "a_load_where_a_find_is_promised",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, all: Lookup<Names>) -> Find<Names> { all.load(self.id) } }"#,
+        &["expected `Find<Names>`, found `Load<Names>`", "all.load(self.id).into()"],
+    ),
+    (
+        "a_find_where_a_load_is_returned",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, all: Lookup<Names>) -> Load<Names> { all.find(self.id) } }"#,
+        &["expected `Load<Names>`, found `Find<Names>`"],
+    ),
+    // What returns neither is no resolver. What a load would have to be is not said.
+    (
+        "a_lookup_that_is_returned",
+        r#"b.field(query, "name", STRING, |_: &Query, names: Lookup<Names>| names);"#,
+        &["this does not resolve a field of `Query` declared as `Leaf`", "not a resolver for this field", A_LOAD],
+    ),
+    (
+        "an_option_of_a_load",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, all: Lookup<Names>) -> Option<Load<Names>> { Some(all.load(self.id)) } }"#,
+        &["this does not resolve a field of `Page` declared as `Leaf`", "not a resolver for this field", "a load, `fn(&Page, ..) -> Load<L>` or `-> Find<L>`, resolves a field"],
+    ),
+    (
+        "an_option_of_a_find",
+        r#"#[derive(Object)] struct Page { id: i32 }
+#[resolvers] impl Page { fn name(&self, all: Lookup<Names>) -> Option<Find<Names>> { Some(all.find(self.id)) } }"#,
+        &["this does not resolve a field of `Page` declared as `Leaf`", "not a resolver for this field", "a load, `fn(&Page, ..) -> Load<L>` or `-> Find<L>`, resolves a field"],
     ),
     // The compiler names what a future holds over an `.await`, where it is held and where it waits.
     (
@@ -255,18 +305,19 @@ const WRONG: [(&str, &str, &[&str]); 43] = [
     ("an_object_type_declared_on", r#"b.declare(user, "id", ID);"#, &["Object<User>", "Declares"]),
 ];
 
-/// Checks the program `name` of the crate at `root`.
-fn check(cargo: &str, root: &Path, name: &str) -> Output {
+/// Has `cargo` `check` or `build` the program `name` of the crate at `root`.
+fn compile(cargo: &str, how: &str, root: &Path, name: &str) -> Output {
     let mut command = Command::new(cargo);
-    command.args(["check", "--quiet", "--offline", "--color", "never", "--bin", name]);
+    command.args([how, "--quiet", "--offline", "--color", "never", "--bin", name]);
     command.current_dir(root).env("CARGO_TARGET_DIR", root.join("target"));
     command.output().expect("`cargo` ran before")
 }
 
 /// Checks programs that start with `before`, in a crate `name` of their own for which the
 /// library has `features`: the one that goes on with `right` compiles, and each of `wrong` does
-/// not, and says what it is to say.
-fn refuses(name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&str, &str, &[&str])]) {
+/// not, and says what it is to say. `how` is `check`, or `build` for what is wrong only where code
+/// is made of it.
+fn refuses(how: &str, name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&str, &str, &[&str])]) {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     if !Command::new(&cargo).arg("--version").output().is_ok_and(|output| output.status.success()) {
         eprintln!("skipped: `{cargo}` does not run here, and this test has it check programs");
@@ -291,11 +342,11 @@ fn refuses(name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&
         write(name, lines);
     }
 
-    let output = check(&cargo, &root, "right");
+    let output = compile(&cargo, how, &root, "right");
     assert!(output.status.success(), "what is right does not compile:\n{}", String::from_utf8_lossy(&output.stderr));
     let mut problems = Vec::new();
     for (name, lines, said) in wrong {
-        let output = check(&cargo, &root, name);
+        let output = compile(&cargo, how, &root, name);
         // Whether the compiler writes the path of a type depends on what else has its name.
         let errors = String::from_utf8_lossy(&output.stderr).replace("manifold::", "");
         if output.status.success() {
@@ -309,7 +360,41 @@ fn refuses(name: &str, features: &[&str], before: &str, right: &str, wrong: &[(&
 
 #[test]
 fn what_does_not_fit_does_not_compile() {
-    refuses("does_not_compile", &[], BEFORE, RIGHT, &WRONG);
+    refuses("check", "does_not_compile", &[], BEFORE, RIGHT, &WRONG);
+}
+
+/// A loader that takes no key at all could load nothing, and a request would ask it for ever. The
+/// compiler looks at that when it makes the code that calls it.
+#[test]
+fn a_loader_that_takes_no_keys_does_not_compile() {
+    const BEFORE: &str = r#"
+use manifold::*;
+
+#[derive(Object)] struct Query { id: i32 }
+
+struct Few<const MOST: usize>;
+impl<const MOST: usize> Loader for Few<MOST> {
+    type Key = i32;
+    type Value = i32;
+    const MOST: usize = MOST;
+    async fn load(&self, keys: &[i32]) -> Vec<Loaded<i32>> { keys.iter().map(|key| Loaded::Found(*key)).collect() }
+}
+
+fn main() {
+    let mut b = Schema::builder();
+    let query = b.register::<Query>();
+"#;
+    const RIGHT: &str = r#"
+    b.field(query, "one", INT, |query: &Query, few: Lookup<Few<1>>| few.load(query.id));
+    b.field(query, "all", INT, |query: &Query, few: Lookup<Few<{ usize::MAX }>>| few.find(query.id));
+    b.field(query, "awaited", BOOLEAN, async |query: &Query, few: Lookup<'_, Few<1>>| few.get(query.id).await.is_ok());"#;
+    const SAID: &[&str] = &["a loader takes at least one key in a call: `MOST` is 0", "Queue<Few<0>>"];
+    const WRONG: [(&str, &str, &[&str]); 3] = [
+        ("a_load_of_no_keys", r#"b.field(query, "none", INT, |query: &Query, few: Lookup<Few<0>>| few.load(query.id));"#, SAID),
+        ("a_find_of_no_keys", r#"b.field(query, "none", INT, |query: &Query, few: Lookup<Few<0>>| few.find(query.id));"#, SAID),
+        ("a_get_of_no_keys", r#"b.field(query, "none", BOOLEAN, async |query: &Query, few: Lookup<'_, Few<0>>| few.get(query.id).await.is_ok());"#, SAID),
+    ];
+    refuses("build", "takes_no_keys", &[], BEFORE, RIGHT, &WRONG);
 }
 
 /// What an entity of a subgraph is found or made as.
@@ -390,6 +475,6 @@ fn main() {
 
     #[test]
     fn what_is_no_entity_does_not_compile() {
-        super::refuses("is_no_entity", &["federation"], BEFORE, RIGHT, &WRONG);
+        super::refuses("check", "is_no_entity", &["federation"], BEFORE, RIGHT, &WRONG);
     }
 }
