@@ -131,10 +131,10 @@ const FIELD_SET: Option<&str> = Some("federation__FieldSet");
 
 /// Every directive of the federation that a schema applies, in the order of their names.
 ///
-/// Composition takes a definition that says less than its own, with fewer places or an optional
-/// argument left out, and none that says more. So where the versions differ, what is here is
-/// true of every version from `since` on: `@shareable` may be repeated since 2.2, and cannot be
-/// here; `@tag` may stand on a schema in later versions, and cannot here.
+/// The schema is held to these where it applies one, and links the version that they begin
+/// with. So where the versions differ, what is here is true of every version from `since` on:
+/// `@shareable` may be repeated since 2.2, and not here; `@tag` may stand on a schema since 2.3,
+/// and not here.
 const DEFINITIONS: [Definition; 18] = [
     definition("authenticated", 5, None, " on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM"),
     definition("cacheTag", 12, None, "(format: String!) repeatable on FIELD_DEFINITION | OBJECT"),
@@ -174,16 +174,20 @@ const INTERFACE_KEY: u32 = 3;
 
 /// Gives a schema that has everything but that the definitions of the directives of the federation
 /// that it uses, and links the first version that has them all. A directive that the schema
-/// defines itself is its own, whatever its name.
-pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) {
+/// defines itself is its own, whatever its name. Returns the schema coordinates of what it
+/// defined.
+pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) -> Vec<String> {
     let named: Vec<&str> = data.undefined_directives().collect();
     let used: Vec<&Definition> = DEFINITIONS.iter().filter(|definition| named.contains(&definition.name)).collect();
     let mut text = LINK.to_owned();
+    let mut defined: Vec<String> = ["@link", "link__Import", "link__Purpose"].map(str::to_owned).into();
     for (at, Definition { name, scalar, rest, .. }) in used.iter().enumerate() {
         text += &format!("directive @{name}{rest}\n");
+        defined.push(format!("@{name}"));
         // Two directives may take the same scalar.
         if let Some(scalar) = scalar.filter(|scalar| used[..at].iter().all(|before| before.scalar != Some(*scalar))) {
             text += &format!("scalar {scalar}\n");
+            defined.push(scalar.to_owned());
         }
     }
     data.document(&text.parse().expect("the definitions are a document"));
@@ -192,4 +196,5 @@ pub(super) fn define(data: &mut data::SchemaBuilder, interface_key: bool) {
     let imports: Vec<Value> = used.iter().map(|definition| Value::from(format!("@{}", definition.name))).collect();
     let link = data.directive_named("link");
     data.apply(link).argument("url", format!("https://specs.apollo.dev/federation/v2.{version}")).argument("import", imports);
+    defined
 }

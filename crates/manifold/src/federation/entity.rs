@@ -2,14 +2,13 @@
 
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Yield};
 use manifold_plan::ArgumentSet;
-use manifold_schema::{self as data, Json, TypeId, TypeRef, Value};
+use manifold_schema::{self as data, Json, TypeId, TypeKind, TypeRef, Value};
 
-use super::Subgraph;
 use super::key::Key;
 use crate::load::{Get, Loader, Lookup};
 use crate::resolve::{Member, Object};
@@ -163,6 +162,64 @@ pub(super) struct Entity {
     pub(super) find: Box<dyn Find>,
 }
 
+/// The entities of a subgraph, and the schema that they are of.
+pub(super) struct EntitySet {
+    pub(super) entities: Vec<Entity>,
+    /// It is there once it is built, and before that nobody asks for an entity.
+    pub(super) schema: OnceLock<Arc<data::Schema>>,
+}
+
+impl EntitySet {
+    /// The object types among the entities, each once. An interface is none, and what is found
+    /// of it is an object of one of these.
+    pub(super) fn objects(&self) -> Vec<TypeId> {
+        let mut objects = Vec::new();
+        for entity in self.entities.iter().filter(|entity| !entity.find.is_interface()) {
+            if !objects.contains(&entity.ty) {
+                objects.push(entity.ty);
+            }
+        }
+        objects
+    }
+
+    /// Whether the objects of type `ty` are found by `key`.
+    fn finds(&self, ty: TypeId, key: &Key) -> bool {
+        self.entities.iter().any(|entity| entity.ty == ty && entity.key == *key)
+    }
+
+    /// What is wrong with the keys of `schema`, as far as it takes the whole schema to see it.
+    pub(super) fn wrong_in(&self, schema: &data::Schema) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (number, entity) in self.entities.iter().enumerate() {
+            let ty = schema.type_definition(entity.ty);
+            if self.entities[..number].iter().any(|before| before.ty == entity.ty && before.key == entity.key) {
+                wrong.push(format!("type `{}` is an entity by the key `{}` twice: only the first would be asked", ty.name(), entity.text));
+            }
+            if let Err(problem) = entity.key.fits(schema, ty) {
+                wrong.push(format!("key `{}` of `{}`: {problem}", entity.text, ty.name()));
+            }
+            if ty.kind() == TypeKind::Interface {
+                // Another subgraph that has the interface as one object asks for it by this key,
+                // and is then told which object it is, by the same key.
+                for object in ty.possible_types().iter().filter(|object| !self.finds(object.id(), &entity.key)) {
+                    let (interface, object) = (ty.name(), object.name());
+                    wrong.push(format!("interface `{interface}` has the key `{}`, and `{object}`, which implements it, is no entity by that key", entity.text));
+                }
+            }
+        }
+        for ty in schema.types() {
+            for key in ty.directives().iter().filter(|directive| directive.name() == "key") {
+                let text = key.argument("fields").and_then(Value::as_str).unwrap_or_default();
+                let resolvable = key.argument("resolvable").and_then(Value::as_bool) != Some(false);
+                if resolvable && !text.parse().is_ok_and(|key| self.finds(ty.id(), &key)) {
+                    wrong.push(format!("type `{}` has the key `{text}`, and is no entity by it: it is to be one, or a `reference`", ty.name()));
+                }
+            }
+        }
+        wrong
+    }
+}
+
 /// Finds entities of one type by one of its keys.
 pub(super) trait Find: Send + Sync {
     fn is_interface(&self) -> bool;
@@ -261,7 +318,7 @@ where
 
 /// The kernel of `Query._entities`.
 pub(super) struct Entities {
-    pub(super) subgraph: Arc<Subgraph>,
+    pub(super) set: Arc<EntitySet>,
     /// The rows of the query type, which nothing here reads.
     pub(super) query: RowType,
 }
@@ -276,8 +333,8 @@ impl Entities {
     /// Hands out `representations` to what finds their entities, those of one type and one key
     /// together.
     fn sort<'s>(&'s self, representations: &'s [Value], cx: FieldCx<'s>) -> (Vec<Place>, Vec<Box<dyn Finding<'s> + 's>>) {
-        let schema = self.subgraph.schema();
-        let entities = &self.subgraph.entities;
+        let schema = self.set.schema.get().expect("a schema that answers requests is built");
+        let entities = &self.set.entities;
         let mut sorted: Vec<Vec<Representation<'s>>> = entities.iter().map(|_| Vec::new()).collect();
         let places = representations.iter().map(|value| {
             let name = value.get("__typename").and_then(Value::as_str).unwrap_or_default();
@@ -311,7 +368,7 @@ impl EffectKernel for Entities {
 
     fn describe(&self, manifest: &mut Manifest) {
         manifest.args::<ArgumentSet>();
-        self.subgraph.entities.iter().for_each(|entity| entity.find.describe(manifest));
+        self.set.entities.iter().for_each(|entity| entity.find.describe(manifest));
     }
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {

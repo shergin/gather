@@ -56,12 +56,13 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut b = Schema::builder();
 //! let query = b.register::<Query>();
-//! let schema = Subgraph::builder()
+//! let subgraph = Subgraph::builder()
 //!     .entity::<ProductById>("id", |product| Ok((product.read("id")?, product.read("weight")?)))
 //!     .build(b, query)?;
 //!
-//! let text = schema.definition().to_string();
-//! assert!(text.contains(r#"schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@external", "@key", "@requires"]) {"#));
+//! // What the graph is composed from.
+//! let text = subgraph.sdl();
+//! assert!(text.starts_with(r#"schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@external", "@key", "@requires"]) {"#));
 //! assert!(text.contains(r#"type Product @key(fields: "id") {"#));
 //! assert!(text.contains(r#"type Sender @key(fields: "id", resolvable: false) {"#));
 //!
@@ -71,7 +72,7 @@
 //!     { "__typename": "Product", "id": "1", "weight": 300 },
 //!     { "__typename": "Product", "id": "0", "weight": 100 }
 //! ] }"#;
-//! let service = schema.serve().query(Query { carriers: 3 }).build()?;
+//! let service = subgraph.into_schema().serve().query(Query { carriers: 3 }).build()?;
 //! let context = Context::new().with(ProductById);
 //! let reply = pollster(service.execute(document, None, Some(variables), Request::new(&context)));
 //! assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"_entities":[{"postage":5,"sender":{"id":"post"}},null]}}"#);
@@ -108,7 +109,7 @@ mod key;
 use std::sync::{Arc, OnceLock};
 
 use manifold_engine::{AnyRow, Failure, RowType};
-use manifold_schema::{self as data, TypeId, TypeKind, Value};
+use manifold_schema::TypeId;
 
 use crate::load::Loader;
 use crate::resolve::{Member, Object};
@@ -121,17 +122,15 @@ pub use directive::{
 };
 pub use entity::{EntityKind, Representation};
 
-use entity::{ByKey, Entities, Entity};
+use entity::{ByKey, Entities, Entity, EntitySet};
 use key::Key;
 
-/// What makes a schema a subgraph: its text, as the router reads it, and the entities that it
-/// finds. It is made by [`Subgraph::builder`], which ends in the [`Schema`] that has both; the
-/// [module](self) says what they are for.
+/// A schema that is a subgraph of a federated graph, and its text as the graph is composed from
+/// it. The [module](self) says what that is.
+#[derive(Debug)]
 pub struct Subgraph {
-    /// The schema that this is of, once it is built.
-    schema: OnceLock<Arc<data::Schema>>,
-    text: OnceLock<String>,
-    entities: Vec<Entity>,
+    schema: Schema,
+    sdl: Arc<str>,
 }
 
 impl Subgraph {
@@ -141,50 +140,24 @@ impl Subgraph {
         SubgraphBuilder { entities: Vec::new() }
     }
 
-    /// The schema's text in the type system's language.
-    fn text(&self) -> &str {
-        self.text.get().expect("a schema that answers requests is built")
+    /// The schema's text, as `_service` answers with it and as a graph is composed from it: for
+    /// a file that a composition tool reads, say.
+    ///
+    /// It is what a person would have written: the types, with the directives that are applied
+    /// to them, and the `@link`. What the federation itself defines is left out, from `@key` to
+    /// `_Entity`, since whoever reads this has those definitions.
+    /// [`Schema::definition`] has them.
+    pub fn sdl(&self) -> &str {
+        &self.sdl
     }
 
-    fn schema(&self) -> &data::Schema {
-        self.schema.get().expect("a schema that answers requests is built")
+    pub fn schema(&self) -> &Schema {
+        &self.schema
     }
 
-    /// What is wrong with the keys of `schema`, as far as it takes the whole schema to see it.
-    fn wrong_with(&self, schema: &data::Schema) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (number, entity) in self.entities.iter().enumerate() {
-            let ty = schema.type_definition(entity.ty);
-            if self.entities[..number].iter().any(|before| before.ty == entity.ty && before.key == entity.key) {
-                wrong.push(format!("type `{}` is an entity by the key `{}` twice: only the first would be asked", ty.name(), entity.text));
-            }
-            if let Err(problem) = entity.key.fits(schema, ty) {
-                wrong.push(format!("key `{}` of `{}`: {problem}", entity.text, ty.name()));
-            }
-            if ty.kind() == TypeKind::Interface {
-                // Another subgraph that has the interface as one object asks for it by this key,
-                // and is then told which object it is, by the same key.
-                for object in ty.possible_types().iter().filter(|object| !self.finds(object.id(), &entity.key)) {
-                    let (interface, object) = (ty.name(), object.name());
-                    wrong.push(format!("interface `{interface}` has the key `{}`, and `{object}`, which implements it, is no entity by that key", entity.text));
-                }
-            }
-        }
-        for ty in schema.types() {
-            for key in ty.directives().iter().filter(|directive| directive.name() == "key") {
-                let text = key.argument("fields").and_then(Value::as_str).unwrap_or_default();
-                let resolvable = key.argument("resolvable").and_then(Value::as_bool) != Some(false);
-                if resolvable && !text.parse().is_ok_and(|key| self.finds(ty.id(), &key)) {
-                    wrong.push(format!("type `{}` has the key `{text}`, and is no entity by it: it is to be one, or a `reference`", ty.name()));
-                }
-            }
-        }
-        wrong
-    }
-
-    /// Whether the objects of type `ty` are found by `key`.
-    fn finds(&self, ty: TypeId, key: &Key) -> bool {
-        self.entities.iter().any(|entity| entity.ty == ty && entity.key == *key)
+    /// The schema, which answers requests like any other ([`Schema::serve`]).
+    pub fn into_schema(self) -> Schema {
+        self.schema
     }
 }
 
@@ -230,7 +203,7 @@ impl SubgraphBuilder {
     /// # loader!(ProductById, Id); loader!(ProductBySku, (String, Id)); loader!(PricedProduct, Value);
     /// # let mut b = Schema::builder();
     /// # let query = b.register::<Query>();
-    /// # let schema =
+    /// # let subgraph =
     /// Subgraph::builder()
     ///     .entity::<ProductById>("id", |product| product.read("id"))
     ///     // A type may have several keys, each with a loader of its own.
@@ -274,7 +247,7 @@ impl SubgraphBuilder {
     /// - a type with a `@key` by which it is neither an entity nor a [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
     /// - a `query` that is not where queries start.
-    pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Schema, SchemaError> {
+    pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {
         let b = &mut schema;
         let mut entities = Vec::with_capacity(self.entities.len());
         for Said { ty, key: text, find } in self.entities {
@@ -290,44 +263,43 @@ impl SubgraphBuilder {
                 Err(problem) => _ = data.refuse(format!("key `{text}` of `{name}`: {problem}")),
             }
         }
-        let subgraph = Arc::new(Subgraph { schema: OnceLock::new(), text: OnceLock::new(), entities });
-        Self::fields(b, query, &subgraph);
+        let set = Arc::new(EntitySet { entities, schema: OnceLock::new() });
+        let service = Arc::new(Service(OnceLock::new()));
+        Self::fields(b, query, &set, &service);
 
         // From here on the schema has every directive that anything of it was given.
         b.lower();
-        let interface_key = subgraph.entities.iter().any(|entity| entity.find.is_interface());
-        directive::define(b.data(), interface_key);
-        let held = subgraph.clone();
+        let interface_key = set.entities.iter().any(|entity| entity.find.is_interface());
+        let mut defined = directive::define(b.data(), interface_key);
+        let root = b.data().name(query.id()).to_owned();
+        defined.extend(["_Service", "_Entity", "_Any"].map(str::to_owned));
+        defined.extend(["_service", "_entities"].map(|field| format!("{root}.{field}")));
+
+        let held = set.clone();
         b.data().verify(move |schema| {
-            let mut wrong = held.wrong_with(schema);
+            let mut wrong = held.wrong_in(schema);
             if schema.query_type().id() != query.id() {
-                wrong.push(format!("queries start at `{}`, and a subgraph answers at `{}`", schema.query_type().name(), schema.type_definition(query.id()).name()));
+                wrong.push(format!("queries start at `{}`, and a subgraph answers at `{root}`", schema.query_type().name()));
             }
             wrong
         });
 
         let schema = schema.finish()?;
-        let definition = schema.definition();
-        let text = subgraph.text.set(definition.to_string());
-        let known = subgraph.schema.set(definition.clone());
-        assert!(text.is_ok() && known.is_ok(), "a subgraph is of one schema");
-        Ok(schema)
+        let defined: Vec<&str> = defined.iter().map(String::as_str).collect();
+        let sdl: Arc<str> = schema.definition().without(&defined).to_string().into();
+        let first = set.schema.set(schema.definition().clone()).is_ok() && service.0.set(sdl.clone()).is_ok();
+        assert!(first, "a subgraph is of one schema");
+        Ok(Subgraph { schema, sdl })
     }
 
     /// Adds the two fields that a router asks a subgraph for, with the types that they take.
-    fn fields<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, subgraph: &Arc<Subgraph>) {
-        let service = b.object::<Subgraph>("_Service");
-        b.field(service, "sdl", STRING.non_null(), Subgraph::text);
-        let answer = subgraph.clone();
-        b.field(query, "_service", service.non_null(), move |_: &P| answer.clone());
+    fn fields<P: AnyRow>(b: &mut SchemaBuilder, query: Type<Object<P>>, set: &Arc<EntitySet>, service: &Arc<Service>) {
+        let ty = b.object::<Service>("_Service");
+        b.field(ty, "sdl", STRING.non_null(), Service::sdl);
+        let service = service.clone();
+        b.field(query, "_service", ty.non_null(), move |_: &P| service.clone());
 
-        // An interface is found as one of its object types, which are entities too.
-        let mut objects: Vec<TypeId> = Vec::new();
-        for entity in subgraph.entities.iter().filter(|entity| !entity.find.is_interface()) {
-            if !objects.contains(&entity.ty) {
-                objects.push(entity.ty);
-            }
-        }
+        let objects = set.objects();
         if objects.is_empty() {
             return;
         }
@@ -337,7 +309,17 @@ impl SubgraphBuilder {
         }
         let any = b.scalar("_Any");
         b.check(any, entity::is_representation);
-        let entities = Entities { subgraph: subgraph.clone(), query: RowType::of::<P>() };
+        let entities = Entities { set: set.clone(), query: RowType::of::<P>() };
         b.field(query, "_entities", entity.list().non_null(), entities).argument(Entities::ARGUMENT, any.non_null().list().non_null());
+    }
+}
+
+/// The one object of the type `_Service`. Its text can only be known when the schema is built,
+/// with the field that answers with it.
+struct Service(OnceLock<Arc<str>>);
+
+impl Service {
+    fn sdl(&self) -> &str {
+        self.0.get().expect("a schema that answers requests is built")
     }
 }
