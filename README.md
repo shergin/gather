@@ -2,9 +2,18 @@
 
 **GraphQL engine for your Rust rewrite**
 
-Manifold is a GraphQL engine for Rust, at an early stage. A schema is written as Rust types. A
-document is checked against the schema and made into a plan, and the plan is run so that loads and
-batches for many objects go out together. The API will change.
+Manifold is a modern GraphQL engine for Rust, built for performance at scale. Your backends get fewer
+calls: lookups from anywhere in a query are batched and deduplicated, and a whole selection can
+become a single database query. Your servers do less work: each operation is compiled once into a
+reusable plan, and responses are written straight to bytes. Your users wait less: the important data
+arrives first with `@defer` and `@stream`, and an expensive query is stopped before it slows everyone
+else down. Federation is built into the engine, so entities are fetched in batches like everything
+else. Extensions are too: authorization, validation, tracing and your own directives plug in where
+you need them and cost nothing where you don't. And all you write is plain Rust.
+
+It is at an early stage, and the API will change. A schema is written as Rust types. A document is
+checked against the schema and made into a plan, and the plan is run so that loads and batches for
+many objects go out together.
 
 ```sh
 cargo add manifold
