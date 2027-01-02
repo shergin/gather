@@ -45,7 +45,7 @@ pub enum Misfits {
 type Edit = fn(&mut Code, &File, &mut Random) -> Option<Misfits>;
 
 /// The kinds of edit after which the code fits as it did before.
-pub const FITTING: [(&str, Edit); 16] = [
+pub const FITTING: [(&str, Edit); 17] = [
     ("a field is null less often", Code::null_less_often),
     ("an input takes null more often", Code::takes_null_more_often),
     ("a default is not said", Code::default_not_said),
@@ -62,10 +62,11 @@ pub const FITTING: [(&str, Edit); 16] = [
     ("a directive has a rule", Code::rule),
     ("a directive has rules for the types that it is applied to", Code::rules_for_types),
     ("the rule of a directive is missing, and is named", Code::rule_missing),
+    ("a directive with a rule is applied in other words", Code::applied_in_other_words),
 ];
 
 /// The kinds of edit after which the code does not fit, whatever it was before.
-pub const MISFITTING: [(&str, Edit); 38] = [
+pub const MISFITTING: [(&str, Edit); 39] = [
     ("a field is null more often", Code::null_more_often),
     ("an input takes null less often", Code::takes_null_less_often),
     ("a field is of another type", Code::field_of_another_type),
@@ -104,6 +105,7 @@ pub const MISFITTING: [(&str, Edit); 38] = [
     ("two things are said of a directive", Code::two_things_said_of_a_directive),
     ("something is said of a directive that the schema has not", Code::said_of_no_directive),
     ("the rule of a directive takes other arguments", Code::rule_with_other_arguments),
+    ("a directive with a rule is applied in the code alone", Code::applied_in_the_code_alone),
 ];
 
 /// What becomes of a thing that has a name.
@@ -158,6 +160,11 @@ fn one_of<'t, T>(all: &'t [T], random: &mut Random) -> Option<&'t T> {
 
 fn find<'a>(types: &'a [Type], name: &str) -> Option<&'a Type> {
     types.iter().find(|ty| ty.name == name)
+}
+
+/// The name of the directive that `mark` applies.
+fn applied_by(mark: &str) -> &str {
+    mark[1..].split('(').next().expect("there is a first part")
 }
 
 /// The constant that `text` is.
@@ -441,12 +448,48 @@ impl Code {
         FITS
     }
 
-    fn other_words(&mut self, _: &File, random: &mut Random) -> Option<Misfits> {
+    fn other_words(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
         self.outline.change_what_is_said(random);
         let urls = [None, Some("https://a"), Some("https://b")];
         let url = random.pick(&urls);
         self.types().iter_mut().filter(|ty| ty.kind == TypeKind::Scalar).for_each(|ty| ty.url = url);
+        // What has a rule is more than words.
+        for name in ["own", "role"] {
+            if self.behind.iter().any(|(known, behind)| known == name && *behind != Behind::Ignored) || self.is_missing(&format!("@{name}")) {
+                self.applied_as_in(file, name);
+            }
+        }
         FITS
+    }
+
+    /// Leaves the directive named `name` in the code only where the schema applies it too.
+    fn applied_as_in(&mut self, file: &File, name: &str) {
+        for (ty, field, theirs) in self.guarded(file) {
+            self.said(ty, field).marks.retain(|mark| applied_by(mark) != name || theirs.contains(mark));
+        }
+    }
+
+    /// Every place of the code that a rule can stand before and that is in the schema too: its type and
+    /// its field, by their numbers, and the directives that the schema applies to it.
+    fn guarded(&self, file: &File) -> Vec<(usize, Option<usize>, Vec<&'static str>)> {
+        let mut all = Vec::new();
+        for at in self.outline.of_kind(&[TypeKind::Object, TypeKind::Interface]) {
+            let ty = &self.outline.types[at];
+            let Some(theirs) = find(&file.outline.types, &ty.name) else { continue };
+            all.push((at, None, theirs.said.marks.clone()));
+            for (number, field) in ty.fields.iter().enumerate() {
+                all.extend(theirs.fields.iter().find(|theirs| theirs.name == field.name).map(|theirs| (at, Some(number), theirs.said.marks.clone())));
+            }
+        }
+        all
+    }
+
+    fn said(&mut self, ty: usize, field: Option<usize>) -> &mut Said {
+        let ty = &mut self.outline.types[ty];
+        match field {
+            Some(field) => &mut ty.fields[field].said,
+            None => &mut ty.said,
+        }
     }
 
     fn another_order(&mut self, _: &File, random: &mut Random) -> Option<Misfits> {
@@ -528,14 +571,15 @@ impl Code {
         FITS
     }
 
-    /// Says that this is behind the directive named `name`, and nothing else, and defines it as the schema
-    /// does.
+    /// Says that this is behind the directive named `name`, and nothing else, and defines and applies it as
+    /// the schema does.
     fn stands(&mut self, file: &File, name: &str, behind: Option<Behind>) {
         self.behind.retain(|(known, _)| known != name);
         self.missing.retain(|missing| missing.strip_prefix('@') != Some(name));
         self.behind.extend(behind.map(|behind| (name.to_owned(), behind)));
         self.outline.rules.retain(|rule| rule.name != name);
         self.outline.rules.extend(file.outline.rules.iter().find(|rule| rule.name == name).cloned());
+        self.applied_as_in(file, name);
     }
 
     fn rule(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
@@ -559,6 +603,17 @@ impl Code {
         self.stands(file, name, None);
         self.missing.push(format!("@{name}"));
         FITS
+    }
+
+    fn applied_in_other_words(&mut self, file: &File, _: &mut Random) -> Option<Misfits> {
+        self.stands(file, "role", Some(Behind::Rule));
+        let mut any = false;
+        for (ty, field, _) in self.guarded(file) {
+            for mark in self.said(ty, field).marks.iter_mut().filter(|mark| **mark == "@role(of: \"a\", any: 1)") {
+                (*mark, any) = ("@role(any: [1] of: \"a\")", true);
+            }
+        }
+        any.then_some(Misfits::Exactly(0))
     }
 
     // ---- Edits after which it does not --------------------------------------------------------
@@ -798,6 +853,23 @@ impl Code {
         ONE
     }
 
+    /// The schema does not apply it there, or with other arguments.
+    fn applied_in_the_code_alone(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
+        let (name, mark) = random.pick(&[("own", "@own"), ("role", "@role(of: \"a\")"), ("role", "@role(of: \"c\")")]);
+        match random.maybe() {
+            true => self.stands(file, name, Some(Behind::Rule)),
+            false => {
+                self.stands(file, name, None);
+                self.missing.push(format!("@{name}"));
+            }
+        }
+        let mut places = self.guarded(file);
+        places.retain(|(.., theirs)| !theirs.contains(&mark));
+        let (ty, field, _) = one_of(&places, random)?;
+        self.said(*ty, *field).marks.push(mark);
+        ONE
+    }
+
     fn rule_with_other_arguments(&mut self, file: &File, random: &mut Random) -> Option<Misfits> {
         self.stands(file, "role", Some(Behind::Rule));
         let arguments = &mut self.outline.rules.last_mut().expect("it has the directive").arguments;
@@ -820,7 +892,7 @@ impl Outline {
     fn applied(&self, name: &str) -> Vec<Option<Vec<String>>> {
         let mut all = Vec::new();
         let mut add = |said: &Said, types: Option<&Vec<String>>| {
-            let count = said.marks.iter().filter(|mark| mark[1..].split('(').next() == Some(name)).count();
+            let count = said.marks.iter().filter(|mark| applied_by(mark) == name).count();
             all.extend(std::iter::repeat_n(types.cloned(), count));
         };
         add(&self.said, None);
