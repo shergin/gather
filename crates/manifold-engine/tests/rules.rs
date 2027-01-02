@@ -571,6 +571,24 @@ fn an_object_is_asked_about_wherever_it_arrives() {
     assert_eq!(asked.get(), [1]);
 }
 
+/// An object of another type than the position has is a mistake of its kernel, and no question for a
+/// rule.
+#[test]
+fn an_object_of_another_type_is_not_asked_about() {
+    for slow in [false, true] {
+        for at_once in [false, true] {
+            static TAGS: [Tag; 1] = [Tag(1)];
+            let kernel = pure_fn(move |_: &Node, _, out| out.list(|items| if at_once { items.extend(&TAGS) } else { items.item().one(&TAGS[0]) }));
+            let guarded = Guarded::pure(slow, Ty::OBJECT.list(), kernel);
+            let run = || guarded.ready.run_with(guarded.root, &node(9, &[]), Request::new(&no(&[])));
+            let panic = catch_unwind(AssertUnwindSafe(run)).err().expect("the kernel yields other rows");
+            let message = "rows do not match the position's type: the position holds `rules::rules_kit::Node`, the rows are `rules::Tag`";
+            assert_eq!(*panic.downcast::<String>().unwrap(), message);
+            assert_eq!(guarded.asked.get(), [0i64; 0]);
+        }
+    }
+}
+
 // ---- What a rule says -------------------------------------------------------------------
 
 /// The error is of the rule's kind whatever the failure was called, and has its value. A rule that
