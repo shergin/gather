@@ -6,47 +6,45 @@
 //! schema is, with the directives of the federation in it (`_service`), and finds an entity by
 //! its key (`_entities`). [`Subgraph`] adds both to a schema.
 //!
-//! An entity is found by a [`Loader`], as it is for any other field. So however many of one type
-//! the router asks for, they are one call of the loader, together with what the rest of the
-//! request asks it for.
+//! An entity that this server has is found by a [`Loader`], as it is for any other field. So
+//! however many the router asks for by one key of their type, they are one call of the loader,
+//! together with what the rest of the request asks it for. One that another subgraph has, and
+//! that this one only adds fields to, is made of what the router sends, and nothing is looked up.
 //!
 //! ```
-//! use manifold::federation::{Subgraph, external, reference, requires};
-//! use manifold::{Context, Id, Loaded, Loader, Object, Request, Schema, Value, resolvers};
+//! use manifold::federation::{Subgraph, external, requires};
+//! use manifold::{Context, Id, Loaded, Loader, Object, Request, Schema, resolvers};
 //!
-//! /// A product, which another subgraph has too: this one knows what it costs to send.
+//! /// A parcel. This subgraph has them.
+//! #[derive(Object)]
+//! struct Parcel { id: Id, contents: Vec<Product> }
+//!
+//! /// A product. Another subgraph has them, and this one knows what it costs to send one.
 //! #[derive(Object)]
 //! struct Product {
 //!     id: Id,
-//!     /// Another subgraph's: it is here to be asked for.
+//!     /// The other subgraph's: it is here to be asked for.
 //!     #[graphql(directives = external())]
-//!     weight: Option<i32>,
-//!     sender: Sender,
+//!     weight: Option<f64>,
 //! }
 //!
 //! #[resolvers]
 //! impl Product {
 //!     #[graphql(directives = requires("weight"))]
-//!     fn postage(&self) -> Option<i32> {
-//!         self.weight.map(|grams| 2 + grams / 100)
+//!     fn postage(&self) -> Option<f64> {
+//!         self.weight.map(|kilograms| 2.0 + kilograms)
 //!     }
 //! }
 //!
-//! /// Only referred to: another subgraph finds one by its id, and this one does not.
-//! #[derive(Object)]
-//! #[graphql(directives = reference("id"))]
-//! struct Sender { id: Id }
+//! struct ParcelById;
 //!
-//! struct ProductById;
+//! impl Loader for ParcelById {
+//!     type Key = Id;
+//!     type Value = Parcel;
 //!
-//! impl Loader for ProductById {
-//!     /// The id, and the weight if the router brings it.
-//!     type Key = (Id, Option<i32>);
-//!     type Value = Product;
-//!
-//!     async fn load(&self, keys: &[Self::Key]) -> Vec<Loaded<Product>> {
-//!         let found = |(id, weight): &Self::Key| Product { id: id.clone(), weight: *weight, sender: Sender { id: "post".into() } };
-//!         keys.iter().map(|key| if key.0.0 == "0" { Loaded::Missing } else { Loaded::Found(found(key)) }).collect()
+//!     async fn load(&self, ids: &[Id]) -> Vec<Loaded<Parcel>> {
+//!         let contents = || vec![Product { id: "kettle".into(), weight: None }];
+//!         ids.iter().map(|id| if id.0 == "0" { Loaded::Missing } else { Loaded::Found(Parcel { id: id.clone(), contents: contents() }) }).collect()
 //!     }
 //! }
 //!
@@ -57,25 +55,28 @@
 //! let mut b = Schema::builder();
 //! let query = b.register::<Query>();
 //! let subgraph = Subgraph::builder()
-//!     .entity::<ProductById>("id", |product| Ok((product.read("id")?, product.read("weight")?)))
+//!     .entity::<ParcelById>("id", |parcel| parcel.read("id"))
+//!     .extension("id", |product| Ok(Product { id: product.read("id")?, weight: product.read("weight")? }))
 //!     .build(b, query)?;
 //!
 //! // What the graph is composed from.
 //! let text = subgraph.sdl();
 //! assert!(text.starts_with(r#"schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@external", "@key", "@requires"]) {"#));
 //! assert!(text.contains(r#"type Product @key(fields: "id") {"#));
-//! assert!(text.contains(r#"type Sender @key(fields: "id", resolvable: false) {"#));
 //!
 //! // What a router sends.
-//! let document = "query ($representations: [_Any!]!) { _entities(representations: $representations) { ... on Product { postage sender { id } } } }";
+//! let document = "query ($representations: [_Any!]!) {
+//!     _entities(representations: $representations) { ... on Parcel { contents { id } } ... on Product { postage } }
+//! }";
 //! let variables = r#"{ "representations": [
-//!     { "__typename": "Product", "id": "1", "weight": 300 },
-//!     { "__typename": "Product", "id": "0", "weight": 100 }
+//!     { "__typename": "Parcel", "id": "1" },
+//!     { "__typename": "Product", "id": "kettle", "weight": 1.5 },
+//!     { "__typename": "Parcel", "id": "0" }
 //! ] }"#;
 //! let service = subgraph.into_schema().serve().query(Query { carriers: 3 }).build()?;
-//! let context = Context::new().with(ProductById);
+//! let context = Context::new().with(ParcelById);
 //! let reply = pollster(service.execute(document, None, Some(variables), Request::new(&context)));
-//! assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"_entities":[{"postage":5,"sender":{"id":"post"}},null]}}"#);
+//! assert_eq!(String::from_utf8(reply.to_json())?, r#"{"data":{"_entities":[{"contents":[{"id":"kettle"}]},{"postage":3.5},null]}}"#);
 //! # Ok(())
 //! # }
 //! #
@@ -91,7 +92,8 @@
 //! ```
 //!
 //! The other directives of the federation are functions here, to be applied to a type, a field
-//! or an argument like any [`Directive`](crate::Directive): [`shareable`], [`external`], [`overrides`]. Each has its
+//! or an argument like any [`Directive`](crate::Directive): [`shareable`], [`overrides`], and
+//! [`reference()`] for a type that this subgraph only refers to. Each has its
 //! name in Rust's spelling, and a parameter for each argument that has to be given. An
 //! argument that may be left out is added:
 //! `overrides("users").argument("label", "percent(5)")`. Nothing defines them or imports them by
@@ -122,7 +124,7 @@ pub use directive::{
 };
 pub use entity::{EntityKind, Representation};
 
-use entity::{ByKey, Entities, Entity, EntitySet};
+use entity::{ByHand, ByKey, Entities, Entity, EntitySet};
 use key::Key;
 
 /// A schema that is a subgraph of a federated graph, and its text as the graph is composed from
@@ -182,9 +184,8 @@ impl SubgraphBuilder {
     /// the schema if it is not in it yet.
     ///
     /// `read` makes the loader's key of what the router sends for one entity
-    /// ([`Representation`]). What the fields of the entity `@requires` of other subgraphs is
-    /// there too, if the request asks for one of those fields, and goes to the loader in its
-    /// key. An entity whose key cannot be made is null, with what `read` says as its error.
+    /// ([`Representation`]). An entity whose key cannot be made is null, with what `read` says as
+    /// its error.
     ///
     /// ```
     /// # use manifold::federation::Subgraph;
@@ -212,10 +213,6 @@ impl SubgraphBuilder {
     /// # Ok::<(), manifold::SchemaError>(())
     /// ```
     ///
-    /// A loader's key has to be one that can be compared, which a `Float` cannot. Where what is
-    /// required is one, the key can be the representation as it came,
-    /// `|product| Ok(product.value().clone())`, for the loader to read.
-    ///
     /// A loader may also find an interface, as a value of an enum that derives
     /// [`Interface`](crate::Interface). The key is then the interface's, for a subgraph that has
     /// the interface as one object type ([`interface_object`]), and each object type that
@@ -223,12 +220,73 @@ impl SubgraphBuilder {
     ///
     /// Of a type with several keys, a representation is found by the first, in the order they
     /// are said, whose fields it has.
+    ///
+    /// What a field of the entity `@requires` of other subgraphs is in the representation too, if
+    /// the request asks for that field. The loader can have it in its key, and then no other field
+    /// can ask for the same object by the same key. Where nothing has to be looked up for the
+    /// object itself, it is an [`extension`](Self::extension) instead.
     pub fn entity<L: Loader>(mut self, key: &str, read: impl Fn(Representation<'_>) -> Result<L::Key, Failure> + Send + Sync + 'static) -> Self
     where
         L::Value: OutputType,
         <L::Value as OutputType>::Kind: EntityKind<L::Value>,
     {
         self.entities.push(Said { ty: |schema| L::Value::ty(schema).id(), key: key.into(), find: Box::new(ByKey::<L, _>::new(read)) });
+        self
+    }
+
+    /// Says that `T` is an entity that another subgraph has and that this one adds fields to. The
+    /// router asks for it by `key`, as for an [`entity`](Self::entity), and `make` makes the
+    /// object of what the router sends: the fields of the key, and what a field of it
+    /// `@requires`, if the request asks for that one. Nothing is looked up for the object itself.
+    /// What its fields need they load, as the fields of any object do.
+    ///
+    /// Nobody asks here whether there is such an object: the router has it from a subgraph that
+    /// knows. Where this one has to look, it is an `entity`, whose loader may not find it.
+    ///
+    /// ```
+    /// # use manifold::federation::{Subgraph, external, requires};
+    /// # use manifold::{Id, Load, Loaded, Loader, Lookup, Object, Schema, resolvers};
+    /// # #[derive(Object)] struct Query { reviews: i32 }
+    /// # #[derive(Object)] struct Review { text: String }
+    /// # struct ReviewsOf;
+    /// # impl Loader for ReviewsOf {
+    /// #     type Key = Id;
+    /// #     type Value = Vec<Review>;
+    /// #     async fn load(&self, ids: &[Id]) -> Vec<Loaded<Vec<Review>>> { ids.iter().map(|_| Loaded::Missing).collect() }
+    /// # }
+    /// #[derive(Object)]
+    /// struct Product {
+    ///     id: Id,
+    ///     #[graphql(directives = external())]
+    ///     price: Option<f64>,
+    /// }
+    ///
+    /// #[resolvers]
+    /// impl Product {
+    ///     fn reviews(&self, reviews: Lookup<ReviewsOf>) -> Load<ReviewsOf> {
+    ///         reviews.load(self.id.clone())
+    ///     }
+    ///
+    ///     #[graphql(directives = requires("price"))]
+    ///     fn is_bargain(&self) -> bool {
+    ///         self.price.is_some_and(|price| price < 10.0)
+    ///     }
+    /// }
+    ///
+    /// # let mut b = Schema::builder();
+    /// # let query = b.register::<Query>();
+    /// # let subgraph =
+    /// Subgraph::builder()
+    ///     .extension("id", |product| Ok(Product { id: product.read("id")?, price: product.read("price")? }))
+    /// #   .build(b, query)?;
+    /// # Ok::<(), manifold::SchemaError>(())
+    /// ```
+    pub fn extension<T>(mut self, key: &str, make: impl Fn(Representation<'_>) -> Result<T, Failure> + Send + Sync + 'static) -> Self
+    where
+        T: OutputType + Send + Sync + 'static,
+        T::Kind: EntityKind<T>,
+    {
+        self.entities.push(Said { ty: |schema| T::ty(schema).id(), key: key.into(), find: Box::new(ByHand::<T, _>::new(make)) });
         self
     }
 
@@ -243,8 +301,9 @@ impl SubgraphBuilder {
     /// Besides what [`SchemaBuilder::build`] refuses, this refuses:
     ///
     /// - a key with fields that its type has not, or that no key can have, and one key given to a
-    ///   type twice;
-    /// - a type with a `@key` by which it is neither an entity nor a [`reference()`];
+    ///   type twice, whichever way;
+    /// - a type with a `@key` by which it is neither an entity, nor an extension, nor a
+    ///   [`reference()`];
     /// - an interface with a key that one of its object types is not an entity by;
     /// - a `query` that is not where queries start.
     pub fn build<P: AnyRow>(self, mut schema: SchemaBuilder, query: Type<Object<P>>) -> Result<Subgraph, SchemaError> {

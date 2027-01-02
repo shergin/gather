@@ -7,27 +7,36 @@ use crate::directive::Directive;
 
 /// `@key(fields: .., resolvable: false)`, on an object type that this subgraph only refers to:
 /// the router knows such an object by `fields`, and asks another subgraph for the rest of it. A
-/// type that this subgraph finds by its key is an
-/// [`entity`](crate::federation::SubgraphBuilder::entity) instead.
+/// type that this subgraph answers for by its key is an
+/// [`entity`](crate::federation::SubgraphBuilder::entity) or an
+/// [`extension`](crate::federation::SubgraphBuilder::extension) instead.
 pub fn reference(fields: &str) -> Directive {
     Directive::new("key").argument("fields", fields).argument("resolvable", false)
 }
 
 /// `@external`, on a field that another subgraph answers for: it is here because something of
 /// this schema [`requires`] or [`provides`] it, or has it in its key.
+///
+/// The field has to have the type that it has there. The router brings it only where something
+/// needs it, so an object here may be without one, and if its type is non-null the row cannot
+/// keep it as such. Then the row keeps an `Option` that is no field, and a method is the
+/// field: `fn weight(&self) -> Result<f64, &str> { self.weight.ok_or("it was not brought") }` is a
+/// `Float!`.
 pub fn external() -> Directive {
     Directive::new("external")
 }
 
 /// `@requires(fields: ..)`, on a field of an entity whose resolver needs these fields of the
-/// entity, which are [`external`]. The router brings them in the entity's representation, and
-/// the entity's loader has them from there.
+/// entity, which are [`external`]. The router brings them in the entity's representation, where
+/// what makes the object, or its loader's key, reads them. That the type has such fields is
+/// checked when the graph is composed, and not here.
 pub fn requires(fields: &str) -> Directive {
     Directive::new("requires").argument("fields", fields)
 }
 
 /// `@provides(fields: ..)`, on a field that yields an entity: along this way this subgraph
-/// answers for these fields of it too, which are [`external`] otherwise.
+/// answers for these fields of it too, which are [`external`] otherwise. That the entity has such
+/// fields is checked when the graph is composed, and not here.
 pub fn provides(fields: &str) -> Directive {
     Directive::new("provides").argument("fields", fields)
 }

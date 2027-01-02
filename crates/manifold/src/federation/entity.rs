@@ -5,9 +5,9 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
-use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Yield};
+use manifold_engine::{EffectKernel, ErrorKind, Failure, FieldCx, Flow, Frame, Manifest, RowType, Scope, Yield};
 use manifold_plan::ArgumentSet;
-use manifold_schema::{self as data, Json, TypeId, TypeKind, TypeRef, Value};
+use manifold_schema::{self as data, Json, TypeId, TypeRef, Value};
 
 use super::key::Key;
 use crate::load::{Get, Loader, Lookup};
@@ -21,7 +21,8 @@ use crate::types::{InputType, OutputType};
 
 /// What the router knows of one entity: the fields of its key, and those that a field of it
 /// `@requires`, if the request asks for that one. What
-/// [`entity`](super::SubgraphBuilder::entity) is given makes the loader's key of it.
+/// [`entity`](super::SubgraphBuilder::entity) is given makes a loader's key of it, and what
+/// [`extension`](super::SubgraphBuilder::extension) is given makes the object.
 ///
 /// It is a small value, and is passed as one.
 #[derive(Clone, Copy, Debug)]
@@ -94,65 +95,78 @@ pub(super) fn is_representation(value: &Value) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------
-// What a loader of entities finds.
+// What an entity is here.
 // ---------------------------------------------------------------------------------------
 
-/// A kind of type that can be an entity, whose objects a loader finds as `V`: an object type,
-/// found as its rows or as an `Arc` or a `Box` of one, or an interface, found as a value of the
-/// enum that it is.
+/// A kind of type that can be an entity, whose objects are `V`s here: an object type, as its
+/// rows or as an `Arc` or a `Box` of one, or an interface, as the enum that it is.
 #[diagnostic::on_unimplemented(
-    message = "a loader that finds `{V}` does not find an entity",
-    note = "it finds one row of an object type, `User` or `Arc<User>`, or a value of an enum that derives `Interface`",
-    note = "what a key does not find is `Loaded::Missing`, and no `Option` is needed for it"
+    message = "`{V}` is not one object of an entity",
+    note = "one object is a row of an object type, `User` or `Arc<User>`, or a value of an enum that derives `Interface`",
+    note = "what a loader does not find is `Loaded::Missing`, and no `Option` is needed for it"
 )]
 pub trait EntityKind<V> {
-    /// Whether the type is an interface, and the object found is one of its object types.
+    /// Whether the type is an interface, and each object one of its object types.
     const INTERFACE: bool;
 
-    /// Yields the object that was found.
-    fn lend<'a>(found: &'a V, out: Yield<'_, 'a>) -> Flow;
+    /// Yields the object that `entity` is.
+    fn lend<'a>(entity: &'a V, out: Yield<'_, 'a>) -> Flow;
 }
 
 impl<T: ObjectType> EntityKind<T> for Object<T> {
     const INTERFACE: bool = false;
 
-    fn lend<'a>(found: &'a T, out: Yield<'_, 'a>) -> Flow {
-        out.one(found)
+    fn lend<'a>(entity: &'a T, out: Yield<'_, 'a>) -> Flow {
+        out.one(entity)
     }
 }
 
 impl<T: ObjectType> EntityKind<Arc<T>> for Object<T> {
     const INTERFACE: bool = false;
 
-    fn lend<'a>(found: &'a Arc<T>, out: Yield<'_, 'a>) -> Flow {
-        out.one(&**found)
+    fn lend<'a>(entity: &'a Arc<T>, out: Yield<'_, 'a>) -> Flow {
+        out.one(&**entity)
     }
 }
 
 impl<T: ObjectType> EntityKind<Box<T>> for Object<T> {
     const INTERFACE: bool = false;
 
-    fn lend<'a>(found: &'a Box<T>, out: Yield<'_, 'a>) -> Flow {
-        out.one(&**found)
+    fn lend<'a>(entity: &'a Box<T>, out: Yield<'_, 'a>) -> Flow {
+        out.one(&**entity)
     }
 }
 
 impl<I: InterfaceType> EntityKind<I> for Member {
     const INTERFACE: bool = true;
 
-    fn lend<'a>(found: &'a I, out: Yield<'_, 'a>) -> Flow {
-        found.lend_object(out)
+    fn lend<'a>(entity: &'a I, out: Yield<'_, 'a>) -> Flow {
+        entity.lend_object(out)
     }
 }
 
-/// The kind of what the loader `L` finds.
-type Found<L> = <<L as Loader>::Value as OutputType>::Kind;
+/// The kind of the type that a `V` is.
+type KindOf<V> = <V as OutputType>::Kind;
+
+/// What one representation comes to: the object, none, or why there is none.
+type Answer<'s, V> = Result<Option<&'s V>, Failure>;
+
+fn lend<'s, V: OutputType>(answer: Answer<'s, V>, out: Yield<'_, 's>) -> Flow
+where
+    KindOf<V>: EntityKind<V>,
+{
+    match answer {
+        Ok(Some(entity)) => KindOf::<V>::lend(entity, out),
+        Ok(None) => out.null(),
+        Err(failure) => out.fail(failure),
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // Finding them.
 // ---------------------------------------------------------------------------------------
 
-/// A type with a key, and what finds its objects by it.
+/// A type with a key, and what its objects are found by.
 pub(super) struct Entity {
     pub(super) ty: TypeId,
     pub(super) name: String,
@@ -190,30 +204,33 @@ impl EntitySet {
     /// What is wrong with the keys of `schema`, as far as it takes the whole schema to see it.
     pub(super) fn wrong_in(&self, schema: &data::Schema) -> Vec<String> {
         let mut wrong = Vec::new();
-        for (number, entity) in self.entities.iter().enumerate() {
-            let ty = schema.type_definition(entity.ty);
-            if self.entities[..number].iter().any(|before| before.ty == entity.ty && before.key == entity.key) {
-                wrong.push(format!("type `{}` is an entity by the key `{}` twice: only the first would be asked", ty.name(), entity.text));
-            }
-            if let Err(problem) = entity.key.fits(schema, ty) {
-                wrong.push(format!("key `{}` of `{}`: {problem}", entity.text, ty.name()));
-            }
-            if ty.kind() == TypeKind::Interface {
-                // Another subgraph that has the interface as one object asks for it by this key,
-                // and is then told which object it is, by the same key.
-                for object in ty.possible_types().iter().filter(|object| !self.finds(object.id(), &entity.key)) {
-                    let (interface, object) = (ty.name(), object.name());
-                    wrong.push(format!("interface `{interface}` has the key `{}`, and `{object}`, which implements it, is no entity by that key", entity.text));
-                }
-            }
-        }
         for ty in schema.types() {
-            for key in ty.directives().iter().filter(|directive| directive.name() == "key") {
-                let text = key.argument("fields").and_then(Value::as_str).unwrap_or_default();
-                let resolvable = key.argument("resolvable").and_then(Value::as_bool) != Some(false);
-                if resolvable && !text.parse().is_ok_and(|key| self.finds(ty.id(), &key)) {
+            let mut keys: Vec<Key> = Vec::new();
+            for applied in ty.directives().iter().filter(|directive| directive.name() == "key") {
+                let Some(text) = applied.argument("fields").and_then(Value::as_str) else { continue };
+                let key = match text.parse::<Key>().and_then(|key| key.fits(schema, ty).map(|()| key)) {
+                    Ok(key) => key,
+                    Err(problem) => {
+                        wrong.push(format!("key `{text}` of `{}`: {problem}", ty.name()));
+                        continue;
+                    }
+                };
+                let resolvable = applied.argument("resolvable").and_then(Value::as_bool) != Some(false);
+                if keys.contains(&key) {
+                    wrong.push(format!("type `{}` has the key `{text}` twice", ty.name()));
+                } else if resolvable && !self.finds(ty.id(), &key) {
                     wrong.push(format!("type `{}` has the key `{text}`, and is no entity by it: it is to be one, or a `reference`", ty.name()));
                 }
+                keys.push(key);
+            }
+        }
+        // Another subgraph that has an interface as one object asks for it by its key, and is
+        // then told which object it is, by the same key.
+        for entity in self.entities.iter().filter(|entity| entity.find.is_interface()) {
+            let interface = schema.type_definition(entity.ty);
+            for object in interface.possible_types().iter().filter(|object| !self.finds(object.id(), &entity.key)) {
+                let (interface, object) = (interface.name(), object.name());
+                wrong.push(format!("interface `{interface}` has the key `{}`, and `{object}`, which implements it, is no entity by that key", entity.text));
             }
         }
         wrong
@@ -226,8 +243,8 @@ pub(super) trait Find: Send + Sync {
 
     fn describe(&self, manifest: &mut Manifest);
 
-    /// Begins to find every one of `representations`. Nothing is asked for before it is polled.
-    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>) -> Box<dyn Finding<'s> + 's>;
+    /// Begins to find every one of `representations`. No loader is asked before it is polled.
+    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>, scope: &Scope<'_, 's>) -> Box<dyn Finding<'s> + 's>;
 }
 
 /// Entities of one type while they are looked for, and after that: as many as there were
@@ -252,18 +269,18 @@ impl<L, F> Find for ByKey<L, F>
 where
     L: Loader,
     L::Value: OutputType,
-    Found<L>: EntityKind<L::Value>,
+    KindOf<L::Value>: EntityKind<L::Value>,
     F: Fn(Representation<'_>) -> Result<L::Key, Failure> + Send + Sync,
 {
     fn is_interface(&self) -> bool {
-        Found::<L>::INTERFACE
+        KindOf::<L::Value>::INTERFACE
     }
 
     fn describe(&self, manifest: &mut Manifest) {
         manifest.context_as::<L>("loader");
     }
 
-    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>) -> Box<dyn Finding<'s> + 's> {
+    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, cx: FieldCx<'s>, _: &Scope<'_, 's>) -> Box<dyn Finding<'s> + 's> {
         let loader = Lookup::<L>::of(cx);
         let sought = |representation| match (self.0)(representation) {
             Ok(key) => Sought::Asked(loader.get(key)),
@@ -273,10 +290,10 @@ where
     }
 }
 
-/// What one representation comes to.
+/// An entity that a loader is asked for.
 enum Sought<'s, L: Loader> {
     Asked(Get<'s, L>),
-    Known(Result<Option<&'s L::Value>, Failure>),
+    Known(Answer<'s, L::Value>),
 }
 
 struct Gets<'s, L: Loader>(Vec<Sought<'s, L>>);
@@ -285,7 +302,7 @@ impl<'s, L> Finding<'s> for Gets<'s, L>
 where
     L: Loader,
     L::Value: OutputType,
-    Found<L>: EntityKind<L::Value>,
+    KindOf<L::Value>: EntityKind<L::Value>,
 {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut all = Poll::Ready(());
@@ -304,11 +321,52 @@ where
 
     fn lend(&self, index: usize, out: Yield<'_, 's>) -> Flow {
         match &self.0[index] {
-            Sought::Known(Ok(Some(found))) => Found::<L>::lend(found, out),
-            Sought::Known(Ok(None)) => out.null(),
-            Sought::Known(Err(failure)) => out.fail(failure.clone()),
+            Sought::Known(answer) => lend(answer.clone(), out),
             Sought::Asked(_) => unreachable!("an entity is yielded when all are found"),
         }
+    }
+}
+
+/// Makes entities, each a `V`, of their representations alone.
+pub(super) struct ByHand<V, F>(F, PhantomData<fn() -> V>);
+
+impl<V, F> ByHand<V, F> {
+    pub(super) fn new(make: F) -> Self {
+        ByHand(make, PhantomData)
+    }
+}
+
+impl<V, F> Find for ByHand<V, F>
+where
+    V: OutputType + Send + Sync + 'static,
+    KindOf<V>: EntityKind<V>,
+    F: Fn(Representation<'_>) -> Result<V, Failure> + Send + Sync,
+{
+    fn is_interface(&self) -> bool {
+        KindOf::<V>::INTERFACE
+    }
+
+    fn describe(&self, _: &mut Manifest) {}
+
+    fn find<'s>(&'s self, representations: Vec<Representation<'s>>, _: FieldCx<'s>, scope: &Scope<'_, 's>) -> Box<dyn Finding<'s> + 's> {
+        // The objects are lent to the fields below them, as what a loader found is.
+        Box::new(Made(scope.keep(representations.into_iter().map(&self.0).collect())))
+    }
+}
+
+struct Made<'s, V>(&'s Vec<Result<V, Failure>>);
+
+impl<'s, V> Finding<'s> for Made<'s, V>
+where
+    V: OutputType + Send + Sync,
+    KindOf<V>: EntityKind<V>,
+{
+    fn poll(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
+    fn lend(&self, index: usize, out: Yield<'_, 's>) -> Flow {
+        lend(self.0[index].as_ref().map(Some).map_err(Failure::clone), out)
     }
 }
 
@@ -332,7 +390,7 @@ impl Entities {
 
     /// Hands out `representations` to what finds their entities, those of one type and one key
     /// together.
-    fn sort<'s>(&'s self, representations: &'s [Value], cx: FieldCx<'s>) -> (Vec<Place>, Vec<Box<dyn Finding<'s> + 's>>) {
+    fn sort<'s>(&'s self, representations: &'s [Value], cx: FieldCx<'s>, scope: &Scope<'_, 's>) -> (Vec<Place>, Vec<Box<dyn Finding<'s> + 's>>) {
         let schema = self.set.schema.get().expect("a schema that answers requests is built");
         let entities = &self.set.entities;
         let mut sorted: Vec<Vec<Representation<'s>>> = entities.iter().map(|_| Vec::new()).collect();
@@ -353,7 +411,7 @@ impl Entities {
             }
         });
         let places = places.collect();
-        (places, entities.iter().zip(sorted).map(|(entity, representations)| entity.find.find(representations, cx)).collect())
+        (places, entities.iter().zip(sorted).map(|(entity, representations)| entity.find.find(representations, cx, scope)).collect())
     }
 }
 
@@ -373,7 +431,7 @@ impl EffectKernel for Entities {
 
     fn start<'s>(&'s self, frame: &mut Frame<'_, 's>, cx: FieldCx<'s>) {
         let representations = cx.args::<ArgumentSet>().get(Self::ARGUMENT).and_then(Value::as_list).unwrap_or_default();
-        let (places, mut findings) = self.sort(representations, cx);
+        let (places, mut findings) = self.sort(representations, cx, &frame.scope());
         let found = async move {
             // All of them are asked for before any of them is waited for.
             std::future::poll_fn(|cx| findings.iter_mut().fold(Poll::Ready(()), |all, finding| if finding.poll(cx).is_pending() { Poll::Pending } else { all })).await;
