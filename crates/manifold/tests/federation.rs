@@ -110,6 +110,19 @@ fn right(say: impl FnOnce(&mut SchemaBuilder, Type<Object<Query>>) -> SubgraphBu
     subgraph
 }
 
+/// What is said of a subgraph: what is wrong with it, or nothing.
+#[track_caller]
+fn said(built: Result<Subgraph, SchemaError>) -> Vec<String> {
+    match built {
+        Ok(subgraph) => {
+            check(&subgraph);
+            Vec::new()
+        }
+        Err(SchemaError::Schema(errors)) => errors.iter().map(|error| error.to_string()).collect(),
+        Err(SchemaError::Code(errors)) => panic!("the code is wrong, and not the schema:\n{errors}"),
+    }
+}
+
 /// What is wrong with it, in the order it is said.
 #[track_caller]
 fn wrong(say: impl FnOnce(&mut SchemaBuilder, Type<Object<Query>>) -> SubgraphBuilder) -> Vec<String> {
@@ -136,8 +149,8 @@ const DIRECTIVES: [(&str, u32, &str, Option<&str>); 18] = [
     ("@interfaceObject", 3, " on OBJECT", None),
     ("@key", 0, "(fields: federation__FieldSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE", Some("federation__FieldSet")),
     ("@listSize", 9, "(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION", None),
-    // It is there from the start, and has a `label` since this version.
-    ("@override", 7, "(from: String!, label: String) on FIELD_DEFINITION", None),
+    // Its `label` is there since 2.7: see `the_version_of_a_label`.
+    ("@override", 0, "(from: String!, label: String) on FIELD_DEFINITION", None),
     ("@policy", 6, "(policies: [[federation__Policy!]!]!) on SCALAR | OBJECT | FIELD_DEFINITION | INTERFACE | ENUM", Some("federation__Policy")),
     ("@provides", 0, "(fields: federation__FieldSet!) on FIELD_DEFINITION", Some("federation__FieldSet")),
     ("@requires", 0, "(fields: federation__FieldSet!) on FIELD_DEFINITION", Some("federation__FieldSet")),
@@ -155,9 +168,13 @@ const DIRECTIVES: [(&str, u32, &str, Option<&str>); 18] = [
 const LINK: [&str; 3] =
     ["directive @link(url: String!, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA", "scalar link__Import", "enum link__Purpose {\n  SECURITY\n  EXECUTION\n}"];
 
+/// What the text of a schema with a `@oneOf` input object ends with.
+const ONE_OF: &str = "\n\ndirective @oneOf on INPUT_OBJECT";
+
 /// Checks what is true of every subgraph: the schema's definition reads back as the same, its
 /// text is what `_service` answers with, and has all that the schema has but what the federation
-/// defines. A reader who has that, and adds it, has a schema that says the same.
+/// defines. A reader who has that, and adds it, has a schema that says the same. The text defines
+/// `@oneOf` where it is used, and only there.
 #[track_caller]
 fn check(subgraph: &Subgraph) {
     let (whole, text) = (subgraph.schema().definition().to_string(), subgraph.sdl());
@@ -186,7 +203,8 @@ fn check(subgraph: &Subgraph) {
     b.document(&text.parse().unwrap_or_else(|errors| panic!("{errors:?}\n{text}")));
     b.document(&definitions.join("\n").parse().unwrap());
     let again = b.build().unwrap_or_else(|errors| panic!("{errors}\n{text}"));
-    assert_eq!(again.without(&coordinates).to_string(), text);
+    let one_of = again.types().iter().any(|ty| ty.is_one_of());
+    assert_eq!(format!("{}{}", again.without(&coordinates), if one_of { ONE_OF } else { "" }), text);
 }
 
 /// What `_service` answers with.
@@ -414,13 +432,12 @@ type Post @key(fields: "id") {{
 }
 
 /// What is left then is no definition of a schema, which has to have a query type: a mutation
-/// type of another name is said in the extension, and nothing is said of a type that only has the
-/// name of one.
+/// type of another name is said in the extension, and nothing is said of a type that is none.
 #[test]
 fn a_query_type_with_nothing_of_its_own_beside_other_names() {
     struct Nothing;
     let link = r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: [])"#;
-    for (name, is_root, roots) in [("Change", true, " {\n  mutation: Change\n}"), ("Mutation", false, ""), ("Subscription", false, ""), ("Change", false, "")] {
+    for (name, is_root, roots) in [("Change", true, " {\n  mutation: Change\n}"), ("Change", false, "")] {
         let mut b = Schema::builder();
         let (query, other) = (b.object::<Nothing>("Query"), b.object::<Nothing>(name));
         b.field(other, "ok", INT, |_: &Nothing| 1);
@@ -433,12 +450,12 @@ fn a_query_type_with_nothing_of_its_own_beside_other_names() {
     }
 }
 
-/// The fields of a subgraph are on the type where queries start, whatever its name, and a type
-/// named `Query` beside it is one like any other.
+/// The fields of a subgraph are on the type where queries start, whatever its name, and a field
+/// of another type is not the federation's for having the name of one.
 #[test]
 fn a_query_type_of_another_name() {
     let mut b = Schema::builder();
-    let (start, other) = (b.object::<Query>("Start"), b.object::<Lead>("Query"));
+    let (start, other) = (b.object::<Query>("Start"), b.object::<Lead>("Other"));
     b.field(other, "_service", INT, |_: &Lead| 1);
     b.field(start, "other", other, |_: &Query| Some(Lead { name: String::new() }));
     b.query(start);
@@ -451,10 +468,10 @@ fn a_query_type_of_another_name() {
 }
 
 type Start {
-  other: Query
+  other: Other
 }
 
-type Query {
+type Other {
   _service: Int
 }
 
@@ -472,6 +489,128 @@ type Post @key(fields: "id") {
     b.query(start);
     let subgraph = Subgraph::builder().build(b, start).unwrap();
     assert_eq!(subgraph.sdl(), r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: [])"#);
+}
+
+/// A graph goes by the names of the root types. So a type that has one of the three and is not
+/// that root has to have another, whether the schema has such a root or not.
+#[test]
+fn a_type_with_the_name_of_a_root() {
+    /// A schema whose roots have the names `roots`, if it has them, beside a type of each of the
+    /// names `others`.
+    fn wrong_with(roots: [Option<&str>; 3], others: &[&str]) -> Vec<String> {
+        let mut b = Schema::builder();
+        let [query, mutation, subscription] = roots.map(|name| name.map(|name| b.object::<Query>(name)));
+        let query = query.expect("every schema has one");
+        b.query(query);
+        b.field(query, "ok", INT, |_: &Query| 1);
+        if let Some(mutation) = mutation {
+            b.mutation(mutation).field(mutation, "ok", INT, |_: &Query| 1);
+        }
+        if let Some(subscription) = subscription {
+            b.subscription(subscription).subscribe(subscription, "ok", INT, |_: &Query| EventStream::of([1]));
+        }
+        for name in others {
+            let other = b.object::<Query>(name);
+            b.field(other, "ok", INT, |_: &Query| 1);
+        }
+        said(Subgraph::builder().build(b, query))
+    }
+    let query = "type `Query` is not where query operations start, and a graph goes by the name: it has to have another";
+    let mutation = "type `Mutation` is not where mutation operations start, and a graph goes by the name: it has to have another";
+    let subscription = "type `Subscription` is not where subscription operations start, and a graph goes by the name: it has to have another";
+    assert_eq!(wrong_with([Some("Start"), None, None], &["Query"]), [query]);
+    assert_eq!(wrong_with([Some("Query"), None, None], &["Mutation"]), [mutation]);
+    assert_eq!(wrong_with([Some("Query"), Some("Change"), None], &["Mutation"]), [mutation]);
+    assert_eq!(wrong_with([Some("Query"), None, None], &["Subscription"]), [subscription]);
+    assert_eq!(wrong_with([Some("Query"), None, Some("Feed")], &["Subscription"]), [subscription]);
+    assert_eq!(wrong_with([Some("Start"), Some("Change"), Some("Feed")], &["Subscription", "Query", "Mutation"]), [query, mutation, subscription]);
+    // One root may have the name of another, and is then not where that is looked for.
+    assert_eq!(wrong_with([Some("Mutation"), None, None], &[]), [mutation]);
+
+    let nothing = Vec::<String>::new();
+    assert_eq!(wrong_with([Some("Query"), Some("Mutation"), Some("Subscription")], &["Other"]), nothing);
+    assert_eq!(wrong_with([Some("Start"), Some("Change"), Some("Feed")], &["query", "Mutations"]), nothing);
+}
+
+/// A query type with no field but the federation's is not in the graph, so nothing can be of it.
+#[test]
+fn a_query_type_with_nothing_of_its_own_that_something_refers_to() {
+    struct Nothing;
+    /// What is wrong if the query type is named `name`, and has a field of its own or not.
+    fn wrong_with(name: &str, is_empty: bool, subgraph: SubgraphBuilder) -> Vec<String> {
+        let mut b = Schema::builder();
+        let (query, mutation) = (b.object::<Nothing>(name), b.object::<Nothing>("Mutation"));
+        let (payload, node) = (b.object::<Nothing>("Payload"), b.interface("Node"));
+        b.query(query).mutation(mutation);
+        b.field(mutation, "rate", payload, |_: &Nothing| Some(Nothing));
+        b.field(payload, "query", query, |_: &Nothing| Some(Nothing));
+        b.field(payload, "queries", query.non_null().list().non_null(), |_: &Nothing| vec![Nothing]);
+        b.declare(node, "query", query);
+        b.implement(payload, node);
+        if !is_empty {
+            b.field(query, "query", query, |_: &Nothing| Some(Nothing));
+        }
+        said(subgraph.build(b, query))
+    }
+    for name in ["Query", "Start"] {
+        let of = |field: &str| format!("`{field}` is of `{name}`, which has no field of its own, and is not in the graph then: it has to have one");
+        let expected = [of("Payload.query"), of("Payload.queries"), of("Node.query")];
+        // With `_service` alone, and with `_entities` too.
+        assert_eq!(wrong_with(name, true, Subgraph::builder()), expected);
+        assert_eq!(wrong_with(name, true, Subgraph::builder().entity::<Posts>("id", id)), expected);
+        // One field is enough, whatever it is of.
+        assert_eq!(wrong_with(name, false, Subgraph::builder().entity::<Posts>("id", id)), Vec::<String>::new());
+    }
+}
+
+/// Composition does not know the language's `@oneOf`, and takes it from a text that defines it. A
+/// text that does not use it has no definition of it, and neither has the schema itself.
+#[test]
+fn an_input_object_of_which_one_field_is_given() {
+    let with = |one_of: bool| {
+        right(|b, query| {
+            let by = b.input_object("By");
+            b.input_field(by, "id", ID, None);
+            b.input_field(by, "name", STRING, None);
+            if one_of {
+                b.data().ty(by.id()).one_of();
+            }
+            b.field(query, "find", INT, |_: &Query| 1).argument("by", by);
+            Subgraph::builder().entity::<Posts>("id", id)
+        })
+    };
+    let subgraph = with(true);
+    assert_eq!(
+        subgraph.sdl(),
+        r#"schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"]) {
+  query: Query
+}
+
+type Query {
+  ok: Int!
+  find(by: By): Int
+}
+
+input By @oneOf {
+  id: ID
+  name: String
+}
+
+type Post @key(fields: "id") {
+  id: ID!
+}
+
+directive @oneOf on INPUT_OBJECT"#
+    );
+    assert!(!subgraph.schema().definition().to_string().contains("directive @oneOf"));
+    answers(subgraph);
+    assert!(!with(false).sdl().contains("oneOf"));
+
+    // It is read back as the language's, and not as another of that name.
+    let text = "type Query {\n  find(by: By): Int\n}\n\ninput By @oneOf {\n  id: ID\n}";
+    let again: data::Schema = format!("{text}{ONE_OF}").parse().unwrap();
+    assert!(again.type_named("By").unwrap().is_one_of());
+    assert_eq!(again.to_string(), text);
 }
 
 /// A router reads the text of a subgraph that answers nobody else what it has.
@@ -568,6 +707,41 @@ fn the_version_of_a_key() {
         Subgraph::builder().entity::<Posts>("id", id).entity::<Nodes>("id", id).entity::<Users>("id", id)
     });
     assert_eq!(added(&newer), adds(8, &["@context", "@key"], Some("Post | User")));
+}
+
+/// `@override` is there from the start, and its `label` only since 2.7. Whoever gives one needs
+/// that version, wherever it is given and whatever else the schema has.
+#[test]
+fn the_version_of_a_label() {
+    let with = |directives: Vec<Directive>, interface_key: bool| {
+        right(|b, query| {
+            for (at, directive) in directives.into_iter().enumerate() {
+                b.field(query, &format!("moved{at}"), INT, |_: &Query| 1).apply(directive);
+            }
+            let entities = Subgraph::builder().entity::<Posts>("id", id).entity::<Users>("id", id);
+            if interface_key { entities.entity::<Nodes>("id", id) } else { entities }
+        })
+    };
+    let (plain, labelled) = (|| overrides("users"), || overrides("users").argument("label", "percent(5)"));
+    let names = ["@key", "@override"];
+    for (directives, interface_key, version) in [
+        (vec![plain()], false, 0),
+        (vec![labelled()], false, 7),
+        (vec![plain(), labelled()], false, 7),
+        (vec![labelled(), plain()], false, 7),
+        (vec![plain()], true, 3),
+        (vec![labelled()], true, 7),
+    ] {
+        assert_eq!(added(&with(directives, interface_key)), adds(version, &names, Some("Post | User")));
+    }
+    // What takes a later version still does, and a `label` of another directive is not this one.
+    assert_eq!(added(&with(vec![labelled(), cost(1)], false))[0], adds(9, &["@cost", "@key", "@override"], None)[0]);
+    let other = right(|b, query| {
+        b.data().directive("shown").location(DirectiveLocation::FieldDefinition).argument("label", STRING.written());
+        b.field(query, "moved", INT, |_: &Query| 1).apply([plain(), Directive::new("shown").argument("label", "Moved")]);
+        Subgraph::builder()
+    });
+    assert_eq!(added(&other), adds(0, &["@override"], None));
 }
 
 /// A directive that the schema defines is its own: its definition stays in the text, it is not
@@ -906,6 +1080,15 @@ fn a_key_that_is_not_written_as_one() {
         ("idé", "`idé` is not the name of a field"),
         ("@id", "`@id` is not the name of a field"),
         ("id-name", "`id-name` is not the name of a field"),
+        // What is a blank for Unicode, and none for the language.
+        ("id\u{a0}name", "`id\u{a0}name` is not the name of a field"),
+        ("id\u{b}name", "`id\u{b}name` is not the name of a field"),
+        ("id\u{c}name", "`id\u{c}name` is not the name of a field"),
+        ("id\u{85}name", "`id\u{85}name` is not the name of a field"),
+        ("id\u{2028}name", "`id\u{2028}name` is not the name of a field"),
+        ("id\u{3000}name", "`id\u{3000}name` is not the name of a field"),
+        ("team {\u{2003}id }", "`\u{2003}id` is not the name of a field"),
+        ("\u{a0}", "`\u{a0}` is not the name of a field"),
     ] {
         assert_eq!(wrong_key(key), problem, "{key:?}");
     }
@@ -914,7 +1097,18 @@ fn a_key_that_is_not_written_as_one() {
 /// Every way to write a key that is one. It stands in the text as it is written.
 #[test]
 fn a_key_that_is_written_as_one() {
-    for key in ["id", " id ", "id,name", "name , id,", "id team{id}", "team{lead{name}id}id", "team\n{\tid\n}", "team { id lead { name } } id name"] {
+    for key in [
+        "id",
+        " id ",
+        "id,name",
+        "name , id,",
+        "id team{id}",
+        "team{lead{name}id}id",
+        "team\n{\tid\n}",
+        "id\rname\r\nteam{id}",
+        "\u{feff}id\u{feff}name",
+        "team { id lead { name } } id name",
+    ] {
         let subgraph = right(|_, _| Subgraph::builder().entity::<Users>(key, id));
         let user = subgraph.schema().definition().type_named("User").unwrap();
         assert_eq!(user.directives().iter().map(|key| key.argument("fields").cloned()).collect::<Vec<_>>(), [Some(Value::from(key))]);
