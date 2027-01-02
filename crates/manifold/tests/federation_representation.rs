@@ -64,6 +64,8 @@ impl ObjectType for Sample {
         b.field(home, "name", STRING, |_: &Home| "");
         b.field(home, "role", role, |_: &Home| None::<Role>);
         b.field(home, "within", home, |_: &Home| None::<Home>);
+        b.field(home, "id", ID, |_: &Home| "");
+        b.field(home, "homes", home.list(), |_: &Home| Vec::<Home>::new());
         b.field(sample, "id", ID.non_null(), |_: &Sample| "1");
         b.field(sample, "text", STRING, |sample: &Sample| sample.0.clone());
         b.field(sample, "role", role, |_: &Sample| None::<Role>);
@@ -74,6 +76,7 @@ impl ObjectType for Sample {
         b.field(sample, "roles", role.list().non_null(), |_: &Sample| Vec::<Role>::new());
         b.field(sample, "home", home, |_: &Sample| None::<Home>);
         b.field(sample, "homes", home.list(), |_: &Sample| Vec::<Home>::new());
+        b.field(sample, "rows", home.list().list(), |_: &Sample| None::<Vec<Vec<Home>>>);
         b.field(sample, "either", either, |_: &Sample| None::<Team>);
     }
 }
@@ -226,6 +229,117 @@ fn an_object_within() {
     }
     let absent = read("", |sample| sample.within("home").map(|_| ()));
     assert_eq!(absent, Err(("field `home` of a representation of `Sample`: it is not an object".to_owned(), false)));
+}
+
+/// What is wrong with the field `name` of a representation, which is nobody's mistake but that of who
+/// sent it.
+fn wrong<T>(ty: &str, name: &str, problem: &str) -> Result<T, (String, bool)> {
+    Err((format!("field `{name}` of a representation of `{ty}`: {problem}"), false))
+}
+
+/// One that is null is none, and so is one that was not sent. Whatever else is no object is wrong, as it
+/// is for `within`.
+#[test]
+fn an_object_that_may_not_be_there() {
+    let maybe = |given: &str, name: &'static str| read(given, move |sample| Ok(sample.maybe_within(name)?.map(|home| home.value().to_string().replace('"', "'"))));
+    assert_eq!(maybe(r#","home":{"name":"a"}"#, "home"), Ok(r#"Some("{name: 'a'}")"#.to_owned()));
+    // An object with nothing in it is there.
+    assert_eq!(maybe(r#","home":{}"#, "home"), Ok(r#"Some("{}")"#.to_owned()));
+    for given in ["", r#","home":null"#, r#","homes":[{"name":"a"}]"#] {
+        assert_eq!(maybe(given, "home"), Ok("None".to_owned()), "{given}");
+    }
+    for (name, value) in
+        [("home", r#""a""#), ("home", "1"), ("home", "false"), ("home", r#"[{"name":"a"}]"#), ("home", "[]"), ("homes", r#"[{"name":"a"}]"#), ("homes", r#"{"name":"a"}"#), ("count", "1")]
+    {
+        let given = format!(r#","{name}":{value}"#);
+        assert_eq!(maybe(&given, name), wrong("Sample", name, "it is not an object"), "{value}");
+        // `within` says the same of these, and of the two that are none.
+        assert_eq!(read(&given, move |sample| sample.within(name).map(|_| ())), wrong("Sample", name, "it is not an object"), "{value}");
+    }
+}
+
+/// In their order, and as many as there are. A list that is empty is not one that is not there, and an
+/// item that is no object is said by its number.
+#[test]
+fn a_list_of_objects() {
+    let each = |given: &str, name: &'static str| {
+        read(given, move |sample| {
+            let homes = sample.each_within(name)?;
+            homes.map(|homes| homes.iter().map(|home| home.read::<Option<String>>("name")).collect::<Result<Vec<_>, _>>()).transpose()
+        })
+    };
+    let right = |names: &str| Ok(names.to_owned());
+    assert_eq!(each(r#","homes":[{"name":"b"},{"name":"a"},{},{"name":"b"}]"#, "homes"), right(r#"Some([Some("b"), Some("a"), None, Some("b")])"#));
+    assert_eq!(each(r#","homes":[]"#, "homes"), right("Some([])"));
+    for given in ["", r#","homes":null"#, r#","home":{"homes":[]}"#] {
+        assert_eq!(each(given, "homes"), right("None"), "{given}");
+    }
+
+    for (value, number) in [(r#"[null]"#, 1), (r#"[{"name":"a"},null,null]"#, 2), (r#"[{"name":"a"},{},"b"]"#, 3), ("[7]", 1), (r#"[{},[{"name":"a"}]]"#, 2), ("[[]]", 1)] {
+        assert_eq!(each(&format!(r#","homes":{value}"#), "homes"), wrong("Sample", "homes", &format!("in item {number}, it is not an object")), "{value}");
+    }
+    // One object is not a list of one, and a field of one object or of lists has no such list.
+    for (name, value) in [
+        ("homes", r#"{"name":"a"}"#),
+        ("homes", r#""a""#),
+        ("homes", "1"),
+        ("home", r#"[{"name":"a"}]"#),
+        ("home", r#"{"name":"a"}"#),
+        ("rows", r#"[[{"name":"a"}]]"#),
+        ("rows", r#"[{"name":"a"}]"#),
+    ] {
+        assert_eq!(each(&format!(r#","{name}":{value}"#), name), wrong("Sample", name, "it is not a list of objects"), "{value}");
+    }
+    assert_eq!(each(r#","rows":null"#, "rows"), right("None"));
+}
+
+/// Each object is of the type that its field has, in the other as in itself, and its fields are read as
+/// that type has them.
+#[test]
+fn objects_within_objects() {
+    let given = r#","home":{"homes":[{"id":7,"role":"BOSS"},{"id":"8","within":{"id":-9,"role":"GUEST","homes":[]}}]}"#;
+    let deep = read(given, |sample| {
+        let homes = sample.maybe_within("home")?.expect("it is there").each_within("homes")?.expect("they are there");
+        let last = homes[1].maybe_within("within")?.expect("it is there");
+        let ids = (homes[0].read::<Id>("id")?.0, homes[1].read::<Id>("id")?.0, last.read::<Id>("id")?.0);
+        let roles = (homes[0].read::<Role>("role")?, homes[1].read::<Option<Role>>("role")?, last.read::<Role>("role")?);
+        let none = (homes[0].maybe_within("within")?.is_none(), homes[0].each_within("homes")?.is_none(), last.each_within("homes")?.map(|homes| homes.len()));
+        Ok((ids, roles, none))
+    });
+    assert_eq!(deep, Ok(r#"(("7", "8", "-9"), (Admin, None, Guest), (true, true, Some(0)))"#.to_owned()));
+
+    // And lists in the objects of a list.
+    let given = r#","homes":[{"homes":[{"name":"a"},{"name":"b"}]},{"homes":[{"name":"c"}]}]"#;
+    let names = read(given, |sample| {
+        let mut names = String::new();
+        for home in sample.each_within("homes")?.unwrap_or_default() {
+            for home in home.each_within("homes")?.unwrap_or_default() {
+                names += &home.read::<String>("name")?;
+            }
+        }
+        Ok(names)
+    });
+    assert_eq!(names, Ok(r#""abc""#.to_owned()));
+
+    // What is wrong is said of the type that has the field.
+    let given = r#","homes":[{"role":"Admin","within":1,"homes":[1]}]"#;
+    assert_eq!(read(given, |sample| sample.each_within("homes")?.unwrap()[0].read::<Role>("role")), wrong("Home", "role", "`Role` has no value `Admin`"));
+    assert_eq!(read(given, |sample| sample.each_within("homes")?.unwrap()[0].maybe_within("within").map(|_| ())), wrong("Home", "within", "it is not an object"));
+    assert_eq!(read(given, |sample| sample.each_within("homes")?.unwrap()[0].each_within("homes").map(|_| ())), wrong("Home", "homes", "in item 1, it is not an object"));
+}
+
+/// Also where the representation has one of that name, and where it has not: it is the code that is
+/// wrong, and it is to be told at the first request.
+#[test]
+fn objects_of_a_field_that_the_type_has_not() {
+    let mistake = |ty: &str, name: &str| Err((format!("`{ty}` has no field `{name}` to read from a representation"), true));
+    for given in ["", r#","nothing":null"#, r#","nothing":{"name":"a"}"#, r#","nothing":[{"name":"a"}]"#] {
+        assert_eq!(read(given, |sample| sample.maybe_within("nothing").map(|_| ())), mistake("Sample", "nothing"), "{given}");
+        assert_eq!(read(given, |sample| sample.each_within("nothing").map(|_| ())), mistake("Sample", "nothing"), "{given}");
+    }
+    let given = r#","home":{"text":{}},"homes":[{"text":[]}]"#;
+    assert_eq!(read(given, |sample| sample.within("home")?.maybe_within("text").map(|_| ())), mistake("Home", "text"));
+    assert_eq!(read(given, |sample| sample.each_within("homes")?.unwrap()[0].each_within("text").map(|_| ())), mistake("Home", "text"));
 }
 
 /// All of it as it came, also what the type has not.
