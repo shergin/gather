@@ -19,8 +19,8 @@ cargo add manifold --features server
 - **Data sooner.** `@defer` and `@stream` send what the screen needs now, and the rest as it arrives.
 - **Load you can predict.** Give a request a budget and a deadline. One that costs too much stops
   there, and still answers with the data it has.
-- **A rewrite without surprises.** Bring the `.graphql` files you have and keep your clients. A test
-  names every change that would break one, before you ship it.
+- **A rewrite without surprises.** Serve the `.graphql` files you have, move to Rust one type at a
+  time, and keep your clients. A test names every change that would break one, before you ship it.
 - **Federation.** Your service joins the graph as a subgraph, and the entities a router asks for are
   batched like everything else.
 - **Extensions.** Authorization rules, custom directives and scalars, tracing and persisted queries
