@@ -103,6 +103,9 @@ fn user_json(id: i64) -> String {
     format!(r#"{{"id":{id},"hello":"hi {id}"}}"#)
 }
 
+/// One of the two with the JSON of an author in its response.
+type Form = (Op<Query>, fn(i64) -> String);
+
 /// The response to either of the two: what each post has as its author.
 fn posts_json(authors: impl IntoIterator<Item = String>) -> String {
     let posts: Vec<String> = authors.into_iter().map(|author| format!(r#"{{"author":{author}}}"#)).collect();
@@ -124,7 +127,7 @@ fn chunks(keys: &[i64], most: usize) -> Vec<Vec<i64>> {
 /// Runs both forms for so many distinct keys, each asked for twice, and compares the calls.
 #[track_caller]
 fn check_calls<const MOST: usize>(counts: &[i64]) {
-    let forms: [(Op<Query>, fn(i64) -> String); 2] = [(as_data::<Parts<MOST>>(), user_json), (by_get::<Parts<MOST>>(), |id| id.to_string())];
+    let forms: [Form; 2] = [(as_data::<Parts<MOST>>(), user_json), (by_get::<Parts<MOST>>(), |id| id.to_string())];
     for (op, json) in &forms {
         for &count in counts {
             let (loader, keys) = (Parts::<MOST>::default(), (1..=count).rev().collect::<Vec<_>>());
@@ -166,7 +169,8 @@ fn a_loader_takes_any_number_unless_it_says_otherwise() {
 #[test]
 fn a_loader_that_is_not_shared() {
     let authors = [7, 7, 7, 8, 7];
-    for (op, json) in [(as_data::<Parts<2, false>>(), user_json as fn(i64) -> String), (by_get::<Parts<2, false>>(), |id| id.to_string())] {
+    let forms: [Form; 2] = [(as_data::<Parts<2, false>>(), user_json), (by_get::<Parts<2, false>>(), |id| id.to_string())];
+    for (op, json) in forms {
         let (context, calls, gate) = gated::<2, false, 0>();
         let root = query(authors);
         let mut request = op.task(&root, &context);
@@ -292,7 +296,7 @@ impl Loader for Together {
 /// does not, for both forms, and in the fields of a mutation.
 #[test]
 fn no_call_waits_for_another() {
-    let forms: [(Op<Query>, fn(i64) -> String); 2] = [(as_data::<Together>(), user_json), (by_get::<Together>(), |id| id.to_string())];
+    let forms: [Form; 2] = [(as_data::<Together>(), user_json), (by_get::<Together>(), |id| id.to_string())];
     for (op, json) in &forms {
         for patient in [false, true] {
             for serial in [false, true] {
@@ -531,8 +535,7 @@ fn cut(post: usize, why: &str) -> String {
 #[test]
 fn points_that_run_out_between_two_calls() {
     in_time(|| {
-        let forms: [(Op<Query>, fn(i64) -> String); 2] =
-            [(as_data::<Parts<2, true, 4>>(), |id| format!(r#"{{"id":{id},"hello":null}}"#)), (by_get::<Parts<2, true, 4>>(), |id| id.to_string())];
+        let forms: [Form; 2] = [(as_data::<Parts<2, true, 4>>(), |id| format!(r#"{{"id":{id},"hello":null}}"#)), (by_get::<Parts<2, true, 4>>(), |id| id.to_string())];
         for (form, (op, json)) in forms.iter().enumerate() {
             for points in 0..=21 {
                 // Two keys for 8 points, two more for 8, and the last for 4.

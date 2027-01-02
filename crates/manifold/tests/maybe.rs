@@ -194,7 +194,7 @@ impl Query {
     }
 
     fn listed_maybe(&self, holds: MaybeHolds) -> String {
-        text(&holds.objects.expect("they are given")[1].value)
+        text(holds.objects.expect("they are given")[1].value)
     }
 
     fn listed_option(&self, holds: OptionHolds) -> String {
