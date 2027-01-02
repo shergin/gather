@@ -4,13 +4,8 @@
 // Each test file is a crate of its own and uses a part of this.
 #![allow(dead_code)]
 
-#[path = "../schema_kit/mod.rs"]
-mod schema_kit;
-
 use manifold::data;
 use manifold::*;
-#[allow(unused_imports)]
-pub use schema_kit::*;
 
 /// The schema of a cinema, as a server had it whose types and methods a tool wrote from it: each
 /// file extends the query type and none defines it, a film is extended in a file that comes before

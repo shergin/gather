@@ -2,10 +2,12 @@
 //! not to, as somebody who writes derives meets it, with the message and its place.
 
 mod files_kit;
+mod schema_kit;
 
 use files_kit::*;
 use manifold::engine::{Flow, Sink};
 use manifold::*;
+use schema_kit::*;
 
 /// What is said of the query type `Q` behind the schema `text`.
 #[track_caller]

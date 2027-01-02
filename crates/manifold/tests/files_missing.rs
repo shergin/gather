@@ -2,11 +2,13 @@
 //! answered that asks for it, what is answered beside it, and that the list of it is exact.
 
 mod files_kit;
+mod schema_kit;
 
 use files_kit::*;
 use manifold::engine::Object as Row;
 use manifold::plan::object_id;
 use manifold::*;
+use schema_kit::*;
 
 #[derive(Object)]
 struct Query {

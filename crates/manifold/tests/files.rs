@@ -3,6 +3,7 @@
 //! what is not written yet in `files_missing`.
 
 mod files_kit;
+mod schema_kit;
 
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,7 @@ use manifold::data::{DirectiveLocation, TypeKind};
 use manifold::engine::{Flow, Sink};
 use manifold::plan::object_id;
 use manifold::*;
+use schema_kit::*;
 
 // ---- The cinema -------------------------------------------------------------------------
 
@@ -596,7 +598,7 @@ fn a_scalar_is_held_to_its_code() {
         b.register::<Query>();
         b
     };
-    data(&files_kit::service(with(r#""1999-12-31""#), Query), "{ on }", r#"{"on":"1999-12-31"}"#);
+    data(&schema_kit::service(with(r#""1999-12-31""#), Query), "{ on }", r#"{"on":"1999-12-31"}"#);
     assert_eq!(
         schema_errors(with(r#""soon""#)),
         ["the default of argument `Query.on(day:)` is `\"soon\"`, which is not a value of `Day!`: it is not a day, in schema.graphql at line 2, column 6"]
