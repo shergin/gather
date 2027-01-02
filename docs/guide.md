@@ -170,8 +170,9 @@ Descriptions, deprecations and directives of the Rust types are not looked at.
 or a field of one, `Query.search`. Clients see the whole schema, and what is missing is an error for
 who asks for it. The list is held to be exact. What is missing and not named is an error of `build`,
 and so is what is named and is there. So it is the list of what is left to do, and when it is empty
-the move is over. The query type cannot be missing. Nor can an argument, a value of an enum or a
-field of an input object, where the field or the type that has it is there.
+the move is over. A type that only missing fields lead to need not be named. The query type cannot
+be missing. Nor can an argument, a value of an enum or a field of an input object, where the field
+or the type that has it is there.
 
 **An extension of what nothing defines** is refused, as the specification has it. Some tools take an
 `extend type Query` in every file and a `type Query` in none. For files that were written for one of
