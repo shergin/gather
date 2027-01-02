@@ -1056,7 +1056,10 @@ fn a_type_of_another_builder_panics() {
         let handles = Handles { query, node: b.interface("Node"), any: b.union("Any"), date: b.scalar("Date"), input: b.input_object("In") };
         (b, handles)
     };
-    let uses: [(&str, Use); 17] = [
+    fn on_foreign(_: Args<Foreign>) -> bool {
+        true
+    }
+    let uses: [(&str, Use); 20] = [
         ("field on", |b, _, other| _ = b.field(other.query, "x", INT, |_: &Query| 1)),
         ("field of", |b, own, other| _ = b.field(own.query, "x", other.date, |_: &Query| 1)),
         ("field of a list", |b, own, other| _ = b.field(own.query, "x", other.date.non_null().list().or_null(), |_: &Query| 1)),
@@ -1074,12 +1077,15 @@ fn a_type_of_another_builder_panics() {
         ("describe", |b, _, other| _ = b.describe(other.date, "x")),
         ("query", |b, _, other| _ = b.query(other.query)),
         ("mutation", |b, _, other| _ = b.mutation(other.query)),
+        ("rule", |b, _, other| _ = b.rule(other.query, |_: &Query| true)),
+        ("directive_on", |b, _, other| _ = b.directive_on(other.query, "x", |_: &Query| true)),
+        ("directive", |b, _, _| _ = b.directive("x", on_foreign)),
     ];
     for (name, use_it) in uses {
         let ((mut b, own), (_, other)) = (make(), make());
         assert_eq!(panic_of(|| use_it(&mut b, &own, &other)).as_deref(), Some("this type belongs to another builder"), "{name}");
         // Its own types it takes.
-        if name != "args" {
+        if !["args", "directive"].contains(&name) {
             assert_eq!(panic_of(|| use_it(&mut b, &own, &own)), None, "{name}");
         }
     }
