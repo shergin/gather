@@ -531,7 +531,7 @@ impl Refusal {
 fn write_extensions(out: &mut Vec<u8>, extensions: Option<&Value>) {
     if let Some(object @ Value::Object(_)) = extensions {
         out.extend_from_slice(b",\"extensions\":");
-        crate::json::write(out, object, Value::MAX_DEPTH);
+        crate::json::put(out, object, Value::MAX_DEPTH);
     }
 }
 

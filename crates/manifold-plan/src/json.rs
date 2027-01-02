@@ -1,5 +1,6 @@
 //! JSON text, read as a value: what a request gives for its variables, and whatever else a
-//! client sends as JSON that is to be looked into ([`parse`]).
+//! client sends as JSON that is to be looked into ([`parse`]). And a value as JSON text
+//! ([`write`]).
 //!
 //! The text is lexed by `hifijson`, which this module drives a token at a time. A number is
 //! kept as its text, so that none is rounded before the type it is given for is known.
@@ -46,6 +47,28 @@ pub fn parse(text: &str) -> Result<Value, String> {
         Some(problem) => format!("the text is not JSON: {problem}, at line {}, column {}", location.line, location.column),
         None => format!("the text nests deeper than {} levels, at line {}, column {}", Value::MAX_DEPTH, location.line, location.column),
     })
+}
+
+/// `value` as JSON text: for a scalar that takes a value of any shape, and is answered with it as
+/// it is (`Sink::json`). Written with `{}` a value is a literal of the schema's language, which
+/// is not JSON.
+///
+/// ```
+/// use manifold_plan::json;
+///
+/// let given = json::parse(r#"{ "tags": ["new", null], "size": 1.50 }"#)?;
+/// assert_eq!(json::write(&given), r#"{"tags":["new",null],"size":1.50}"#);
+/// # Ok::<(), String>(())
+/// ```
+///
+/// A number keeps its digits, and the name of an enum's value is a string. A value made in code
+/// can nest deeper than any that a request gives, and can have a number that is none: what is
+/// deeper is null, and such a number is a string.
+pub fn write(value: &Value) -> String {
+    let mut out = Vec::new();
+    // What a variable brings into a value is as deep as either may be.
+    put(&mut out, value, 2 * Value::MAX_DEPTH);
+    String::from_utf8(out).expect("it was written from texts")
 }
 
 /// Reads `text` as one JSON value. `depth` is how deep its arrays and objects may nest: one
@@ -216,7 +239,7 @@ fn integer(text: &str) -> Option<String> {
 /// value as a string, and what lies more than `depth` lists and objects down as null. A
 /// number whose text is no number of JSON, which only a value made in code can have, is
 /// written as a string.
-pub(crate) fn write(out: &mut Vec<u8>, value: &Value, depth: usize) {
+pub(crate) fn put(out: &mut Vec<u8>, value: &Value, depth: usize) {
     let inside = |out: &mut Vec<u8>, open: u8, close: u8, items: &mut dyn FnMut(&mut Vec<u8>, usize)| match depth.checked_sub(1) {
         Some(depth) => {
             out.push(open);
@@ -237,7 +260,7 @@ pub(crate) fn write(out: &mut Vec<u8>, value: &Value, depth: usize) {
                 if number > 0 {
                     out.push(b',');
                 }
-                write(out, item, depth);
+                put(out, item, depth);
             }
         }),
         Value::Object(fields) => inside(out, b'{', b'}', &mut |out, depth| {
@@ -247,7 +270,7 @@ pub(crate) fn write(out: &mut Vec<u8>, value: &Value, depth: usize) {
                 }
                 write_json_str(out, name);
                 out.push(b':');
-                write(out, field, depth);
+                put(out, field, depth);
             }
         }),
     }
