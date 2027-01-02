@@ -71,18 +71,36 @@
 //! # Scalars of other crates
 //!
 //! The types of some common crates are scalars, in what a field returns and in what an argument is,
-//! each crate with the feature of its name. `std::time::Duration` needs none.
+//! each crate with the feature of its name: `chrono` 0.4, `jiff` 1, `rust_decimal` 1, `time` 0.3,
+//! `url` 2 and `uuid` 1. `std::time::Duration` needs none.
+//!
+//! ```
+//! use chrono::{DateTime, Utc};
+//! use manifold::{Object, Schema};
+//! use uuid::Uuid;
+//!
+//! // cargo add manifold --features chrono,uuid
+//! #[derive(Object)]
+//! struct Query { id: Uuid, started: Option<DateTime<Utc>> }
+//!
+//! let mut b = Schema::builder();
+//! b.register::<Query>();
+//! let schema = b.build()?;
+//! assert!(schema.definition().to_string().starts_with("type Query {\n  id: UUID!\n  started: Time\n}"));
+//! # Ok::<(), manifold::SchemaError>(())
+//! ```
 //!
 //! | Scalar | Written as | Types |
 //! |---|---|---|
 //! | `Time` | `"2027-01-02T15:04:05.25Z"`, with an offset, `+01:00`, where the value has one | `chrono::DateTime<Utc>` and `DateTime<FixedOffset>`, `jiff::Timestamp`, `time::OffsetDateTime` and `UtcDateTime` |
 //! | `Date` | `"2027-01-02"` | `chrono::NaiveDate`, `jiff::civil::Date`, `time::Date` |
-//! | `Duration` | `"P1DT2H30M"`, with days of 24 hours. Weeks are read too, and years and months are not | `std::time::Duration`, `chrono::TimeDelta`, `jiff::SignedDuration`, `time::Duration` |
+//! | `Duration` | `"P1DT2H30M"`, with days of 24 hours. Weeks are read too, and years and months are not | `std::time::Duration`, `chrono::TimeDelta`, which is also `chrono::Duration`, `jiff::SignedDuration`, `time::Duration` |
 //! | `UUID` | `"550e8400-e29b-41d4-a716-446655440000"` | `uuid::Uuid` |
 //! | `URL` | `"https://example.com/"` | `url::Url` |
 //! | `Decimal` | `"12.50"`. A number is read too, with all its digits | `rust_decimal::Decimal` |
 //!
-//! A scalar is the same one whichever type has its values, so a schema may have several of them. It
+//! A scalar is the same one whichever type has its values, so a schema may have several of them. A
+//! time without an offset is none: a resolver says which moment it is, with `and_utc()`. A scalar
 //! gets another name with [`SchemaBuilder::register_scalar_as`]. Where a default is written for an
 //! argument, it is the text: `#[graphql(default = "PT30S")]`. For a type that is not here, or another way to
 //! write one that is, there is [`ScalarType`].

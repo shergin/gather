@@ -31,7 +31,8 @@ use crate::schema::{BOOLEAN, EnumType, FLOAT, ID, INT, InputKind, InputObject, I
 /// is returned in an `Arc` or as a boxed slice, which the engine reads by reference too.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no GraphQL type as the result of a field",
-    note = "a struct that is an object type derives `Object`, an enum `Enum`, a scalar of your own `Scalar`, an enum of rows `Union` or `Interface`"
+    note = "a struct that is an object type derives `Object`, an enum `Enum`, a scalar of your own `Scalar`, an enum of rows `Union` or `Interface`",
+    note = "a type of `chrono`, `jiff`, `rust_decimal`, `time`, `url` or `uuid` is a scalar with the feature of `manifold` that has the crate's name; a local time is given its offset first"
 )]
 pub trait OutputType {
     /// The kind of field that a value of this type makes: a leaf, an object, a list.
@@ -214,6 +215,7 @@ pub fn read_input_object<T: InputObjectType>(value: Option<&Value>) -> Result<&V
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no GraphQL type as an argument",
     note = "what a request gives is read as a value that is owned: `String` and not `&str`, an enum that derives `Enum`, a scalar that derives `Scalar`, a struct that derives `InputObject`",
+    note = "a type of `chrono`, `jiff`, `rust_decimal`, `time`, `url` or `uuid` is a scalar with the feature of `manifold` that has the crate's name",
     note = "a parameter of a resolver that is no argument is a reference to a context value, `Args<A>`, a `Lookup<L>` or the `FieldCx`"
 )]
 pub trait InputType: Sized {

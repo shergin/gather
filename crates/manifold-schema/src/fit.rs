@@ -277,7 +277,9 @@ impl<'a> Fit<'a> {
         }
         for own in code.types().iter().filter(|ty| !ty.is_built_in() && code.types[ty.id().index()].defined) {
             if schema.type_named(own.name()).is_none() {
-                self.wrong(None, format!("{} `{}` is in the code, and not in the schema", called(own), own.name()));
+                // Its Rust type may be another crate's, where nobody would look for a name.
+                let renamed = if own.kind() == TypeKind::Scalar { ": if it has another name there, `register_scalar_as` gives it that" } else { "" };
+                self.wrong(None, format!("{} `{}` is in the code, and not in the schema{renamed}", called(own), own.name()));
             }
         }
     }
